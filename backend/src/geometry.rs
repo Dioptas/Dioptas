@@ -213,9 +213,36 @@ impl Geometry {
     }
     pub fn reset_spline(&mut self) {
         self.frame_pixels = None;
+        let had_distortion = self.distortion_file.is_some();
+        let mut reload_detector_file = None;
         if let Some(d) = self.detector.as_mut() {
             let d = std::sync::Arc::make_mut(d);
             d.clear_spline();
+            if !matches!(d.map, dioptrin::detector::PixelMap::Uniform) {
+                if let Some(path) = self.detector_file.as_ref() {
+                    if had_distortion {
+                        reload_detector_file = Some(path.clone());
+                    }
+                } else if d.name != "Detector"
+                    && let Ok(base) = dioptrin::detector::named(&d.name)
+                {
+                    d.map = base.map;
+                    d.max_shape = base.max_shape;
+                    d.pixel1 = base.pixel1;
+                    d.pixel2 = base.pixel2;
+                } else {
+                    d.map = dioptrin::detector::PixelMap::Uniform;
+                }
+            }
+        }
+        if let Some(path) = reload_detector_file
+            && self.load_detector_file(Path::new(&path)).is_err()
+            && let Some(d) = self.detector.as_mut()
+        {
+            std::sync::Arc::make_mut(d).map = dioptrin::detector::PixelMap::Uniform;
+        }
+        if let Some(d) = self.detector.as_mut() {
+            let d = std::sync::Arc::make_mut(d);
             if d.name == "Detector"
                 && d.mask.is_empty()
                 && !d.circular_mask
@@ -880,5 +907,84 @@ mod tests {
         assert!(restored.detector.as_ref().unwrap().has_spline());
         restored.reset_spline();
         assert!(!restored.detector.as_ref().unwrap().has_spline());
+    }
+
+    #[test]
+    fn reset_spline_clears_estimated_pixel_map_distortion() {
+        use dioptrin::detector::{Detector, PixelMap};
+        use std::sync::Arc;
+
+        let mut d = Detector::custom(200e-6, 200e-6);
+        d.max_shape = Some([2, 2]);
+        d.map = PixelMap::Corners {
+            shape: [2, 2],
+            values: Arc::new(vec![[[0.0; 3]; 4]; 4]),
+        };
+        let mut geom = Geometry {
+            detector: Some(Arc::new(d)),
+            distortion_file: Some("Estimated (Out-of-plane bow)".into()),
+            pixel1: 200e-6,
+            pixel2: 200e-6,
+            ..Default::default()
+        };
+
+        geom.reset_spline();
+
+        let det = geom.detector.as_ref().unwrap();
+        assert!(matches!(det.map, PixelMap::Uniform));
+        assert_eq!(det.max_shape, None);
+        assert_eq!(geom.distortion_file, None);
+    }
+
+    #[test]
+    fn reset_spline_restores_named_detector_base_map() {
+        use dioptrin::detector::PixelMap;
+        use std::sync::Arc;
+
+        let mut geom = Geometry::default();
+        geom.select_detector("Pilatus1M").unwrap();
+        let base_det = geom.detector.as_ref().unwrap().clone();
+        let mut distorted = (*base_det).clone();
+        distorted.map = PixelMap::Corners {
+            shape: [2, 2],
+            values: Arc::new(vec![[[0.0; 3]; 4]; 4]),
+        };
+        geom.detector = Some(Arc::new(distorted));
+        geom.distortion_file = Some("Estimated (Smooth spline)".into());
+
+        geom.reset_spline();
+
+        let det = geom.detector.as_ref().unwrap();
+        assert_eq!(det.name, base_det.name);
+        assert!(matches!(det.map, PixelMap::Uniform));
+        assert_eq!(det.max_shape, base_det.max_shape);
+        assert_eq!(geom.distortion_file, None);
+    }
+
+    #[test]
+    fn reset_spline_preserves_standalone_detector_file_pixel_map() {
+        use dioptrin::detector::{Detector, PixelMap};
+        use std::sync::Arc;
+
+        let mut d = Detector::custom(200e-6, 200e-6);
+        d.max_shape = Some([2, 2]);
+        d.map = PixelMap::Corners {
+            shape: [2, 2],
+            values: Arc::new(vec![[[0.0; 3]; 4]; 4]),
+        };
+        let mut geom = Geometry {
+            detector: Some(Arc::new(d)),
+            detector_file: Some("saved_detector.h5".into()),
+            distortion_file: None,
+            pixel1: 200e-6,
+            pixel2: 200e-6,
+            ..Default::default()
+        };
+
+        geom.reset_spline();
+
+        let det = geom.detector.as_ref().unwrap();
+        assert!(matches!(det.map, PixelMap::Corners { .. }));
+        assert_eq!(geom.detector_file.as_deref(), Some("saved_detector.h5"));
     }
 }
