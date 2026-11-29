@@ -391,6 +391,14 @@ export function DetachedDetectorWindow() {
             message={status.message}
           />
         </span>
+        {error && (
+          <Button
+            aria-label="Dismiss detector error"
+            onClick={() => setError(null)}
+          >
+            ×
+          </Button>
+        )}
       </footer>
     </div>
   );

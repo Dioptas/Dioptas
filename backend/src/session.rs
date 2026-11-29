@@ -1065,6 +1065,11 @@ impl Session {
                     );
                 }
                 let file = path(args)?;
+                let file = if file.extension().is_none() {
+                    file.with_extension("poni")
+                } else {
+                    file.to_path_buf()
+                };
                 let notes = crate::geometry::PoniNotes {
                     calibrant: self
                         .calibration
@@ -1088,7 +1093,7 @@ impl Session {
                     detector.max_shape = Some(image.shape);
                     geometry.detector = Some(Arc::new(detector));
                 }
-                geometry.save_to(file, notes)?;
+                geometry.save_to(&file, notes)?;
                 self.calibration.saved = true;
                 self.settings.calibration_path = Some(file.to_string_lossy().into_owned());
                 self.settings.calibration_name = Some(
@@ -2536,7 +2541,7 @@ impl Session {
             "selectedImageSource":self.image.as_ref().and_then(|i|i.options.get("dataset")),
             "automaticImageSource":self.image.as_ref().is_some_and(|i|i.automatic_source),
             "imageSourceError":self.image.as_ref().and_then(|i|i.source_discovery_error.as_ref()),
-            "calibrationName": s.calibration_name, "calibrated": s.calibrated, "projectName": self.project.path.as_ref().and_then(|p|p.file_name()).map(|p|p.to_string_lossy()), "customCommandContext": self.custom_action_context(), "unit": s.unit,
+            "calibrationName": s.calibration_name, "calibrated": s.calibrated, "projectName": self.project.path.as_ref().and_then(|p|p.file_name()).map(|p|p.to_string_lossy()), "projectPath": self.project.path.as_ref().map(|p|p.to_string_lossy()), "customCommandContext": self.custom_action_context(), "unit": s.unit,
             "bins": if s.automatic_binning {Value::Null}else{json!(s.bins)}, "useMask": s.use_mask, "transparentMask": s.transparent_mask,
             "maskedPixels": self.mask_raster.as_ref().and_then(|r|r.cached_mask_count(&self.effective_mask)).unwrap_or_else(||self.effective_mask.iter().filter(|&&v| v != 0).count()), "canUndoMask": !self.undo.is_empty(), "canRedoMask": !self.redo.is_empty(),
             "maskDetails": {"mode": self.mask_mode, "filename": null, "plugins": self.plugins.details()}, "exampleAvailable": self.example_path().is_file(),

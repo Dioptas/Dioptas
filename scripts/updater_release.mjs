@@ -207,9 +207,9 @@ export async function collectCandidates(directory, version, revision) {
       assert(["nsis", "deb", "appimage"].includes(kind), `Unknown ${original}`);
       add({
         name: {
-          nsis: `Dioptas-Desktop_${version}_windows_x64-setup.exe`,
-          deb: `Dioptas-Desktop_${version}_linux_amd64.deb`,
-          appimage: `Dioptas-Desktop_${version}_linux_amd64.AppImage`,
+          nsis: `Dioptas_${version}_windows_x64-setup.exe`,
+          deb: `Dioptas_${version}_linux_amd64.deb`,
+          appimage: `Dioptas_${version}_linux_amd64.AppImage`,
         }[kind],
         source: path.join(folder, original),
         sha256: build.sha256,

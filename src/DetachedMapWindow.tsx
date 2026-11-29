@@ -205,6 +205,22 @@ export function DetachedMapWindow() {
                   : ""
           }
         />
+        {status.progress?.running && (
+          <Button onClick={() => void run("cancel_refinement")}>
+            Cancel processing
+          </Button>
+        )}
+        {(error || readError) && (
+          <Button
+            aria-label="Dismiss map error"
+            onClick={() => {
+              setError(null);
+              setReadError(null);
+            }}
+          >
+            ×
+          </Button>
+        )}
         {map?.backgroundPending && status.ready && (
           <Button
             variant="secondary"

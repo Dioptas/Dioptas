@@ -227,8 +227,9 @@ export function useSessionRecovery(input: {
       open
       className="session-recovery-dialog"
       aria-labelledby="session-recovery-title"
-      onCancel={() => {
+      onCancel={(event) => {
         // Never discard a saved recovery session on Escape; require an explicit choice.
+        event.preventDefault();
       }}
     >
       <h2 id="session-recovery-title">Restore previous work?</h2>
@@ -278,7 +279,9 @@ export function useSessionRecovery(input: {
       open
       className="session-recovery-dialog"
       aria-labelledby="session-recovery-saving"
-      onCancel={() => {}}
+      onCancel={(event) => {
+        event.preventDefault();
+      }}
     >
       <h2 id="session-recovery-saving">Saving previous work…</h2>
       <p>Dioptas will close when the recovery checkpoint is saved.</p>

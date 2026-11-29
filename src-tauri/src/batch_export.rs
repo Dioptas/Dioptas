@@ -11,6 +11,7 @@ pub(super) fn file_choice(payload: &Value) -> Choice {
         ),
         Some("csv") => ("Single-file batch CSV", &["csv"], "integrated.csv", true),
         Some("xy") => ("Per-frame XY", &["xy"], "batch.xy", true),
+        Some("xye") => ("Per-frame XYE", &["xye"], "batch.xye", true),
         Some("chi") => ("Per-frame CHI", &["chi"], "batch.chi", true),
         Some("dat") => ("Per-frame DAT", &["dat"], "batch.dat", true),
         Some("fxye") => ("Per-frame GSAS FXYE", &["fxye"], "batch.fxye", true),
@@ -18,7 +19,7 @@ pub(super) fn file_choice(payload: &Value) -> Choice {
         _ => (
             "Integrated batch",
             &[
-                "h5", "hdf5", "nxs", "csv", "xy", "chi", "dat", "fxye", "png",
+                "h5", "hdf5", "nxs", "csv", "xy", "xye", "chi", "dat", "fxye", "png",
             ],
             "integrated.h5",
             true,
@@ -28,7 +29,7 @@ pub(super) fn file_choice(payload: &Value) -> Choice {
 pub(super) fn multifile(payload: &Value) -> bool {
     matches!(
         payload["format"].as_str(),
-        Some("xy" | "chi" | "dat" | "fxye")
+        Some("xy" | "xye" | "chi" | "dat" | "fxye")
     )
 }
 pub(super) fn suggested_name<'a>(payload: &'a Value, fallback: &'a str) -> &'a str {

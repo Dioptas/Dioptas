@@ -5,17 +5,17 @@ description: Install the native Dioptas desktop on macOS, Windows or Linux and o
 
 Dioptas is installed with a native installer. It contains the processing engine, example data and scientific resources. You do not need Python, Node or Rust.
 
-Download the installer for your system from the [Dioptas releases page](https://github.com/Dioptas/Dioptas/releases). The 0.14 release candidates are prereleases; the latest stable 0.13 downloads are still the Qt edition.
+Download the installer for your system from the [Dioptas releases page](https://github.com/Dioptas/Dioptas/releases).
 
 ## macOS
 
-Choose the DMG that matches your Mac: **Apple Silicon (arm64)** or **Intel (x64)**. Both need macOS 14 or newer. Open the DMG, drag **Dioptas Desktop** to **Applications**, then open it from there. The application is signed and notarized, so the normal first-launch confirmation is all you should see.
+Choose the DMG that matches your Mac: **Apple Silicon (arm64)** or **Intel (x64)**. Both need macOS 14 or newer. Open the DMG, drag **Dioptas** to **Applications**, then open it from there. The application is signed and notarized, so the normal first-launch confirmation is all you should see.
 
 ## Windows
 
-On 64-bit x86 Windows, run the `-setup.exe` installer and start **Dioptas Desktop** from the Start menu. The installer includes the WebView2 runtime installer and the Visual C++ runtime libraries.
+On 64-bit x86 Windows, run the `-setup.exe` installer and start **Dioptas** from the Start menu. The installer includes the WebView2 runtime installer and the Visual C++ runtime libraries.
 
-The current candidate is **unsigned**, so Windows may show a publisher or SmartScreen warning.
+The Windows installer is currently **unsigned**, so Windows may show a publisher or SmartScreen warning.
 
 ## Linux
 
@@ -24,16 +24,16 @@ Both formats are for 64-bit x86 systems.
 **Debian package** (Ubuntu 22.04 or 24.04). Install it through APT so that its GTK and WebKitGTK dependencies are resolved, using the name of the file you downloaded:
 
 ```sh
-sudo apt install './Dioptas Desktop_VERSION_amd64.deb'
+sudo apt install './Dioptas_VERSION_linux_amd64.deb'
 ```
 
-Start **Dioptas Desktop** from the applications menu, or run `dioptas-desktop` in a terminal.
+Start **Dioptas** from the applications menu, or run `dioptas-desktop` in a terminal.
 
 **AppImage** (Ubuntu 24.04 or a compatible system with glibc 2.39 or newer). Make the file executable and run it:
 
 ```sh
-chmod +x './Dioptas Desktop_VERSION_amd64.AppImage'
-'./Dioptas Desktop_VERSION_amd64.AppImage'
+chmod +x './Dioptas_VERSION_linux_amd64.AppImage'
+'./Dioptas_VERSION_linux_amd64.AppImage'
 ```
 
 The AppImage needs FUSE 2. Where FUSE is unavailable, add `--appimage-extract-and-run`.
@@ -46,9 +46,9 @@ The AppImage needs FUSE 2. Where FUSE is unavailable, add `--appimage-extract-an
 
 Dioptas opens in **Calibration** mode with no image loaded.
 
-![Empty Dioptas window in Calibration mode: the image area is empty and the Image tab offers Open image.](../../../assets/screenshots/first-start.jpg)
+![Empty Dioptas window in Calibration mode: the image area is empty and the Calibrate tab offers Open image.](../../../assets/screenshots/first-start.jpg)
 
-*The window directly after start. **Open image** is at the top of the Image tab; **Load .poni** and **Enter manually** are at the bottom of the panel.*
+*The window directly after start. **Open image** is at the top of the Calibrate tab; **Load .poni** and **Enter manually** are at the bottom of the panel.*
 
 From here you can:
 

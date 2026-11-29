@@ -408,20 +408,25 @@ export function renderPatternFigure(
         ? "This range needs positive intensities for a log axis."
         : "The selected range has no plottable samples.",
     );
+  let autoPad = o.yRange === "auto";
   let [ymin, ymax] =
     o.yRange === "view"
       ? o.scale === source.scale
         ? [source.view.yMin, source.view.yMax]
-        : [
-            transform(inverse(source.view.yMin, source.scale)),
-            transform(inverse(source.view.yMax, source.scale)),
-          ]
+        : (() => {
+            const lo = transform(inverse(source.view.yMin, source.scale));
+            const hi = transform(inverse(source.view.yMax, source.scale));
+            if (Number.isFinite(lo) && Number.isFinite(hi) && lo < hi)
+              return [lo, hi];
+            autoPad = true;
+            return extent(ys);
+          })()
       : o.yRange === "custom"
         ? [transform(o.yMin), transform(o.yMax)]
         : extent(ys);
   if (o.yRange === "custom" && o.scale === "sqrt" && o.yMin < 0)
     throw Error("Square-root axis limits must be nonnegative.");
-  if (o.yRange === "auto") {
+  if (autoPad) {
     const pad = Math.max((ymax - ymin) * 0.05, Math.abs(ymax) * 1e-5, 1e-6);
     ymin -= pad;
     ymax += pad;
@@ -661,8 +666,12 @@ export function renderPatternFigure(
     const lines = source.phases.filter((l) =>
       phases.some((p) => p.id === phaseId(l)),
     );
+    const primaryCurve = curves.find((c) => c.id === "pattern") ?? curves[0];
+    const stickCurve = primaryCurve
+      ? { x: primaryCurve.x, y: primaryCurve.y }
+      : source.pattern;
     const tops = scalePhaseLines(
-      source.pattern,
+      stickCurve,
       lines,
       { xMin: xmin, xMax: xmax, yMin: ymin, yMax: ymax },
       transform,

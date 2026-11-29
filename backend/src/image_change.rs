@@ -126,10 +126,15 @@ impl Session {
         {
             *self.native_geometry_cache.borrow_mut() = None;
             *self.ring_cache.borrow_mut() = None;
+            self.pending_distortion = None;
         }
     }
 
     pub(super) fn reset_detector_state(&mut self) -> Result<(), String> {
+        #[cfg(feature = "dioptrin")]
+        {
+            self.pending_distortion = None;
+        }
         if self.image.is_some() {
             self.reorient_view(&[])?;
         }

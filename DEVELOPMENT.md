@@ -59,8 +59,8 @@ For signed installer candidates, see [native release packaging](docs/release/NAT
 `npm run release:macos` uses the shared release configuration and Developer ID
 credentials; the artifact-only workflow also notarizes and tests Apple Silicon
 and Intel DMGs. It does not publish a release. The application version comes
-from `package.json`; the current candidate is `0.14.0-rc.5`. See the
-[release notes](docs/release/RELEASE_0.14.0-rc.5.md) for downloads and testing.
+from `package.json`; the current candidate is `0.14.0-rc.6`. See the
+[release notes](docs/release/RELEASE_0.14.0-rc.6.md) for downloads and testing.
 
 The [native Windows installer pipeline](docs/release/NATIVE_WINDOWS_RELEASE.md) adds an x64
 NSIS candidate with offline WebView2, bundled Visual C++ runtime, and automated
@@ -89,8 +89,8 @@ target/debug/dioptas-desktop --example
 
 The Rust desktop gate and the case-by-case inventory of all 82 legacy functional
 definitions are documented in [Native functional coverage](docs/parity/NATIVE_FUNCTIONAL_COVERAGE.md).
-Run `npm run test:ci-native` for processor and headless UI checks; independent
-Independent numerical reference results are frozen data checked by Rust tests.
+Run `npm run test:ci-native` for processor and headless UI checks;
+independent numerical reference results are frozen data checked by Rust tests.
 
 From the repository root:
 

@@ -448,9 +448,11 @@ export function usePlotNavigation(
       0.1 *
       (key === "arrowleft" ? -1 : key === "arrowright" ? 1 : 0);
     const dy =
+      (zoomMode === "horizontal" ? 0 : 1) *
       (view.yMax - view.yMin) *
       0.1 *
       (key === "arrowdown" ? -1 : key === "arrowup" ? 1 : 0);
+    if (dx === 0 && dy === 0) return;
     let xMin = view.xMin + dx,
       xMax = view.xMax + dx;
     const [yMin, yMax] =

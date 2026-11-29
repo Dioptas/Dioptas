@@ -129,7 +129,7 @@ export function useWorkspaceShortcuts({
           },
           "Opening image…",
         );
-      } else if (mod && key === "o") {
+      } else if (mod && !event.altKey && !event.shiftKey && key === "o") {
         event.preventDefault();
         void run(
           "open_image",
@@ -143,11 +143,38 @@ export function useWorkspaceShortcuts({
             : {},
           "Opening image…",
         );
-      } else if (mod && key === "s") {
+      } else if (mod && !event.altKey && key === "s") {
         event.preventDefault();
-        if (mode === "mask") void run("mask_file", { save: true }, "Saving…");
-        else void run("save_project", {}, "Saving…");
-      } else if (mod && key === "z") {
+        const s = currentState.current;
+        if (mode === "mask" && !event.shiftKey) {
+          if (s?.hasImage)
+            void run(
+              "mask_file",
+              { save: true, flipud: maskTools.flipud },
+              "Saving…",
+            );
+        } else if (s?.configurationLabels || s?.hasImage || s?.projectPath) {
+          const projectPath = s?.projectPath ?? null;
+          if (!event.shiftKey && projectPath) {
+            void run("save_project", { path: projectPath }, "Saving project…");
+          } else {
+            const sep = projectPath
+              ? Math.max(projectPath.lastIndexOf("/"), projectPath.lastIndexOf("\\"))
+              : -1;
+            const directory =
+              projectPath && sep > 0 ? projectPath.slice(0, sep) : undefined;
+            const suggested_name = s?.projectName ?? undefined;
+            void run(
+              "save_project",
+              {
+                ...(suggested_name ? { suggested_name } : {}),
+                ...(directory ? { directory } : {}),
+              },
+              "Saving project…",
+            );
+          }
+        }
+      } else if (mod && !event.altKey && key === "z") {
         event.preventDefault();
         if (
           !canTraverseScientificHistory(
@@ -165,7 +192,7 @@ export function useWorkspaceShortcuts({
           {},
           "Restoring previous state…",
         );
-      } else if (mod && key === "y") {
+      } else if (mod && !event.altKey && !event.shiftKey && key === "y") {
         event.preventDefault();
         if (!canTraverseScientificHistory(currentState.current, true, mode))
           return;
@@ -178,7 +205,7 @@ export function useWorkspaceShortcuts({
           "Restoring previous state…",
         );
       } else if (mode === "mask") {
-        if (mod) return;
+        if (mod || event.altKey || event.shiftKey) return;
         if (key === "b") {
           maskTools.setShape("point");
           maskTools.setErase(false);
@@ -193,7 +220,7 @@ export function useWorkspaceShortcuts({
           setResetKey((k) => k + 1);
         }
         return;
-      } else if (mod) return;
+      } else if (mod || event.altKey || event.shiftKey) return;
       else if (key === "b" || key === "e") {
         setMode("mask");
         maskTools.setShape("point");

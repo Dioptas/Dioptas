@@ -1037,7 +1037,24 @@ impl Session {
                     .ok_or("Choose previous or next folder.")?;
                 let target = file_workflow::numbered(folder, direction)
                     .ok_or("No numbered neighboring scan folder.")?;
-                let paths = folder_paths(&target)?;
+                let first_ext = file_workflow::image_suffix(Path::new(first));
+                let all_paths = folder_paths(&target)?;
+                let paths: Vec<String> = if let Some(ext) = &first_ext {
+                    let matching: Vec<String> = all_paths
+                        .iter()
+                        .filter(|p| file_workflow::image_suffix(Path::new(p)).as_deref() == Some(ext.as_str()))
+                        .cloned()
+                        .collect();
+                    if matching.is_empty() {
+                        return Err(format!(
+                            "No matching .{ext} detector images found in {}.",
+                            target.display()
+                        ));
+                    }
+                    matching
+                } else {
+                    all_paths
+                };
                 self.batch = Some(self.integrate_batch_with_background(paths, &json!({}))?);
                 self.batch.as_mut().unwrap().selected = 0;
                 let b = self.batch.as_ref().unwrap().clone();

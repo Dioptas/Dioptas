@@ -345,7 +345,10 @@ export function MapView({
             checked={!!state?.useMask}
             disabled={!ready || !state?.hasImage}
             onChange={(e) =>
-              run("map_mask", { use_mask: e.target.checked, reintegrate })
+              run("map_mask", {
+                use_mask: e.target.checked,
+                reintegrate: reintegrate && !!map?.canRebuild,
+              })
             }
           />
           Mask

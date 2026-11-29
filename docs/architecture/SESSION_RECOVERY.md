@@ -1,9 +1,10 @@
 # Native previous-session recovery
 
 The Rust/Tauri app offers **Restore** and **Start fresh** after opening its
-workspace whenever its automatic recovery file exists. Escape chooses Start
-fresh. Restoring does not delete or consume the checkpoint, so subsequent
-ordinary launches offer the choice again. Closing before choosing preserves it.
+workspace whenever its automatic recovery file exists. Escape does not discard
+a saved checkpoint; the dialog requires an explicit choice. Restoring does not
+delete or consume the checkpoint, so subsequent ordinary launches offer the
+choice again. Closing before choosing preserves it.
 
 The Qt reference is `MainController.save_default_settings()`,
 `load_default_settings()` and `setup_backup_timer()`. Its default directory is

@@ -95,11 +95,11 @@ test("the manifest names every platform with tag-specific downloads", () => {
     date: "2026-11-12T12:00:00.000Z",
     platforms: {
       "windows-x86_64": {
-        name: "Dioptas-Desktop_0.15.0_windows_x64-setup.exe",
+        name: "Dioptas_0.15.0_windows_x64-setup.exe",
         signature: "w",
       },
       "darwin-aarch64": {
-        name: "Dioptas-Desktop_0.15.0_macos_arm64.app.tar.gz",
+        name: "Dioptas_0.15.0_macos_arm64.app.tar.gz",
         signature: "m",
       },
     },
@@ -110,7 +110,7 @@ test("the manifest names every platform with tag-specific downloads", () => {
   ]);
   assert.equal(
     manifest.platforms["darwin-aarch64"].url,
-    "https://github.com/Dioptas/Dioptas/releases/download/0.15.0/Dioptas-Desktop_0.15.0_macos_arm64.app.tar.gz",
+    "https://github.com/Dioptas/Dioptas/releases/download/0.15.0/Dioptas_0.15.0_macos_arm64.app.tar.gz",
   );
   assert.equal(manifest.platforms["windows-x86_64"].signature, "w");
   assert.equal(manifest.version, "0.15.0");
@@ -133,7 +133,7 @@ async function candidates(version, change = () => {}) {
   ]) {
     const folder = path.join(root, `mac-${arch}`, `${version}-${target}-x`);
     await mkdir(folder, { recursive: true });
-    const base = `Dioptas-Desktop_${version}_macos_${arch}`;
+    const base = `Dioptas_${version}_macos_${arch}`;
     await writeFile(path.join(folder, `${base}.dmg`), `dmg-${arch}`);
     await writeFile(path.join(folder, `${base}.app.tar.gz`), `app-${arch}`);
     await writeFile(
@@ -208,13 +208,13 @@ test("verified candidates become public downloads and update targets", async () 
     );
     assert.equal(revision, "a".repeat(40));
     assert.deepEqual(assets.map((asset) => asset.name).sort(), [
-      "Dioptas-Desktop_0.15.0_linux_amd64.AppImage",
-      "Dioptas-Desktop_0.15.0_linux_amd64.deb",
-      "Dioptas-Desktop_0.15.0_macos_arm64.app.tar.gz",
-      "Dioptas-Desktop_0.15.0_macos_arm64.dmg",
-      "Dioptas-Desktop_0.15.0_macos_x64.app.tar.gz",
-      "Dioptas-Desktop_0.15.0_macos_x64.dmg",
-      "Dioptas-Desktop_0.15.0_windows_x64-setup.exe",
+      "Dioptas_0.15.0_linux_amd64.AppImage",
+      "Dioptas_0.15.0_linux_amd64.deb",
+      "Dioptas_0.15.0_macos_arm64.app.tar.gz",
+      "Dioptas_0.15.0_macos_arm64.dmg",
+      "Dioptas_0.15.0_macos_x64.app.tar.gz",
+      "Dioptas_0.15.0_macos_x64.dmg",
+      "Dioptas_0.15.0_windows_x64-setup.exe",
     ]);
     assert.deepEqual(
       assets

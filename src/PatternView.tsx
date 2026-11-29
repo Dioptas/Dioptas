@@ -1447,6 +1447,16 @@ export function PatternView<U extends PlotUnit = Unit>({
             setHover(null);
           }
           navigation.onKeyDown(event);
+          if (!event.altKey && !event.metaKey && !event.ctrlKey) {
+            const key = event.key.toLowerCase();
+            if (key === "f" || key === "home") onAutoRange?.(true);
+            else if (
+              ["+", "=", "-", "arrowleft", "arrowright"].includes(key) ||
+              (zoomMode !== "horizontal" &&
+                ["arrowup", "arrowdown"].includes(key))
+            )
+              onAutoRange?.(false);
+          }
         }}
         onBlur={() => {
           if (keyboardSample) {

@@ -25,6 +25,22 @@
     "longDescription": "Dioptas processes diffraction images locally with native Rust algorithms, including calibration, masking, integration, batch processing and maps.",
     "license": "MIT",
     "icon": ["icons/icon.icns", "icons/icon.ico", "icons/icon.png"],
+    "fileAssociations": [
+      {
+        "ext": ["dio"],
+        "name": "Dioptas Project",
+        "description": "Dioptas diffraction project",
+        "mimeType": "application/x-dioptas-project",
+        "role": "Editor"
+      },
+      {
+        "ext": ["poni"],
+        "name": "pyFAI PONI Calibration",
+        "description": "pyFAI detector calibration file",
+        "mimeType": "application/x-pyfai-poni",
+        "role": "Editor"
+      }
+    ],
     "createUpdaterArtifacts": false,
     "macOS": {
       "minimumSystemVersion": "14.0",

@@ -1,3 +1,53 @@
+# 0.14.0-rc.6 (2026-11-29)
+
+Changes since 0.14.0-rc.5. See [the rc.6 release notes](docs/release/RELEASE_0.14.0-rc.6.md)
+for downloads and [the rc.5 release notes](docs/release/RELEASE_0.14.0-rc.5.md)
+for the previous candidate.
+
+## New
+
+- **Project workflow improvements.** Added in-place **Save** when a project is
+  already open, separate **Save As** (`⇧⌘/Ctrl+S`) pre-filling the current
+  filename and directory, a **New project** action to clear the workspace, and
+  an unsaved-changes confirmation before replacing applied work.
+- **Desktop and OS integration.** Configured `.dio` and `.poni` file
+  associations, added a custom macOS native menu bar (`Settings…`, `File`,
+  `Help`), and added lightweight single-instance file forwarding on Windows and
+  Linux.
+- **Mask and export improvements.** Added **Use mask** and **Flip vertically
+  (file I/O)** toggles to Mask mode, added `.txt`/`.dat` to the Load Mask file
+  dialog, added `.xye` support to Combined Pattern and per-frame Batch exports,
+  switched float/corrected TIFF and cake exports to 32-bit float TIFF, and
+  preserved decimal precision in Cake CSV/TXT exports.
+- **Normalized release asset naming.** Installer filenames now use
+  `Dioptas_<version>_...` across macOS, Windows, and Linux.
+
+## Fixes
+
+- **Custom `.cif` calibrant persistence:** `.dio` projects and automatic
+  session-recovery checkpoints now record calibrant format and restore custom
+  `.cif` calibrants cleanly.
+- **Session recovery `Escape` handling:** Pressing `Escape` no longer closes
+  non-dismissible recovery/saving dialogs or strands the workspace.
+- **Map normalization & Mask toggle:** Re-enabled Map range normalization in
+  **Map settings** and fixed the Map detector **Mask** toggle so it reintegrates
+  only the selected image instead of rebuilding the entire map.
+- **Multi-configuration & distortion fixes:** Removing a configuration while
+  combination is active now cleanly turns off combination instead of blanking
+  the plot; multi-configuration `apply_distortion` now records per-configuration
+  Undo history, rebases `Reset image transformations`, validates matching pixel
+  pitch, preserves active detectors on refinement fallback, uses atomic `.spline`
+  writes, and clears stale pending distortion state.
+- **Calibration, Mask, Integration & Plot fixes:** Fixed Calibration **Use mask**
+  overlay visibility, clean cancellation reporting and progress for calibration
+  and distortion/rot3 commands, Cake zoom-button overlap with Azimuthal Profile,
+  Pattern keyboard navigation Auto-Range sync and horizontal Y-lock, Pattern
+  Figure Editor Log-scale switching and overlay-only support, Phase Editor
+  element-picker Undo safety, case-insensitive `.EOSMAT` saving, Batch folder
+  extension filtering, Detached Map/Detector cancel & error dismissal, Settings
+  Phase scrollability, Custom Actions draft retention, and shortcut modifier
+  guards.
+
 # 0.14.0-rc.5 (2026-11-29)
 
 Changes since 0.14.0-rc.4. See [the rc.5 release notes](docs/release/RELEASE_0.14.0-rc.5.md)

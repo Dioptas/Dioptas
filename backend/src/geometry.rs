@@ -179,12 +179,16 @@ impl Geometry {
     }
     pub fn load_spline(&mut self, path: &Path) -> Result<(), String> {
         use std::io::Read;
-        let mut content = String::new();
+        let mut bytes = Vec::new();
         std::fs::File::open(path)
             .map_err(|e| e.to_string())?
             .take(16 * 1024 * 1024 + 1)
-            .read_to_string(&mut content)
+            .read_to_end(&mut bytes)
             .map_err(|e| e.to_string())?;
+        if bytes.len() > 16 * 1024 * 1024 {
+            return Err("Spline files must be smaller than 16 MiB.".into());
+        }
+        let content = String::from_utf8(bytes).map_err(|e| e.to_string())?;
         let spline = dioptrin::detector::spline::Spline::parse(&content)?;
         let mut d = self
             .detector

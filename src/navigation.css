@@ -43,15 +43,25 @@
   margin: 4px 10px 8px;
   padding-top: 10px;
 }
-.app .mode-navigation .navigation-group .project-action,
+.app .mode-navigation .navigation-project-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 5px;
+  justify-items: center;
+}
+.app .mode-navigation .navigation-group .project-action {
+  width: 34px;
+  height: 34px;
+  min-height: 34px;
+  padding: 0;
+  margin: 0;
+  border-radius: 9px;
+}
 .app .mode-navigation .workspace-nav.navigation-settings {
   width: 40px;
   height: 40px;
   min-height: 40px;
   padding: 0;
-  margin: 0 auto 5px;
+  margin: 0 auto 12px;
   border-radius: 10px;
-}
-.app .mode-navigation .workspace-nav.navigation-settings {
-  margin-bottom: 12px;
 }

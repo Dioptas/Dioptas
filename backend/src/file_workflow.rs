@@ -108,7 +108,7 @@ pub(super) fn image_file(path: &Path) -> bool {
 }
 /// Lowercase image suffix including one outer compression wrapper, so
 /// `scan.edf.gz` gives `edf.gz` rather than `gz`.
-fn image_suffix(path: &Path) -> Option<String> {
+pub(super) fn image_suffix(path: &Path) -> Option<String> {
     let name = path.file_name()?.to_string_lossy();
     let (_, suffix) = dioptas_contract::image_formats::split_image_name(&name)?;
     Some(suffix.to_ascii_lowercase())
@@ -906,7 +906,9 @@ impl Session {
                         .ok_or("Load or integrate a pattern first.")?
                 };
                 if action == "integration_save_background"
-                    && file.extension().is_some_and(|s| s == "xye" || s == "fxye")
+                    && file.extension().is_some_and(|s| {
+                        s.eq_ignore_ascii_case("xye") || s.eq_ignore_ascii_case("fxye")
+                    })
                 {
                     return Err(
                         "Save background as XY, CHI or DAT; it has no propagated Poisson errors."
@@ -964,30 +966,53 @@ impl Session {
                                 ],
                             )
                         };
-                        let pixels: Vec<i32> = (0..shape[0])
-                            .rev()
-                            .flat_map(|r| {
-                                data[r * shape[1]..(r + 1) * shape[1]].iter().map(|&v| {
-                                    if !v.is_finite() || !(-2147483648.0..2147483648.0).contains(&v)
-                                    {
-                                        i32::MIN
-                                    } else {
-                                        v as i32
-                                    }
+                        let write_integer = source == "image"
+                            && data.iter().all(|&v| {
+                                v.is_finite()
+                                    && v.fract() == 0.0
+                                    && (-2147483648.0..2147483648.0).contains(&v)
+                            });
+                        if write_integer {
+                            let pixels: Vec<i32> = (0..shape[0])
+                                .rev()
+                                .flat_map(|r| {
+                                    data[r * shape[1]..(r + 1) * shape[1]]
+                                        .iter()
+                                        .map(|&v| v as i32)
                                 })
-                            })
-                            .collect();
-                        atomic_render(&file, |out| {
-                            let mut writer =
-                                tiff::encoder::TiffEncoder::new(out).map_err(|e| e.to_string())?;
-                            writer
-                                .write_image::<tiff::encoder::colortype::GrayI32>(
-                                    shape[1] as u32,
-                                    shape[0] as u32,
-                                    &pixels,
-                                )
-                                .map_err(|e| e.to_string())
-                        })?;
+                                .collect();
+                            atomic_render(&file, |out| {
+                                let mut writer = tiff::encoder::TiffEncoder::new(out)
+                                    .map_err(|e| e.to_string())?;
+                                writer
+                                    .write_image::<tiff::encoder::colortype::GrayI32>(
+                                        shape[1] as u32,
+                                        shape[0] as u32,
+                                        &pixels,
+                                    )
+                                    .map_err(|e| e.to_string())
+                            })?;
+                        } else {
+                            let pixels: Vec<f32> = (0..shape[0])
+                                .rev()
+                                .flat_map(|r| {
+                                    data[r * shape[1]..(r + 1) * shape[1]]
+                                        .iter()
+                                        .map(|&v| v as f32)
+                                })
+                                .collect();
+                            atomic_render(&file, |out| {
+                                let mut writer = tiff::encoder::TiffEncoder::new(out)
+                                    .map_err(|e| e.to_string())?;
+                                writer
+                                    .write_image::<tiff::encoder::colortype::Gray32Float>(
+                                        shape[1] as u32,
+                                        shape[0] as u32,
+                                        &pixels,
+                                    )
+                                    .map_err(|e| e.to_string())
+                            })?;
+                        }
                     }
                     "csv" | "txt" if source == "cake" => {
                         let cake = self
@@ -1016,7 +1041,12 @@ impl Session {
                         for r in 0..h {
                             text.push_str(&format!("{:.2}", point(aa, r, h)));
                             for c in 0..w {
-                                text.push_str(&format!("{delimiter}{:.0}", data[r * w + c]));
+                                let v = data[r * w + c];
+                                if v.is_finite() && v.fract() == 0.0 && v.abs() < 1e15 {
+                                    text.push_str(&format!("{delimiter}{v:.0}"));
+                                } else {
+                                    text.push_str(&format!("{delimiter}{v:.6}"));
+                                }
                             }
                             text.push('\n');
                         }

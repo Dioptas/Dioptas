@@ -149,6 +149,10 @@ impl Session {
         self.calibration.rms = None;
         self.calibration.dirty = self.settings.calibrated;
         self.calibration.saved = false;
+        #[cfg(feature = "dioptrin")]
+        {
+            self.pending_distortion = None;
+        }
         self.calculate(defer)?;
         self.control.check()?;
         self.revision += 1;

@@ -6,20 +6,29 @@ export function useDraftReplacement({
   geometry,
   fit,
   integration,
+  appliedWork = false,
 }: {
   geometry: boolean;
   fit: boolean;
   integration: boolean;
+  appliedWork?: boolean;
 }) {
-  const current = useRef({ geometry, fit, integration });
-  current.current = { geometry, fit, integration };
+  const current = useRef({ geometry, fit, integration, appliedWork });
+  current.current = { geometry, fit, integration, appliedWork };
   const [pending, setPending] = useState<{
     action: string;
     drafts: string[];
     proceed: () => void;
   } | null>(null);
   const request = useCallback((command: string, proceed: () => void) => {
-    if (!["open_calibration", "open_project", "example"].includes(command))
+    if (
+      ![
+        "open_calibration",
+        "open_project",
+        "new_project",
+        "example",
+      ].includes(command)
+    )
       return false;
     const state = current.current;
     const drafts = [
@@ -28,15 +37,20 @@ export function useDraftReplacement({
       ...(state.integration && command !== "open_calibration"
         ? ["integration options"]
         : []),
+      ...(state.appliedWork && command === "new_project"
+        ? ["unsaved workspace changes"]
+        : []),
     ];
     if (!drafts.length) return false;
     setPending({
       action:
         command === "open_project"
           ? "Open project"
-          : command === "example"
-            ? "Load example"
-            : "Load calibration",
+          : command === "new_project"
+            ? "New project"
+            : command === "example"
+              ? "Load example"
+              : "Load calibration",
       drafts,
       proceed,
     });

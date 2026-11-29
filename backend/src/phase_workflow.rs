@@ -1415,7 +1415,7 @@ impl Session {
             let i = index.ok_or("Select a material to save.")?;
             let p = &self.phases.items[i];
             p.require_editable()?;
-            if !p.filename.ends_with(".eosmat") {
+            if !p.filename.to_lowercase().ends_with(".eosmat") {
                 return Err("Use Save As to choose an EOSMAT file.".into());
             }
             PathBuf::from(&p.filename)
@@ -1553,7 +1553,9 @@ impl Session {
         atomic_write(&file, &bytes)?;
         if let Some(i) = index
             && self.phases.items[i].editable()
-            && file.extension().is_some_and(|s| s == "eosmat")
+            && file
+                .extension()
+                .is_some_and(|s| s.eq_ignore_ascii_case("eosmat"))
         {
             let p = Arc::make_mut(&mut self.phases.items[i]);
             p.filename = file.to_string_lossy().into_owned();
@@ -1574,6 +1576,11 @@ impl Session {
     fn phase_list(&mut self, args: &Value) -> Result<Reply, String> {
         let file = path(args)?;
         if args["save"] == true {
+            let file = if file.extension().is_none() {
+                file.with_extension("txt")
+            } else {
+                file.to_path_buf()
+            };
             let mut writer = csv::WriterBuilder::new()
                 .has_headers(false)
                 .from_writer(Vec::new());
@@ -1593,7 +1600,7 @@ impl Session {
                     .map_err(|e| e.to_string())?;
             }
             let bytes = writer.into_inner().map_err(|e| e.to_string())?;
-            atomic_write(file, &bytes)?;
+            atomic_write(&file, &bytes)?;
             return Ok(Reply::metadata(json!({"ok":true,"savedPath":file})));
         }
         let mut reader = csv::ReaderBuilder::new()

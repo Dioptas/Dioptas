@@ -285,10 +285,20 @@ impl Session {
                 }
                 settings["defer_integration"] = json!(true);
                 self.dispatch("integration_settings", &settings)?;
-                if args["reintegrate"] == true {
-                    return self.map_command("map_load", &json!({"reintegrate":true}));
+                if args["reintegrate"] == true
+                    && let Some(scan) = self.scan.as_ref()
+                    && !scan.series.paths.is_empty()
+                    && let Some(selected) = scan.selected
+                {
+                    return self
+                        .map_selection(&json!({"index": selected, "reintegrate": true}))
+                        .map(Some);
                 }
-                let r = self.map_response();
+                let mut r = self.map_response();
+                if let Some(mask) = &self.mask_raster {
+                    r.result["mask"] = mask.metadata.clone();
+                    r.buffers.push(mask.buffer.clone());
+                }
                 return Ok(Some(r));
             }
             "map_levels" => {

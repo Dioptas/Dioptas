@@ -16,10 +16,10 @@ setup executable, or a Linux x64 Debian package or AppImage. See the
 [installation guide](manual/src/content/docs/getting-started/installation.md) for requirements and steps.
 
 The current Rust desktop prerelease is
-[Dioptas 0.14.0-rc.5](https://github.com/Dioptas/Dioptas/releases/tag/0.14.0-rc.5),
+[Dioptas 0.14.0-rc.6](https://github.com/Dioptas/Dioptas/releases/tag/0.14.0-rc.6),
 with macOS, Windows and Linux installers for testing. Windows is currently
 unsigned. The latest stable 0.13.x releases remain the legacy Qt edition.
-See the [candidate release notes](docs/release/RELEASE_0.14.0-rc.5.md) and
+See the [candidate release notes](docs/release/RELEASE_0.14.0-rc.6.md) and
 [native installer guide](docs/release/NATIVE_RELEASE.md) for tested scope and limits.
 
 **`pip install dioptas` installs the legacy Qt/Python edition.** It does not
@@ -74,6 +74,12 @@ The Rust desktop workflow owns native processor, Tauri host, headless UI and
 independent reference checks. Qt CI and branch packages target `legacy/qt` and
 `main`. The inherited Qt release workflow rejects tags outside the legacy Qt
 line; native installer workflows build and test candidates without publishing.
+
+## Code signing
+
+Free Windows code signing is provided by [SignPath.io](https://signpath.io/),
+certificate by [SignPath Foundation](https://signpath.org/). See the
+[Code Signing Policy](docs/release/CODE_SIGNING_POLICY.md).
 
 ## Maintainer
 

@@ -425,15 +425,6 @@ impl Patterns {
             return Ok(());
         }
         let convert = |x| convert_coordinate(x, &from, to, wavelength);
-        if let Some(range) = self.background.range {
-            let mut converted = [convert(range[0]), convert(range[1])];
-            if converted.iter().all(|v| v.is_finite()) {
-                converted.sort_by(f64::total_cmp);
-                self.background.range = Some(converted);
-            } else {
-                self.background.range = None;
-            }
-        }
         if self.imported
             && let Some(raw) = &mut self.raw
         {
@@ -444,6 +435,15 @@ impl Patterns {
                 );
             }
             Arc::make_mut(raw).x = Arc::new(x);
+        }
+        if let Some(range) = self.background.range {
+            let mut converted = [convert(range[0]), convert(range[1])];
+            if converted.iter().all(|v| v.is_finite()) {
+                converted.sort_by(f64::total_cmp);
+                self.background.range = Some(converted);
+            } else {
+                self.background.range = None;
+            }
         }
         self.unit = to.into();
         self.extracted = None;
@@ -913,25 +913,28 @@ impl Patterns {
                         self.overlays.swap(i, target);
                     }
                     "match_intensity" => {
-                        if let Some(cur) = current {
-                            let x = cur["x"].as_array().ok_or("Missing pattern.")?;
-                            let y = cur["y"].as_array().unwrap();
-                            let data = &self.overlays[i].data;
-                            let coordinates = self.overlays[i].coordinates(&self.unit)?;
-                            let (mut num, mut den) = (0.0, 0.0);
-                            for (a, b) in x.iter().zip(y) {
-                                if let (Some(a), Some(b)) = (a.as_f64(), b.as_f64())
-                                    && let Some(v) = interpolate(&coordinates, &data.y, a)
-                                {
-                                    num += v * b;
-                                    den += v * v;
-                                }
-                            }
-                            if den != 0.0 {
-                                self.overlays[i].scale = (num / den).max(0.0);
-                                self.overlays[i].offset = 0.0;
+                        let cur = current
+                            .ok_or("Load or integrate a pattern before matching intensity.")?;
+                        let x = cur["x"].as_array().ok_or("Missing pattern.")?;
+                        let y = cur["y"].as_array().unwrap();
+                        let data = &self.overlays[i].data;
+                        let coordinates = self.overlays[i].coordinates(&self.unit)?;
+                        let (mut num, mut den) = (0.0, 0.0);
+                        for (a, b) in x.iter().zip(y) {
+                            if let (Some(a), Some(b)) = (a.as_f64(), b.as_f64())
+                                && let Some(v) = interpolate(&coordinates, &data.y, a)
+                            {
+                                num += v * b;
+                                den += v * v;
                             }
                         }
+                        if !den.is_finite() || den == 0.0 || !num.is_finite() {
+                            return Err(
+                                "Overlay has no non-zero overlap with the current pattern.".into(),
+                            );
+                        }
+                        self.overlays[i].scale = (num / den).max(0.0);
+                        self.overlays[i].offset = 0.0;
                     }
                     "update" => {
                         for (key, v) in args.as_object().unwrap() {

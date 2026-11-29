@@ -32,9 +32,8 @@ documents the corrected profile/scaling reduction and its supported scope. See t
 [consolidation record](../history/RUST_DESKTOP_CONSOLIDATION.md) for branch history and
 verification.
 
-The desktop uses Dioptrin **0.12.0** plus the Massif, cached compatibility
-and resident-layout/dynamic-worker/typed-CSR optimizations at revision `0c0d4fc`, locked in `Cargo.lock`. It includes native
-pyFAI-compatible full pixel splitting for both 1D patterns and cakes. Massif
+The desktop uses Dioptrin **0.20.1** and `dioptrin-io` **0.4.4**, locked in `Cargo.lock`. It includes native
+pyFAI-compatible full pixel splitting for both 1D patterns and cakes, zero-interaction automatic calibration, single- and multi-configuration detector distortion correction, automatic tiled-detector gap masking, and optional Metal/CUDA GPU integration. Massif
 picking retains full-resolution samples and reuses preprocessing across clicks;
 see [Massif performance and numerical checks](../performance/MASSIF_PERFORMANCE.md) and
 [cached integration measurements](../performance/PYFAI_CACHED_PERFORMANCE.md).

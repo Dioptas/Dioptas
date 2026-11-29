@@ -89,6 +89,7 @@ pub fn execution(action: &str) -> CommandExecution {
         | "map_mask"
         | "map_poll"
         | "process_image_batch"
+        | "new_project"
         | "open_project"
         | "save_project"
         | "recovery_checkpoint"

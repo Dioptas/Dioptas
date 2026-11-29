@@ -34,7 +34,17 @@ export function useMaskTools() {
   const [shape, setShape] = useState<MaskShape>("navigate");
   const [erase, setErase] = useState(false);
   const [diameter, setDiameter] = useState(20);
-  return { shape, setShape, erase, setErase, diameter, setDiameter };
+  const [flipud, setFlipud] = useState(false);
+  return {
+    shape,
+    setShape,
+    erase,
+    setErase,
+    diameter,
+    setDiameter,
+    flipud,
+    setFlipud,
+  };
 }
 export type MaskTools = ReturnType<typeof useMaskTools>;
 export const shapeHelp: Record<MaskShape, string> = {

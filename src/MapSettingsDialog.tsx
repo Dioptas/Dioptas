@@ -125,7 +125,7 @@ export function MapSettingsDialog({
       <form
         onSubmit={(event) => {
           event.preventDefault();
-          if (ready && valid && coordinates)
+          if (ready && valid)
             void run("map_normalize", {
               reference: referenceValue,
               ...(source === "window"
@@ -268,11 +268,6 @@ export function MapSettingsDialog({
             ))}
           </Select>
         </label>
-        {!coordinates && (
-          <p className="map-note">
-            Restart the preview to enable range normalization.
-          </p>
-        )}
         <footer>
           <Button
             type="button"
@@ -285,7 +280,7 @@ export function MapSettingsDialog({
           <Button
             type="submit"
             variant="primary"
-            disabled={!ready || !valid || !coordinates}
+            disabled={!ready || !valid}
           >
             Normalize
           </Button>

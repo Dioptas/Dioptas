@@ -48,4 +48,4 @@ Every screenshot shows the real application, driven through its own controls. Mo
 
 ## Scope of this edition
 
-This is a first edition written against the 0.14 release candidates. It describes what the interface does today. It is not a statement that every Qt feature or detector format is covered; the release notes that accompany each download list the tested scope. Single Crystal XRD in particular is new, and its limits are stated on its page.
+This manual describes the Dioptas 0.14 native desktop edition. It is not a statement that every legacy Qt feature or detector format is covered; the release notes that accompany each download list the tested scope.

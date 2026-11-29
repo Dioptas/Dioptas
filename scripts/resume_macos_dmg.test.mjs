@@ -21,7 +21,7 @@ async function fixture(run) {
   const directory = path.join(root, "original"),
     logs = path.join(directory, "dist/notarization");
   await mkdir(logs, { recursive: true });
-  const dmg = path.join(directory, `Dioptas-Desktop_${version}_macos_x64.dmg`);
+  const dmg = path.join(directory, `Dioptas_${version}_macos_x64.dmg`);
   await writeFile(dmg, "original signed bytes");
   const idPath = path.join(logs, path.basename(dmg) + "-submission-id.txt");
   await writeFile(idPath, id + "\n");

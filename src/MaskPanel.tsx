@@ -190,6 +190,7 @@ export function MaskPanel({
                 <Input
                   type="radio"
                   name="mask-mode"
+                  disabled={!enabled}
                   checked={tools.erase === erase}
                   onChange={() => tools.setErase(erase)}
                 />
@@ -230,6 +231,7 @@ export function MaskPanel({
                       min="2"
                       max="600"
                       step="1"
+                      disabled={!enabled}
                       value={diameterDraft}
                       onChange={(e) => {
                         const raw = e.target.value;
@@ -273,8 +275,15 @@ export function MaskPanel({
               aria-label="Above threshold counts"
               placeholder="counts"
               type="number"
+              disabled={!enabled}
               value={above}
               onChange={(e) => setAbove(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === "Enter" && enabled && above.trim() !== "") {
+                  e.preventDefault();
+                  edit("above", { threshold: Number(above) });
+                }
+              }}
             />
             <Button
               disabled={!enabled || below.trim() === ""}
@@ -286,8 +295,15 @@ export function MaskPanel({
               aria-label="Below threshold counts"
               placeholder="counts"
               type="number"
+              disabled={!enabled}
               value={below}
               onChange={(e) => setBelow(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === "Enter" && enabled && below.trim() !== "") {
+                  e.preventDefault();
+                  edit("below", { threshold: Number(below) });
+                }
+              }}
             />
           </div>
         </section>
@@ -376,13 +392,16 @@ export function MaskPanel({
               text="Enabled plugins recalculate their mask for every image using its pixel intensities, the chosen settings and, where needed, calibration. The masked pixels can therefore change from image to image. Changing a setting also recalculates the current mask."
             />
           </div>
-          {state?.maskDetails.plugins.map((plugin) => (
+          {state?.maskDetails.plugins.map((plugin) => {
+            const needsCalibration =
+              plugin.name.toLowerCase().includes("spot") && !state?.calibrated;
+            return (
             <div key={plugin.name} className="mask-plugin-row">
               <div className="mask-plugin-heading">
                 <label className="check-line">
                   <Input
                     type="checkbox"
-                    disabled={!enabled}
+                    disabled={!enabled || (needsCalibration && !plugin.enabled)}
                     checked={plugin.enabled}
                     onChange={(e) =>
                       void run(
@@ -421,7 +440,7 @@ export function MaskPanel({
                   className="mask-plugin-icon-button"
                   aria-label={`Imprint ${plugin.name}`}
                   title={`Imprint ${plugin.name}`}
-                  disabled={!enabled || !plugin.enabled}
+                  disabled={!enabled || !plugin.enabled || needsCalibration}
                   onClick={() =>
                     void run(
                       "mask_plugin",
@@ -433,6 +452,9 @@ export function MaskPanel({
                   <Stamp size={16} aria-hidden="true" />
                 </Button>
               </div>
+              {needsCalibration && (
+                <p className="mask-help">Calibrate first to use {plugin.name}.</p>
+              )}
               {Object.keys(plugin.schema).length > 0 && (
                 <div
                   id={`mask-plugin-settings-${encodeURIComponent(plugin.name)}`}
@@ -442,9 +464,21 @@ export function MaskPanel({
                 </div>
               )}
             </div>
-          ))}
+            );
+          })}
         </section>
         <section className="sidebar-section">
+          <label className="check-line">
+            <Input
+              type="checkbox"
+              checked={state?.useMask ?? false}
+              disabled={!enabled}
+              onChange={(e) =>
+                void run("settings", { use_mask: e.target.checked })
+              }
+            />
+            Use mask
+          </label>
           <label className="check-line">
             <Input
               type="checkbox"
@@ -456,6 +490,18 @@ export function MaskPanel({
             />
             Transparent
           </label>
+          <label
+            className="check-line"
+            title="Vertically flip mask files when loading, adding or saving"
+          >
+            <Input
+              type="checkbox"
+              checked={tools.flipud}
+              disabled={!enabled}
+              onChange={(e) => tools.setFlipud(e.target.checked)}
+            />
+            Flip vertically (file I/O)
+          </label>
         </section>
       </div>
       <div className="mask-file-actions">
@@ -464,7 +510,7 @@ export function MaskPanel({
           title="Load mask"
           disabled={!enabled}
           onClick={() =>
-            void run("mask_file", { flipud: false }, "Loading mask…")
+            void run("mask_file", { flipud: tools.flipud }, "Loading mask…")
           }
         >
           <FolderOpen size={18} aria-hidden="true" />
@@ -474,7 +520,11 @@ export function MaskPanel({
           title="Add mask"
           disabled={!enabled}
           onClick={() =>
-            void run("mask_file", { add: true, flipud: false }, "Adding mask…")
+            void run(
+              "mask_file",
+              { add: true, flipud: tools.flipud },
+              "Adding mask…",
+            )
           }
         >
           <Plus size={18} aria-hidden="true" />
@@ -484,7 +534,11 @@ export function MaskPanel({
           title="Save mask"
           disabled={!enabled}
           onClick={() =>
-            void run("mask_file", { save: true, flipud: false }, "Saving mask…")
+            void run(
+              "mask_file",
+              { save: true, flipud: tools.flipud },
+              "Saving mask…",
+            )
           }
         >
           <Save size={18} aria-hidden="true" />

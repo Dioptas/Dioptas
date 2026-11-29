@@ -18,7 +18,7 @@ const same = (a: BackgroundSettings, b: BackgroundSettings) =>
 export const DEFAULT_BACKGROUND: BackgroundSettings = {
   enabled: false,
   smoothing: 0.1,
-  iterations: 50,
+  iterations: 150,
   order: 50,
   range: null,
 };

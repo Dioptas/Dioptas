@@ -31,7 +31,7 @@ impl Session {
                 file_workflow::save_png(&file, &args["png_data"])?;
                 Ok(Reply::metadata(json!({"ok":true,"savedPath":file})))
             }
-            "xy" | "chi" | "dat" | "fxye" => {
+            "xy" | "xye" | "chi" | "dat" | "fxye" => {
                 let default_unit = if batch.wavelength.is_none()
                     && batch.unit != self.settings.unit
                     && [batch.unit.as_str(), self.settings.unit.as_str()].contains(&"2th_deg")
@@ -58,7 +58,7 @@ impl Session {
                 ))
             }
             _ => Err(
-                "Save a batch as HDF5/NXS, CSV, XY, CHI, DAT, FXYE or a captured PNG overview."
+                "Save a batch as HDF5/NXS, CSV, XY, XYE, CHI, DAT, FXYE or a captured PNG overview."
                     .into(),
             ),
         }
@@ -108,8 +108,8 @@ fn export_patterns(
             ));
         }
     }
-    if ext == "fxye" && series.sigma.is_none() {
-        return Err("This batch has no stored counting errors. Reintegrate with Calculate Poisson errors for FXYE; XY, CHI and DAT remain available.".into());
+    if (ext == "fxye" || ext == "xye") && series.sigma.is_none() {
+        return Err("This batch has no stored counting errors. Reintegrate with Calculate Poisson errors for XYE/FXYE; XY, CHI and DAT remain available.".into());
     }
     // Validate the requested conversion before staging anything, including stored-only series.
     series.profile(0, unit)?;

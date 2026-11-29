@@ -145,7 +145,7 @@ pub(super) fn save_overlays(
 }
 pub(super) fn desktop_metadata(s: &Session) -> Value {
     json!({"version":1,"combination":{"patterns":s.combination.patterns,"cakes":s.combination.cakes,"cake_source_unit":s.combination.cake.as_ref().and_then(|c|c.metadata["unit"].as_str()).or(s.combination.cake_source_unit.as_deref())},"calibrant":s.calibration.reference.name,"fit_dirty":s.calibration.dirty,"rms_degrees":s.calibration.rms,
-        "custom_calibrant":s.calibration.custom.as_ref().map(|r|json!({"name":r.name,"content":r.content})),"setup_confirmed":s.calibration.confirmed,"calibrant_chosen":s.calibration.reference_chosen,
+        "custom_calibrant":s.calibration.custom.as_ref().map(|r|json!({"name":r.name,"content":r.content,"format":if r.is_cif { "cif" } else { "d" }})),"setup_confirmed":s.calibration.confirmed,"calibrant_chosen":s.calibration.reference_chosen,
         "workflow":s.workflow,"geometry_source":s.calibration.source})
 }
 fn geometry(p: &Value) -> Result<Geometry, String> {
@@ -739,14 +739,37 @@ pub(super) fn load(
 fn restore_calibration(s: &mut Session, cal: &Value, meta: &Value) -> Result<(), String> {
     let c = &mut s.calibration;
     if let Some(custom) = meta.get("custom_calibrant").filter(|v| !v.is_null()) {
-        c.custom = Some(calibration::Reference::parse(
-            custom["name"]
-                .as_str()
-                .ok_or("Custom calibrant name is missing.")?,
-            custom["content"]
-                .as_str()
-                .ok_or("Custom calibrant content is missing.")?,
-        )?);
+        let name = custom["name"]
+            .as_str()
+            .ok_or("Custom calibrant name is missing.")?;
+        let content = custom["content"]
+            .as_str()
+            .ok_or("Custom calibrant content is missing.")?;
+        let wavelength_angstrom = if s.settings.calibrated {
+            s.settings.geometry.wavelength
+        } else {
+            cal["fixed_values"]
+                .get("wavelength")
+                .or_else(|| cal["start_values"].get("wavelength"))
+                .and_then(Value::as_f64)
+                .filter(|v| v.is_finite() && *v > 0.0)
+                .unwrap_or(s.settings.geometry.wavelength)
+        } * 1e10;
+        let parsed = if custom.get("format").and_then(Value::as_str) == Some("cif") {
+            calibration::Reference::parse_cif(name, content, wavelength_angstrom)?
+        } else {
+            match calibration::Reference::parse(name, content) {
+                Ok(r) => r,
+                Err(_)
+                    if content.contains("_cell_length_a")
+                        || content.lines().any(|l| l.trim_start().starts_with("data_")) =>
+                {
+                    calibration::Reference::parse_cif(name, content, wavelength_angstrom)?
+                }
+                Err(err) => return Err(err),
+            }
+        };
+        c.custom = Some(parsed);
     }
     if let Some(name) = meta["calibrant"].as_str() {
         c.reference = c.choose(name)?;

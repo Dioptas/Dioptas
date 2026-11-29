@@ -496,6 +496,7 @@ export function useCustomCommands(
     undo: () => restoreHistory("undo"),
     redo: () => restoreHistory("redo"),
     historyRevision,
+    editorDirty,
     setEditorDirty,
   };
 }

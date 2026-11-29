@@ -12,6 +12,7 @@ mod phase_editor;
 mod processor;
 mod processor_reload;
 mod recovery;
+mod single_instance;
 mod smoke_dialog;
 mod smoke_storage;
 
@@ -46,6 +47,8 @@ struct Host {
     exit_ready: AtomicBool,
     recovery: Arc<recovery::Recovery>,
     active_commands: Arc<recovery::ActiveCommands>,
+    #[cfg(not(target_os = "macos"))]
+    instance_lock: std::sync::Mutex<Option<std::path::PathBuf>>,
 }
 
 fn begin_close(app: &tauri::AppHandle) {
@@ -188,9 +191,16 @@ fn native_smoke_report(
 
 /// Persist window placement and stop the processor before the process ends.
 fn release_host(handle: &tauri::AppHandle) {
-    handle.state::<Host>().closing.store(true, Ordering::SeqCst);
+    let host = handle.state::<Host>();
+    host.closing.store(true, Ordering::SeqCst);
+    #[cfg(not(target_os = "macos"))]
+    if let Ok(mut guard) = host.instance_lock.lock()
+        && let Some(lock_path) = guard.take()
+    {
+        let _ = std::fs::remove_file(lock_path);
+    }
     map_window::save(handle);
-    if let Ok(processor) = &handle.state::<Host>().processor {
+    if let Ok(processor) = &host.processor {
         processor.shutdown();
     }
 }
@@ -269,6 +279,108 @@ fn main() {
                 Some(std::env::var_os("DIOPTAS_RECOVERY_DIRECTORY").map(std::path::PathBuf::from)
                     .unwrap_or(app.path().app_data_dir()?.join("recovery")))
             };
+            #[cfg(not(target_os = "macos"))]
+            if let Some(dir) = &recovery_directory {
+                let startup_paths: Vec<String> = recovery::startup_files(&args)
+                    .into_iter()
+                    .filter_map(|v| v["path"].as_str().map(str::to_owned))
+                    .collect();
+                if single_instance::forward_to_existing(dir, &startup_paths) {
+                    std::process::exit(0);
+                }
+            }
+            #[cfg(target_os = "macos")]
+            {
+                use tauri::menu::{MenuBuilder, MenuItemBuilder, SubmenuBuilder};
+                // Leave Cmd+, / Cmd+O / Cmd+S / Cmd+Z to the focus- and modal-aware
+                // webview handlers so dialogs, text inputs, SCXRD and detached windows
+                // keep their exact shortcuts.
+                let settings_item = MenuItemBuilder::with_id("settings", "Settings…").build(app)?;
+                let updates_item =
+                    MenuItemBuilder::with_id("check-updates", "Check for Updates…").build(app)?;
+                let app_menu = SubmenuBuilder::new(app, "Dioptas")
+                    .about(None)
+                    .separator()
+                    .item(&settings_item)
+                    .item(&updates_item)
+                    .separator()
+                    .services()
+                    .separator()
+                    .hide()
+                    .hide_others()
+                    .show_all()
+                    .separator()
+                    .quit()
+                    .build()?;
+                let new_project =
+                    MenuItemBuilder::with_id("new-project", "New Project").build(app)?;
+                let open_image =
+                    MenuItemBuilder::with_id("open-image", "Open Image…").build(app)?;
+                let open_project =
+                    MenuItemBuilder::with_id("open-project", "Open Project…").build(app)?;
+                let save_item = MenuItemBuilder::with_id("save", "Save").build(app)?;
+                let save_as_item =
+                    MenuItemBuilder::with_id("save-as", "Save Project As…").build(app)?;
+                let file_menu = SubmenuBuilder::new(app, "File")
+                    .item(&new_project)
+                    .separator()
+                    .item(&open_image)
+                    .item(&open_project)
+                    .separator()
+                    .item(&save_item)
+                    .item(&save_as_item)
+                    .separator()
+                    .close_window()
+                    .build()?;
+                let edit_menu = SubmenuBuilder::new(app, "Edit")
+                    .cut()
+                    .copy()
+                    .paste()
+                    .select_all()
+                    .build()?;
+                let view_menu = SubmenuBuilder::new(app, "View").fullscreen().build()?;
+                let window_menu = SubmenuBuilder::new(app, "Window")
+                    .minimize()
+                    .maximize()
+                    .separator()
+                    .close_window()
+                    .build()?;
+                let shortcuts_item =
+                    MenuItemBuilder::with_id("shortcuts", "Keyboard Shortcuts").build(app)?;
+                let help_updates =
+                    MenuItemBuilder::with_id("check-updates-help", "Check for Updates…")
+                        .build(app)?;
+                let help_menu = SubmenuBuilder::new(app, "Help")
+                    .item(&shortcuts_item)
+                    .item(&help_updates)
+                    .build()?;
+                let menu = MenuBuilder::new(app)
+                    .items(&[
+                        &app_menu,
+                        &file_menu,
+                        &edit_menu,
+                        &view_menu,
+                        &window_menu,
+                        &help_menu,
+                    ])
+                    .build()?;
+                app.set_menu(menu)?;
+                app.on_menu_event(|app_handle, event| {
+                    use tauri::Emitter;
+                    let id = event.id().as_ref();
+                    let action = if id == "check-updates-help" {
+                        "check-updates"
+                    } else {
+                        id
+                    };
+                    if let Some(main_win) = app_handle.get_webview_window("main") {
+                        let _ = main_win.set_focus();
+                    }
+                    let _ = app_handle.emit_to("main", "dioptas-menu-action", action);
+                });
+            }
+            #[cfg(not(target_os = "macos"))]
+            let listener_dir = recovery_directory.clone();
             app.manage(Host {
                 processor: backend
                     .and_then(|backend| ProcessorHost::start(example, backend, Some(&resources))),
@@ -277,7 +389,27 @@ fn main() {
                 exit_ready: AtomicBool::new(false),
                 recovery: Arc::new(recovery::Recovery::new(recovery_directory, recovery::startup_files(&args))),
                 active_commands: Arc::new(recovery::ActiveCommands::default()),
+                #[cfg(not(target_os = "macos"))]
+                instance_lock: std::sync::Mutex::new(None),
             });
+            #[cfg(not(target_os = "macos"))]
+            if let Some(dir) = listener_dir {
+                let handle = app.handle().clone();
+                let lock = single_instance::start_listener(&dir, move |files| {
+                    use tauri::Emitter;
+                    if let Some(win) = handle.get_webview_window("main") {
+                        let _ = win.unminimize();
+                        let _ = win.set_focus();
+                    }
+                    if !files.is_empty() {
+                        handle.state::<Host>().recovery.opened_files(files);
+                        let _ = handle.emit_to("main", "dioptas-startup-files", ());
+                    }
+                });
+                if let Ok(mut guard) = app.state::<Host>().instance_lock.lock() {
+                    *guard = lock;
+                }
+            }
             // The timer never writes an idle session. Disk I/O and
             // serialization stay off the UI thread.
             if !smoke {

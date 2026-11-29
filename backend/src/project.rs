@@ -139,7 +139,7 @@ impl Session {
             label: self.project.active_label.clone(),
         }
     }
-    fn select_configuration(&mut self, index: usize) -> Result<(), String> {
+    pub(super) fn select_configuration(&mut self, index: usize) -> Result<(), String> {
         if index >= self.project.configurations.len() {
             return Err("Choose an existing configuration.".into());
         }
@@ -228,6 +228,18 @@ impl Session {
                 let mut reply = self.snapshot(false);
                 reply.result["savedPath"] = json!(file);
                 Ok(Some(reply))
+            }
+            "new_project" => {
+                check_keys(args, &[])?;
+                let mut fresh = Session::new(self.root.clone());
+                fresh.revision = self.revision;
+                std::mem::swap(&mut self.project, &mut fresh.project);
+                self.restore_checkpoint(fresh.checkpoint());
+                #[cfg(feature = "dioptrin")]
+                {
+                    self.pending_distortion = None;
+                }
+                Ok(Some(self.configuration_reply()))
             }
             "open_project" => {
                 check_keys(args, &["path"])?;
@@ -346,6 +358,17 @@ impl Session {
                             self.project.configurations.remove(index);
                             if self.project.selected > index {
                                 self.project.selected -= 1;
+                            }
+                            #[cfg(feature = "dioptrin")]
+                            {
+                                self.pending_distortion = None;
+                            }
+                            if self.project.configurations.len() < 2 {
+                                self.combination = Default::default();
+                                #[cfg(feature = "dioptrin")]
+                                {
+                                    self.combination_plans = None;
+                                }
                             }
                         }
                     }

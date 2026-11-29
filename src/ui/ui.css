@@ -812,7 +812,7 @@ input[aria-invalid="true"] {
 .workflow-status [role="status"]:empty {
   display: none;
 }
-:is(.detached-batch-footer, .detached-map-footer)
+:is(.detached-batch-footer, .detached-map-footer, .detached-detector-footer)
   :is([role="alert"], [role="status"]):empty {
   display: none;
 }

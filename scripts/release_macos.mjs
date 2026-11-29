@@ -164,7 +164,7 @@ if (recoveredApplication) {
   await run("spctl", ["--assess", "--type", "execute", application]);
 } else if (notarized) await notary(application);
 const arch = target.startsWith("aarch64") ? "arm64" : "x64";
-const basename = `Dioptas-Desktop_${version}_macos_${arch}`;
+const basename = `Dioptas_${version}_macos_${arch}`;
 const dmg = path.join(output, `${basename}.dmg`);
 const staging = path.join(output, "image-contents");
 await mkdir(staging);

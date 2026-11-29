@@ -457,7 +457,12 @@ impl Session {
                     && y <= image.shape[0] as f64 - 1.0
                     && x <= image.shape[1] as f64 - 1.0
                     && (!self.settings.use_mask
-                        || self.mask[y.round() as usize * image.shape[1] + x.round() as usize] == 0)
+                        || self
+                            .effective_mask
+                            .get(y.round() as usize * image.shape[1] + x.round() as usize)
+                            .copied()
+                            .unwrap_or(0)
+                            == 0)
             })
             .map(|(y, x)| [y, x])
             .collect();
@@ -690,7 +695,15 @@ impl Session {
                         &reference,
                         &extract_opts,
                     )?;
-                    let geom = NativeGeometry::new(shape[0], shape[1], stage_poni.clone());
+                    let geom = {
+                        let base = NativeGeometry::new(shape[0], shape[1], stage_poni.clone());
+                        match opts.detector.clone() {
+                            Some(d) => base
+                                .with_detector(d)
+                                .map_err(|_| AutoCalibrateError::NoConfidentIdentity)?,
+                            None => base,
+                        }
+                    };
                     let mut cal_opts = CalibrationOptions {
                         mask: opts.refine_mask,
                         ..Default::default()
@@ -719,8 +732,16 @@ impl Session {
                                 &reference,
                                 &opts,
                             )?;
-                            let g_final =
-                                NativeGeometry::new(shape[0], shape[1], pulled.poni.clone());
+                            let g_final = {
+                                let base =
+                                    NativeGeometry::new(shape[0], shape[1], pulled.poni.clone());
+                                match opts.detector.clone() {
+                                    Some(d) => base
+                                        .with_detector(d)
+                                        .map_err(|_| AutoCalibrateError::NoConfidentIdentity)?,
+                                    None => base,
+                                }
+                            };
                             let mut final_opts = CalibrationOptions {
                                 mask: opts.refine_mask,
                                 ..Default::default()
@@ -1312,6 +1333,13 @@ impl Session {
         };
         let poni = geometry(shape, &self.settings.geometry)?.poni.clone();
         let detector = self.settings.geometry.detector.clone();
+        self.control.check()?;
+        self.control.publish(json!({
+            "running": true,
+            "current": 0,
+            "total": 1,
+            "label": "Estimating polarization rot3"
+        }));
         let res = crate::worker_pool::install(|| {
             calibrate_rot3_polarization(
                 &data,
@@ -1328,6 +1356,7 @@ impl Session {
             )
         })
         .map_err(|e| format!("Could not estimate rot3: {e}"))?;
+        self.control.check()?;
         if !res.reliable || !res.rot3_rad.is_finite() {
             return Ok(json!({
                 "rot3Notice": "Could not reliably determine rot3 from intensity variation; previous geometry kept."
@@ -1581,6 +1610,22 @@ impl Session {
                         labels[idx], img.shape[0], img.shape[1], expected[0], expected[1]
                     ));
                 }
+                if let Some((p1, p2)) = common_pixels {
+                    let tol1 = p1.abs().max(1e-9) * 1e-6;
+                    let tol2 = p2.abs().max(1e-9) * 1e-6;
+                    if (settings.geometry.pixel1 - p1).abs() > tol1
+                        || (settings.geometry.pixel2 - p2).abs() > tol2
+                    {
+                        return Err(format!(
+                            "{} has pixel size {:.3}×{:.3} µm, which does not match {:.3}×{:.3} µm.",
+                            labels[idx],
+                            settings.geometry.pixel1 * 1e6,
+                            settings.geometry.pixel2 * 1e6,
+                            p1 * 1e6,
+                            p2 * 1e6,
+                        ));
+                    }
+                }
             } else {
                 common_shape = Some(img.shape);
                 common_pixels = Some((settings.geometry.pixel1, settings.geometry.pixel2));
@@ -1622,6 +1667,13 @@ impl Session {
             ..Default::default()
         };
 
+        self.control.check()?;
+        self.control.publish(json!({
+            "running": true,
+            "current": 0,
+            "total": 1,
+            "label": format!("Estimating {} distortion", model_label)
+        }));
         let result = crate::worker_pool::install(|| {
             let obs: Vec<DistortionImageObservation<'_>> = owned
                 .iter()
@@ -1637,6 +1689,7 @@ impl Session {
             estimate_distortion_image_multi(&obs, &opts)
         })
         .map_err(|e| format!("Distortion estimation failed: {e:?}"))?;
+        self.control.check()?;
 
         let dist_res = &result.distortion;
         let detector = Arc::new(
@@ -1764,67 +1817,75 @@ impl Session {
         let mut applied = 0usize;
         let mut active_updated = false;
 
+        let original_selected = self.project.selected;
+        let apply_to_active = |session: &mut Session,
+                               poni: &dioptrin::poni::Poni,
+                               rms_deg: f64,
+                               picks: &[Group]|
+         -> Result<(), String> {
+            let mut candidate = session.calibration_snapshot();
+            candidate.geometry.dist = poni.distance;
+            candidate.geometry.poni1 = poni.poni1;
+            candidate.geometry.poni2 = poni.poni2;
+            candidate.geometry.rot1 = poni.rot1;
+            candidate.geometry.rot2 = poni.rot2;
+            candidate.geometry.rot3 = poni.rot3;
+            candidate.geometry.wavelength = poni.wavelength;
+            candidate.geometry.detector = Some(pending.detector.clone());
+            candidate.geometry.distortion_file = Some(label.clone());
+            candidate.geometry.validate()?;
+            candidate.data.rms = Some(rms_deg);
+            if !picks.is_empty() {
+                candidate.data.picks = picks.to_vec();
+            }
+            candidate.data.saved = false;
+            candidate.data.dirty = false;
+            candidate.data.start = [
+                candidate.geometry.dist,
+                candidate.geometry.poni1,
+                candidate.geometry.poni2,
+                candidate.geometry.rot1,
+                candidate.geometry.rot2,
+                candidate.geometry.rot3,
+                candidate.geometry.wavelength,
+            ];
+            session.restore_calibration(candidate)?;
+            session.rebase_detector_reset()?;
+            Ok(())
+        };
+
         for (cfg_idx, poni, rms_deg, picks) in &pending.configs {
-            if *cfg_idx == self.project.selected {
-                let mut candidate = self.calibration_snapshot();
-                candidate.geometry.dist = poni.distance;
-                candidate.geometry.poni1 = poni.poni1;
-                candidate.geometry.poni2 = poni.poni2;
-                candidate.geometry.rot1 = poni.rot1;
-                candidate.geometry.rot2 = poni.rot2;
-                candidate.geometry.rot3 = poni.rot3;
-                candidate.geometry.wavelength = poni.wavelength;
-                candidate.geometry.detector = Some(pending.detector.clone());
-                candidate.geometry.distortion_file = Some(label.clone());
-                candidate.geometry.validate()?;
-                candidate.data.rms = Some(*rms_deg);
-                if !picks.is_empty() {
-                    candidate.data.picks = picks.clone();
-                }
-                candidate.data.saved = false;
-                candidate.data.dirty = false;
-                candidate.data.start = [
-                    candidate.geometry.dist,
-                    candidate.geometry.poni1,
-                    candidate.geometry.poni2,
-                    candidate.geometry.rot1,
-                    candidate.geometry.rot2,
-                    candidate.geometry.rot3,
-                    candidate.geometry.wavelength,
-                ];
-                self.restore_calibration(candidate)?;
+            if *cfg_idx == original_selected {
+                apply_to_active(self, poni, *rms_deg, picks)?;
                 active_updated = true;
                 applied += 1;
-            } else if let Some(Some(cfg)) = self.project.configurations.get_mut(*cfg_idx) {
-                let st = &mut std::rc::Rc::make_mut(cfg).state;
-                st.settings.geometry.dist = poni.distance;
-                st.settings.geometry.poni1 = poni.poni1;
-                st.settings.geometry.poni2 = poni.poni2;
-                st.settings.geometry.rot1 = poni.rot1;
-                st.settings.geometry.rot2 = poni.rot2;
-                st.settings.geometry.rot3 = poni.rot3;
-                st.settings.geometry.wavelength = poni.wavelength;
-                st.settings.geometry.detector = Some(pending.detector.clone());
-                st.settings.geometry.distortion_file = Some(label.clone());
-                st.calibration.rms = Some(*rms_deg);
-                if !picks.is_empty() {
-                    st.calibration.picks = picks.clone();
-                }
-                st.calibration.saved = false;
-                st.calibration.start = [
-                    poni.distance,
-                    poni.poni1,
-                    poni.poni2,
-                    poni.rot1,
-                    poni.rot2,
-                    poni.rot3,
-                    poni.wavelength,
-                ];
-                st.pattern = None;
-                st.cake = None;
-                st.cake_values = None;
-                st.prepared = None;
-                *st.ring_cache.borrow_mut() = None;
+            } else if *cfg_idx < self.project.configurations.len()
+                && self.project.configurations[*cfg_idx].is_some()
+            {
+                self.select_configuration(*cfg_idx)?;
+                let step = (|| -> Result<(), String> {
+                    let before_other = self.calibration_snapshot();
+                    apply_to_active(self, poni, *rms_deg, picks)?;
+                    if self.image.is_some() {
+                        self.refresh_masks(&crate::control::Control::default())?;
+                    }
+                    let after_other = self.calibration_snapshot();
+                    self.calibration_history.record(
+                        "apply_distortion",
+                        before_other,
+                        after_other,
+                        self.revision + 1,
+                    );
+                    self.pattern = None;
+                    self.cake = None;
+                    self.cake_values = None;
+                    self.prepared = None;
+                    *self.ring_cache.borrow_mut() = None;
+                    Ok(())
+                })();
+                let restore = self.select_configuration(original_selected);
+                step?;
+                restore?;
                 applied += 1;
             }
         }
@@ -1896,7 +1957,7 @@ impl Session {
                 .ok_or(
                     "This distortion model uses a 3D pixel map and cannot be saved as a 2D .spline file. Save as NeXus .h5 instead.",
                 )?;
-            std::fs::write(path, spline_text)
+            atomic_write(Path::new(path), spline_text.as_bytes())
                 .map_err(|e| format!("Could not write spline: {e}"))?;
             if let Some(pending) = &self.pending_distortion {
                 let det = &pending.detector;

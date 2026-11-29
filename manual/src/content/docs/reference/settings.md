@@ -40,7 +40,8 @@ General preferences take effect immediately.
 | **Automatic radial binning**, **Radial bins** | Let Dioptas choose the number of radial bins, or set it |
 | **Integration method** | How pixel intensity is distributed over bins. The text below the selector describes the chosen method |
 | **1D azimuth full range**, **Minimum**, **Maximum** | Integrate the full circle, or only a sector. A minimum larger than the maximum selects a sector across ±180° |
-| **1D execution layout** | A performance choice. It does not change the splitting weights; results can differ by rounding |
+| **1D execution layout** | A performance choice (bin-oriented CSR, pixel-oriented CSC, or automatic). It does not change the splitting weights; results can differ by rounding |
+| **GPU acceleration & precision** | Optional Metal (macOS) or CUDA GPU integration with selectable floating-point precision when a supported GPU is available |
 | **Trim leading and trailing zeros** | Remove empty bins at both ends of the pattern. On by default |
 
 **Cake**

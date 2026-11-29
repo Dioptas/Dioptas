@@ -167,8 +167,12 @@ export interface CommandContracts {
     NativePayloadContracts["select_image_source"],
     ProjectDelta
   >;
+  new_project: Spec<P.EmptyPayload, ProjectDelta>;
   open_project: Spec<P.FilePayload, ProjectDelta>;
-  save_project: Spec<P.FilePayload, Saved>;
+  save_project: Spec<
+    P.FilePayload & { suggested_name?: string; directory?: string },
+    Saved
+  >;
   open_calibration: Spec<
     P.FilePayload & { clear_image?: boolean },
     WorkspaceDelta

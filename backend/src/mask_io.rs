@@ -26,6 +26,18 @@ impl Session {
             } else {
                 self.mask.as_ref().clone()
             };
+            let ext = file
+                .extension()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .to_lowercase();
+            let file = if matches!(ext.as_str(), "npy" | "edf" | "mask" | "tif" | "tiff") {
+                file.to_path_buf()
+            } else {
+                let mut appended = file.as_os_str().to_os_string();
+                appended.push(".mask");
+                PathBuf::from(appended)
+            };
             match file
                 .extension()
                 .unwrap_or_default()
@@ -44,7 +56,7 @@ impl Session {
                     bytes.extend_from_slice(&(header.len() as u16).to_le_bytes());
                     bytes.extend_from_slice(header.as_bytes());
                     bytes.extend_from_slice(&data);
-                    atomic_write(file, &bytes)?;
+                    atomic_write(&file, &bytes)?;
                 }
                 "edf" => {
                     let header = format!(
@@ -60,9 +72,9 @@ impl Session {
                     bytes.resize(510, b' ');
                     bytes.extend_from_slice(b"}\n");
                     bytes.extend_from_slice(&data);
-                    atomic_write(file, &bytes)?;
+                    atomic_write(&file, &bytes)?;
                 }
-                _ => file_workflow::atomic_render(file, |out| {
+                "mask" | "tif" | "tiff" => file_workflow::atomic_render(&file, |out| {
                     let mut encoder =
                         tiff::encoder::TiffEncoder::new(out).map_err(|e| e.to_string())?;
                     encoder
@@ -73,6 +85,11 @@ impl Session {
                         )
                         .map_err(|e| e.to_string())
                 })?,
+                _ => {
+                    return Err(
+                        "Save a mask as .mask, .tif, .tiff, .edf or .npy.".into(),
+                    );
+                }
             }
             self.mask_filename = Some(file.to_string_lossy().into_owned());
             let mut reply = self.snapshot(false);

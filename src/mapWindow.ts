@@ -16,6 +16,7 @@ const edits = new Set(["map_select", "map_layer", "map_export", "map_refresh"]);
 export function useMapWindow({
   run,
   request,
+  cancel,
   status,
   onOpen,
   onDock,
@@ -23,6 +24,7 @@ export function useMapWindow({
 }: {
   run: IntegrationRun;
   request: import("./commandContracts").CommandRequestReader;
+  cancel: () => Promise<void>;
   status: MapWindowStatus;
   onOpen: () => void;
   onDock: () => void;
@@ -31,8 +33,8 @@ export function useMapWindow({
   const [detached, setDetached] = useState(false);
   const clickReadoutKey = JSON.stringify(status.clicked ?? null);
   const [session] = useState(() => crypto.randomUUID());
-  const latest = useRef({ run, request, status, onOpen, onDock, onError });
-  latest.current = { run, request, status, onOpen, onDock, onError };
+  const latest = useRef({ run, request, cancel, status, onOpen, onDock, onError });
+  latest.current = { run, request, cancel, status, onOpen, onDock, onError };
   const transport = useRef<ReturnType<typeof mapWindowChannel> | null>(null);
   const popup = useRef<Window | null>(null);
   const opening = useRef(false);
@@ -68,6 +70,9 @@ export function useMapWindow({
             result =
               (await readWindowCommand(message, latest.current.request)) ??
               result;
+          } else if (!read && command === "cancel_refinement") {
+            await latest.current.cancel();
+            result = { ok: true };
           } else if (
             message.command !== "batch_hide" &&
             !read &&

@@ -102,13 +102,18 @@ import {
   RotateCcw,
   ArrowUpRight,
   FileImage,
+  FilePlus2,
   FolderOpen,
   Layers,
   Plus,
   Save,
+  SaveAll,
   Settings,
   Sparkles,
 } from "lucide-react";
+import { isMacPlatform, shortcutKeyLabel } from "./shortcutKeys";
+import { isTauri } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
 import { connect, updateWindowTitle } from "./bridge";
 import { recordAction } from "./errorReporting";
 import { SettingsWorkspace } from "./SettingsWorkspace";
@@ -477,10 +482,12 @@ export default function App() {
   const geometryDirty = geometryDraft.dirty;
   const activeGeometryDirty = geometryDraft.changed(validationConvention);
   const activeGeometryValid = geometryDraft.valid(validationConvention);
+  const [projectDirty, setProjectDirty] = useState(false);
   const draftReplacement = useDraftReplacement({
     geometry: geometryDirty,
     fit: fitEditor.dirty,
     integration: integrationDraft.dirty,
+    appliedWork: projectDirty,
   });
   const pendingOptionDrafts = useRef(false);
   pendingOptionDrafts.current =
@@ -837,8 +844,14 @@ export default function App() {
                     [
                       "open_image",
                       "example",
+                      "new_project",
                       "open_project",
                       "reset_calibration",
+                      "configuration",
+                      "image_transform",
+                      "open_calibration",
+                      "detector_file",
+                      "calibration_setup",
                     ].includes(command)
                   ) {
                     setDistortionPreview(null);
@@ -851,8 +864,10 @@ export default function App() {
                       "next_image",
                       "select_image_source",
                       "example",
+                      "new_project",
                       "open_project",
                       "reset_calibration",
+                      "configuration",
                       "undo_mask",
                       "redo_mask",
                       "clear_mask",
@@ -872,12 +887,90 @@ export default function App() {
                       "manual_geometry",
                       "open_calibration",
                       "reset_calibration",
+                      "calibration_setup",
+                      "configuration",
                       "open_image",
                       "example",
+                      "new_project",
                       "open_project",
                     ].includes(command)
                   ) {
                     setWavelengthHint(null);
+                  }
+                  if (
+                    ["save_project", "open_project", "new_project", "example"].includes(
+                      command,
+                    )
+                  ) {
+                    setProjectDirty(false);
+                  } else if (
+                    [
+                      "open_image",
+                      "next_image",
+                      "select_image_source",
+                      "image_transform",
+                      "open_calibration",
+                      "reset_calibration",
+                      "open_calibrant",
+                      "detector_file",
+                      "distortion_file",
+                      "calibration_setup",
+                      "fit_parameters",
+                      "pick",
+                      "delete_peaks",
+                      "reassign_peaks",
+                      "clear_peaks",
+                      "load_peaks",
+                      "calibrate",
+                      "auto_calibrate",
+                      "apply_distortion",
+                      "estimate_rot3",
+                      "manual_geometry",
+                      "undo_calibration",
+                      "redo_calibration",
+                      "settings",
+                      "integration_settings",
+                      "mask_stroke",
+                      "mask_edit",
+                      "mask_plugin",
+                      "clear_mask",
+                      "undo_mask",
+                      "redo_mask",
+                      "integration_image_background",
+                      "integration_flat_field",
+                      "integration_transfer",
+                      "integration_correction",
+                      "integration_overlay",
+                      "integration_open_pattern",
+                      "integration_phase",
+                      "integration_phase_edit",
+                      "integration_phase_record",
+                      "configuration",
+                      "combination_settings",
+                      "batch_load",
+                      "batch_load_data",
+                      "batch_open",
+                      "batch_folder",
+                      "batch_folder_step",
+                      "batch_background_extract",
+                      "batch_background_from_pattern",
+                      "map_load",
+                      "map_folder",
+                      "map_batch",
+                      "map_grid",
+                      "map_roi",
+                      "map_expression",
+                      "map_layer",
+                      "map_arrange",
+                      "map_normalize",
+                      "map_mask",
+                      "map_refresh",
+                    ].includes(command) ||
+                    (command === "mask_file" && !(args as { save?: boolean })?.save) ||
+                    (command === "integration_phase_list" &&
+                      !(args as { save?: boolean })?.save)
+                  ) {
+                    setProjectDirty(true);
                   }
                   notifyScheduledSuccess(call, result);
                 },
@@ -1242,6 +1335,136 @@ export default function App() {
     setNotice,
     imageFileStep,
   });
+  const checkUpdatesNow = appUpdate.checkNow;
+  const menuContext = useRef({
+    ready: !!state && !busy,
+    hasSeries: !!map || !!batch,
+    scxrdFrames: !!scxrd?.frames,
+    flipud: maskTools.flipud,
+  });
+  menuContext.current = {
+    ready: !!state && !busy,
+    hasSeries: !!map || !!batch,
+    scxrdFrames: !!scxrd?.frames,
+    flipud: maskTools.flipud,
+  };
+  useEffect(() => {
+    if (!isTauri()) return;
+    let active = true;
+    const unlisten = listen<string>("dioptas-menu-action", (event) => {
+      if (!active) return;
+      if (document.querySelector('dialog[open], [role="dialog"]')) return;
+      const action = event.payload;
+      if (action === "settings") {
+        toggleSettings();
+        return;
+      }
+      if (action === "shortcuts") {
+        setSettingsSection(3);
+        setSettingsOpen(true);
+        return;
+      }
+      if (action === "check-updates") {
+        setSettingsSection(0);
+        setSettingsOpen(true);
+        checkUpdatesNow();
+        return;
+      }
+      const ctx = menuContext.current;
+      if (!ctx.ready) return;
+      setSettingsOpen(false);
+      const s = currentState.current;
+      const curMode = activeMode.current;
+      if (action === "new-project") {
+        if (
+          curMode !== "scxrd" &&
+          (s?.configurationLabels ||
+            s?.hasImage ||
+            s?.projectPath ||
+            ctx.hasSeries)
+        ) {
+          void run("new_project", {}, "Starting new workspace…");
+        }
+      } else if (action === "open-image") {
+        if (curMode === "scxrd") {
+          void run(
+            "scxrd_file",
+            { operation: "open" },
+            "Opening single-crystal recipe…",
+          );
+        } else {
+          void run(
+            "open_image",
+            curMode === "integration"
+              ? {
+                  multiple: true,
+                  batch_mode: s?.integration.imageBatchMode ?? "integrate",
+                }
+              : {},
+            "Opening image…",
+          );
+        }
+      } else if (action === "open-project") {
+        if (curMode === "scxrd") {
+          void run(
+            "scxrd_file",
+            { operation: "open" },
+            "Opening single-crystal recipe…",
+          );
+        } else {
+          void run("open_project", {}, "Opening project…");
+        }
+      } else if (action === "save") {
+        if (curMode === "scxrd") {
+          if (ctx.scxrdFrames)
+            void run(
+              "scxrd_file",
+              { operation: "save" },
+              "Saving single-crystal recipe…",
+            );
+        } else if (curMode === "mask") {
+          if (s?.hasImage)
+            void run(
+              "mask_file",
+              { save: true, flipud: ctx.flipud },
+              "Saving…",
+            );
+        } else if (s?.projectPath) {
+          void run("save_project", { path: s.projectPath }, "Saving project…");
+        } else if (s?.configurationLabels || s?.hasImage || ctx.hasSeries) {
+          void run("save_project", {}, "Saving project…");
+        }
+      } else if (action === "save-as") {
+        if (
+          curMode !== "scxrd" &&
+          (s?.configurationLabels ||
+            s?.hasImage ||
+            s?.projectPath ||
+            ctx.hasSeries)
+        ) {
+          const projectPath = s?.projectPath ?? null;
+          const sep = projectPath
+            ? Math.max(projectPath.lastIndexOf("/"), projectPath.lastIndexOf("\\"))
+            : -1;
+          const directory =
+            projectPath && sep > 0 ? projectPath.slice(0, sep) : undefined;
+          const suggested_name = s?.projectName ?? undefined;
+          void run(
+            "save_project",
+            {
+              ...(suggested_name ? { suggested_name } : {}),
+              ...(directory ? { directory } : {}),
+            },
+            "Saving project…",
+          );
+        }
+      }
+    });
+    return () => {
+      active = false;
+      void unlisten.then((stop) => stop());
+    };
+  }, [checkUpdatesNow, run, toggleSettings]);
   const onPatternHover = useCallback(
     (point: PatternHover | null) => {
       reportPlot(
@@ -1494,6 +1717,9 @@ export default function App() {
     request: async <const A extends CommandInvocation>(
       ...call: CheckedInvocation<A>
     ) => (bridge.current ? forwardInvoke(bridge.current, call) : undefined),
+    cancel: async () => {
+      await bridge.current?.("cancel_refinement");
+    },
     status: {
       clicked: clickPositionReading,
       ready,
@@ -2242,6 +2468,27 @@ export default function App() {
                   {state.projectName}
                 </div>
               )}
+              <div className="navigation-project-grid">
+              {mode !== "scxrd" && (
+                <Button
+                  className="workspace-nav project-action"
+                  aria-label="New project"
+                  title="New project (clear workspace)"
+                  disabled={
+                    !ready ||
+                    (!state?.configurationLabels &&
+                      !state?.hasImage &&
+                      !state?.projectPath &&
+                      !map &&
+                      !batch)
+                  }
+                  onClick={() =>
+                    run("new_project", {}, "Starting new workspace…")
+                  }
+                >
+                  <FilePlus2 size={18} />
+                </Button>
+              )}
               <Button
                 className="workspace-nav project-action"
                 aria-label={
@@ -2251,7 +2498,7 @@ export default function App() {
                 }
                 title={
                   mode === "scxrd"
-                    ? "Open single-crystal recipe · ⌘/Ctrl+O"
+                    ? `Open single-crystal recipe · ${shortcutKeyLabel("Mod+O", isMacPlatform())}`
                     : "Open project"
                 }
                 disabled={!ready}
@@ -2265,7 +2512,7 @@ export default function App() {
                     : run("open_project", {}, "Opening project…")
                 }
               >
-                <FolderOpen size={20} />
+                <FolderOpen size={18} />
               </Button>
               <Button
                 className="workspace-nav project-action"
@@ -2283,15 +2530,23 @@ export default function App() {
                       !map &&
                       !batch)
                 }
-                onClick={() =>
-                  mode === "scxrd"
-                    ? run(
-                        "scxrd_file",
-                        { operation: "save" },
-                        "Saving single-crystal recipe…",
-                      )
-                    : run("save_project", {}, "Saving project…")
-                }
+                onClick={() => {
+                  if (mode === "scxrd") {
+                    void run(
+                      "scxrd_file",
+                      { operation: "save" },
+                      "Saving single-crystal recipe…",
+                    );
+                  } else if (state?.projectPath) {
+                    void run(
+                      "save_project",
+                      { path: state.projectPath },
+                      "Saving project…",
+                    );
+                  } else {
+                    void run("save_project", {}, "Saving project…");
+                  }
+                }}
                 aria-description={
                   geometryDirty || fitEditor.dirty || integrationDraft.dirty
                     ? "Projects save applied options. Unapplied option drafts remain in this session."
@@ -2299,12 +2554,42 @@ export default function App() {
                 }
                 title={
                   mode === "scxrd"
-                    ? "Save single-crystal recipe · ⌘/Ctrl+S"
-                    : `${state?.projectName ? `Save ${state.projectName}` : "Save project"}${mode === "mask" ? "" : " · ⌘/Ctrl+S"}${geometryDirty || fitEditor.dirty || integrationDraft.dirty ? " · Saves applied options; unapplied drafts stay in this session" : ""}`
+                    ? `Save single-crystal recipe · ${shortcutKeyLabel("Mod+S", isMacPlatform())}`
+                    : `${state?.projectName ? `Save ${state.projectName}` : "Save project"}${mode === "mask" ? "" : ` · ${shortcutKeyLabel("Mod+S", isMacPlatform())}`}${geometryDirty || fitEditor.dirty || integrationDraft.dirty ? " · Saves applied options; unapplied drafts stay in this session" : ""}`
                 }
               >
-                <Save size={20} />
+                <Save size={18} />
               </Button>
+              {mode !== "scxrd" && state?.projectPath && (
+                <Button
+                  className="workspace-nav project-action"
+                  aria-label="Save project as"
+                  disabled={!ready}
+                  onClick={() => {
+                    const projectPath = state.projectPath!;
+                    const sep = Math.max(
+                      projectPath.lastIndexOf("/"),
+                      projectPath.lastIndexOf("\\"),
+                    );
+                    const directory =
+                      sep > 0 ? projectPath.slice(0, sep) : undefined;
+                    void run(
+                      "save_project",
+                      {
+                        ...(state.projectName
+                          ? { suggested_name: state.projectName }
+                          : {}),
+                        ...(directory ? { directory } : {}),
+                      },
+                      "Saving project…",
+                    );
+                  }}
+                  title={`Save project as… · ${shortcutKeyLabel("Shift+Mod+S", isMacPlatform())}`}
+                >
+                  <SaveAll size={18} />
+                </Button>
+              )}
+              </div>
             </div>
             <AppUpdateNotice controller={appUpdate} ready={ready} />
             <Button
@@ -2313,7 +2598,7 @@ export default function App() {
               aria-label="Settings"
               aria-controls="settings-workspace"
               aria-expanded={settingsOpen}
-              title="Settings · ⌘/Ctrl+,"
+              title={`Settings · ${shortcutKeyLabel("Mod+,", isMacPlatform())}`}
               aria-keyshortcuts="Control+, Meta+,"
             >
               <Settings size={20} />
@@ -2461,7 +2746,7 @@ export default function App() {
                     state.configurationCount > 1 && (
                       <div className="info-banner">
                         Project contains {state.configurationCount}{" "}
-                        configurations. This preview displays configuration{" "}
+                        configurations. Currently displaying configuration{" "}
                         {state.configurationIndex + 1}; all configurations are
                         retained when saving.
                       </div>
@@ -2538,8 +2823,7 @@ export default function App() {
                                 state,
                                 viewports: plotViews,
                                 mask,
-                                showMask:
-                                  mode !== "integration" || state?.useMask,
+                                showMask: !!state?.useMask,
                                 linked: shownLinked,
                                 localImageClick: linkedClicks
                                   ? localImageClick
@@ -3987,8 +4271,9 @@ export default function App() {
             preview={distortionPreview}
             onClearPreview={() => setDistortionPreview(null)}
           />
-          {settingsOpen && (
+          {(settingsOpen || customCommands.editorDirty) && (
             <SettingsWorkspace
+              open={settingsOpen}
               section={settingsSection}
               onSectionChange={setSettingsSection}
               integrationDraft={integrationDraft}

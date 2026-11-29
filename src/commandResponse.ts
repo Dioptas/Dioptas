@@ -237,8 +237,13 @@ export async function handleCommandResponse(
         raw,
       );
     ports.trace("command-prepared", result);
-    if (!result.ok)
+    if (!result.ok) {
+      if (result.error?.startsWith("Operation cancelled")) {
+        ports.workflow.notice("Cancelled.");
+        return { status: "cancelled", value: result };
+      }
       throw new Error(result.error || "The operation could not be completed.");
+    }
     const unitOnly =
       ["settings", "integration_settings"].includes(command) &&
       Object.keys(args).length === 1 &&

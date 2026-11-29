@@ -1,5 +1,6 @@
 import { Button } from "./ui";
 import { Undo2, Redo2 } from "lucide-react";
+import { isMacPlatform, shortcutKeyLabel } from "./shortcutKeys";
 import {
   canTraverseScientificHistory,
   historyActionLabel,
@@ -45,7 +46,8 @@ export function HistoryControls({
             ? custom.canRedo
             : custom.canUndo
           : canTraverseScientificHistory(state, redo, mode);
-        const shortcut = redo ? "⇧⌘/Ctrl+Z" : "⌘/Ctrl+Z";
+        const mac = isMacPlatform();
+        const shortcut = shortcutKeyLabel(redo ? "Shift+Mod+Z" : "Mod+Z", mac);
         const Icon = redo ? Redo2 : Undo2;
         return (
           <Button

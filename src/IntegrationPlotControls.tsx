@@ -258,6 +258,9 @@ export function IntegrationPatternActions({
   onSaveFigure: () => void;
 }) {
   const hasPattern = !!state?.integration.patternName;
+  const hasPlottableCurve =
+    hasPattern ||
+    !!state?.integration.overlays.some((overlay) => overlay.visible);
   const source = state?.calibrated
     ? geometrySourceLabel(state.calibration.geometrySource)
     : "No calibration";
@@ -285,7 +288,7 @@ export function IntegrationPatternActions({
       <Button
         aria-label="Export pattern figure"
         title="Edit and export pattern figure"
-        disabled={!ready || !hasPattern}
+        disabled={!ready || !hasPlottableCurve}
         onClick={onSaveFigure}
       >
         <ImageIcon size={15} />

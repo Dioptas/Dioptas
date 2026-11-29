@@ -107,7 +107,6 @@ impl Recovery {
             operations: Mutex::new(()),
         }
     }
-    #[cfg(any(target_os = "macos", target_os = "ios"))]
     pub fn opened_files(&self, files: Vec<String>) {
         let mut args = vec!["dioptas".to_owned()];
         args.extend(files);

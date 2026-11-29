@@ -210,7 +210,7 @@ fn file_choice(action: &str, payload: &Value) -> Option<FileChoice> {
         ),
         "save_combined_pattern" => (
             "Combined diffraction pattern",
-            &["xy", "chi", "dat", "fxye"],
+            &["xy", "xye", "chi", "dat", "fxye"],
             "combined.xy",
             true,
         ),
@@ -269,10 +269,10 @@ fn file_choice(action: &str, payload: &Value) -> Option<FileChoice> {
         "integration_save_batch" => batch_export::file_choice(payload),
         "mask_file" => (
             "Detector mask",
-            if payload["flipud"] == true {
-                &["npy", "edf"]
-            } else {
+            if payload["save"] == true {
                 &["mask", "npy", "tif", "tiff", "edf"]
+            } else {
+                &["mask", "npy", "tif", "tiff", "edf", "txt", "dat"]
             },
             if payload["flipud"] == true {
                 "mask.npy"
@@ -327,7 +327,11 @@ pub fn resolve(
         )));
     }
     if folder_choice(action, payload) {
-        let Some(selected) = app.dialog().file().blocking_pick_folder() else {
+        let mut dialog = app.dialog().file();
+        if let Some(directory) = payload["directory"].as_str().filter(|d| !d.is_empty()) {
+            dialog = dialog.set_directory(directory);
+        }
+        let Some(selected) = dialog.blocking_pick_folder() else {
             return Ok(Some(Packet::cancelled()));
         };
         payload["path"] = Value::String(
@@ -385,12 +389,16 @@ pub fn resolve(
             }
             return Ok(None);
         }
+        if let Some(directory) = payload["directory"].as_str().filter(|d| !d.is_empty()) {
+            dialog = dialog.set_directory(directory);
+        }
         let selected = if choice.save {
             let name = if action == "integration_save_batch" {
                 batch_export::suggested_name(payload, choice.name)
             } else if matches!(
                 action,
-                "integration_save_image"
+                "save_project"
+                    | "integration_save_image"
                     | "integration_phase_export"
                     | "save_cake_profile"
                     | "integration_save_spottiness"
@@ -409,6 +417,12 @@ pub fn resolve(
         };
         let path = selected.into_path().map_err(|e| e.to_string())?;
         payload["path"] = Value::String(path.to_string_lossy().into_owned());
+        if action == "save_project"
+            && let Some(obj) = payload.as_object_mut()
+        {
+            obj.remove("suggested_name");
+            obj.remove("directory");
+        }
     }
     if !choose_batch_image_output(app, action, payload)? {
         return Ok(Some(Packet::cancelled()));
@@ -573,7 +587,7 @@ mod tests {
     fn combined_pattern_save_uses_native_pattern_dialog() {
         let choice = file_choice("save_combined_pattern", &json!({})).unwrap();
         assert!(choice.save);
-        assert_eq!(choice.extensions, &["xy", "chi", "dat", "fxye"]);
+        assert_eq!(choice.extensions, &["xy", "xye", "chi", "dat", "fxye"]);
         assert!(
             file_choice(
                 "save_combined_pattern",
@@ -688,7 +702,7 @@ mod tests {
         );
         let flipped = file_choice("mask_file", &json!({"save": true, "flipud": true})).unwrap();
         assert_eq!(flipped.name, "mask.npy");
-        assert_eq!(flipped.extensions, &["npy", "edf"]);
+        assert_eq!(flipped.extensions, &["mask", "npy", "tif", "tiff", "edf"]);
         assert!(file_choice("state", &json!({})).is_none());
         assert!(file_choice("map_load", &json!({})).is_some());
         assert!(file_choice("map_load", &json!({"paths": ["a.tif"]})).is_none());

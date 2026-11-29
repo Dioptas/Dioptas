@@ -1313,7 +1313,7 @@ export function RasterView({
           mode={zoomMode}
           onChange={onZoomMode}
           left={left}
-          bottom={bottom}
+          bottom={showCakeAzimuthAxis ? bottom : 24}
           label="Cake"
         />
       )}

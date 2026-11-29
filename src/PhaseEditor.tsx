@@ -410,7 +410,7 @@ export function PhaseEditor({
             dialogRef: dialog,
             onDismiss: close,
             returnFocusTarget: document.querySelector<HTMLButtonElement>(
-              '.phase-action-rail button[aria-label="Edit selected Phase"]',
+              '.phase-toolbar button[aria-label="Edit selected Phase"]',
             ),
           })}
       className={`phase-dialog pe-dialog${detached ? " pe-native" : ""}`}

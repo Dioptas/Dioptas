@@ -50,6 +50,8 @@ pub(super) struct Reference {
     #[serde(default)]
     pub intensities: Option<Vec<f64>>,
     pub content: String,
+    #[serde(default)]
+    pub is_cif: bool,
 }
 impl Reference {
     /// Name written to PONI files: custom calibrants drop the display suffix
@@ -95,6 +97,7 @@ impl Reference {
             spacings,
             intensities: None,
             content: content.into(),
+            is_cif: false,
         })
     }
     pub(super) fn parse_cif(
@@ -112,6 +115,7 @@ impl Reference {
             spacings,
             intensities: Some(intensities),
             content: content.into(),
+            is_cif: true,
         })
     }
     fn named(name: &str) -> Result<Self, String> {
@@ -141,6 +145,7 @@ impl Reference {
             spacings: cal.d_spacings,
             intensities,
             content,
+            is_cif: false,
         })
     }
     pub fn angles(&self, wavelength: f64) -> Vec<(usize, f64)> {
