@@ -1,3 +1,52 @@
+# 0.14.0-rc.5 (2026-11-29)
+
+Changes since 0.14.0-rc.4. See [the rc.5 release notes](docs/release/RELEASE_0.14.0-rc.5.md)
+for downloads and [the rc.4 release notes](docs/release/RELEASE_0.14.0-rc.4.md)
+for the previous candidate.
+
+## New
+
+- **Zero-interaction automatic calibration.** **Calibration** now finds
+  calibrant rings and refines full detector geometry automatically from a
+  single click (with live progress, matched ring peaks, filename-based
+  calibrant detection, built-in and CIF calibrants, and ring-band Massif
+  search) (#313, #314, #315, #316).
+- **Single- and multi-configuration detector distortion correction.** Estimate,
+  preview, apply, and export (`.spline` or NeXus `.h5`) spatial detector
+  distortion fields — including out-of-plane bow (`bow_z`), smooth B-spline
+  (`smooth_spline`), radial optical (`radial_optical`), and per-module models —
+  across one or multiple calibrated configurations (#317).
+- **Polarization `rot3` estimation and wavelength mismatch hints.** Validate
+  calibration with automatic `rot3` estimation from azimuthal intensity
+  modulation and diagnostic wavelength mismatch warnings (#317).
+- **Automatic tiled detector module detection and gap masking.** Tiled
+  detectors with strict-sentinel inter-module gaps (e.g., Pilatus, Eiger) are
+  automatically detected and masked on first image load, with 1-click **Undo**
+  in the app footer (#319).
+
+## Improvements
+
+- **Calibration UI redesign and Dioptrin 0.20.1.** Reorganized Calibration
+  into focused **Calibrate**, **Validate**, and **Manual** tabs, powered by
+  Dioptrin 0.20.1 (#317).
+- **UI/UX polish and design system consistency.** Resolved layout, input
+  ergonomics (including Escape handling in Settings), and data-loss edge cases;
+  cleaned up shared dialog/button chrome and CSS tokens with an automated CSS
+  token guard; and refined Settings zoom controls, Calibration tabs/actions,
+  footer priority, and the Distortion dialog layout (#320, #321, #322).
+- **Legacy scientific TIFF support (`dioptrin-io` 0.4.4).** Defaulted missing
+  `PhotometricInterpretation` (TIFF tag 262) on single-channel scalar TIFFs to
+  `BlackIsZero`, enabling older PerkinElmer XRD frames to open cleanly (#324).
+
+## Fixes
+
+- **Distortion reset clears 3D pixel maps.** Resetting or clearing an applied
+  distortion now clears `PixelMap` distortions (`bow_z`, `smooth_spline`,
+  `radial_optical`) in addition to Fit2D `.spline` files, while preserving
+  standalone `.h5` detector definitions (#323).
+- **macOS release license packaging.** Added the `objc2-metal` 0.3.2 license
+  override for macOS release builds (#312).
+
 # 0.14.0-rc.4 (2026-11-26)
 
 Changes since 0.14.0-rc.3. See [the rc.4 release notes](docs/release/RELEASE_0.14.0-rc.4.md)
