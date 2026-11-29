@@ -1165,18 +1165,38 @@ impl Session {
                 None,
             );
             let extracted = crate::worker_pool::install(|| {
-                extract_ring_peaks(
-                    &data,
-                    shape[0],
-                    shape[1],
-                    mask_bool.as_deref(),
-                    &p,
-                    &reference,
-                    &RefineImageOptions {
-                        detector: detector.clone(),
-                        ..Default::default()
-                    },
-                )
+                let refine_opts = RefineImageOptions {
+                    refine_mask,
+                    detector: detector.clone(),
+                    n_passes: 1,
+                    ..Default::default()
+                };
+                if candidate.data.rms.is_some_and(|r| r < 0.02)
+                    && let Ok(ref_res) = refine_image(
+                        &data,
+                        shape[0],
+                        shape[1],
+                        mask_bool.as_deref(),
+                        &p,
+                        &reference,
+                        &refine_opts,
+                    )
+                {
+                    Ok(ref_res.points)
+                } else {
+                    extract_ring_peaks(
+                        &data,
+                        shape[0],
+                        shape[1],
+                        mask_bool.as_deref(),
+                        &p,
+                        &reference,
+                        &RefineImageOptions {
+                            detector: detector.clone(),
+                            ..Default::default()
+                        },
+                    )
+                }
             });
             if let Ok(pts) = extracted {
                 if !free[6] {
@@ -1690,7 +1710,12 @@ impl Session {
                     .get(i)
                     .cloned()
                     .unwrap_or_else(|| o.poni.clone());
-                (o.config_index, p, rms_after_deg)
+                let picks = result
+                    .points
+                    .get(i)
+                    .map(points_to_groups)
+                    .unwrap_or_default();
+                (o.config_index, p, rms_after_deg, picks)
             })
             .collect();
 
@@ -1739,7 +1764,7 @@ impl Session {
         let mut applied = 0usize;
         let mut active_updated = false;
 
-        for (cfg_idx, poni, rms_deg) in &pending.configs {
+        for (cfg_idx, poni, rms_deg, picks) in &pending.configs {
             if *cfg_idx == self.project.selected {
                 let mut candidate = self.calibration_snapshot();
                 candidate.geometry.dist = poni.distance;
@@ -1753,6 +1778,9 @@ impl Session {
                 candidate.geometry.distortion_file = Some(label.clone());
                 candidate.geometry.validate()?;
                 candidate.data.rms = Some(*rms_deg);
+                if !picks.is_empty() {
+                    candidate.data.picks = picks.clone();
+                }
                 candidate.data.saved = false;
                 candidate.data.dirty = false;
                 candidate.data.start = [
@@ -1779,6 +1807,9 @@ impl Session {
                 st.settings.geometry.detector = Some(pending.detector.clone());
                 st.settings.geometry.distortion_file = Some(label.clone());
                 st.calibration.rms = Some(*rms_deg);
+                if !picks.is_empty() {
+                    st.calibration.picks = picks.clone();
+                }
                 st.calibration.saved = false;
                 st.calibration.start = [
                     poni.distance,
