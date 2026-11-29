@@ -46,9 +46,46 @@ The readout and the peak table count image rows downward from the top.
 Additional tools in **Validate**:
 
 - **Estimate rot3**: estimates the polarization plane rotation `rot3` from azimuthal intensity variation when a non-zero polarization factor is set.
-- **Distortion correction…**: fits, previews, applies, resets, and exports (`.spline` or NeXus `.h5`) detector distortion models (`bow_z`, `smooth_spline`, `radial_optical`, `per_module`) across one or multiple calibrated configurations.
+- **Distortion correction…**: opens the spatial detector distortion dialog described below.
 
 The geometry is listed in two conventions, **pyFAI** and **Fit2D**. Values can be edited directly via **Enter manually**.
+
+## Detector distortion correction
+
+If the cake lines still show small, systematic waves or step offsets after a good rigid-plane calibration, the physical detector may have geometric distortion (for example, a fiber-optic taper, out-of-plane panel bow, or slight module-to-module misalignment). Open **Validate → Distortion correction…** to fit, inspect, apply and export a distortion field.
+
+### Choosing a model
+
+| Model | Best for | Export format |
+| --- | --- | --- |
+| **Smooth spline** (`smooth_spline`) | General-purpose smooth 2D in-plane displacement fields — fiber-optic tapers (MAR CCD, Rayonix) or unknown smooth distortions | Fit2D / pyFAI `.spline` or NeXus `.h5` |
+| **Radial optical** (`radial_optical`) | Low-parameter radial pincushion/barrel distortion on CCD or image-plate tapers, especially when fitting from a single exposure | Fit2D / pyFAI `.spline` or NeXus `.h5` |
+| **Out-of-plane bow** (`bow_z`) | Smooth out-of-plane panel curvature (Δz) on large flat-panel detectors (PerkinElmer, Varex, Dexela) | NeXus `.h5` |
+| **Per-module** (`per_module`) | Independent rigid tile offsets (and optional Δz) for tiled pixel detectors (Pilatus, Eiger, Jungfrau). Known module dimensions and gaps are filled in automatically | NeXus `.h5` |
+
+### Single- vs. multi-configuration fitting
+
+A single calibrated exposure is often enough for low-parameter models such as **Radial optical** or **Smooth spline**. For **Out-of-plane bow** or **Per-module** fits — where detector geometry can trade off against sample-to-detector distance — recording calibrant images at two or more detector distances or positions gives a much stronger constraint:
+
+1. Enable **Settings → Configurations → Enable configurations** (or press **Shift+C**).
+2. Add one configuration per calibrant exposure (with matching detector shape and pixel size) and calibrate each exposure.
+3. Open **Validate → Distortion correction…**, tick the configurations to include, choose the model, and click **Estimate**.
+
+Dioptas jointly fits one shared detector distortion field across all selected configurations while refining each exposure's PONI geometry.
+
+### Evaluating the preview, applying and exporting
+
+After **Estimate** finishes, the dialog displays a 2D preview of the displacement vectors (or out-of-plane Δz map) alongside the fit metrics:
+
+- **RMS before / after** (in pixels and degrees of 2θ): compares residuals before and after applying the distortion field.
+- **CV RMS** (cross-validation residual): checks whether the model generalizes to held-out ring points rather than overfitting noise. Dioptas highlights whether the improvement is statistically significant.
+- **Max displacement / Max Δz**: shows the peak correction magnitude across the detector.
+
+From the preview you can:
+
+- **Apply**: attaches the fitted distortion field and updated PONI geometry to every selected configuration (covered by Undo/Redo in each configuration).
+- **Save .spline** / **Save NeXus .h5**: exports the distortion for reuse in Dioptas or pyFAI. Models with 3D out-of-plane pixel coordinates (`bow_z`, `per_module`) export as NeXus `.h5`; 2D in-plane models (`smooth_spline`, `radial_optical`) can export as either `.spline` or NeXus `.h5`.
+- **Clear active distortion**: removes the active distortion field and restores the uniform detector.
 
 ## Manual: peak picking, refinement and image setup
 
