@@ -86,9 +86,7 @@ impl Session {
                         .map_err(|e| e.to_string())
                 })?,
                 _ => {
-                    return Err(
-                        "Save a mask as .mask, .tif, .tiff, .edf or .npy.".into(),
-                    );
+                    return Err("Save a mask as .mask, .tif, .tiff, .edf or .npy.".into());
                 }
             }
             self.mask_filename = Some(file.to_string_lossy().into_owned());

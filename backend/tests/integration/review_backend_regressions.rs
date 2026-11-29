@@ -244,7 +244,10 @@ fn new_project_resets_workspace_while_preserving_monotonic_revision() {
 
     let cleared = call(&mut session, "new_project", json!({}));
     let after_rev = cleared.result["state"]["revision"].as_u64().unwrap();
-    assert!(after_rev > before_rev, "{after_rev} must exceed {before_rev}");
+    assert!(
+        after_rev > before_rev,
+        "{after_rev} must exceed {before_rev}"
+    );
     assert_eq!(cleared.result["state"]["hasImage"], false);
     assert!(cleared.result["state"]["projectPath"].is_null());
 }
@@ -264,7 +267,11 @@ fn removing_configuration_disables_active_combination() {
         "open_calibration",
         json!({"path": calibration}),
     );
-    call(&mut session, "configuration", json!({"operation": "duplicate"}));
+    call(
+        &mut session,
+        "configuration",
+        json!({"operation": "duplicate"}),
+    );
     let combined = call(
         &mut session,
         "combination_settings",
@@ -272,7 +279,11 @@ fn removing_configuration_disables_active_combination() {
     );
     assert_eq!(combined.result["state"]["combination"]["patterns"], true);
 
-    let removed = call(&mut session, "configuration", json!({"operation": "remove"}));
+    let removed = call(
+        &mut session,
+        "configuration",
+        json!({"operation": "remove"}),
+    );
     assert_eq!(removed.result["state"]["configurationCount"], 1);
     assert_eq!(removed.result["state"]["combination"]["patterns"], false);
     assert_eq!(removed.result["state"]["combination"]["cakes"], false);
@@ -296,7 +307,11 @@ fn batch_xye_export_writes_three_columns_with_sigma_and_rejects_without() {
     fs::write(&calibration,"PixelSize1: 0.0001\nPixelSize2: 0.0001\nDistance: 0.13\nPoni1: 0.0012\nPoni2: 0.0016\nRot1: 0.008\nRot2: -0.013\nRot3: 0.02\nSplineFile: None\nWavelength: 5e-11\n").unwrap();
     let mut session = Session::new(root());
     call(&mut session, "open_image", json!({"path": img1}));
-    call(&mut session, "open_calibration", json!({"path": calibration}));
+    call(
+        &mut session,
+        "open_calibration",
+        json!({"path": calibration}),
+    );
     call(
         &mut session,
         "integration_settings",
@@ -337,7 +352,9 @@ fn cake_float_tiff_and_csv_preserve_fractional_intensities() {
     let image = dir.path().join("frac.h5");
     {
         let file = hdf5::File::create(&image).unwrap();
-        let data: Vec<f64> = (0..24 * 32).map(|i| 10.25 + (i % 7) as f64 * 0.125).collect();
+        let data: Vec<f64> = (0..24 * 32)
+            .map(|i| 10.25 + (i % 7) as f64 * 0.125)
+            .collect();
         file.new_dataset::<f64>()
             .shape([24, 32])
             .create("counts")
@@ -349,7 +366,11 @@ fn cake_float_tiff_and_csv_preserve_fractional_intensities() {
     fs::write(&calibration,"PixelSize1: 0.0001\nPixelSize2: 0.0001\nDistance: 0.13\nPoni1: 0.0012\nPoni2: 0.0016\nRot1: 0.008\nRot2: -0.013\nRot3: 0.02\nSplineFile: None\nWavelength: 5e-11\n").unwrap();
     let mut session = Session::new(root());
     call(&mut session, "open_image", json!({"path": image}));
-    call(&mut session, "open_calibration", json!({"path": calibration}));
+    call(
+        &mut session,
+        "open_calibration",
+        json!({"path": calibration}),
+    );
     call(
         &mut session,
         "integration_settings",
@@ -373,7 +394,10 @@ fn cake_float_tiff_and_csv_preserve_fractional_intensities() {
         .skip(1)
         .flat_map(|line| line.split(',').skip(1))
         .any(|cell| cell.contains('.'));
-    assert!(has_decimal, "cake CSV must preserve decimal precision: {csv_text}");
+    assert!(
+        has_decimal,
+        "cake CSV must preserve decimal precision: {csv_text}"
+    );
     // Reopen saved float TIFF through the native reader to confirm it decodes cleanly.
     let mut reader = Session::new(root());
     call(&mut reader, "open_image", json!({"path": cake_tif}));

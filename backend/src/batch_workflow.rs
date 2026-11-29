@@ -1042,7 +1042,10 @@ impl Session {
                 let paths: Vec<String> = if let Some(ext) = &first_ext {
                     let matching: Vec<String> = all_paths
                         .iter()
-                        .filter(|p| file_workflow::image_suffix(Path::new(p)).as_deref() == Some(ext.as_str()))
+                        .filter(|p| {
+                            file_workflow::image_suffix(Path::new(p)).as_deref()
+                                == Some(ext.as_str())
+                        })
                         .cloned()
                         .collect();
                     if matching.is_empty() {
