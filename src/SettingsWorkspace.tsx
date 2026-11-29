@@ -116,6 +116,13 @@ export function SettingsWorkspace({
         return;
       if (event.key === "Escape") {
         event.preventDefault();
+        const editable = target.closest(
+          'input, textarea, select, [contenteditable="true"]',
+        );
+        if (editable instanceof HTMLElement) {
+          editable.blur();
+          return;
+        }
         onClose();
       }
     };
