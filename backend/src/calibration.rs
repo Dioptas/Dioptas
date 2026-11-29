@@ -34,7 +34,7 @@ pub(super) struct PendingDistortion {
     pub(super) detector: Arc<dioptrin::detector::Detector>,
     pub(super) spline_text: Option<String>,
     pub(super) model_label: String,
-    pub(super) configs: Vec<(usize, dioptrin::poni::Poni, f64)>,
+    pub(super) configs: Vec<(usize, dioptrin::poni::Poni, f64, Vec<Group>)>,
 }
 
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
