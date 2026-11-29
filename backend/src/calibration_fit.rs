@@ -1165,18 +1165,38 @@ impl Session {
                 None,
             );
             let extracted = crate::worker_pool::install(|| {
-                extract_ring_peaks(
-                    &data,
-                    shape[0],
-                    shape[1],
-                    mask_bool.as_deref(),
-                    &p,
-                    &reference,
-                    &RefineImageOptions {
-                        detector: detector.clone(),
-                        ..Default::default()
-                    },
-                )
+                let refine_opts = RefineImageOptions {
+                    refine_mask,
+                    detector: detector.clone(),
+                    n_passes: 1,
+                    ..Default::default()
+                };
+                if candidate.data.rms.is_some_and(|r| r < 0.02)
+                    && let Ok(ref_res) = refine_image(
+                        &data,
+                        shape[0],
+                        shape[1],
+                        mask_bool.as_deref(),
+                        &p,
+                        &reference,
+                        &refine_opts,
+                    )
+                {
+                    Ok(ref_res.points)
+                } else {
+                    extract_ring_peaks(
+                        &data,
+                        shape[0],
+                        shape[1],
+                        mask_bool.as_deref(),
+                        &p,
+                        &reference,
+                        &RefineImageOptions {
+                            detector: detector.clone(),
+                            ..Default::default()
+                        },
+                    )
+                }
             });
             if let Ok(pts) = extracted {
                 if !free[6] {

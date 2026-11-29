@@ -221,6 +221,9 @@
   padding: 3px 6px;
 }
 .calibration-rot3-action {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
   margin-top: 6px;
 }
 .calibration-rot3-action button {
