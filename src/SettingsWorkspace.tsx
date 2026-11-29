@@ -112,15 +112,17 @@ export function SettingsWorkspace({
     const key = (event: KeyboardEvent) => {
       const target =
         event.target instanceof Element ? event.target : document.body;
-      if (
-        event.defaultPrevented ||
-        target.closest(
-          'dialog, [role="dialog"], input, textarea, select, [contenteditable="true"]',
-        )
-      )
+      if (event.defaultPrevented || target.closest('dialog, [role="dialog"]'))
         return;
       if (event.key === "Escape") {
         event.preventDefault();
+        const editable = target.closest(
+          'input, textarea, select, [contenteditable="true"]',
+        );
+        if (editable instanceof HTMLElement) {
+          editable.blur();
+          return;
+        }
         onClose();
       }
     };
