@@ -1,43 +1,9 @@
 //! Save-format routing stays in the native dialog host, including detached Batch.
-use serde_json::Value;
-type Choice = (&'static str, &'static [&'static str], &'static str, bool);
-pub(super) fn file_choice(payload: &Value) -> Choice {
-    match payload["format"].as_str() {
-        Some("h5" | "hdf5" | "nxs") => (
-            "Processed batch HDF5 / NXS",
-            &["h5", "hdf5", "nxs"],
-            "integrated.h5",
-            true,
-        ),
-        Some("csv") => ("Single-file batch CSV", &["csv"], "integrated.csv", true),
-        Some("xy") => ("Per-frame XY", &["xy"], "batch.xy", true),
-        Some("xye") => ("Per-frame XYE", &["xye"], "batch.xye", true),
-        Some("chi") => ("Per-frame CHI", &["chi"], "batch.chi", true),
-        Some("dat") => ("Per-frame DAT", &["dat"], "batch.dat", true),
-        Some("fxye") => ("Per-frame GSAS FXYE", &["fxye"], "batch.fxye", true),
-        Some("png") => ("Batch view image", &["png"], "batch.png", true),
-        _ => (
-            "Integrated batch",
-            &[
-                "h5", "hdf5", "nxs", "csv", "xy", "xye", "chi", "dat", "fxye", "png",
-            ],
-            "integrated.h5",
-            true,
-        ),
-    }
-}
-pub(super) fn multifile(payload: &Value) -> bool {
-    matches!(
-        payload["format"].as_str(),
-        Some("xy" | "xye" | "chi" | "dat" | "fxye")
-    )
-}
-pub(super) fn suggested_name<'a>(payload: &'a Value, fallback: &'a str) -> &'a str {
-    payload["suggested_name"]
-        .as_str()
-        .filter(|name| !name.is_empty() && !name.contains(['/', '\\', '\0']))
-        .unwrap_or(fallback)
-}
+#[cfg(test)]
+pub(super) use dioptas_contract::file_choices::batch_export_file_choice as file_choice;
+pub(super) use dioptas_contract::file_choices::{
+    batch_export_multifile as multifile, batch_export_suggested_name as suggested_name,
+};
 #[cfg(test)]
 mod tests {
     use super::*;

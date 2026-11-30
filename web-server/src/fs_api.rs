@@ -398,20 +398,22 @@ pub async fn create_directory(
     require_csrf_header(&headers)?;
     let parent_path = PathBuf::from(&req.parent);
     let root = config.root.clone();
-    let parent = tokio::task::spawn_blocking(move || {
-        canonical_within_root(&parent_path, root.as_deref())
-    })
-    .await
-    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))??;
+    let parent =
+        tokio::task::spawn_blocking(move || canonical_within_root(&parent_path, root.as_deref()))
+            .await
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))??;
 
     if !parent.is_dir() {
         return Err((StatusCode::BAD_REQUEST, "Parent is not a directory".into()));
     }
     let name = validate_single_segment(&req.name)?;
     let target = parent.join(name);
-    tokio::fs::create_dir(&target)
-        .await
-        .map_err(|e| (StatusCode::BAD_REQUEST, format!("Cannot create folder: {e}")))?;
+    tokio::fs::create_dir(&target).await.map_err(|e| {
+        (
+            StatusCode::BAD_REQUEST,
+            format!("Cannot create folder: {e}"),
+        )
+    })?;
     Ok(Json(PathResult {
         path: target.to_string_lossy().into_owned(),
     }))
@@ -426,9 +428,10 @@ pub async fn upload_file(
     require_csrf_header(&headers)?;
     let dir_path = PathBuf::from(&query.dir);
     let root = config.root.clone();
-    let dir = tokio::task::spawn_blocking(move || canonical_within_root(&dir_path, root.as_deref()))
-        .await
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))??;
+    let dir =
+        tokio::task::spawn_blocking(move || canonical_within_root(&dir_path, root.as_deref()))
+            .await
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))??;
 
     if !dir.is_dir() {
         return Err((StatusCode::BAD_REQUEST, "Target is not a directory".into()));
@@ -446,9 +449,12 @@ pub async fn upload_file(
         ));
     }
 
-    tokio::fs::write(&target, &body)
-        .await
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("Cannot write file: {e}")))?;
+    tokio::fs::write(&target, &body).await.map_err(|e| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("Cannot write file: {e}"),
+        )
+    })?;
     Ok(Json(UploadResult {
         path: target.to_string_lossy().into_owned(),
         size: body.len(),
@@ -463,7 +469,10 @@ mod tests {
     fn natural_sort_orders_numeric_suffixes() {
         let mut names = vec!["img_10.tif", "img_2.tif", "img_1.tif", "IMG_20.tif"];
         names.sort_by(|a, b| natural_cmp(a, b));
-        assert_eq!(names, vec!["img_1.tif", "img_2.tif", "img_10.tif", "IMG_20.tif"]);
+        assert_eq!(
+            names,
+            vec!["img_1.tif", "img_2.tif", "img_10.tif", "IMG_20.tif"]
+        );
     }
 
     #[test]
@@ -472,7 +481,7 @@ mod tests {
         assert!(matches_extensions("CeO2.TIF", &allowed));
         assert!(matches_extensions("run_01.h5", &allowed));
         assert!(!matches_extensions("notes.txt", &allowed));
-        assert!(matches_extensions("anything.bin", &vec!["*".into()]));
+        assert!(matches_extensions("anything.bin", &["*".into()]));
     }
 
     #[test]

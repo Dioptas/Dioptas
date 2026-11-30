@@ -597,6 +597,9 @@ mod tests {
         let spec = next_choice("choose_hdf5_companion", &payload).unwrap();
         assert!(spec.direct_return);
         let response = apply_choice(&mut payload, &spec, vec!["/data/master.h5".into()]).unwrap();
-        assert_eq!(response, json!({"ok": true, "chosenPath": "/data/master.h5"}));
+        assert_eq!(
+            response,
+            json!({"ok": true, "chosenPath": "/data/master.h5"})
+        );
     }
 }

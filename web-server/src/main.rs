@@ -243,21 +243,27 @@ async fn run_euxfel_step(
         EuxfelAction::Direct(val) => val,
         EuxfelAction::StepFrame { direction, step } => {
             let Some(act) = euxfel_bridge.active() else {
-                return metadata_packet(json!({ "ok": false, "error": "No EuXFEL run is active." }));
+                return metadata_packet(
+                    json!({ "ok": false, "error": "No EuXFEL run is active." }),
+                );
             };
-            let target = (act.frame as i64 + direction * step)
-                .clamp(0, act.frames.saturating_sub(1) as i64);
+            let target =
+                (act.frame as i64 + direction * step).clamp(0, act.frames.saturating_sub(1) as i64);
             json!({ "op": "get_frame", "source": act.selected_source, "frame": target })
         }
         EuxfelAction::JumpFrame { frame } => {
             let Some(act) = euxfel_bridge.active() else {
-                return metadata_packet(json!({ "ok": false, "error": "No EuXFEL run is active." }));
+                return metadata_packet(
+                    json!({ "ok": false, "error": "No EuXFEL run is active." }),
+                );
             };
             json!({ "op": "get_frame", "source": act.selected_source, "frame": frame })
         }
         EuxfelAction::SelectSource { dataset } => {
             let Some(act) = euxfel_bridge.active() else {
-                return metadata_packet(json!({ "ok": false, "error": "No EuXFEL run is active." }));
+                return metadata_packet(
+                    json!({ "ok": false, "error": "No EuXFEL run is active." }),
+                );
             };
             let source = if dataset.is_empty() {
                 act.selected_source
@@ -709,12 +715,8 @@ async fn main() {
         .or_else(|| std::env::var_os("USERPROFILE"))
         .map(PathBuf::from);
 
-    let euxfel = euxfel::EuxfelConfig::detect(
-        cli.euxfel_python,
-        cli.euxfel_worker,
-        cli.euxfel,
-        &root_dir,
-    );
+    let euxfel =
+        euxfel::EuxfelConfig::detect(cli.euxfel_python, cli.euxfel_worker, cli.euxfel, &root_dir);
 
     let state = AppState {
         dist_dir,
