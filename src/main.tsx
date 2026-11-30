@@ -1,5 +1,6 @@
 import { DetachedDetectorWindow } from "./DetachedDetectorWindow";
 import { ApplicationErrorBoundary, ErrorReportHost } from "./ApplicationErrors";
+import { EuxfelRunBar } from "./EuxfelRunBar";
 import { ServerFileDialogHost } from "./ServerFileDialog";
 import { createRoot } from "react-dom/client";
 import App from "./App";
@@ -40,6 +41,7 @@ if (
     <>
       <ErrorReportHost />
       <ServerFileDialogHost />
+      <EuxfelRunBar />
       <ApplicationErrorBoundary>
         {(isTauri() && getCurrentWindow().label === "detector-window") ||
         new URLSearchParams(location.search).has("detector_window") ? (

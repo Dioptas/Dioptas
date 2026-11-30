@@ -7,7 +7,46 @@ export interface DioptasWebBootstrap {
   version?: string;
   startDir?: string;
   rootDir?: string | null;
+  euxfel?: boolean;
 }
+
+export interface EuxfelPulsePickerConfig {
+  enabled: boolean;
+  channel: string;
+  offset: number;
+  window: number;
+}
+
+export interface EuxfelRunState {
+  proposal: number | null;
+  run: number | null;
+  data: string;
+  label: string;
+  trainId: number;
+  pulseIndex: number | null;
+  pulsesInTrain: number;
+  shotIndex: number | null;
+  totalShots: number;
+  frame: number;
+  frames: number;
+  pulseMode: "step" | "mean" | "sum";
+  pulsePicker: EuxfelPulsePickerConfig;
+  pulsePickerChannels: string[];
+  hasPrevRun: boolean;
+  hasNextRun: boolean;
+}
+
+export interface EuxfelOpenRequest {
+  proposal?: number;
+  run?: number;
+  data?: string;
+  path?: string;
+}
+
+export type WebChooserResult =
+  | string[]
+  | { euxfelRun: EuxfelOpenRequest }
+  | null;
 
 export interface WebFileFilter {
   label: string;
@@ -37,6 +76,53 @@ export function webBootstrap(): DioptasWebBootstrap | undefined {
 
 export function isWebHost(): boolean {
   return Boolean(webBootstrap());
+}
+
+export function isEuxfelEnabled(): boolean {
+  return Boolean(webBootstrap()?.euxfel);
+}
+
+type EuxfelListener = (state: EuxfelRunState | null) => void;
+const euxfelListeners = new Set<EuxfelListener>();
+let currentEuxfelState: EuxfelRunState | null = null;
+
+export function getEuxfelState(): EuxfelRunState | null {
+  return currentEuxfelState;
+}
+
+export function subscribeEuxfelState(listener: EuxfelListener): () => void {
+  euxfelListeners.add(listener);
+  listener(currentEuxfelState);
+  return () => {
+    euxfelListeners.delete(listener);
+  };
+}
+
+function publishEuxfelState(next: EuxfelRunState | null) {
+  currentEuxfelState = next;
+  for (const listener of euxfelListeners) listener(next);
+}
+
+let activeWebTransport: WebSocketTransport | null = null;
+let euxfelWorkspaceRefresh: (() => Promise<void>) | null = null;
+
+export function setActiveWebTransport(transport: WebSocketTransport | null) {
+  activeWebTransport = transport;
+}
+
+export function registerEuxfelRefresh(refresh: (() => Promise<void>) | null) {
+  euxfelWorkspaceRefresh = refresh;
+}
+
+export async function runEuxfelAction(
+  action: "euxfel_configure" | "euxfel_step_run",
+  payload: Record<string, unknown>,
+) {
+  if (!activeWebTransport) return;
+  await activeWebTransport.invoke(action, payload, [], {});
+  if (euxfelWorkspaceRefresh) {
+    await euxfelWorkspaceRefresh();
+  }
 }
 
 /** Resolve a relative API/WS path cleanly under any JupyterHub subpath. */
@@ -75,7 +161,7 @@ async function decodeWirePayload(
 
 type ChooserHandler = (
   request: WebChooserRequest,
-) => Promise<string[] | null>;
+) => Promise<WebChooserResult>;
 
 let chooserHandler: ChooserHandler | null = null;
 
@@ -94,7 +180,9 @@ export function encodeMetadataPacket(result: unknown): ArrayBuffer {
   return packet.buffer;
 }
 
-function inspectChooserPacket(packet: ArrayBuffer): WebChooserRequest | null {
+function inspectHeaderResult(
+  packet: ArrayBuffer,
+): Record<string, unknown> | null {
   if (packet.byteLength < 4) return null;
   const view = new DataView(packet);
   const headerLen = view.getUint32(0, true);
@@ -102,8 +190,8 @@ function inspectChooserPacket(packet: ArrayBuffer): WebChooserRequest | null {
   try {
     const header = JSON.parse(
       decoder.decode(new Uint8Array(packet, 4, headerLen)),
-    ) as { result?: { __dioptas_web_chooser?: WebChooserRequest } };
-    return header.result?.__dioptas_web_chooser ?? null;
+    ) as { result?: Record<string, unknown> };
+    return header.result ?? null;
   } catch {
     return null;
   }
@@ -204,18 +292,25 @@ export class WebSocketTransport {
     cachedBuffers: string[],
     cachedProducts: Record<string, string>,
   ): Promise<ArrayBuffer> {
+    let currentAction = action;
     let currentPayload: Record<string, unknown> = {
       ...(payload as Record<string, unknown>),
     };
 
     for (let step = 0; step < 4; step++) {
       const packet = await this.sendOnce(
-        action,
+        currentAction,
         currentPayload,
         cachedBuffers,
         cachedProducts,
       );
-      const chooser = inspectChooserPacket(packet);
+      const result = inspectHeaderResult(packet);
+      if (result && "euxfel" in result) {
+        publishEuxfelState((result.euxfel as EuxfelRunState | null) ?? null);
+      }
+      const chooser =
+        (result?.__dioptas_web_chooser as WebChooserRequest | undefined) ??
+        null;
       if (!chooser) return packet;
 
       if (!chooserHandler) {
@@ -226,7 +321,15 @@ export class WebSocketTransport {
       }
 
       const selection = await chooserHandler(chooser);
-      if (!selection || selection.length === 0) {
+      if (!selection) {
+        return encodeMetadataPacket({ ok: true, cancelled: true });
+      }
+      if (!Array.isArray(selection) && "euxfelRun" in selection) {
+        currentAction = "euxfel_open_run";
+        currentPayload = { ...selection.euxfelRun };
+        continue;
+      }
+      if (selection.length === 0) {
         return encodeMetadataPacket({ ok: true, cancelled: true });
       }
       if (chooser.directReturn) {

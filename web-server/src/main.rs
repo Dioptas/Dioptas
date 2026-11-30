@@ -5,6 +5,7 @@
 //! binary WebSocket frames, plus a server-side filesystem API for Open/Save
 //! dialogs. Works standalone or behind `jupyter-server-proxy`.
 
+mod euxfel;
 mod fs_api;
 mod processor;
 
@@ -38,11 +39,18 @@ struct AppState {
     dist_dir: PathBuf,
     processor: ProcessorConfig,
     fs: fs_api::FsConfig,
+    euxfel: euxfel::EuxfelConfig,
 }
 
 impl axum::extract::FromRef<AppState> for fs_api::FsConfig {
     fn from_ref(state: &AppState) -> Self {
         state.fs.clone()
+    }
+}
+
+impl axum::extract::FromRef<AppState> for euxfel::EuxfelConfig {
+    fn from_ref(state: &AppState) -> Self {
+        state.euxfel.clone()
     }
 }
 
@@ -104,6 +112,7 @@ async fn index_html(State(state): State<AppState>) -> Result<Html<String>, (Stat
         "version": env!("CARGO_PKG_VERSION"),
         "startDir": state.fs.start_dir.to_string_lossy(),
         "rootDir": state.fs.root.as_ref().map(|r| r.to_string_lossy().into_owned()),
+        "euxfel": state.euxfel.enabled,
     });
     let snippet = format!("<script>window.__DIOPTAS_WEB__={bootstrap};</script>");
     let html = if let Some(pos) = raw.find("</head>") {
@@ -154,6 +163,66 @@ async fn ws_upgrade(
         .on_upgrade(move |socket| handle_socket(socket, state, allow_deflate))
 }
 
+async fn run_euxfel_step(
+    euxfel_bridge: Arc<euxfel::EuxfelSessionBridge>,
+    session: Arc<ProcessorSession>,
+    worker_req: Value,
+    defer_integration: bool,
+    cached_buffers: Vec<String>,
+    cached_products: Option<Value>,
+) -> Vec<u8> {
+    let bridge_clone = euxfel_bridge.clone();
+    let reply = match tokio::task::spawn_blocking(move || bridge_clone.call(worker_req)).await {
+        Ok(Ok(val)) => val,
+        Ok(Err(error)) => return metadata_packet(json!({ "ok": false, "error": error })),
+        Err(error) => return metadata_packet(json!({ "ok": false, "error": error.to_string() })),
+    };
+
+    if reply["ok"].as_bool() != Some(true) {
+        return metadata_packet(reply);
+    }
+
+    let data_path = reply["dataPath"].as_str().unwrap_or("").to_owned();
+    let display_path = reply["displayPath"].as_str().unwrap_or("").to_owned();
+    let selected_source = reply["selectedSource"].as_str().unwrap_or("").to_owned();
+    let frame = reply["frame"].as_u64().unwrap_or(0) as usize;
+    let frames = reply["frames"].as_u64().unwrap_or(1).max(1) as usize;
+
+    euxfel_bridge.set_active(Some(euxfel::ActiveEuxfel {
+        display_path: display_path.clone(),
+        selected_source: selected_source.clone(),
+        frame,
+        frames,
+    }));
+
+    let mut ext_payload = json!({
+        "data_path": data_path,
+        "display_path": display_path,
+        "frame": frame,
+        "frames": frames,
+        "sources": reply["sources"],
+        "selected_source": selected_source,
+        "file_info": reply["fileInfo"],
+    });
+    if defer_integration {
+        ext_payload["defer_integration"] = json!(true);
+    }
+
+    match session
+        .call(
+            "open_external_frame",
+            ext_payload,
+            cached_buffers,
+            cached_products,
+        )
+        .await
+    {
+        Ok(packet) => euxfel::inject_euxfel_metadata(&packet, reply["euxfel"].clone())
+            .unwrap_or(packet),
+        Err(error) => metadata_packet(json!({ "ok": false, "error": error })),
+    }
+}
+
 async fn handle_socket(socket: WebSocket, state: AppState, allow_deflate: bool) {
     let session = match ProcessorSession::spawn(&state.processor) {
         Ok(session) => Arc::new(session),
@@ -167,6 +236,7 @@ async fn handle_socket(socket: WebSocket, state: AppState, allow_deflate: bool) 
             return;
         }
     };
+    let euxfel_bridge = Arc::new(euxfel::EuxfelSessionBridge::new(state.euxfel.clone()));
 
     let (mut ws_tx, mut ws_rx) = socket.split();
     let (out_tx, mut out_rx) = mpsc::unbounded_channel::<Message>();
@@ -200,6 +270,115 @@ async fn handle_socket(socket: WebSocket, state: AppState, allow_deflate: bool) 
                     req.payload
                 };
 
+                // Route explicit EuXFEL commands and active-run navigation through the EXtra-data worker.
+                let mut euxfel_req: Option<Value> = None;
+                let mut cleared_euxfel = false;
+                let defer_integration = payload["defer_integration"].as_bool().unwrap_or(false);
+
+                match req.action.as_str() {
+                    "euxfel_open_run" => {
+                        let mut obj = payload.clone();
+                        obj["op"] = json!("open_run");
+                        euxfel_req = Some(obj);
+                    }
+                    "euxfel_configure" => {
+                        let mut obj = payload.clone();
+                        obj["op"] = json!("configure");
+                        euxfel_req = Some(obj);
+                    }
+                    "euxfel_step_run" => {
+                        let mut obj = payload.clone();
+                        obj["op"] = json!("step_run");
+                        euxfel_req = Some(obj);
+                    }
+                    "select_image_source" => {
+                        if let Some(act) = euxfel_bridge.active() {
+                            let source = payload["dataset"].as_str().unwrap_or(&act.selected_source);
+                            euxfel_req = Some(json!({
+                                "op": "get_frame",
+                                "source": source,
+                                "frame": act.frame,
+                            }));
+                        }
+                    }
+                    "next_image" => {
+                        if let Some(act) = euxfel_bridge.active() {
+                            let direction = payload["direction"].as_i64().unwrap_or(1);
+                            let step = payload["step"].as_i64().unwrap_or(1).max(1);
+                            if payload["files_only"].as_bool().unwrap_or(false) {
+                                euxfel_req = Some(json!({
+                                    "op": "step_run",
+                                    "direction": direction,
+                                }));
+                            } else {
+                                let target = (act.frame as i64 + direction * step)
+                                    .clamp(0, act.frames.saturating_sub(1) as i64);
+                                euxfel_req = Some(json!({
+                                    "op": "get_frame",
+                                    "source": act.selected_source,
+                                    "frame": target,
+                                }));
+                            }
+                        }
+                    }
+                    "open_image" => {
+                        if let Some(act) = euxfel_bridge.active() {
+                            let same_or_no_path = payload.get("path").is_none()
+                                || payload["path"].is_null()
+                                || payload["path"].as_str() == Some(&act.display_path);
+                            if same_or_no_path && let Some(frame) = payload["frame"].as_u64() {
+                                euxfel_req = Some(json!({
+                                    "op": "get_frame",
+                                    "source": act.selected_source,
+                                    "frame": frame,
+                                }));
+                            } else if payload.get("path").and_then(Value::as_str).is_some()
+                                || payload.get("paths").is_some()
+                            {
+                                euxfel_bridge.set_active(None);
+                                cleared_euxfel = true;
+                            }
+                        }
+                    }
+                    "new_project" | "open_project" | "example" => {
+                        if euxfel_bridge.active().is_some() {
+                            euxfel_bridge.set_active(None);
+                            cleared_euxfel = true;
+                        }
+                    }
+                    _ => {}
+                }
+
+                if let Some(worker_req) = euxfel_req {
+                    let euxfel_bridge = euxfel_bridge.clone();
+                    let session = session.clone();
+                    let out_tx = out_tx.clone();
+                    tokio::spawn(async move {
+                        let packet = run_euxfel_step(
+                            euxfel_bridge,
+                            session,
+                            worker_req,
+                            defer_integration,
+                            req.cached_buffers,
+                            req.cached_products,
+                        )
+                        .await;
+                        let framed = tokio::task::spawn_blocking(move || {
+                            frame_reply(req.id, &packet, allow_deflate)
+                        })
+                        .await
+                        .unwrap_or_else(|_| {
+                            frame_reply(
+                                req.id,
+                                &metadata_packet(json!({ "ok": false, "error": "Compression worker failed" })),
+                                false,
+                            )
+                        });
+                        let _ = out_tx.send(Message::Binary(framed.into()));
+                    });
+                    continue;
+                }
+
                 if let Some(chooser) = file_choices::next_choice(&req.action, &payload) {
                     let packet = metadata_packet(json!({
                         "__dioptas_web_chooser": chooser,
@@ -212,7 +391,7 @@ async fn handle_socket(socket: WebSocket, state: AppState, allow_deflate: bool) 
                 let session = session.clone();
                 let out_tx = out_tx.clone();
                 tokio::spawn(async move {
-                    let packet = match session
+                    let mut packet = match session
                         .call(
                             &req.action,
                             payload,
@@ -224,6 +403,10 @@ async fn handle_socket(socket: WebSocket, state: AppState, allow_deflate: bool) 
                         Ok(bytes) => bytes,
                         Err(error) => metadata_packet(json!({ "ok": false, "error": error })),
                     };
+                    if cleared_euxfel {
+                        packet = euxfel::inject_euxfel_metadata(&packet, Value::Null)
+                            .unwrap_or(packet);
+                    }
                     let framed = tokio::task::spawn_blocking(move || {
                         frame_reply(req.id, &packet, allow_deflate)
                     })
@@ -260,6 +443,9 @@ struct CliArgs {
     root: Option<PathBuf>,
     start_dir: Option<PathBuf>,
     example: bool,
+    euxfel: bool,
+    euxfel_python: Option<PathBuf>,
+    euxfel_worker: Option<PathBuf>,
 }
 
 fn parse_args() -> Result<CliArgs, String> {
@@ -273,6 +459,9 @@ fn parse_args() -> Result<CliArgs, String> {
         root: None,
         start_dir: None,
         example: false,
+        euxfel: false,
+        euxfel_python: None,
+        euxfel_worker: None,
     };
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -305,6 +494,17 @@ fn parse_args() -> Result<CliArgs, String> {
                 ));
             }
             "--example" => cli.example = true,
+            "--euxfel" => cli.euxfel = true,
+            "--euxfel-python" => {
+                cli.euxfel_python = Some(PathBuf::from(
+                    args.next().ok_or("--euxfel-python requires a value")?,
+                ));
+            }
+            "--euxfel-worker" => {
+                cli.euxfel_worker = Some(PathBuf::from(
+                    args.next().ok_or("--euxfel-worker requires a value")?,
+                ));
+            }
             "-h" | "--help" => {
                 println!(
                     "dioptas-web [OPTIONS]\n\
@@ -380,6 +580,13 @@ async fn main() {
         .or_else(|| std::env::var_os("USERPROFILE"))
         .map(PathBuf::from);
 
+    let euxfel = euxfel::EuxfelConfig::detect(
+        cli.euxfel_python,
+        cli.euxfel_worker,
+        cli.euxfel,
+        &root_dir,
+    );
+
     let state = AppState {
         dist_dir,
         processor: ProcessorConfig {
@@ -393,6 +600,7 @@ async fn main() {
             start_dir,
             home_dir,
         },
+        euxfel,
     };
 
     let app = Router::new()
@@ -407,6 +615,7 @@ async fn main() {
             "/api/upload",
             post(fs_api::upload_file).layer(DefaultBodyLimit::max(512 * 1024 * 1024)),
         )
+        .route("/api/euxfel/runs", get(euxfel::list_runs))
         .route("/ws", get(ws_upgrade))
         .with_state(state);
 

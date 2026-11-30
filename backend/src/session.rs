@@ -776,6 +776,58 @@ impl Session {
                     return Ok(reply);
                 }
             }
+            "open_external_frame" => {
+                check_keys(
+                    args,
+                    &[
+                        "data_path",
+                        "display_path",
+                        "frame",
+                        "frames",
+                        "sources",
+                        "selected_source",
+                        "file_info",
+                        "defer_integration",
+                    ],
+                )?;
+                let data_path = args["data_path"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .ok_or("open_external_frame requires data_path.")?;
+                let display_path = args["display_path"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(data_path);
+                let frame = args["frame"].as_u64().unwrap_or(0) as usize;
+                let frames = args["frames"].as_u64().unwrap_or(1).max(1) as usize;
+                let selected_source = args["selected_source"].as_str().unwrap_or("");
+                let sources: Vec<crate::hdf5_sources::Source> = args
+                    .get("sources")
+                    .cloned()
+                    .map(serde_json::from_value)
+                    .transpose()
+                    .map_err(|e| format!("Invalid external sources: {e}"))?
+                    .unwrap_or_default();
+                self.control.check()?;
+                let mut candidate = Image::prepare(Path::new(data_path), &json!({}))?;
+                candidate.path = PathBuf::from(display_path);
+                candidate.frame = frame.min(frames - 1);
+                candidate.frames = frames;
+                candidate.sources = sources;
+                candidate.automatic_source = false;
+                candidate.source_discovery_error = None;
+                candidate.options = json!({
+                    "dataset": selected_source,
+                    "external": true,
+                });
+                if let Some(info) = args["file_info"].as_str() {
+                    candidate.file_info = Arc::new(info.to_owned());
+                }
+                self.publish_image(candidate)?;
+                self.calculate(defer)?;
+                self.revision += 1;
+                return Ok(self.snapshot(true));
+            }
             "reset_calibration" => {
                 check_keys(args, &[])?;
                 self.reset_detector_state()?;

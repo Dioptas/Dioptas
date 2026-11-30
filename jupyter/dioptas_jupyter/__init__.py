@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import os
 import shutil
+import sys
 from pathlib import Path
 
 _PKG_DIR = Path(__file__).resolve().parent
@@ -79,6 +80,9 @@ def setup_dioptas() -> dict:
             cmd.extend(["--root", root])
         if os.environ.get("DIOPTAS_WEB_EXAMPLE") == "1":
             cmd.append("--example")
+        worker_script = _PKG_DIR / "euxfel_worker.py"
+        if worker_script.is_file():
+            cmd.extend(["--euxfel-python", sys.executable, "--euxfel-worker", str(worker_script)])
         return cmd
 
     return {

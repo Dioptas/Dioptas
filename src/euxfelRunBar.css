@@ -1,0 +1,56 @@
+.euxfel-run-bar {
+  position: fixed;
+  top: 8px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 40;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 5px 10px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--surface);
+  box-shadow: 0 6px 20px rgba(0, 0, 0, 0.45);
+  font-size: 13px;
+  max-width: calc(100vw - 120px);
+  flex-wrap: wrap;
+}
+
+.euxfel-run-badge {
+  font-weight: 600;
+  color: var(--accent);
+  white-space: nowrap;
+}
+
+.euxfel-run-meta {
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.euxfel-run-divider {
+  width: 1px;
+  height: 18px;
+  background: var(--border);
+}
+
+.euxfel-run-field {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  white-space: nowrap;
+}
+
+.euxfel-run-field label {
+  color: var(--muted);
+  font-size: 12px;
+}
+
+.euxfel-run-channel {
+  max-width: 240px;
+}
+
+.euxfel-run-num {
+  width: 54px;
+}

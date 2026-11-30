@@ -1,0 +1,253 @@
+//! Optional EXtra-data worker bridge for `dioptas-web` (JupyterLab / EuXFEL only).
+
+use axum::{
+    Json,
+    extract::{Query, State},
+    http::StatusCode,
+};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use std::{
+    io::{BufRead, BufReader, Write},
+    path::{Path, PathBuf},
+    process::{Child, ChildStdin, ChildStdout, Command, Stdio},
+    sync::Mutex,
+};
+
+#[derive(Clone, Debug)]
+pub struct EuxfelConfig {
+    pub python: Option<PathBuf>,
+    pub worker_script: Option<PathBuf>,
+    pub enabled: bool,
+}
+
+impl EuxfelConfig {
+    pub fn detect(
+        explicit_python: Option<PathBuf>,
+        explicit_worker: Option<PathBuf>,
+        force_enable: bool,
+        source_root: &Path,
+    ) -> Self {
+        let python = explicit_python
+            .or_else(|| std::env::var_os("DIOPTAS_EUXFEL_PYTHON").map(PathBuf::from));
+        let worker_script = explicit_worker
+            .or_else(|| std::env::var_os("DIOPTAS_EUXFEL_WORKER").map(PathBuf::from))
+            .or_else(|| {
+                let candidate = source_root
+                    .join("jupyter")
+                    .join("dioptas_jupyter")
+                    .join("euxfel_worker.py");
+                candidate.is_file().then_some(candidate)
+            });
+
+        let enabled = if force_enable {
+            python.is_some() && worker_script.as_ref().is_some_and(|p| p.is_file())
+        } else if let (Some(py), Some(script)) = (&python, &worker_script)
+            && script.is_file()
+        {
+            probe_extra_data(py, script)
+        } else {
+            false
+        };
+
+        Self {
+            python,
+            worker_script,
+            enabled,
+        }
+    }
+}
+
+fn probe_extra_data(python: &Path, script: &Path) -> bool {
+    let Ok(mut child) = Command::new(python)
+        .arg(script)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+    else {
+        return false;
+    };
+    if let Some(mut stdin) = child.stdin.take() {
+        let _ = writeln!(stdin, r#"{{"op":"probe"}}"#);
+    }
+    let available = child
+        .stdout
+        .take()
+        .and_then(|stdout| {
+            let mut line = String::new();
+            BufReader::new(stdout).read_line(&mut line).ok()?;
+            let val: Value = serde_json::from_str(&line).ok()?;
+            val["available"].as_bool()
+        })
+        .unwrap_or(false);
+    let _ = child.wait();
+    available
+}
+
+pub struct EuxfelWorker {
+    child: Child,
+    stdin: ChildStdin,
+    stdout: BufReader<ChildStdout>,
+}
+
+impl EuxfelWorker {
+    pub fn spawn(config: &EuxfelConfig) -> Result<Self, String> {
+        let python = config
+            .python
+            .as_ref()
+            .ok_or("EuXFEL Python interpreter is not configured.")?;
+        let script = config
+            .worker_script
+            .as_ref()
+            .ok_or("EuXFEL worker script is not configured.")?;
+        let mut child = Command::new(python)
+            .arg(script)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::inherit())
+            .spawn()
+            .map_err(|e| format!("Cannot start EXtra-data worker: {e}"))?;
+        let stdin = child.stdin.take().ok_or("Missing worker stdin")?;
+        let stdout = BufReader::new(child.stdout.take().ok_or("Missing worker stdout")?);
+        Ok(Self {
+            child,
+            stdin,
+            stdout,
+        })
+    }
+
+    pub fn call(&mut self, request: &Value) -> Result<Value, String> {
+        let line = serde_json::to_string(request).map_err(|e| e.to_string())?;
+        writeln!(self.stdin, "{line}").map_err(|e| format!("EXtra-data write failed: {e}"))?;
+        self.stdin
+            .flush()
+            .map_err(|e| format!("EXtra-data flush failed: {e}"))?;
+        let mut reply = String::new();
+        let n = self
+            .stdout
+            .read_line(&mut reply)
+            .map_err(|e| format!("EXtra-data read failed: {e}"))?;
+        if n == 0 {
+            return Err("EXtra-data worker exited unexpectedly.".into());
+        }
+        serde_json::from_str(&reply).map_err(|e| format!("Invalid EXtra-data reply: {e}"))
+    }
+}
+
+impl Drop for EuxfelWorker {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct ActiveEuxfel {
+    pub display_path: String,
+    pub selected_source: String,
+    pub frame: usize,
+    pub frames: usize,
+}
+
+pub struct EuxfelSessionBridge {
+    config: EuxfelConfig,
+    worker: Mutex<Option<EuxfelWorker>>,
+    active: Mutex<Option<ActiveEuxfel>>,
+}
+
+impl EuxfelSessionBridge {
+    pub fn new(config: EuxfelConfig) -> Self {
+        Self {
+            config,
+            worker: Mutex::new(None),
+            active: Mutex::new(None),
+        }
+    }
+
+    pub fn active(&self) -> Option<ActiveEuxfel> {
+        self.active.lock().unwrap().clone()
+    }
+
+    pub fn set_active(&self, state: Option<ActiveEuxfel>) {
+        *self.active.lock().unwrap() = state;
+    }
+
+    pub fn call(&self, request: Value) -> Result<Value, String> {
+        let mut guard = self.worker.lock().unwrap();
+        if guard.is_none() {
+            *guard = Some(EuxfelWorker::spawn(&self.config)?);
+        }
+        let result = guard.as_mut().unwrap().call(&request);
+        if result.is_err() {
+            *guard = None;
+        }
+        result
+    }
+}
+
+/// Inject `result["euxfel"] = euxfel_meta` into a `dioptas-processor` binary packet
+/// without touching the trailing raw pixel buffers.
+pub fn inject_euxfel_metadata(packet: &[u8], euxfel_meta: Value) -> Result<Vec<u8>, String> {
+    if packet.len() < 4 {
+        return Err("Truncated processor packet".into());
+    }
+    let header_len = u32::from_le_bytes(packet[..4].try_into().unwrap()) as usize;
+    if 4 + header_len > packet.len() {
+        return Err("Truncated processor packet header".into());
+    }
+    let mut header: Value =
+        serde_json::from_slice(&packet[4..4 + header_len]).map_err(|e| e.to_string())?;
+    if let Some(result) = header.get_mut("result").and_then(Value::as_object_mut) {
+        result.insert("euxfel".into(), euxfel_meta);
+    }
+    let new_header = serde_json::to_vec(&header).map_err(|e| e.to_string())?;
+    let trailing = &packet[4 + header_len..];
+    let mut out = Vec::with_capacity(4 + new_header.len() + trailing.len());
+    out.extend_from_slice(&(new_header.len() as u32).to_le_bytes());
+    out.extend_from_slice(&new_header);
+    out.extend_from_slice(trailing);
+    Ok(out)
+}
+
+#[derive(Deserialize)]
+pub struct ListRunsQuery {
+    pub proposal: u64,
+    pub data: Option<String>,
+}
+
+pub async fn list_runs(
+    State(config): State<EuxfelConfig>,
+    Query(query): Query<ListRunsQuery>,
+) -> Result<Json<Value>, (StatusCode, String)> {
+    if !config.enabled {
+        return Err((
+            StatusCode::NOT_IMPLEMENTED,
+            "EXtra-data integration is not enabled on this server.".into(),
+        ));
+    }
+    let data = query.data.unwrap_or_else(|| "proc".into());
+    let proposal = query.proposal;
+    let reply = tokio::task::spawn_blocking(move || {
+        let mut worker = EuxfelWorker::spawn(&config)?;
+        worker.call(&json!({
+            "op": "list_runs",
+            "proposal": proposal,
+            "data": data,
+        }))
+    })
+    .await
+    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+    .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+
+    if reply["ok"].as_bool() != Some(true) {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            reply["error"]
+                .as_str()
+                .unwrap_or("Failed to list EuXFEL runs.")
+                .to_owned(),
+        ));
+    }
+    Ok(Json(reply))
+}

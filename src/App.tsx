@@ -115,6 +115,7 @@ import { isMacPlatform, shortcutKeyLabel } from "./shortcutKeys";
 import { isTauri } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { connect, updateWindowTitle } from "./bridge";
+import { isEuxfelEnabled, registerEuxfelRefresh } from "./webTransport";
 import { recordAction } from "./errorReporting";
 import { SettingsWorkspace } from "./SettingsWorkspace";
 import { AppUpdateNotice } from "./AppUpdateNotice";
@@ -1030,6 +1031,11 @@ export default function App() {
     },
     [busy, integrationDraft.dirty, run],
   );
+  useEffect(() => {
+    if (!isEuxfelEnabled()) return;
+    registerEuxfelRefresh(() => run("state", {}, "Updating EuXFEL run…"));
+    return () => registerEuxfelRefresh(null);
+  }, [run]);
   useEffect(() => {
     if (state?.combination?.patterns || state?.combination?.cakes)
       setShowConfigurationControls(true);

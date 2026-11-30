@@ -14,10 +14,12 @@ import {
 } from "lucide-react";
 import { Button, Dialog, Input, Select } from "./ui";
 import {
+  isEuxfelEnabled,
   isWebHost,
   registerServerFileChooser,
   resolveWebUrl,
   type WebChooserRequest,
+  type WebChooserResult,
 } from "./webTransport";
 import "./serverFileDialog.css";
 
@@ -40,8 +42,16 @@ interface FsListing {
 
 interface ActivePrompt {
   request: WebChooserRequest;
-  resolve: (selection: string[] | null) => void;
+  resolve: (selection: WebChooserResult) => void;
 }
+
+interface EuxfelRunEntry {
+  run: number;
+  name: string;
+  path: string;
+}
+
+const EUXFEL_PROPOSAL_KEY = "dioptas.web.euxfel.proposal";
 
 type SortKey = "name" | "modified" | "size";
 type SortDir = "asc" | "desc";
@@ -115,7 +125,7 @@ export function ServerFileDialogHost() {
     if (!isWebHost()) return;
     registerServerFileChooser(
       (request) =>
-        new Promise<string[] | null>((resolve) => {
+        new Promise<WebChooserResult>((resolve) => {
           setActive({ request, resolve });
         }),
     );
@@ -146,8 +156,28 @@ function ServerFileDialogModal({
 }: {
   request: WebChooserRequest;
   initialDirectory: string;
-  onDone: (selection: string[] | null, visitedDir?: string) => void;
+  onDone: (selection: WebChooserResult, visitedDir?: string) => void;
 }) {
+  const showEuxfelTab =
+    isEuxfelEnabled() &&
+    request.kind === "openFile" &&
+    request.targetField === "path" &&
+    !request.directReturn;
+  const [tab, setTab] = useState<"files" | "euxfel">("files");
+  const [proposalInput, setProposalInput] = useState(() => {
+    try {
+      return localStorage.getItem(EUXFEL_PROPOSAL_KEY) ?? "";
+    } catch {
+      return "";
+    }
+  });
+  const [euxfelDataType, setEuxfelDataType] = useState<"proc" | "raw">("proc");
+  const [euxfelRuns, setEuxfelRuns] = useState<EuxfelRunEntry[]>([]);
+  const [euxfelRunSearch, setEuxfelRunSearch] = useState("");
+  const [selectedRun, setSelectedRun] = useState<EuxfelRunEntry | null>(null);
+  const [euxfelRunPath, setEuxfelRunPath] = useState("");
+  const [euxfelLoading, setEuxfelLoading] = useState(false);
+  const [euxfelError, setEuxfelError] = useState("");
   const [listing, setListing] = useState<FsListing | null>(null);
   const [pathInput, setPathInput] = useState(initialDirectory);
   const [searchQuery, setSearchQuery] = useState("");
@@ -346,7 +376,82 @@ function ServerFileDialogModal({
     link.remove();
   };
 
+  const fetchEuxfelRuns = useCallback(
+    async (propText: string, dataType: "proc" | "raw") => {
+      const cleaned = propText.trim().replace(/^p/i, "");
+      const num = Number(cleaned);
+      if (!cleaned || !Number.isInteger(num) || num <= 0) {
+        setEuxfelError("Enter a valid numeric proposal number (e.g. 3045).");
+        return;
+      }
+      try {
+        localStorage.setItem(EUXFEL_PROPOSAL_KEY, String(num));
+      } catch {
+        /* ignore */
+      }
+      setEuxfelLoading(true);
+      setEuxfelError("");
+      try {
+        const url = resolveWebUrl("api/euxfel/runs");
+        url.searchParams.set("proposal", String(num));
+        url.searchParams.set("data", dataType);
+        const res = await fetch(url.toString());
+        if (!res.ok) {
+          const text = await res.text();
+          throw new Error(text || `HTTP ${res.status}`);
+        }
+        const data = (await res.json()) as { runs?: EuxfelRunEntry[] };
+        const runs = data.runs ?? [];
+        setEuxfelRuns(runs);
+        setSelectedRun(runs[runs.length - 1] ?? null);
+      } catch (err) {
+        setEuxfelError(err instanceof Error ? err.message : String(err));
+        setEuxfelRuns([]);
+        setSelectedRun(null);
+      } finally {
+        setEuxfelLoading(false);
+      }
+    },
+    [],
+  );
+
+  const visibleEuxfelRuns = useMemo(() => {
+    const q = euxfelRunSearch.trim().toLowerCase();
+    const list = q
+      ? euxfelRuns.filter(
+          (r) =>
+            r.name.toLowerCase().includes(q) || String(r.run).includes(q),
+        )
+      : euxfelRuns;
+    return [...list].reverse();
+  }, [euxfelRuns, euxfelRunSearch]);
+
+  const openSelectedEuxfelRun = () => {
+    const directPath = euxfelRunPath.trim();
+    if (directPath) {
+      onDone({ euxfelRun: { path: directPath, data: euxfelDataType } }, currentDir);
+      return;
+    }
+    if (!selectedRun) return;
+    const propNum = Number(proposalInput.trim().replace(/^p/i, ""));
+    onDone(
+      {
+        euxfelRun: {
+          proposal: Number.isInteger(propNum) && propNum > 0 ? propNum : undefined,
+          run: selectedRun.run,
+          data: euxfelDataType,
+          path: selectedRun.path,
+        },
+      },
+      currentDir,
+    );
+  };
+
   const confirm = () => {
+    if (tab === "euxfel") {
+      openSelectedEuxfelRun();
+      return;
+    }
     if (isFolderMode) {
       const chosen = selectedPaths[0] || currentDir;
       if (!chosen) return;
@@ -417,22 +522,28 @@ function ServerFileDialogModal({
     }
   };
 
-  const canConfirm = isFolderMode
-    ? Boolean(currentDir)
-    : isSaveMode
-      ? Boolean(currentDir && saveName.trim())
-      : selectedPaths.some((p) => {
-          const entry = listing?.entries.find((e) => e.path === p);
-          return entry ? !entry.isDir : false;
-        });
+  const canConfirm =
+    tab === "euxfel"
+      ? Boolean(euxfelRunPath.trim() || selectedRun)
+      : isFolderMode
+        ? Boolean(currentDir)
+        : isSaveMode
+          ? Boolean(currentDir && saveName.trim())
+          : selectedPaths.some((p) => {
+              const entry = listing?.entries.find((e) => e.path === p);
+              return entry ? !entry.isDir : false;
+            });
 
-  const confirmLabel = isFolderMode
-    ? "Choose folder"
-    : isSaveMode
-      ? "Save"
-      : isMultiMode && selectedPaths.length > 1
-        ? `Open (${selectedPaths.length})`
-        : "Open";
+  const confirmLabel =
+    tab === "euxfel"
+      ? "Open Run"
+      : isFolderMode
+        ? "Choose folder"
+        : isSaveMode
+          ? "Save"
+          : isMultiMode && selectedPaths.length > 1
+            ? `Open (${selectedPaths.length})`
+            : "Open";
 
   const sortIndicator = (key: SortKey) =>
     sortKey === key ? (sortDir === "asc" ? "▲" : "▼") : "";
@@ -445,8 +556,155 @@ function ServerFileDialogModal({
       onCancel={() => onDone(null, currentDir)}
     >
       <div className="server-file-dialog-header">
-        <h2 id="server-file-dialog-title">{request.title}</h2>
+        <h2 id="server-file-dialog-title">
+          {tab === "euxfel" ? "Open EuXFEL Run (EXtra-data)" : request.title}
+        </h2>
+        {showEuxfelTab && (
+          <div className="server-file-tabs">
+            <Button
+              type="button"
+              variant={tab === "files" ? "primary" : undefined}
+              onClick={() => setTab("files")}
+            >
+              Files
+            </Button>
+            <Button
+              type="button"
+              variant={tab === "euxfel" ? "primary" : undefined}
+              onClick={() => setTab("euxfel")}
+            >
+              EuXFEL Run
+            </Button>
+          </div>
+        )}
       </div>
+
+      {tab === "euxfel" ? (
+        <>
+          <div className="server-file-toolbar">
+            <Input
+              aria-label="EuXFEL proposal number"
+              placeholder="Proposal (e.g. 3045)"
+              value={proposalInput}
+              onChange={(e) => setProposalInput(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === "Enter") {
+                  e.preventDefault();
+                  void fetchEuxfelRuns(proposalInput, euxfelDataType);
+                }
+              }}
+            />
+            <Select
+              aria-label="EuXFEL data type"
+              value={euxfelDataType}
+              onChange={(e) => {
+                const next = e.target.value === "raw" ? "raw" : "proc";
+                setEuxfelDataType(next);
+                if (proposalInput.trim()) {
+                  void fetchEuxfelRuns(proposalInput, next);
+                }
+              }}
+            >
+              <option value="proc">proc</option>
+              <option value="raw">raw</option>
+            </Select>
+            <Button
+              type="button"
+              variant="primary"
+              disabled={euxfelLoading || !proposalInput.trim()}
+              onClick={() => void fetchEuxfelRuns(proposalInput, euxfelDataType)}
+            >
+              {euxfelLoading ? "Loading…" : "List Runs"}
+            </Button>
+            <Input
+              className="server-file-path-input"
+              aria-label="Filter runs"
+              placeholder="Filter run #…"
+              value={euxfelRunSearch}
+              onChange={(e) => setEuxfelRunSearch(e.target.value)}
+            />
+          </div>
+
+          {euxfelError && (
+            <div role="alert" className="server-file-error">
+              {euxfelError}
+            </div>
+          )}
+
+          <div className="server-file-euxfel-list" role="listbox" aria-label="EuXFEL runs">
+            {visibleEuxfelRuns.length > 0 ? (
+              visibleEuxfelRuns.map((entry) => {
+                const selected = selectedRun?.run === entry.run;
+                return (
+                  <div
+                    key={entry.path}
+                    role="option"
+                    aria-selected={selected}
+                    tabIndex={0}
+                    className={`server-file-row is-dir${selected ? " selected" : ""}`}
+                    onClick={() => {
+                      setSelectedRun(entry);
+                      setEuxfelRunPath("");
+                    }}
+                    onDoubleClick={() => {
+                      setSelectedRun(entry);
+                      setEuxfelRunPath("");
+                      const propNum = Number(
+                        proposalInput.trim().replace(/^p/i, ""),
+                      );
+                      onDone(
+                        {
+                          euxfelRun: {
+                            proposal:
+                              Number.isInteger(propNum) && propNum > 0
+                                ? propNum
+                                : undefined,
+                            run: entry.run,
+                            data: euxfelDataType,
+                            path: entry.path,
+                          },
+                        },
+                        currentDir,
+                      );
+                    }}
+                  >
+                    <span className="server-file-row-icon">
+                      <Folder size={15} />
+                    </span>
+                    <span className="server-file-row-name">{entry.name}</span>
+                    <span className="server-file-row-date">{euxfelDataType}</span>
+                    <span className="server-file-row-size">Run {entry.run}</span>
+                  </div>
+                );
+              })
+            ) : (
+              <div className="server-file-empty">
+                {euxfelLoading
+                  ? "Scanning proposal runs…"
+                  : "Enter a proposal number and click List Runs, or enter a run directory below."}
+              </div>
+            )}
+          </div>
+
+          <div className="server-file-save-row">
+            <label htmlFor="euxfel-run-dir">Or run folder</label>
+            <Input
+              id="euxfel-run-dir"
+              className="server-file-save-input"
+              placeholder="/gpfs/exfel/exp/.../proc/r0042"
+              value={euxfelRunPath}
+              onChange={(e) => setEuxfelRunPath(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === "Enter" && canConfirm) {
+                  e.preventDefault();
+                  confirm();
+                }
+              }}
+            />
+          </div>
+        </>
+      ) : (
+        <>
 
       <div className="server-file-toolbar">
         <Button
@@ -755,10 +1013,12 @@ function ServerFileDialogModal({
           />
         </div>
       )}
+        </>
+      )}
 
       <div className="server-file-footer">
         <div className="server-file-filters">
-          {!isFolderMode && request.filters.length > 0 && (
+          {tab === "files" && !isFolderMode && request.filters.length > 0 && (
             <Select
               aria-label="File type filter"
               value={String(filterIndex)}
@@ -771,12 +1031,14 @@ function ServerFileDialogModal({
               ))}
             </Select>
           )}
-          <Button
-            type="button"
-            onClick={() => setShowHidden((prev) => !prev)}
-          >
-            {showHidden ? "Hide hidden" : "Show hidden"}
-          </Button>
+          {tab === "files" && (
+            <Button
+              type="button"
+              onClick={() => setShowHidden((prev) => !prev)}
+            >
+              {showHidden ? "Hide hidden" : "Show hidden"}
+            </Button>
+          )}
         </div>
 
         <div className="server-file-actions">

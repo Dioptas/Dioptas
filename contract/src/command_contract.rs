@@ -42,6 +42,7 @@ pub fn execution(action: &str) -> CommandExecution {
         | "mask_plugin"
         | "example"
         | "open_image"
+        | "open_external_frame"
         | "next_image"
         | "select_image_source"
         | "integrate"

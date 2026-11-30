@@ -5,7 +5,12 @@ import { isTauri, invoke } from "@tauri-apps/api/core";
 import { getVersion } from "@tauri-apps/api/app";
 import { applicationWindowTitle } from "./windowTitle";
 import { getCurrentWindow } from "@tauri-apps/api/window";
-import { isWebHost, webBootstrap, WebSocketTransport } from "./webTransport";
+import {
+  isWebHost,
+  setActiveWebTransport,
+  webBootstrap,
+  WebSocketTransport,
+} from "./webTransport";
 
 let nativeVersion: Promise<string> | undefined;
 let webTransport: WebSocketTransport | undefined;
@@ -46,6 +51,7 @@ async function rawConnect(): Promise<Invoke> {
   }
   if (isWebHost()) {
     const transport = (webTransport ??= new WebSocketTransport());
+    setActiveWebTransport(transport);
     const transfer = new RasterTransfer(
       (action, payload, cachedBuffers, cachedProducts) =>
         transport.invoke(action, payload, cachedBuffers, cachedProducts),
