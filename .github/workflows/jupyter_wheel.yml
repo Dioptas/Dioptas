@@ -27,9 +27,8 @@ jobs:
       - name: Prepare standalone processor resources
         run: |
           node --input-type=module -e '
-            import path from "node:path";
             import { prepareStandaloneResources } from "./scripts/prepare_standalone_resources.mjs";
-            await prepareStandaloneResources(process.cwd(), path.join(process.cwd(), "src-tauri/resources"));
+            await prepareStandaloneResources("x86_64-unknown-linux-gnu");
           '
       - uses: actions/upload-artifact@v7
         with:

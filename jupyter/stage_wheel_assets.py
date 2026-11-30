@@ -61,9 +61,13 @@ def main() -> None:
     shutil.copy2(proc_bin, bin_dst / proc_bin.name)
     copy_tree(dist_dir, PKG_DIR / "_dist")
 
-    resources_src = REPO_ROOT / "src-tauri" / "resources"
-    if (resources_src / "RESOURCE_MANIFEST.json").is_file():
-        copy_tree(resources_src, PKG_DIR / "_resources")
+    for resources_src in (
+        REPO_ROOT / "src-tauri" / "resources" / "dioptas",
+        REPO_ROOT / "src-tauri" / "resources",
+    ):
+        if (resources_src / "RESOURCE_MANIFEST.json").is_file():
+            copy_tree(resources_src, PKG_DIR / "_resources")
+            break
 
     print(f"Staged {args.profile} binaries and dist/ into {PKG_DIR}")
 
