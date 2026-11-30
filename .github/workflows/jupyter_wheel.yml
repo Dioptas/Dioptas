@@ -1,0 +1,105 @@
+name: JupyterLab Linux wheel (manylinux_2_28 x86_64)
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: jupyter-wheel-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  frontend:
+    name: Build frontend bundle & resources
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '26'
+          cache: npm
+          cache-dependency-path: package-lock.json
+      - run: npm ci
+      - run: npm run build
+      - name: Prepare standalone processor resources
+        run: |
+          node --input-type=module -e '
+            import path from "node:path";
+            import { prepareStandaloneResources } from "./scripts/prepare_standalone_resources.mjs";
+            await prepareStandaloneResources(process.cwd(), path.join(process.cwd(), "src-tauri/resources"));
+          '
+      - uses: actions/upload-artifact@v7
+        with:
+          name: dioptas-jupyter-frontend
+          path: |
+            dist/
+            src-tauri/resources/
+          if-no-files-found: error
+          retention-days: 1
+
+  wheel:
+    name: Build manylinux_2_28_x86_64 wheel
+    needs: frontend
+    runs-on: ubuntu-24.04
+    container:
+      image: quay.io/pypa/manylinux_2_28_x86_64
+    timeout-minutes: 90
+    env:
+      CARGO_BUILD_JOBS: '2'
+      CARGO_TERM_COLOR: always
+      HDF5_PLUGIN_PRELOAD: '::'
+      PATH: /root/.cargo/bin:/opt/python/cp311-cp311/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          name: dioptas-jupyter-frontend
+      - name: Install Rust toolchain
+        run: |
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable
+          rustc --version
+          cargo --version
+          cmake --version
+      - name: Build release dioptas-processor and dioptas-web
+        run: |
+          cargo build --release --locked -p dioptas-backend --bin dioptas-processor
+          cargo build --release --locked -p dioptas-web --bin dioptas-web
+          strip target/release/dioptas-processor target/release/dioptas-web
+      - name: Run Rust & Python unit tests
+        run: |
+          cargo test --locked -p dioptas-contract -p dioptas-web
+          python3 -m pip install --no-cache-dir numpy build wheel
+          python3 -m unittest jupyter/tests/test_euxfel_worker.py
+      - name: Stage assets and build manylinux_2_28_x86_64 wheel
+        run: |
+          python3 jupyter/stage_wheel_assets.py --profile release
+          python3 -m build --wheel --outdir artifacts/jupyter-wheel jupyter/
+          wheel tags --remove --platform-tag manylinux_2_28_x86_64 artifacts/jupyter-wheel/*.whl
+          ls -lh artifacts/jupyter-wheel/
+          sha256sum artifacts/jupyter-wheel/*.whl > artifacts/jupyter-wheel/SHA256SUMS
+      - name: Smoke-test installed wheel in isolated venv
+        run: |
+          python3 -m venv /tmp/dioptas-wheel-test
+          /tmp/dioptas-wheel-test/bin/pip install --no-cache-dir artifacts/jupyter-wheel/*.whl
+          /tmp/dioptas-wheel-test/bin/python -c '
+            import subprocess
+            from dioptas_jupyter import setup_dioptas
+            cfg = setup_dioptas()
+            cmd = cfg["command"](unix_socket="/tmp/test.sock")
+            print("Configured command:", cmd)
+            out = subprocess.check_output([cmd[0], "--help"], text=True)
+            assert "--unix-socket" in out and "--euxfel-python" in out
+            print("Wheel smoke check passed.")
+          '
+      - name: Upload JupyterLab Linux wheel
+        uses: actions/upload-artifact@v7
+        with:
+          name: dioptas-jupyter-manylinux_2_28_x86_64
+          path: |
+            artifacts/jupyter-wheel/*.whl
+            artifacts/jupyter-wheel/SHA256SUMS
+          if-no-files-found: error
+          retention-days: 30

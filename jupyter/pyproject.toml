@@ -9,7 +9,13 @@ description = "JupyterLab Launcher integration for Dioptas (via jupyter-server-p
 readme = "README.md"
 requires-python = ">=3.9"
 dependencies = [
-    "jupyter-server-proxy>=4.0",
+    "jupyter-server-proxy>=4.1",
+]
+
+[project.optional-dependencies]
+euxfel = [
+    "extra-data",
+    "numpy",
 ]
 
 [project.entry-points."jupyter_serverproxy_servers"]

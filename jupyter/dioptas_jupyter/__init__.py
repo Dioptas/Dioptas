@@ -7,12 +7,30 @@ and `dioptas-processor`.
 
 from __future__ import annotations
 
+import importlib.util
 import os
 import shutil
 import sys
 from pathlib import Path
 
 _PKG_DIR = Path(__file__).resolve().parent
+
+
+def _find_euxfel_python() -> str:
+    explicit = os.environ.get("DIOPTAS_EUXFEL_PYTHON")
+    if explicit:
+        return explicit
+    if importlib.util.find_spec("extra_data") is not None:
+        return sys.executable
+    # Fallback for EuXFEL Maxwell JupyterHub where the hub server runs in a
+    # minimal Python while extra_data lives in xfel_anaconda3.
+    xfel_root = Path("/gpfs/exfel/sw/software/xfel_anaconda3")
+    if xfel_root.is_dir():
+        candidates = sorted(xfel_root.glob("*/bin/python"), reverse=True)
+        for candidate in candidates:
+            if candidate.is_file():
+                return str(candidate)
+    return sys.executable
 
 
 def _exe(name: str) -> str:
@@ -81,8 +99,14 @@ def setup_dioptas() -> dict:
             cmd.append("--example")
         worker_script = _PKG_DIR / "euxfel_worker.py"
         if worker_script.is_file():
-            euxfel_python = os.environ.get("DIOPTAS_EUXFEL_PYTHON") or sys.executable
-            cmd.extend(["--euxfel-python", euxfel_python, "--euxfel-worker", str(worker_script)])
+            cmd.extend(
+                [
+                    "--euxfel-python",
+                    _find_euxfel_python(),
+                    "--euxfel-worker",
+                    str(worker_script),
+                ]
+            )
         return cmd
 
     cfg: dict = {
