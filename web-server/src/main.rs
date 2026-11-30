@@ -12,12 +12,12 @@ use axum::{
     Json, Router,
     body::Body,
     extract::{
-        Path as AxumPath, Query, State, WebSocketUpgrade,
+        DefaultBodyLimit, Path as AxumPath, Query, State, WebSocketUpgrade,
         ws::{Message, WebSocket},
     },
     http::{HeaderValue, StatusCode, header},
     response::{Html, IntoResponse, Response},
-    routing::get,
+    routing::{get, post},
 };
 use dioptas_contract::file_choices;
 use flate2::{Compression, write::DeflateEncoder};
@@ -401,7 +401,12 @@ async fn main() {
         .route("/licenses/{*path}", get(license_asset))
         .route("/api/health", get(health))
         .route("/api/fs", get(fs_api::list_directory))
+        .route("/api/fs/mkdir", post(fs_api::create_directory))
         .route("/api/download", get(fs_api::download_file))
+        .route(
+            "/api/upload",
+            post(fs_api::upload_file).layer(DefaultBodyLimit::max(512 * 1024 * 1024)),
+        )
         .route("/ws", get(ws_upgrade))
         .with_state(state);
 

@@ -2,7 +2,7 @@
 
 use axum::{
     Json,
-    body::Body,
+    body::{Body, Bytes},
     extract::{Query, State},
     http::{HeaderValue, StatusCode, header},
     response::{IntoResponse, Response},
@@ -57,6 +57,44 @@ pub struct FsListing {
 #[derive(Deserialize)]
 pub struct DownloadQuery {
     pub path: String,
+}
+
+#[derive(Deserialize)]
+pub struct MkdirRequest {
+    pub parent: String,
+    pub name: String,
+}
+
+#[derive(Serialize)]
+pub struct PathResult {
+    pub path: String,
+}
+
+#[derive(Deserialize)]
+pub struct UploadQuery {
+    pub dir: String,
+    pub filename: String,
+}
+
+#[derive(Serialize)]
+pub struct UploadResult {
+    pub path: String,
+    pub size: usize,
+}
+
+fn validate_single_segment(name: &str) -> Result<&str, (StatusCode, String)> {
+    let trimmed = name.trim();
+    if trimmed.is_empty()
+        || trimmed == "."
+        || trimmed == ".."
+        || trimmed.contains(['/', '\\', '\0'])
+    {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "Name must be a single valid file or folder name.".into(),
+        ));
+    }
+    Ok(trimmed)
 }
 
 fn canonical_within_root(target: &Path, root: Option<&Path>) -> Result<PathBuf, (StatusCode, String)> {
@@ -272,6 +310,44 @@ pub async fn download_file(
     Ok(response.into_response())
 }
 
+pub async fn create_directory(
+    State(config): State<FsConfig>,
+    Json(req): Json<MkdirRequest>,
+) -> Result<Json<PathResult>, (StatusCode, String)> {
+    let parent = canonical_within_root(Path::new(&req.parent), config.root.as_deref())?;
+    if !parent.is_dir() {
+        return Err((StatusCode::BAD_REQUEST, "Parent is not a directory".into()));
+    }
+    let name = validate_single_segment(&req.name)?;
+    let target = parent.join(name);
+    tokio::fs::create_dir(&target)
+        .await
+        .map_err(|e| (StatusCode::BAD_REQUEST, format!("Cannot create folder: {e}")))?;
+    Ok(Json(PathResult {
+        path: target.to_string_lossy().into_owned(),
+    }))
+}
+
+pub async fn upload_file(
+    State(config): State<FsConfig>,
+    Query(query): Query<UploadQuery>,
+    body: Bytes,
+) -> Result<Json<UploadResult>, (StatusCode, String)> {
+    let dir = canonical_within_root(Path::new(&query.dir), config.root.as_deref())?;
+    if !dir.is_dir() {
+        return Err((StatusCode::BAD_REQUEST, "Target is not a directory".into()));
+    }
+    let filename = validate_single_segment(&query.filename)?;
+    let target = dir.join(filename);
+    tokio::fs::write(&target, &body)
+        .await
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("Cannot write file: {e}")))?;
+    Ok(Json(UploadResult {
+        path: target.to_string_lossy().into_owned(),
+        size: body.len(),
+    }))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -290,5 +366,14 @@ mod tests {
         assert!(matches_extensions("run_01.h5", &allowed));
         assert!(!matches_extensions("notes.txt", &allowed));
         assert!(matches_extensions("anything.bin", &vec!["*".into()]));
+    }
+
+    #[test]
+    fn single_segment_validation_rejects_traversal() {
+        assert_eq!(validate_single_segment("run_01").unwrap(), "run_01");
+        assert!(validate_single_segment("").is_err());
+        assert!(validate_single_segment("..").is_err());
+        assert!(validate_single_segment("a/b").is_err());
+        assert!(validate_single_segment("a\\b").is_err());
     }
 }
