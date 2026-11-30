@@ -1,0 +1,252 @@
+/**
+ * WebSocket transport and server file-chooser coordination for `dioptas-web`
+ * (standalone browser or JupyterLab via `jupyter-server-proxy`).
+ */
+
+export interface DioptasWebBootstrap {
+  version?: string;
+  startDir?: string;
+  rootDir?: string | null;
+}
+
+export interface WebFileFilter {
+  label: string;
+  extensions: string[];
+}
+
+export interface WebChooserRequest {
+  kind: "openFile" | "openFiles" | "saveFile" | "pickFolder";
+  title: string;
+  targetField: string;
+  directReturn: boolean;
+  directory?: string | null;
+  defaultName?: string | null;
+  filters: WebFileFilter[];
+  stripFields: string[];
+}
+
+declare global {
+  interface Window {
+    __DIOPTAS_WEB__?: DioptasWebBootstrap;
+  }
+}
+
+export function webBootstrap(): DioptasWebBootstrap | undefined {
+  return typeof window !== "undefined" ? window.__DIOPTAS_WEB__ : undefined;
+}
+
+export function isWebHost(): boolean {
+  return Boolean(webBootstrap());
+}
+
+/** Resolve a relative API/WS path cleanly under any JupyterHub subpath. */
+export function resolveWebUrl(relativePath: string): URL {
+  const base = new URL(window.location.href);
+  // Ensure directory-style base when served at `/user/alice/dioptas` without trailing slash.
+  if (!base.pathname.endsWith("/") && !base.pathname.endsWith(".html")) {
+    base.pathname += "/";
+  }
+  return new URL(relativePath.replace(/^\//, ""), base);
+}
+
+export function resolveWebSocketUrl(): string {
+  const url = resolveWebUrl("ws");
+  url.protocol = url.protocol === "https:" ? "wss:" : "ws:";
+  if (typeof DecompressionStream !== "undefined") {
+    url.searchParams.set("compress", "deflate-raw");
+  }
+  return url.toString();
+}
+
+async function decodeWirePayload(
+  buffer: ArrayBuffer,
+  flags: number,
+): Promise<ArrayBuffer> {
+  const body = buffer.slice(9);
+  if (flags === 0) return body;
+  if (flags === 1) {
+    const stream = new Blob([body])
+      .stream()
+      .pipeThrough(new DecompressionStream("deflate-raw"));
+    return new Response(stream).arrayBuffer();
+  }
+  throw new Error(`Unsupported dioptas-web compression flag: ${flags}`);
+}
+
+type ChooserHandler = (
+  request: WebChooserRequest,
+) => Promise<string[] | null>;
+
+let chooserHandler: ChooserHandler | null = null;
+
+export function registerServerFileChooser(handler: ChooserHandler | null) {
+  chooserHandler = handler;
+}
+
+const encoder = new TextEncoder();
+const decoder = new TextDecoder();
+
+export function encodeMetadataPacket(result: unknown): ArrayBuffer {
+  const header = encoder.encode(JSON.stringify({ result, buffers: [] }));
+  const packet = new Uint8Array(4 + header.byteLength);
+  new DataView(packet.buffer).setUint32(0, header.byteLength, true);
+  packet.set(header, 4);
+  return packet.buffer;
+}
+
+function inspectChooserPacket(packet: ArrayBuffer): WebChooserRequest | null {
+  if (packet.byteLength < 4) return null;
+  const view = new DataView(packet);
+  const headerLen = view.getUint32(0, true);
+  if (4 + headerLen > packet.byteLength) return null;
+  try {
+    const header = JSON.parse(
+      decoder.decode(new Uint8Array(packet, 4, headerLen)),
+    ) as { result?: { __dioptas_web_chooser?: WebChooserRequest } };
+    return header.result?.__dioptas_web_chooser ?? null;
+  } catch {
+    return null;
+  }
+}
+
+interface PendingCall {
+  resolve: (packet: ArrayBuffer) => void;
+  reject: (error: Error) => void;
+}
+
+export class WebSocketTransport {
+  private socket: WebSocket | null = null;
+  private connecting: Promise<WebSocket> | null = null;
+  private nextId = 1;
+  private pending = new Map<number, PendingCall>();
+
+  private connect(): Promise<WebSocket> {
+    if (this.socket && this.socket.readyState === WebSocket.OPEN) {
+      return Promise.resolve(this.socket);
+    }
+    if (this.connecting) return this.connecting;
+
+    this.connecting = new Promise<WebSocket>((resolve, reject) => {
+      const ws = new WebSocket(resolveWebSocketUrl());
+      ws.binaryType = "arraybuffer";
+      ws.onopen = () => {
+        this.socket = ws;
+        this.connecting = null;
+        resolve(ws);
+      };
+      ws.onerror = () => {
+        if (this.connecting) {
+          this.connecting = null;
+          reject(new Error("Cannot connect to the Dioptas web server."));
+        }
+      };
+      ws.onclose = () => {
+        this.socket = null;
+        this.connecting = null;
+        const error = new Error(
+          "Connection to the Dioptas web server was closed.",
+        );
+        for (const waiter of this.pending.values()) waiter.reject(error);
+        this.pending.clear();
+      };
+      ws.onmessage = (event) => {
+        if (!(event.data instanceof ArrayBuffer) || event.data.byteLength < 9) {
+          return;
+        }
+        const view = new DataView(event.data);
+        const low = view.getUint32(0, true);
+        const high = view.getUint32(4, true);
+        const id = low + high * 0x1_0000_0000;
+        const flags = view.getUint8(8);
+        const waiter = this.pending.get(id);
+        if (!waiter) return;
+        this.pending.delete(id);
+        void decodeWirePayload(event.data, flags).then(
+          waiter.resolve,
+          (err) =>
+            waiter.reject(err instanceof Error ? err : new Error(String(err))),
+        );
+      };
+    });
+    return this.connecting;
+  }
+
+  private async sendOnce(
+    action: string,
+    payload: object,
+    cachedBuffers: string[],
+    cachedProducts: Record<string, string>,
+  ): Promise<ArrayBuffer> {
+    const ws = await this.connect();
+    const id = this.nextId++;
+    return new Promise<ArrayBuffer>((resolve, reject) => {
+      this.pending.set(id, { resolve, reject });
+      try {
+        ws.send(
+          JSON.stringify({
+            id,
+            action,
+            payload,
+            cachedBuffers,
+            cachedProducts,
+          }),
+        );
+      } catch (error) {
+        this.pending.delete(id);
+        reject(error instanceof Error ? error : new Error(String(error)));
+      }
+    });
+  }
+
+  async invoke(
+    action: string,
+    payload: object,
+    cachedBuffers: string[],
+    cachedProducts: Record<string, string>,
+  ): Promise<ArrayBuffer> {
+    let currentPayload: Record<string, unknown> = {
+      ...(payload as Record<string, unknown>),
+    };
+
+    for (let step = 0; step < 4; step++) {
+      const packet = await this.sendOnce(
+        action,
+        currentPayload,
+        cachedBuffers,
+        cachedProducts,
+      );
+      const chooser = inspectChooserPacket(packet);
+      if (!chooser) return packet;
+
+      if (!chooserHandler) {
+        return encodeMetadataPacket({
+          ok: false,
+          error: "Server file browser is not mounted.",
+        });
+      }
+
+      const selection = await chooserHandler(chooser);
+      if (!selection || selection.length === 0) {
+        return encodeMetadataPacket({ ok: true, cancelled: true });
+      }
+      if (chooser.directReturn) {
+        return encodeMetadataPacket({ ok: true, chosenPath: selection[0] });
+      }
+
+      currentPayload = { ...currentPayload };
+      if (chooser.kind === "openFiles") {
+        currentPayload[chooser.targetField] = selection;
+      } else {
+        currentPayload[chooser.targetField] = selection[0];
+      }
+      for (const field of chooser.stripFields) {
+        delete currentPayload[field];
+      }
+    }
+
+    return encodeMetadataPacket({
+      ok: false,
+      error: "Too many file-chooser steps for a single command.",
+    });
+  }
+}

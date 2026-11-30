@@ -1,0 +1,17 @@
+[package]
+name = "dioptas-web"
+version = "0.14.0-rc.6"
+edition = "2024"
+rust-version = "1.90"
+publish = false
+license = "MIT"
+description = "Web and JupyterLab server host for Dioptas backed by the native Rust/Dioptrin processor"
+
+[dependencies]
+axum = { version = "0.8", features = ["ws"] }
+dioptas-contract = { path = "../contract" }
+flate2 = "1"
+futures-util = "0.3"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "signal", "sync", "fs"] }

@@ -1,0 +1,262 @@
+//! Multiplexed stdio session to a local `dioptas-processor` subprocess.
+
+use dioptas_contract::command_contract::{MAX_REQUEST_BYTES, REQUEST_SIZE_ERROR};
+use dioptas_contract::wire_contract;
+use serde_json::{Value, json};
+use std::{
+    collections::HashMap,
+    io::{BufReader, Read, Write},
+    path::{Path, PathBuf},
+    process::{Child, ChildStdin, Command, Stdio},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+    },
+    thread,
+    time::Duration,
+};
+use tokio::sync::oneshot;
+
+const MAX_HEADER: usize = 256 * 1024 * 1024;
+const MAX_BUFFERS: usize = 1024 * 1024 * 1024;
+
+#[derive(Clone, Debug)]
+pub struct ProcessorConfig {
+    pub binary: PathBuf,
+    pub resource_dir: Option<PathBuf>,
+    pub source_root: Option<PathBuf>,
+    pub example: bool,
+}
+
+#[derive(serde::Deserialize)]
+struct WireBuffer {
+    length: u64,
+}
+
+#[derive(serde::Deserialize)]
+struct WireHeader {
+    id: u64,
+    buffers: Vec<WireBuffer>,
+    #[serde(rename = "result")]
+    _result: serde::de::IgnoredAny,
+}
+
+pub fn metadata_packet(result: Value) -> Vec<u8> {
+    let header = json!({ "result": result, "buffers": [] })
+        .to_string()
+        .into_bytes();
+    let mut bytes = Vec::with_capacity(4 + header.len());
+    bytes.extend_from_slice(&(header.len() as u32).to_le_bytes());
+    bytes.extend_from_slice(&header);
+    bytes
+}
+
+fn read_packet(reader: &mut impl Read) -> Result<(u64, Vec<u8>), String> {
+    let mut prefix = [0u8; 4];
+    reader.read_exact(&mut prefix).map_err(|e| e.to_string())?;
+    let length = u32::from_le_bytes(prefix) as usize;
+    if length > MAX_HEADER {
+        return Err("Oversized processing header".into());
+    }
+    let mut header = vec![0u8; length];
+    reader.read_exact(&mut header).map_err(|e| e.to_string())?;
+    let value: WireHeader = serde_json::from_slice(&header).map_err(|e| e.to_string())?;
+    let id = value.id;
+    let total = value.buffers.iter().try_fold(0usize, |size, buffer| {
+        let n = usize::try_from(buffer.length).map_err(|_| "Invalid binary buffer length")?;
+        size.checked_add(n)
+            .filter(|v| *v <= MAX_BUFFERS)
+            .ok_or("Oversized processing buffers")
+    })?;
+    let mut bytes = vec![0u8; 4 + length + total];
+    bytes[..4].copy_from_slice(&prefix);
+    bytes[4..4 + length].copy_from_slice(&header);
+    reader
+        .read_exact(&mut bytes[4 + length..])
+        .map_err(|e| e.to_string())?;
+    Ok((id, bytes))
+}
+
+#[derive(Default)]
+struct Replies {
+    failed: Option<String>,
+    waiting: HashMap<u64, oneshot::Sender<Result<Vec<u8>, String>>>,
+}
+
+pub struct ProcessorSession {
+    child: Mutex<Child>,
+    input: Mutex<Option<ChildStdin>>,
+    replies: Arc<Mutex<Replies>>,
+    next_id: AtomicU64,
+    closed: AtomicBool,
+}
+
+impl ProcessorSession {
+    pub fn spawn(config: &ProcessorConfig) -> Result<Self, String> {
+        if !config.binary.is_file() {
+            return Err(format!(
+                "The native processor is missing at {}. Build it with `npm run backend:prepare` or pass --processor <path>.",
+                config.binary.display()
+            ));
+        }
+        let mut command = Command::new(&config.binary);
+        if let Some(resources) = &config.resource_dir {
+            command.arg("--resource-dir").arg(resources);
+        } else if let Some(root) = &config.source_root {
+            command.arg("--source-root").arg(root);
+        }
+        if config.example {
+            command.arg("--example");
+        }
+        command
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::inherit());
+
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            command.creation_flags(0x08000000);
+        }
+
+        let mut child = command
+            .spawn()
+            .map_err(|e| format!("Cannot start dioptas-processor: {e}"))?;
+        let input = child.stdin.take().expect("piped stdin");
+        let output = child.stdout.take().expect("piped stdout");
+        let replies = Arc::new(Mutex::new(Replies::default()));
+        let reader_replies = replies.clone();
+
+        thread::spawn(move || {
+            let mut reader = BufReader::new(output);
+            let failure = loop {
+                match read_packet(&mut reader) {
+                    Ok((id, bytes)) => {
+                        if let Some(waiter) = reader_replies.lock().unwrap().waiting.remove(&id) {
+                            let _ = waiter.send(Ok(bytes));
+                        }
+                    }
+                    Err(error) => break error,
+                }
+            };
+            let mut guard = reader_replies.lock().unwrap();
+            guard.failed = Some(failure.clone());
+            for (_, waiter) in guard.waiting.drain() {
+                let _ = waiter.send(Err(failure.clone()));
+            }
+        });
+
+        Ok(Self {
+            child: Mutex::new(child),
+            input: Mutex::new(Some(input)),
+            replies,
+            next_id: AtomicU64::new(1),
+            closed: AtomicBool::new(false),
+        })
+    }
+
+    pub async fn call(
+        &self,
+        action: &str,
+        payload: Value,
+        cached_buffers: Vec<String>,
+        cached_products: Option<Value>,
+    ) -> Result<Vec<u8>, String> {
+        if let Err(error) = wire_contract::validate_payload(action, &payload) {
+            return Ok(metadata_packet(wire_contract::failure_metadata(error)));
+        }
+
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let mut envelope = json!({
+            "id": id,
+            "action": action,
+            "payload": payload,
+            "cachedBuffers": cached_buffers,
+        });
+        if let Some(products) = cached_products {
+            envelope["cachedProducts"] = products;
+        }
+        let mut frame = serde_json::to_vec(&envelope).map_err(|e| e.to_string())?;
+        frame.push(b'\n');
+        if frame.len() > MAX_REQUEST_BYTES {
+            return Ok(metadata_packet(wire_contract::failure_metadata(
+                REQUEST_SIZE_ERROR,
+            )));
+        }
+
+        let (tx, rx) = oneshot::channel();
+        {
+            let mut replies = self.replies.lock().unwrap();
+            if let Some(failed) = &replies.failed {
+                return Err(failed.clone());
+            }
+            replies.waiting.insert(id, tx);
+        }
+
+        let write_result = {
+            let mut input = self.input.lock().unwrap();
+            match input.as_mut() {
+                Some(stdin) => stdin
+                    .write_all(&frame)
+                    .and_then(|()| stdin.flush())
+                    .map_err(|e| e.to_string()),
+                None => Err("Processor connection is closed".into()),
+            }
+        };
+        if let Err(error) = write_result {
+            self.replies.lock().unwrap().waiting.remove(&id);
+            return Err(error);
+        }
+
+        rx.await
+            .map_err(|_| "Processor closed before replying".to_string())?
+    }
+
+    pub fn close(&self) {
+        if self.closed.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        // Dropping stdin signals EOF to dioptas-processor.
+        let _ = self.input.lock().unwrap().take();
+        if let Ok(mut child) = self.child.lock() {
+            for _ in 0..20 {
+                if matches!(child.try_wait(), Ok(Some(_))) {
+                    return;
+                }
+                thread::sleep(Duration::from_millis(25));
+            }
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+impl Drop for ProcessorSession {
+    fn drop(&mut self) {
+        self.close();
+    }
+}
+
+pub fn resolve_default_processor(source_root: &Path) -> PathBuf {
+    let filename = if cfg!(windows) {
+        "dioptas-processor.exe"
+    } else {
+        "dioptas-processor"
+    };
+    if let Some(explicit) = std::env::var_os("DIOPTAS_NATIVE_PROCESSOR") {
+        return PathBuf::from(explicit);
+    }
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(parent) = exe.parent()
+    {
+        let sibling = parent.join(filename);
+        if sibling.is_file() {
+            return sibling;
+        }
+    }
+    let release = source_root.join("target").join("release").join(filename);
+    if release.is_file() {
+        return release;
+    }
+    source_root.join("target").join("debug").join(filename)
+}

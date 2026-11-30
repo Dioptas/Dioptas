@@ -1,0 +1,136 @@
+.server-file-dialog {
+  width: min(760px, 92vw);
+  max-height: 82vh;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.server-file-dialog-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.server-file-dialog-header h2 {
+  margin: 0;
+  font-size: 16px;
+  font-weight: 600;
+}
+
+.server-file-toolbar {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.server-file-path-input {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.server-file-list {
+  flex: 1 1 auto;
+  min-height: 260px;
+  max-height: 44vh;
+  overflow-y: auto;
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  background: var(--surface);
+  padding: 4px;
+}
+
+.server-file-row {
+  display: grid;
+  grid-template-columns: 20px minmax(0, 1fr) 88px;
+  align-items: center;
+  gap: 8px;
+  padding: 5px 8px;
+  border-radius: 3px;
+  cursor: pointer;
+  user-select: none;
+  font-size: 14px;
+}
+
+.server-file-row:hover {
+  background: rgba(255, 255, 255, 0.06);
+}
+
+.server-file-row.selected {
+  background: rgba(255, 136, 0, 0.2);
+  outline: 1px solid rgba(255, 136, 0, 0.65);
+}
+
+.server-file-row-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--muted);
+}
+
+.server-file-row.is-dir .server-file-row-icon {
+  color: var(--accent);
+}
+
+.server-file-row-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.server-file-row-size {
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+  font-size: 12px;
+  color: var(--muted);
+}
+
+.server-file-empty {
+  padding: 24px 12px;
+  text-align: center;
+  color: var(--muted);
+  font-size: 14px;
+}
+
+.server-file-error {
+  color: #ff6b6b;
+  font-size: 13px;
+}
+
+.server-file-save-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.server-file-save-row label {
+  font-size: 14px;
+  white-space: nowrap;
+}
+
+.server-file-save-input {
+  flex: 1 1 auto;
+}
+
+.server-file-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.server-file-filters {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.server-file-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-left: auto;
+}

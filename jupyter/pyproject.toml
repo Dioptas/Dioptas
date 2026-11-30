@@ -1,0 +1,29 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "dioptas-jupyter"
+version = "0.14.0rc6"
+description = "JupyterLab Launcher integration for Dioptas (via jupyter-server-proxy)"
+readme = "README.md"
+requires-python = ">=3.9"
+dependencies = [
+    "jupyter-server-proxy>=4.0",
+]
+
+[project.entry-points."jupyter_serverproxy_servers"]
+dioptas = "dioptas_jupyter:setup_dioptas"
+
+[tool.setuptools.packages.find]
+include = ["dioptas_jupyter*"]
+
+[tool.setuptools.package-data]
+dioptas_jupyter = [
+    "dioptas.svg",
+    "_bin/*",
+    "_dist/*",
+    "_dist/**/*",
+    "_resources/*",
+    "_resources/**/*",
+]

@@ -2,7 +2,7 @@
 # a single lockfile and a single target directory.
 [workspace]
 resolver = "3"
-members = ["backend", "contract", "src-tauri"]
+members = ["backend", "contract", "src-tauri", "web-server"]
 # Isolated crates with their own lockfiles, and the reviewed vendored sources.
 exclude = ["artifacts", "scripts", "security", "vendor"]
 

@@ -1,0 +1,93 @@
+"""Jupyter Server Proxy entry point for Dioptas.
+
+Registers a "Dioptas" tile in JupyterLab's '+' Launcher that opens Dioptas
+in its own full browser tab backed by the native Rust `dioptas-web` server
+and `dioptas-processor`.
+"""
+
+from __future__ import annotations
+
+import os
+import shutil
+from pathlib import Path
+
+_PKG_DIR = Path(__file__).resolve().parent
+
+
+def _exe(name: str) -> str:
+    return f"{name}.exe" if os.name == "nt" else name
+
+
+def _find_dioptas_web() -> str:
+    explicit = os.environ.get("DIOPTAS_WEB_BIN")
+    if explicit:
+        return explicit
+
+    exe_name = _exe("dioptas-web")
+    bundled = _PKG_DIR / "_bin" / exe_name
+    if bundled.is_file():
+        return str(bundled)
+
+    on_path = shutil.which(exe_name)
+    if on_path:
+        return on_path
+
+    # Editable checkout fallback: <repo>/jupyter/dioptas_jupyter/__init__.py -> <repo>/target/
+    repo_root = _PKG_DIR.parents[1]
+    for profile in ("release", "debug"):
+        candidate = repo_root / "target" / profile / exe_name
+        if candidate.is_file():
+            return str(candidate)
+
+    return exe_name
+
+
+def _bundled_or_env(env_var: str, rel: str, must_be_file: bool = False) -> str | None:
+    explicit = os.environ.get(env_var)
+    if explicit:
+        return explicit
+    candidate = _PKG_DIR / rel
+    if (candidate.is_file() if must_be_file else candidate.is_dir()):
+        return str(candidate)
+    return None
+
+
+def setup_dioptas() -> dict:
+    icon_path = _PKG_DIR / "dioptas.svg"
+
+    def _command(port: int) -> list[str]:
+        cmd = [
+            _find_dioptas_web(),
+            "--host",
+            "127.0.0.1",
+            "--port",
+            str(port),
+        ]
+        dist = _bundled_or_env("DIOPTAS_WEB_DIST", "_dist")
+        if dist:
+            cmd.extend(["--dist", dist])
+        processor = _bundled_or_env(
+            "DIOPTAS_NATIVE_PROCESSOR", f"_bin/{_exe('dioptas-processor')}", must_be_file=True
+        )
+        if processor:
+            cmd.extend(["--processor", processor])
+        resources = _bundled_or_env("DIOPTAS_RESOURCE_DIR", "_resources")
+        if resources:
+            cmd.extend(["--resource-dir", resources])
+        root = os.environ.get("DIOPTAS_WEB_ROOT")
+        if root:
+            cmd.extend(["--root", root])
+        if os.environ.get("DIOPTAS_WEB_EXAMPLE") == "1":
+            cmd.append("--example")
+        return cmd
+
+    return {
+        "command": _command,
+        "timeout": 20,
+        "new_browser_tab": True,
+        "launcher_entry": {
+            "enabled": True,
+            "title": "Dioptas",
+            "icon_path": str(icon_path),
+        },
+    }

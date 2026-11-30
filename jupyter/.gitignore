@@ -1,0 +1,7 @@
+dioptas_jupyter/_bin/
+dioptas_jupyter/_dist/
+dioptas_jupyter/_resources/
+build/
+dist/
+*.egg-info/
+__pycache__/

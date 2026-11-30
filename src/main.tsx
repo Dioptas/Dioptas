@@ -1,5 +1,6 @@
 import { DetachedDetectorWindow } from "./DetachedDetectorWindow";
 import { ApplicationErrorBoundary, ErrorReportHost } from "./ApplicationErrors";
+import { ServerFileDialogHost } from "./ServerFileDialog";
 import { createRoot } from "react-dom/client";
 import App from "./App";
 import { DetachedBatchWindow } from "./DetachedBatchWindow";
@@ -38,6 +39,7 @@ if (
   createRoot(document.getElementById("root")!).render(
     <>
       <ErrorReportHost />
+      <ServerFileDialogHost />
       <ApplicationErrorBoundary>
         {(isTauri() && getCurrentWindow().label === "detector-window") ||
         new URLSearchParams(location.search).has("detector_window") ? (
