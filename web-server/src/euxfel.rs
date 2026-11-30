@@ -11,7 +11,12 @@ use std::{
     io::{BufRead, BufReader, Write},
     path::{Path, PathBuf},
     process::{Child, ChildStdin, ChildStdout, Command, Stdio},
-    sync::Mutex,
+    sync::{
+        Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
+    thread,
+    time::Duration,
 };
 
 #[derive(Clone, Debug)]
@@ -87,7 +92,7 @@ fn probe_extra_data(python: &Path, script: &Path) -> bool {
 
 pub struct EuxfelWorker {
     child: Child,
-    stdin: ChildStdin,
+    stdin: Option<ChildStdin>,
     stdout: BufReader<ChildStdout>,
 }
 
@@ -112,15 +117,19 @@ impl EuxfelWorker {
         let stdout = BufReader::new(child.stdout.take().ok_or("Missing worker stdout")?);
         Ok(Self {
             child,
-            stdin,
+            stdin: Some(stdin),
             stdout,
         })
     }
 
     pub fn call(&mut self, request: &Value) -> Result<Value, String> {
+        let stdin = self
+            .stdin
+            .as_mut()
+            .ok_or("EXtra-data worker stdin is closed.")?;
         let line = serde_json::to_string(request).map_err(|e| e.to_string())?;
-        writeln!(self.stdin, "{line}").map_err(|e| format!("EXtra-data write failed: {e}"))?;
-        self.stdin
+        writeln!(stdin, "{line}").map_err(|e| format!("EXtra-data write failed: {e}"))?;
+        stdin
             .flush()
             .map_err(|e| format!("EXtra-data flush failed: {e}"))?;
         let mut reply = String::new();
@@ -137,6 +146,14 @@ impl EuxfelWorker {
 
 impl Drop for EuxfelWorker {
     fn drop(&mut self) {
+        // Close stdin first so Python's `finally: session.cleanup()` removes `/dev/shm` temp files.
+        let _ = self.stdin.take();
+        for _ in 0..20 {
+            if matches!(self.child.try_wait(), Ok(Some(_))) {
+                return;
+            }
+            thread::sleep(Duration::from_millis(25));
+        }
         let _ = self.child.kill();
         let _ = self.child.wait();
     }
@@ -154,6 +171,9 @@ pub struct EuxfelSessionBridge {
     config: EuxfelConfig,
     worker: Mutex<Option<EuxfelWorker>>,
     active: Mutex<Option<ActiveEuxfel>>,
+    generation: AtomicU64,
+    /// Serializes (worker frame write -> processor open_external_frame) per WS session.
+    pub step_lock: tokio::sync::Mutex<()>,
 }
 
 impl EuxfelSessionBridge {
@@ -162,15 +182,39 @@ impl EuxfelSessionBridge {
             config,
             worker: Mutex::new(None),
             active: Mutex::new(None),
+            generation: AtomicU64::new(1),
+            step_lock: tokio::sync::Mutex::new(()),
         }
+    }
+
+    pub fn enabled(&self) -> bool {
+        self.config.enabled
+    }
+
+    pub fn generation(&self) -> u64 {
+        self.generation.load(Ordering::SeqCst)
     }
 
     pub fn active(&self) -> Option<ActiveEuxfel> {
         self.active.lock().unwrap().clone()
     }
 
-    pub fn set_active(&self, state: Option<ActiveEuxfel>) {
-        *self.active.lock().unwrap() = state;
+    pub fn set_active_if_generation(&self, expected_gen: u64, state: ActiveEuxfel) -> bool {
+        if self.generation.load(Ordering::SeqCst) != expected_gen {
+            return false;
+        }
+        *self.active.lock().unwrap() = Some(state);
+        true
+    }
+
+    pub fn clear_active(&self) {
+        self.generation.fetch_add(1, Ordering::SeqCst);
+        *self.active.lock().unwrap() = None;
+    }
+
+    pub fn close_worker(&self) {
+        self.clear_active();
+        let _ = self.worker.lock().unwrap().take();
     }
 
     pub fn call(&self, request: Value) -> Result<Value, String> {
@@ -226,7 +270,17 @@ pub async fn list_runs(
             "EXtra-data integration is not enabled on this server.".into(),
         ));
     }
-    let data = query.data.unwrap_or_else(|| "proc".into());
+    let data = query
+        .data
+        .unwrap_or_else(|| "proc".into())
+        .trim()
+        .to_ascii_lowercase();
+    if data != "proc" && data != "raw" {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "data must be 'proc' or 'raw'.".into(),
+        ));
+    }
     let proposal = query.proposal;
     let reply = tokio::task::spawn_blocking(move || {
         let mut worker = EuxfelWorker::spawn(&config)?;

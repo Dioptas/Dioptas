@@ -118,7 +118,7 @@ function joinServerPath(dir: string, filename: string): string {
 }
 
 export function ServerFileDialogHost() {
-  const [active, setActive] = useState<ActivePrompt | null>(null);
+  const [queue, setQueue] = useState<ActivePrompt[]>([]);
   const lastDirRef = useRef<string>("");
 
   useEffect(() => {
@@ -126,23 +126,30 @@ export function ServerFileDialogHost() {
     registerServerFileChooser(
       (request) =>
         new Promise<WebChooserResult>((resolve) => {
-          setActive({ request, resolve });
+          setQueue((prev) => [...prev, { request, resolve }]);
         }),
     );
-    return () => registerServerFileChooser(null);
+    return () => {
+      registerServerFileChooser(null);
+      setQueue((prev) => {
+        for (const item of prev) item.resolve(null);
+        return [];
+      });
+    };
   }, []);
 
+  const active = queue[0] ?? null;
   if (!active) return null;
 
   return (
     <ServerFileDialogModal
-      key={`${active.request.title}:${active.request.kind}:${active.request.directory ?? ""}`}
+      key={`${active.request.action}:${active.request.title}:${active.request.kind}:${active.request.directory ?? ""}`}
       request={active.request}
       initialDirectory={active.request.directory || lastDirRef.current || ""}
       onDone={(selection, visitedDir) => {
         if (visitedDir) lastDirRef.current = visitedDir;
         const { resolve } = active;
-        setActive(null);
+        setQueue((prev) => prev.slice(1));
         resolve(selection);
       }}
     />
@@ -158,11 +165,7 @@ function ServerFileDialogModal({
   initialDirectory: string;
   onDone: (selection: WebChooserResult, visitedDir?: string) => void;
 }) {
-  const showEuxfelTab =
-    isEuxfelEnabled() &&
-    request.kind === "openFile" &&
-    request.targetField === "path" &&
-    !request.directReturn;
+  const showEuxfelTab = isEuxfelEnabled() && request.allowEuxfel;
   const [tab, setTab] = useState<"files" | "euxfel">("files");
   const [proposalInput, setProposalInput] = useState(() => {
     try {
@@ -190,10 +193,13 @@ function ServerFileDialogModal({
   const [bookmarks, setBookmarks] = useState<string[]>(() => loadBookmarks());
   const [creatingFolder, setCreatingFolder] = useState(false);
   const [newFolderName, setNewFolderName] = useState("");
+  const [overwriteTarget, setOverwriteTarget] = useState<string | null>(null);
   const [busyMessage, setBusyMessage] = useState("");
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState("");
   const lastClickIndexRef = useRef<number | null>(null);
+  const fetchSeqRef = useRef(0);
+  const euxfelSeqRef = useRef(0);
 
   const activeFilter = request.filters[filterIndex];
   const isFolderMode = request.kind === "pickFolder";
@@ -201,9 +207,15 @@ function ServerFileDialogModal({
   const isMultiMode = request.kind === "openFiles";
 
   const fetchDir = useCallback(
-    async (targetPath: string, preserveSelection?: string[]) => {
+    async (
+      targetPath: string,
+      preserveSelection?: string[],
+      fallbackOnFailure = false,
+    ) => {
+      const seq = ++fetchSeqRef.current;
       setLoading(true);
       setError("");
+      setOverwriteTarget(null);
       try {
         const url = resolveWebUrl("api/fs");
         if (targetPath) url.searchParams.set("path", targetPath);
@@ -216,25 +228,31 @@ function ServerFileDialogModal({
 
         const res = await fetch(url.toString());
         if (!res.ok) {
+          if (fallbackOnFailure && targetPath) {
+            // Stale initial directory (e.g. removed folder): fall back to server startDir.
+            return void fetchDir("", preserveSelection, false);
+          }
           const text = await res.text();
           throw new Error(text || `HTTP ${res.status}`);
         }
         const data = (await res.json()) as FsListing;
+        if (seq !== fetchSeqRef.current) return;
         setListing(data);
         setPathInput(data.path);
         setSelectedPaths(preserveSelection ?? []);
         lastClickIndexRef.current = null;
       } catch (err) {
+        if (seq !== fetchSeqRef.current) return;
         setError(err instanceof Error ? err.message : String(err));
       } finally {
-        setLoading(false);
+        if (seq === fetchSeqRef.current) setLoading(false);
       }
     },
     [activeFilter, isFolderMode, showHidden],
   );
 
   useEffect(() => {
-    void fetchDir(pathInput || initialDirectory);
+    void fetchDir(pathInput || initialDirectory, undefined, !listing);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [filterIndex, showHidden]);
 
@@ -303,7 +321,10 @@ function ServerFileDialogModal({
     try {
       const res = await fetch(resolveWebUrl("api/fs/mkdir").toString(), {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: {
+          "Content-Type": "application/json",
+          "X-Dioptas-Request": "1",
+        },
         body: JSON.stringify({ parent: currentDir, name }),
       });
       if (!res.ok) {
@@ -342,6 +363,7 @@ function ServerFileDialogModal({
           url.searchParams.set("filename", file.name);
           const res = await fetch(url.toString(), {
             method: "POST",
+            headers: { "X-Dioptas-Request": "1" },
             body: file,
           });
           if (!res.ok) {
@@ -389,6 +411,7 @@ function ServerFileDialogModal({
       } catch {
         /* ignore */
       }
+      const seq = ++euxfelSeqRef.current;
       setEuxfelLoading(true);
       setEuxfelError("");
       try {
@@ -401,15 +424,17 @@ function ServerFileDialogModal({
           throw new Error(text || `HTTP ${res.status}`);
         }
         const data = (await res.json()) as { runs?: EuxfelRunEntry[] };
+        if (seq !== euxfelSeqRef.current) return;
         const runs = data.runs ?? [];
         setEuxfelRuns(runs);
         setSelectedRun(runs[runs.length - 1] ?? null);
       } catch (err) {
+        if (seq !== euxfelSeqRef.current) return;
         setEuxfelError(err instanceof Error ? err.message : String(err));
         setEuxfelRuns([]);
         setSelectedRun(null);
       } finally {
-        setEuxfelLoading(false);
+        if (seq === euxfelSeqRef.current) setEuxfelLoading(false);
       }
     },
     [],
@@ -461,7 +486,15 @@ function ServerFileDialogModal({
     if (isSaveMode) {
       const name = saveName.trim();
       if (!name || !currentDir) return;
-      onDone([joinServerPath(currentDir, name)], currentDir);
+      const target = joinServerPath(currentDir, name);
+      const exists = listing?.entries.some(
+        (e) => !e.isDir && (e.name === name || e.path === target),
+      );
+      if (exists && overwriteTarget !== target) {
+        setOverwriteTarget(target);
+        return;
+      }
+      onDone([target], currentDir);
       return;
     }
     const chosenFiles = selectedPaths.filter((p) => {
@@ -517,7 +550,13 @@ function ServerFileDialogModal({
       void fetchDir(entry.path);
       return;
     }
-    if (isSaveMode || !isFolderMode) {
+    if (isSaveMode) {
+      setSaveName(entry.name);
+      setSelectedPaths([entry.path]);
+      setOverwriteTarget(entry.path);
+      return;
+    }
+    if (!isFolderMode) {
       onDone([entry.path], currentDir);
     }
   };
@@ -540,7 +579,9 @@ function ServerFileDialogModal({
       : isFolderMode
         ? "Choose folder"
         : isSaveMode
-          ? "Save"
+          ? overwriteTarget
+            ? "Replace file"
+            : "Save"
           : isMultiMode && selectedPaths.length > 1
             ? `Open (${selectedPaths.length})`
             : "Open";
@@ -1003,7 +1044,10 @@ function ServerFileDialogModal({
             id="server-file-save-name"
             className="server-file-save-input"
             value={saveName}
-            onChange={(e) => setSaveName(e.target.value)}
+            onChange={(e) => {
+              setSaveName(e.target.value);
+              setOverwriteTarget(null);
+            }}
             onKeyDown={(e) => {
               if (e.key === "Enter" && canConfirm) {
                 e.preventDefault();
@@ -1011,6 +1055,11 @@ function ServerFileDialogModal({
               }
             }}
           />
+        </div>
+      )}
+      {isSaveMode && overwriteTarget && (
+        <div role="alert" className="server-file-error">
+          File already exists. Click &ldquo;Replace file&rdquo; to overwrite it.
         </div>
       )}
         </>

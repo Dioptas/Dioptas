@@ -16,10 +16,21 @@ import "./euxfelRunBar.css";
 export function EuxfelRunBar() {
   const [state, setState] = useState<EuxfelRunState | null>(null);
   const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+  const [offsetDraft, setOffsetDraft] = useState("0");
+  const [windowDraft, setWindowDraft] = useState("0");
 
   useEffect(() => {
     if (!isEuxfelEnabled()) return;
-    return subscribeEuxfelState(setState);
+    return subscribeEuxfelState((next) => {
+      setState(next);
+      if (next) {
+        setOffsetDraft(String(next.pulsePicker.offset));
+        setWindowDraft(String(next.pulsePicker.window));
+      } else {
+        setError("");
+      }
+    });
   }, []);
 
   if (!isEuxfelEnabled() || !state) return null;
@@ -31,23 +42,53 @@ export function EuxfelRunBar() {
     }>,
   ) => {
     setBusy(true);
+    setError("");
     try {
-      await runEuxfelAction("euxfel_configure", {
+      const res = await runEuxfelAction("euxfel_configure", {
         pulseMode: patch.pulseMode ?? state.pulseMode,
         pulsePicker: {
           ...state.pulsePicker,
           ...(patch.pulsePicker ?? {}),
         },
       });
+      if (!res.ok) setError(res.error ?? "Could not update EuXFEL settings.");
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
     } finally {
       setBusy(false);
     }
   };
 
+  const commitOffset = () => {
+    const parsed = Number(offsetDraft.trim());
+    if (!Number.isInteger(parsed)) {
+      setOffsetDraft(String(state.pulsePicker.offset));
+      return;
+    }
+    if (parsed !== state.pulsePicker.offset) {
+      void applyConfig({ pulsePicker: { offset: parsed } });
+    }
+  };
+
+  const commitWindow = () => {
+    const parsed = Number(windowDraft.trim());
+    if (!Number.isInteger(parsed) || parsed < 0 || parsed > 50) {
+      setWindowDraft(String(state.pulsePicker.window));
+      return;
+    }
+    if (parsed !== state.pulsePicker.window) {
+      void applyConfig({ pulsePicker: { window: parsed } });
+    }
+  };
+
   const stepRun = async (direction: -1 | 1) => {
     setBusy(true);
+    setError("");
     try {
-      await runEuxfelAction("euxfel_step_run", { direction });
+      const res = await runEuxfelAction("euxfel_step_run", { direction });
+      if (!res.ok) setError(res.error ?? "Could not switch EuXFEL run.");
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
     } finally {
       setBusy(false);
     }
@@ -126,14 +167,17 @@ export function EuxfelRunBar() {
             <label htmlFor="euxfel-pp-offset">Offset</label>
             <Input
               id="euxfel-pp-offset"
-              type="number"
+              type="text"
+              inputMode="numeric"
               className="euxfel-run-num"
               disabled={busy}
-              value={String(state.pulsePicker.offset)}
-              onChange={(e) => {
-                const v = Number(e.target.value);
-                if (Number.isInteger(v)) {
-                  void applyConfig({ pulsePicker: { offset: v } });
+              value={offsetDraft}
+              onChange={(e) => setOffsetDraft(e.target.value)}
+              onBlur={commitOffset}
+              onKeyDown={(e) => {
+                if (e.key === "Enter") {
+                  e.preventDefault();
+                  commitOffset();
                 }
               }}
             />
@@ -142,16 +186,17 @@ export function EuxfelRunBar() {
             <label htmlFor="euxfel-pp-window">±</label>
             <Input
               id="euxfel-pp-window"
-              type="number"
-              min={0}
-              max={10}
+              type="text"
+              inputMode="numeric"
               className="euxfel-run-num"
               disabled={busy}
-              value={String(state.pulsePicker.window)}
-              onChange={(e) => {
-                const v = Number(e.target.value);
-                if (Number.isInteger(v) && v >= 0) {
-                  void applyConfig({ pulsePicker: { window: v } });
+              value={windowDraft}
+              onChange={(e) => setWindowDraft(e.target.value)}
+              onBlur={commitWindow}
+              onKeyDown={(e) => {
+                if (e.key === "Enter") {
+                  e.preventDefault();
+                  commitWindow();
                 }
               }}
             />
@@ -174,6 +219,12 @@ export function EuxfelRunBar() {
           <option value="mean">Train mean</option>
           <option value="sum">Train sum</option>
         </Select>
+      )}
+
+      {error && (
+        <span role="alert" className="euxfel-run-error">
+          {error}
+        </span>
       )}
     </div>
   );

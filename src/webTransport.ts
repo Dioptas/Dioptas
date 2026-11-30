@@ -54,10 +54,12 @@ export interface WebFileFilter {
 }
 
 export interface WebChooserRequest {
+  action: string;
   kind: "openFile" | "openFiles" | "saveFile" | "pickFolder";
   title: string;
   targetField: string;
   directReturn: boolean;
+  allowEuxfel: boolean;
   directory?: string | null;
   defaultName?: string | null;
   filters: WebFileFilter[];
@@ -117,12 +119,25 @@ export function registerEuxfelRefresh(refresh: (() => Promise<void>) | null) {
 export async function runEuxfelAction(
   action: "euxfel_configure" | "euxfel_step_run",
   payload: Record<string, unknown>,
-) {
-  if (!activeWebTransport) return;
-  await activeWebTransport.invoke(action, payload, [], {});
+): Promise<{ ok: boolean; error?: string }> {
+  if (!activeWebTransport) {
+    return { ok: false, error: "Web transport is not connected." };
+  }
+  const packet = await activeWebTransport.invoke(action, payload, [], {});
+  const result = inspectHeaderResult(packet);
+  if (result && result.ok === false) {
+    return {
+      ok: false,
+      error:
+        typeof result.error === "string"
+          ? result.error
+          : "EuXFEL command failed.",
+    };
+  }
   if (euxfelWorkspaceRefresh) {
     await euxfelWorkspaceRefresh();
   }
+  return { ok: true };
 }
 
 /** Resolve a relative API/WS path cleanly under any JupyterHub subpath. */
@@ -135,10 +150,20 @@ export function resolveWebUrl(relativePath: string): URL {
   return new URL(relativePath.replace(/^\//, ""), base);
 }
 
+function supportsDeflateRaw(): boolean {
+  if (typeof DecompressionStream === "undefined") return false;
+  try {
+    new DecompressionStream("deflate-raw");
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 export function resolveWebSocketUrl(): string {
   const url = resolveWebUrl("ws");
   url.protocol = url.protocol === "https:" ? "wss:" : "ws:";
-  if (typeof DecompressionStream !== "undefined") {
+  if (supportsDeflateRaw()) {
     url.searchParams.set("compress", "deflate-raw");
   }
   return url.toString();
@@ -205,34 +230,57 @@ interface PendingCall {
 export class WebSocketTransport {
   private socket: WebSocket | null = null;
   private connecting: Promise<WebSocket> | null = null;
+  private hasConnectedOnce = false;
+  private sessionLost = false;
   private nextId = 1;
   private pending = new Map<number, PendingCall>();
 
   private connect(): Promise<WebSocket> {
+    if (this.sessionLost) {
+      return Promise.reject(
+        new Error(
+          "The Dioptas server session disconnected and was reset. Reload this tab to start a fresh session.",
+        ),
+      );
+    }
     if (this.socket && this.socket.readyState === WebSocket.OPEN) {
       return Promise.resolve(this.socket);
     }
     if (this.connecting) return this.connecting;
 
     this.connecting = new Promise<WebSocket>((resolve, reject) => {
+      let settled = false;
       const ws = new WebSocket(resolveWebSocketUrl());
       ws.binaryType = "arraybuffer";
       ws.onopen = () => {
+        settled = true;
+        this.hasConnectedOnce = true;
         this.socket = ws;
         this.connecting = null;
         resolve(ws);
       };
       ws.onerror = () => {
-        if (this.connecting) {
+        if (!settled) {
+          settled = true;
           this.connecting = null;
           reject(new Error("Cannot connect to the Dioptas web server."));
         }
       };
       ws.onclose = () => {
-        this.socket = null;
-        this.connecting = null;
+        if (!settled) {
+          settled = true;
+          this.connecting = null;
+          reject(new Error("Connection to the Dioptas web server was closed."));
+        }
+        if (this.socket === ws) {
+          this.socket = null;
+        }
+        if (this.hasConnectedOnce) {
+          this.sessionLost = true;
+          publishEuxfelState(null);
+        }
         const error = new Error(
-          "Connection to the Dioptas web server was closed.",
+          "The Dioptas server session disconnected. Reload this tab to start a fresh session.",
         );
         for (const waiter of this.pending.values()) waiter.reject(error);
         this.pending.clear();
@@ -246,6 +294,19 @@ export class WebSocketTransport {
         const high = view.getUint32(4, true);
         const id = low + high * 0x1_0000_0000;
         const flags = view.getUint8(8);
+        if (id === 0) {
+          void decodeWirePayload(event.data, flags).then((buf) => {
+            const res = inspectHeaderResult(buf);
+            const msg =
+              typeof res?.error === "string"
+                ? res.error
+                : "Dioptas server failed to start the processor.";
+            const err = new Error(msg);
+            for (const waiter of this.pending.values()) waiter.reject(err);
+            this.pending.clear();
+          });
+          return;
+        }
         const waiter = this.pending.get(id);
         if (!waiter) return;
         this.pending.delete(id);

@@ -30,11 +30,8 @@ class _FakeKeyData:
         return self._data
 
     def data_counts(self, labelled=True):
-        if len(self.entry_shape) == 3:
-            per_train = self.entry_shape[0]
-        else:
-            per_train = 1
-        return {tid: per_train for tid in self._train_ids}
+        # Match real EXtra-data: 1 entry per train even when entry_shape is (pulses, y, x).
+        return {tid: 1 for tid in self._train_ids}
 
     def select_trains(self, selector):
         wanted = set(selector)

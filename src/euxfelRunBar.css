@@ -54,3 +54,8 @@
 .euxfel-run-num {
   width: 54px;
 }
+
+.euxfel-run-error {
+  color: #ff6b6b;
+  font-size: 12px;
+}

@@ -40,10 +40,12 @@ pub struct FileFilter {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ChooserRequest {
+    pub action: String,
     pub kind: ChooserKind,
     pub title: String,
     pub target_field: String,
     pub direct_return: bool,
+    pub allow_euxfel: bool,
     pub directory: Option<String>,
     pub default_name: Option<String>,
     pub filters: Vec<FileFilter>,
@@ -380,10 +382,12 @@ pub fn next_choice(action: &str, payload: &Value) -> Option<ChooserRequest> {
 
     if action == "choose_hdf5_companion" {
         return Some(ChooserRequest {
+            action: action.into(),
             kind: ChooserKind::OpenFile,
             title: "Choose the declared HDF5 source file".into(),
             target_field: "chosenPath".into(),
             direct_return: true,
+            allow_euxfel: false,
             directory,
             default_name: None,
             filters: vec![FileFilter {
@@ -396,10 +400,12 @@ pub fn next_choice(action: &str, payload: &Value) -> Option<ChooserRequest> {
 
     if folder_choice(action, payload) {
         return Some(ChooserRequest {
+            action: action.into(),
             kind: ChooserKind::PickFolder,
             title: "Choose folder".into(),
             target_field: "path".into(),
             direct_return: false,
+            allow_euxfel: false,
             directory,
             default_name: None,
             filters: Vec::new(),
@@ -435,12 +441,16 @@ pub fn next_choice(action: &str, payload: &Value) -> Option<ChooserRequest> {
             format!("Open {}", choice.label)
         };
 
+        let allow_euxfel = action == "open_image";
+
         if is_multi_file_action(action, payload) {
             return Some(ChooserRequest {
+                action: action.into(),
                 kind: ChooserKind::OpenFiles,
                 title,
                 target_field: "paths".into(),
                 direct_return: false,
+                allow_euxfel,
                 directory,
                 default_name: None,
                 filters,
@@ -470,10 +480,12 @@ pub fn next_choice(action: &str, payload: &Value) -> Option<ChooserRequest> {
                 Vec::new()
             };
             return Some(ChooserRequest {
+                action: action.into(),
                 kind: ChooserKind::SaveFile,
                 title,
                 target_field: "path".into(),
                 direct_return: false,
+                allow_euxfel: false,
                 directory,
                 default_name: Some(suggested.to_owned()),
                 filters,
@@ -482,10 +494,12 @@ pub fn next_choice(action: &str, payload: &Value) -> Option<ChooserRequest> {
         }
 
         return Some(ChooserRequest {
+            action: action.into(),
             kind: ChooserKind::OpenFile,
             title,
             target_field: "path".into(),
             direct_return: false,
+            allow_euxfel,
             directory,
             default_name: None,
             filters,
@@ -495,10 +509,12 @@ pub fn next_choice(action: &str, payload: &Value) -> Option<ChooserRequest> {
 
     if batch_image_output_choice(action, payload) {
         return Some(ChooserRequest {
+            action: action.into(),
             kind: ChooserKind::PickFolder,
             title: "Choose output directory".into(),
             target_field: "output_directory".into(),
             direct_return: false,
+            allow_euxfel: false,
             directory,
             default_name: None,
             filters: Vec::new(),

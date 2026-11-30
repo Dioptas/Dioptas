@@ -55,15 +55,14 @@ def _bundled_or_env(env_var: str, rel: str, must_be_file: bool = False) -> str |
 
 def setup_dioptas() -> dict:
     icon_path = _PKG_DIR / "dioptas.svg"
+    use_unix_socket = os.name == "posix" and os.environ.get("DIOPTAS_WEB_TCP") != "1"
 
-    def _command(port: int) -> list[str]:
-        cmd = [
-            _find_dioptas_web(),
-            "--host",
-            "127.0.0.1",
-            "--port",
-            str(port),
-        ]
+    def _command(port: int | None = None, unix_socket: str | None = None) -> list[str]:
+        cmd = [_find_dioptas_web()]
+        if unix_socket:
+            cmd.extend(["--unix-socket", unix_socket])
+        else:
+            cmd.extend(["--host", "127.0.0.1", "--port", str(port or 8080)])
         dist = _bundled_or_env("DIOPTAS_WEB_DIST", "_dist")
         if dist:
             cmd.extend(["--dist", dist])
@@ -82,10 +81,11 @@ def setup_dioptas() -> dict:
             cmd.append("--example")
         worker_script = _PKG_DIR / "euxfel_worker.py"
         if worker_script.is_file():
-            cmd.extend(["--euxfel-python", sys.executable, "--euxfel-worker", str(worker_script)])
+            euxfel_python = os.environ.get("DIOPTAS_EUXFEL_PYTHON") or sys.executable
+            cmd.extend(["--euxfel-python", euxfel_python, "--euxfel-worker", str(worker_script)])
         return cmd
 
-    return {
+    cfg: dict = {
         "command": _command,
         "timeout": 20,
         "new_browser_tab": True,
@@ -95,3 +95,6 @@ def setup_dioptas() -> dict:
             "icon_path": str(icon_path),
         },
     }
+    if use_unix_socket:
+        cfg["unix_socket"] = True
+    return cfg

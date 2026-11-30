@@ -810,6 +810,17 @@ impl Session {
                     .unwrap_or_default();
                 self.control.check()?;
                 let mut candidate = Image::prepare(Path::new(data_path), &json!({}))?;
+                candidate.read(0)?;
+                let coordinates_changed = self
+                    .image
+                    .as_ref()
+                    .is_some_and(|old| old.source_shape != candidate.source_shape);
+                if coordinates_changed {
+                    self.reset_image_coordinates(candidate.source_shape);
+                }
+                self.assign_image_detector(&candidate)?;
+                candidate.orient(&self.settings.transformations, &self.control)?;
+                self.settings.geometry.sync_shape(candidate.shape)?;
                 candidate.path = PathBuf::from(display_path);
                 candidate.frame = frame.min(frames - 1);
                 candidate.frames = frames;

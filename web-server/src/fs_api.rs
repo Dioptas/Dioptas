@@ -1,19 +1,22 @@
-//! Server-side filesystem browsing and download endpoints for `dioptas-web`.
+//! Server-side filesystem browsing, mkdir, streaming download, and upload endpoints.
 
 use axum::{
     Json,
     body::{Body, Bytes},
     extract::{Query, State},
-    http::{HeaderValue, StatusCode, header},
+    http::{HeaderMap, HeaderValue, StatusCode, header},
     response::{IntoResponse, Response},
 };
 use serde::{Deserialize, Serialize};
 use std::{
     cmp::Ordering,
     fs,
-    path::{Path, PathBuf},
+    path::{Component, Path, PathBuf},
     time::UNIX_EPOCH,
 };
+use tokio_util::io::ReaderStream;
+
+const MAX_DIR_ENTRIES: usize = 10_000;
 
 #[derive(Clone, Debug)]
 pub struct FsConfig {
@@ -52,6 +55,7 @@ pub struct FsListing {
     pub start_dir: String,
     pub home_dir: Option<String>,
     pub entries: Vec<FsEntry>,
+    pub truncated: bool,
 }
 
 #[derive(Deserialize)]
@@ -82,24 +86,50 @@ pub struct UploadResult {
     pub size: usize,
 }
 
+/// Require a non-CORS-safelisted header on mutating POST endpoints so other
+/// browser tabs cannot forge cross-site `no-cors` POST requests.
+fn require_csrf_header(headers: &HeaderMap) -> Result<(), (StatusCode, String)> {
+    let ok = headers
+        .get("x-dioptas-request")
+        .and_then(|v| v.to_str().ok())
+        == Some("1");
+    if !ok {
+        return Err((
+            StatusCode::FORBIDDEN,
+            "Missing required X-Dioptas-Request header.".into(),
+        ));
+    }
+    Ok(())
+}
+
 fn validate_single_segment(name: &str) -> Result<&str, (StatusCode, String)> {
     let trimmed = name.trim();
-    if trimmed.is_empty()
-        || trimmed == "."
-        || trimmed == ".."
-        || trimmed.contains(['/', '\\', '\0'])
-    {
+    if trimmed.is_empty() || trimmed.contains(['/', '\\', '\0']) {
         return Err((
             StatusCode::BAD_REQUEST,
             "Name must be a single valid file or folder name.".into(),
         ));
     }
-    Ok(trimmed)
+    let mut comps = Path::new(trimmed).components();
+    match (comps.next(), comps.next()) {
+        (Some(Component::Normal(_)), None) => Ok(trimmed),
+        _ => Err((
+            StatusCode::BAD_REQUEST,
+            "Name must be a single valid file or folder name.".into(),
+        )),
+    }
 }
 
-fn canonical_within_root(target: &Path, root: Option<&Path>) -> Result<PathBuf, (StatusCode, String)> {
-    let resolved = fs::canonicalize(target)
-        .map_err(|e| (StatusCode::BAD_REQUEST, format!("Cannot access {}: {e}", target.display())))?;
+fn canonical_within_root(
+    target: &Path,
+    root: Option<&Path>,
+) -> Result<PathBuf, (StatusCode, String)> {
+    let resolved = fs::canonicalize(target).map_err(|e| {
+        (
+            StatusCode::BAD_REQUEST,
+            format!("Cannot access {}: {e}", target.display()),
+        )
+    })?;
     if let Some(root) = root {
         let canonical_root = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
         if !resolved.starts_with(&canonical_root) {
@@ -177,6 +207,16 @@ pub async fn list_directory(
     State(config): State<FsConfig>,
     Query(query): Query<ListQuery>,
 ) -> Result<Json<FsListing>, (StatusCode, String)> {
+    tokio::task::spawn_blocking(move || list_directory_blocking(&config, query))
+        .await
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+        .map(Json)
+}
+
+fn list_directory_blocking(
+    config: &FsConfig,
+    query: ListQuery,
+) -> Result<FsListing, (StatusCode, String)> {
     let requested = query
         .path
         .as_deref()
@@ -192,6 +232,11 @@ pub async fn list_directory(
         dir
     };
 
+    let canonical_root = config
+        .root
+        .as_ref()
+        .map(|r| fs::canonicalize(r).unwrap_or_else(|_| r.clone()));
+
     let extensions: Vec<String> = query
         .extensions
         .as_deref()
@@ -203,22 +248,34 @@ pub async fn list_directory(
     let folders_only = query.folders_only.unwrap_or(false);
     let show_hidden = query.show_hidden.unwrap_or(false);
 
-    let read_dir = fs::read_dir(&dir)
-        .map_err(|e| (StatusCode::BAD_REQUEST, format!("Cannot read {}: {e}", dir.display())))?;
+    let read_dir = fs::read_dir(&dir).map_err(|e| {
+        (
+            StatusCode::BAD_REQUEST,
+            format!("Cannot read {}: {e}", dir.display()),
+        )
+    })?;
 
     let mut entries = Vec::new();
+    let mut truncated = false;
     for entry in read_dir.flatten() {
         let name = entry.file_name().to_string_lossy().into_owned();
         if !show_hidden && name.starts_with('.') {
             continue;
         }
         let path = entry.path();
-        let meta = fs::metadata(&path).ok();
-        let is_dir = meta.as_ref().map(|m| m.is_dir()).unwrap_or(false);
-        if !is_dir {
-            if folders_only || !matches_extensions(&name, &extensions) {
+        if let Some(root) = &canonical_root {
+            if let Ok(resolved) = fs::canonicalize(&path) {
+                if !resolved.starts_with(root) {
+                    continue;
+                }
+            } else {
                 continue;
             }
+        }
+        let meta = fs::metadata(&path).ok();
+        let is_dir = meta.as_ref().map(|m| m.is_dir()).unwrap_or(false);
+        if !is_dir && (folders_only || !matches_extensions(&name, &extensions)) {
+            continue;
         }
         let size = if is_dir {
             None
@@ -238,6 +295,10 @@ pub async fn list_directory(
             size,
             modified_ms,
         });
+        if entries.len() >= MAX_DIR_ENTRIES {
+            truncated = true;
+            break;
+        }
     }
 
     entries.sort_by(|a, b| {
@@ -247,61 +308,80 @@ pub async fn list_directory(
     });
 
     let parent = dir.parent().and_then(|p| {
-        if let Some(root) = &config.root {
-            let canonical_root = fs::canonicalize(root).unwrap_or_else(|_| root.clone());
-            if !p.starts_with(&canonical_root) {
-                return None;
-            }
+        if let Some(root) = &canonical_root
+            && !p.starts_with(root)
+        {
+            return None;
         }
         Some(p.to_string_lossy().into_owned())
     });
 
-    Ok(Json(FsListing {
+    let home_dir = config.home_dir.as_ref().and_then(|h| {
+        let ch = fs::canonicalize(h).ok()?;
+        if let Some(root) = &canonical_root
+            && !ch.starts_with(root)
+        {
+            return None;
+        }
+        Some(ch.to_string_lossy().into_owned())
+    });
+
+    Ok(FsListing {
         path: dir.to_string_lossy().into_owned(),
         parent,
-        root: config.root.as_ref().map(|r| r.to_string_lossy().into_owned()),
+        root: canonical_root.map(|r| r.to_string_lossy().into_owned()),
         start_dir: config.start_dir.to_string_lossy().into_owned(),
-        home_dir: config
-            .home_dir
-            .as_ref()
-            .filter(|h| {
-                config
-                    .root
-                    .as_ref()
-                    .is_none_or(|r| h.starts_with(r))
-            })
-            .map(|h| h.to_string_lossy().into_owned()),
+        home_dir,
         entries,
-    }))
+        truncated,
+    })
 }
 
 pub async fn download_file(
     State(config): State<FsConfig>,
     Query(query): Query<DownloadQuery>,
 ) -> Result<Response, (StatusCode, String)> {
-    let target = canonical_within_root(Path::new(&query.path), config.root.as_deref())?;
-    if !target.is_file() {
+    let target = tokio::task::spawn_blocking(move || {
+        canonical_within_root(Path::new(&query.path), config.root.as_deref())
+    })
+    .await
+    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))??;
+
+    let meta = tokio::fs::metadata(&target)
+        .await
+        .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+    if !meta.is_file() {
         return Err((StatusCode::BAD_REQUEST, "Not a regular file".into()));
     }
-    let bytes = tokio::fs::read(&target)
+    let file = tokio::fs::File::open(&target)
         .await
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let stream = ReaderStream::new(file);
+
     let filename = target
         .file_name()
         .and_then(|n| n.to_str())
         .unwrap_or("download");
-    let safe_name: String = filename
+    let safe_ascii: String = filename
         .chars()
-        .filter(|c| *c != '"' && *c != '\r' && *c != '\n')
+        .filter(|c| c.is_ascii() && !matches!(c, '"' | '\\' | '\r' | '\n'))
         .collect();
+    let header_name = if safe_ascii.is_empty() {
+        "download".to_owned()
+    } else {
+        safe_ascii
+    };
 
-    let mut response = Response::new(Body::from(bytes));
+    let mut response = Response::new(Body::from_stream(stream));
     response.headers_mut().insert(
         header::CONTENT_TYPE,
         HeaderValue::from_static("application/octet-stream"),
     );
+    if let Ok(len) = HeaderValue::from_str(&meta.len().to_string()) {
+        response.headers_mut().insert(header::CONTENT_LENGTH, len);
+    }
     if let Ok(disposition) =
-        HeaderValue::from_str(&format!("attachment; filename=\"{safe_name}\""))
+        HeaderValue::from_str(&format!("attachment; filename=\"{header_name}\""))
     {
         response
             .headers_mut()
@@ -312,9 +392,18 @@ pub async fn download_file(
 
 pub async fn create_directory(
     State(config): State<FsConfig>,
+    headers: HeaderMap,
     Json(req): Json<MkdirRequest>,
 ) -> Result<Json<PathResult>, (StatusCode, String)> {
-    let parent = canonical_within_root(Path::new(&req.parent), config.root.as_deref())?;
+    require_csrf_header(&headers)?;
+    let parent_path = PathBuf::from(&req.parent);
+    let root = config.root.clone();
+    let parent = tokio::task::spawn_blocking(move || {
+        canonical_within_root(&parent_path, root.as_deref())
+    })
+    .await
+    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))??;
+
     if !parent.is_dir() {
         return Err((StatusCode::BAD_REQUEST, "Parent is not a directory".into()));
     }
@@ -330,15 +419,33 @@ pub async fn create_directory(
 
 pub async fn upload_file(
     State(config): State<FsConfig>,
+    headers: HeaderMap,
     Query(query): Query<UploadQuery>,
     body: Bytes,
 ) -> Result<Json<UploadResult>, (StatusCode, String)> {
-    let dir = canonical_within_root(Path::new(&query.dir), config.root.as_deref())?;
+    require_csrf_header(&headers)?;
+    let dir_path = PathBuf::from(&query.dir);
+    let root = config.root.clone();
+    let dir = tokio::task::spawn_blocking(move || canonical_within_root(&dir_path, root.as_deref()))
+        .await
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))??;
+
     if !dir.is_dir() {
         return Err((StatusCode::BAD_REQUEST, "Target is not a directory".into()));
     }
     let filename = validate_single_segment(&query.filename)?;
     let target = dir.join(filename);
+
+    // Reject writing through an existing symlink (prevents escaping --root).
+    if let Ok(meta) = tokio::fs::symlink_metadata(&target).await
+        && meta.file_type().is_symlink()
+    {
+        return Err((
+            StatusCode::FORBIDDEN,
+            "Refusing to overwrite a symbolic link.".into(),
+        ));
+    }
+
     tokio::fs::write(&target, &body)
         .await
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("Cannot write file: {e}")))?;
@@ -372,6 +479,7 @@ mod tests {
     fn single_segment_validation_rejects_traversal() {
         assert_eq!(validate_single_segment("run_01").unwrap(), "run_01");
         assert!(validate_single_segment("").is_err());
+        assert!(validate_single_segment(".").is_err());
         assert!(validate_single_segment("..").is_err());
         assert!(validate_single_segment("a/b").is_err());
         assert!(validate_single_segment("a\\b").is_err());

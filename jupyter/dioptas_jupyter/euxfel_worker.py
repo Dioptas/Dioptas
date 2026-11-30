@@ -12,6 +12,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import shutil
 import sys
 import tempfile
 from pathlib import Path
@@ -24,9 +25,30 @@ try:
 except ImportError:
     extra_data = None  # type: ignore[assignment]
 
-_PP_KEYWORDS = ("pp", "pulse_picker", "pulsepicker", "picker", "ppl", "shot")
+_PP_RE = re.compile(
+    r"(?:^|[_/\-:.])(pp|ppl|pulse_?picker|picker|shot)(?:$|[_/\-:.0-9])",
+    re.IGNORECASE,
+)
 _RUN_RE = re.compile(r"^r(\d+)$", re.IGNORECASE)
 _IMAGE_KEY_HINTS = ("image.data", "data.image.pixels", "data.adc", "image.pixels", "data")
+_ALLOWED_DATA_TYPES = ("proc", "raw")
+_MAX_PP_WINDOW = 50
+_MAX_PP_OFFSET = 1000
+
+
+def _validate_data_type(value: Any) -> str:
+    data = str(value or "proc").strip().lower()
+    if data not in _ALLOWED_DATA_TYPES:
+        raise ValueError(f"Invalid EuXFEL data type '{data}'. Expected 'proc' or 'raw'.")
+    return data
+
+
+def _clamp_int(value: Any, lo: int, hi: int, default: int = 0) -> int:
+    try:
+        v = int(value)
+    except (TypeError, ValueError):
+        return default
+    return max(lo, min(v, hi))
 
 
 def detect_pulse_picker_transitions(
@@ -48,10 +70,9 @@ def detect_pulse_picker_transitions(
 
     tids = tids[:n]
     vals = vals[:n]
-    window = max(0, int(window))
-    offset = int(offset)
+    window = _clamp_int(window, 0, _MAX_PP_WINDOW, 0)
+    offset = _clamp_int(offset, -_MAX_PP_OFFSET, _MAX_PP_OFFSET, 0)
 
-    # Track last valid non-NaN value to find genuine step transitions.
     transition_indices: list[int] = []
     prev_val: float | None = None
     for i in range(n):
@@ -76,18 +97,14 @@ def detect_pulse_picker_transitions(
 
 
 def _is_pulse_picker_candidate(name: str) -> bool:
-    low = name.lower()
-    return any(tok in low for tok in _PP_KEYWORDS)
+    return bool(_PP_RE.search(name))
 
 
-def _temp_dir() -> Path:
+def _create_private_temp_dir() -> Path:
     shm = Path("/dev/shm")
-    if shm.is_dir() and os.access(shm, os.W_OK):
-        base = shm / f"dioptas-euxfel-{os.getpid()}"
-    else:
-        base = Path(tempfile.gettempdir()) / f"dioptas-euxfel-{os.getpid()}"
-    base.mkdir(parents=True, exist_ok=True)
-    return base
+    parent = str(shm) if shm.is_dir() and os.access(shm, os.W_OK) else None
+    # mkdtemp creates an unpredictable directory with mode 0700 (owner-only).
+    return Path(tempfile.mkdtemp(prefix="dioptas-euxfel-", dir=parent))
 
 
 def _find_proposal_dir(proposal: int) -> Path | None:
@@ -131,7 +148,7 @@ def _list_runs_in_dir(data_dir: Path) -> list[dict[str, Any]]:
 
 class EuxfelSession:
     def __init__(self) -> None:
-        self.tmp_dir = _temp_dir()
+        self.tmp_dir: Path | None = None
         self.frame_counter = 0
         self.last_temp_file: Path | None = None
 
@@ -142,11 +159,9 @@ class EuxfelSession:
         self.data_type: str = "proc"
         self.display_label: str = ""
 
-        # Discovered 2D image sources: list of dicts {dataset, source, key, shape, total_frames, ...}
         self.sources: list[dict[str, Any]] = []
         self.selected_source: str = ""
 
-        # Scalar channels for pulse picker: list of "source::key"
         self.pp_channels: list[str] = []
         self.pp_config: dict[str, Any] = {
             "enabled": False,
@@ -156,23 +171,17 @@ class EuxfelSession:
         }
         self.pulse_mode: str = "step"  # "step" | "mean" | "sum"
 
-        # Active frame index entries for selected_source:
-        # list of (train_id, pulse_idx_or_None, pulses_in_train, shot_num_or_None)
+        # (train_id, pulse_idx_or_None, pulses_in_train, shot_num_or_None)
         self.frame_entries: list[tuple[int, int | None, int, int | None]] = []
         self.total_shots: int = 0
         self.current_frame: int = 0
         self.sibling_runs: list[dict[str, Any]] = []
 
     def cleanup(self) -> None:
-        if self.last_temp_file and self.last_temp_file.exists():
-            try:
-                self.last_temp_file.unlink()
-            except OSError:
-                pass
-        try:
-            self.tmp_dir.rmdir()
-        except OSError:
-            pass
+        if self.tmp_dir and self.tmp_dir.exists():
+            shutil.rmtree(self.tmp_dir, ignore_errors=True)
+        self.tmp_dir = None
+        self.last_temp_file = None
 
     def _write_frame_npy(self, arr: np.ndarray) -> str:
         arr = np.ascontiguousarray(arr)
@@ -180,6 +189,8 @@ class EuxfelSession:
             raise ValueError(f"Expected 2D frame array, got shape {arr.shape}")
         if arr.dtype == np.float16:
             arr = arr.astype(np.float32)
+        if self.tmp_dir is None:
+            self.tmp_dir = _create_private_temp_dir()
         self.frame_counter += 1
         out_path = self.tmp_dir / f"frame_{self.frame_counter}.npy"
         np.save(out_path, arr)
@@ -212,25 +223,24 @@ class EuxfelSession:
                 if n_trains == 0:
                     continue
 
-                # Determine whether this key holds 2D images (1 per train or multi-pulse per train).
                 img_shape: tuple[int, int] | None = None
-                multi_pulse = False
+                pulses_per_entry = 1
                 if entry_shape is not None and len(entry_shape) == 2:
                     if entry_shape[0] >= 16 and entry_shape[1] >= 16:
                         img_shape = (int(entry_shape[0]), int(entry_shape[1]))
-                        multi_pulse = False
+                        pulses_per_entry = 1
                 elif entry_shape is not None and len(entry_shape) == 3:
                     if entry_shape[1] >= 16 and entry_shape[2] >= 16:
                         img_shape = (int(entry_shape[1]), int(entry_shape[2]))
-                        multi_pulse = True
+                        pulses_per_entry = max(1, int(entry_shape[0]))
                 elif shape is not None and len(shape) == 3:
                     if shape[1] >= 16 and shape[2] >= 16:
                         img_shape = (int(shape[1]), int(shape[2]))
-                        multi_pulse = False
+                        pulses_per_entry = 1
                 elif shape is not None and len(shape) == 4:
                     if shape[2] >= 16 and shape[3] >= 16:
                         img_shape = (int(shape[2]), int(shape[3]))
-                        multi_pulse = True
+                        pulses_per_entry = max(1, int(shape[1]))
 
                 if img_shape is not None:
                     dataset = f"{src}::{key}"
@@ -240,8 +250,8 @@ class EuxfelSession:
                             "source": src,
                             "key": key,
                             "shape": [img_shape[0], img_shape[1]],
-                            "multiPulse": multi_pulse,
-                            "frames": n_trains,
+                            "pulsesPerEntry": pulses_per_entry,
+                            "frames": n_trains * pulses_per_entry,
                         }
                     )
                 elif entry_shape is not None and len(entry_shape) == 0:
@@ -271,7 +281,6 @@ class EuxfelSession:
                     else:
                         pp_other.append(chan)
 
-        # Prefer well-known image keys first when picking a default source.
         def _source_rank(s: dict[str, Any]) -> tuple[int, str]:
             key = s["key"]
             for idx, hint in enumerate(_IMAGE_KEY_HINTS):
@@ -283,7 +292,12 @@ class EuxfelSession:
         self.sources = sources
         self.pp_channels = pp_priority + pp_other[:120]
 
-        if not self.pp_config.get("channel") and pp_priority:
+        current_channel = str(self.pp_config.get("channel") or "")
+        if current_channel and current_channel not in self.pp_channels:
+            # Saved channel does not exist in this run: never silently report Shots-only.
+            self.pp_config["enabled"] = False
+            self.pp_config["channel"] = pp_priority[0] if pp_priority else ""
+        elif not current_channel and pp_priority:
             self.pp_config["channel"] = pp_priority[0]
 
     def _rebuild_frame_index(self) -> None:
@@ -302,40 +316,44 @@ class EuxfelSession:
 
         kd = self.run_obj[src_meta["source"], src_meta["key"]]
         source_tids = [int(t) for t in kd.train_ids]
+        pulses_per_entry = int(src_meta.get("pulsesPerEntry", 1))
+
         counts = getattr(kd, "data_counts", None)
         train_counts: dict[int, int] = {}
         if callable(counts):
             try:
                 s_counts = counts(labelled=True)
                 for tid, cnt in s_counts.items():
-                    if int(cnt) > 0:
-                        train_counts[int(tid)] = int(cnt)
+                    c = int(cnt)
+                    if c > 0:
+                        # For 4D (trains, pulses, y, x), data_counts returns 1 entry/train
+                        # while pulses_per_entry holds the pulse dimension.
+                        train_counts[int(tid)] = c * pulses_per_entry
             except Exception:
                 pass
         if not train_counts:
             for tid in source_tids:
-                train_counts[tid] = 1
+                train_counts[tid] = pulses_per_entry
 
-        # Optional pulse-picker shot filtering
         shot_map: dict[int, int] | None = None
         self.total_shots = 0
         if self.pp_config.get("enabled") and self.pp_config.get("channel"):
             ch = str(self.pp_config["channel"])
-            if "::" in ch:
+            if "::" not in ch or ch not in self.pp_channels:
+                self.pp_config["enabled"] = False
+            else:
                 pp_src, pp_key = ch.split("::", 1)
-                try:
-                    pp_kd = self.run_obj[pp_src, pp_key]
-                    pp_tids, pp_vals = pp_kd.train_id_coordinates(), pp_kd.ndarray()
-                    transitions = detect_pulse_picker_transitions(
-                        pp_tids,
-                        pp_vals,
-                        offset=int(self.pp_config.get("offset", 0)),
-                        window=int(self.pp_config.get("window", 0)),
-                    )
-                    shot_map = dict(transitions)
-                    self.total_shots = max((s for _, s in transitions), default=0)
-                except Exception:
-                    shot_map = None
+                pp_kd = self.run_obj[pp_src, pp_key]
+                pp_tids = pp_kd.train_id_coordinates()
+                pp_vals = pp_kd.ndarray()
+                transitions = detect_pulse_picker_transitions(
+                    pp_tids,
+                    pp_vals,
+                    offset=_clamp_int(self.pp_config.get("offset", 0), -_MAX_PP_OFFSET, _MAX_PP_OFFSET, 0),
+                    window=_clamp_int(self.pp_config.get("window", 0), 0, _MAX_PP_WINDOW, 0),
+                )
+                shot_map = dict(transitions)
+                self.total_shots = max((s for _, s in transitions), default=0)
 
         entries: list[tuple[int, int | None, int, int | None]] = []
         for tid in source_tids:
@@ -371,24 +389,25 @@ class EuxfelSession:
             s for s in self.sources if s["dataset"] == self.selected_source
         )
         kd = self.run_obj[src_meta["source"], src_meta["key"]]
-        # Read only this single train from EXtra-data.
         sub = kd.select_trains(extra_data.by_id[[tid]])
         arr = np.asarray(sub.ndarray())
 
-        # Reduce / slice to 2D (y, x)
         if arr.ndim == 2:
             frame2d = arr
         elif arr.ndim == 3:
+            if arr.shape[0] == 0:
+                raise ValueError(f"Train {tid} contains 0 frames.")
             if pulse_idx is None:
                 if self.pulse_mode == "sum":
                     frame2d = np.sum(arr, axis=0, dtype=np.float64).astype(np.float32)
                 else:
                     frame2d = np.mean(arr, axis=0, dtype=np.float64).astype(np.float32)
             else:
-                p = min(pulse_idx, arr.shape[0] - 1)
+                p = min(max(0, pulse_idx), arr.shape[0] - 1)
                 frame2d = arr[p]
         elif arr.ndim == 4:
-            # (1 train, pulses, y, x)
+            if arr.shape[0] == 0 or arr.shape[1] == 0:
+                raise ValueError(f"Train {tid} contains 0 frames.")
             block = arr[0]
             if pulse_idx is None:
                 if self.pulse_mode == "sum":
@@ -396,7 +415,7 @@ class EuxfelSession:
                 else:
                     frame2d = np.mean(block, axis=0, dtype=np.float64).astype(np.float32)
             else:
-                p = min(pulse_idx, block.shape[0] - 1)
+                p = min(max(0, pulse_idx), block.shape[0] - 1)
                 frame2d = block[p]
         else:
             raise ValueError(f"Unsupported detector array shape {arr.shape}")
@@ -451,6 +470,20 @@ class EuxfelSession:
             },
         }
 
+    def _apply_pp_patch(self, patch: dict[str, Any]) -> None:
+        if "enabled" in patch:
+            self.pp_config["enabled"] = bool(patch["enabled"])
+        if "channel" in patch and isinstance(patch["channel"], str):
+            self.pp_config["channel"] = patch["channel"]
+        if "offset" in patch:
+            self.pp_config["offset"] = _clamp_int(
+                patch["offset"], -_MAX_PP_OFFSET, _MAX_PP_OFFSET, 0
+            )
+        if "window" in patch:
+            self.pp_config["window"] = _clamp_int(
+                patch["window"], 0, _MAX_PP_WINDOW, 0
+            )
+
     def open_run(self, req: dict[str, Any]) -> dict[str, Any]:
         if extra_data is None:
             return {
@@ -460,7 +493,7 @@ class EuxfelSession:
         path = req.get("path")
         proposal = req.get("proposal")
         run_num = req.get("run")
-        data_type = str(req.get("data") or "proc")
+        data_type = _validate_data_type(req.get("data"))
 
         if path:
             run_path = Path(path)
@@ -468,7 +501,11 @@ class EuxfelSession:
             self.run_dir = run_path
             m = _RUN_RE.match(run_path.name)
             self.run_number = int(m.group(1)) if m else None
-            self.data_type = run_path.parent.name if run_path.parent.name in ("raw", "proc") else data_type
+            self.data_type = (
+                run_path.parent.name
+                if run_path.parent.name in _ALLOWED_DATA_TYPES
+                else data_type
+            )
             self.proposal = int(proposal) if proposal is not None else None
             self.sibling_runs = _list_runs_in_dir(run_path.parent)
             self.display_label = f"{run_path.parent.parent.name}/{run_path.name} ({self.data_type})"
@@ -488,22 +525,30 @@ class EuxfelSession:
                 self.sibling_runs = []
             self.display_label = f"p{prop_int:06d} / r{run_int:04d} ({data_type})"
         else:
-            return {"ok": False, "error": "Provide either (proposal, run) or a run directory path."}
+            return {
+                "ok": False,
+                "error": "Provide either (proposal, run) or a run directory path.",
+            }
 
         self.run_obj = run_obj
         if isinstance(req.get("pulsePicker"), dict):
-            self.pp_config.update(req["pulsePicker"])
+            self._apply_pp_patch(req["pulsePicker"])
         if req.get("pulseMode") in ("step", "mean", "sum"):
             self.pulse_mode = req["pulseMode"]
 
         self._discover_sources_and_channels(run_obj)
         if not self.sources:
-            return {"ok": False, "error": f"No 2D detector image sources found in {self.display_label}."}
+            return {
+                "ok": False,
+                "error": f"No 2D detector image sources found in {self.display_label}.",
+            }
 
         requested_source = req.get("source")
         if requested_source and any(s["dataset"] == requested_source for s in self.sources):
             self.selected_source = requested_source
-        elif self.selected_source and any(s["dataset"] == self.selected_source for s in self.sources):
+        elif self.selected_source and any(
+            s["dataset"] == self.selected_source for s in self.sources
+        ):
             pass
         else:
             self.selected_source = self.sources[0]["dataset"]
@@ -521,7 +566,7 @@ class EuxfelSession:
             }
         if op == "list_runs":
             proposal = req.get("proposal")
-            data_type = str(req.get("data") or "proc")
+            data_type = _validate_data_type(req.get("data"))
             if proposal is None:
                 return {"ok": False, "error": "Proposal number is required."}
             prop_dir = _find_proposal_dir(int(proposal))
@@ -554,7 +599,7 @@ class EuxfelSession:
             if not self.run_obj:
                 return {"ok": False, "error": "No EuXFEL run is open."}
             if isinstance(req.get("pulsePicker"), dict):
-                self.pp_config.update(req["pulsePicker"])
+                self._apply_pp_patch(req["pulsePicker"])
             if req.get("pulseMode") in ("step", "mean", "sum"):
                 self.pulse_mode = req["pulseMode"]
             self._rebuild_frame_index()

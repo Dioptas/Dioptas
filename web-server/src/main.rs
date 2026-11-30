@@ -16,11 +16,11 @@ use axum::{
         DefaultBodyLimit, Path as AxumPath, Query, State, WebSocketUpgrade,
         ws::{Message, WebSocket},
     },
-    http::{HeaderValue, StatusCode, header},
+    http::{HeaderMap, HeaderValue, StatusCode, header},
     response::{Html, IntoResponse, Response},
     routing::{get, post},
 };
-use dioptas_contract::file_choices;
+use dioptas_contract::{command_contract::MAX_REQUEST_BYTES, file_choices};
 use flate2::{Compression, write::DeflateEncoder};
 use futures_util::{SinkExt, StreamExt};
 use processor::{ProcessorConfig, ProcessorSession, metadata_packet, resolve_default_processor};
@@ -78,7 +78,8 @@ struct WsQuery {
 
 fn frame_reply(client_id: u64, packet: &[u8], allow_deflate: bool) -> Vec<u8> {
     if allow_deflate && packet.len() >= COMPRESS_MIN_BYTES {
-        let mut encoder = DeflateEncoder::new(Vec::with_capacity(packet.len() / 2), Compression::fast());
+        let mut encoder =
+            DeflateEncoder::new(Vec::with_capacity(packet.len() / 2), Compression::fast());
         if encoder.write_all(packet).is_ok()
             && let Ok(compressed) = encoder.finish()
             && compressed.len() < (packet.len() * 9) / 10
@@ -95,6 +96,51 @@ fn frame_reply(client_id: u64, packet: &[u8], allow_deflate: bool) -> Vec<u8> {
     out.push(FLAG_RAW);
     out.extend_from_slice(packet);
     out
+}
+
+/// Escape JSON for safe inline `<script>` embedding (prevents `</script>` breakout).
+fn safe_inline_json(value: &Value) -> String {
+    value
+        .to_string()
+        .replace('&', "\\u0026")
+        .replace('<', "\\u003c")
+        .replace('>', "\\u003e")
+        .replace('\u{2028}', "\\u2028")
+        .replace('\u{2029}', "\\u2029")
+}
+
+/// Verify that a browser WebSocket upgrade's `Origin` matches the request's `Host`
+/// (or `X-Forwarded-Host` behind JupyterHub) to block Cross-Site WebSocket Hijacking.
+fn check_ws_origin(headers: &HeaderMap) -> Result<(), (StatusCode, String)> {
+    let Some(origin) = headers.get(header::ORIGIN).and_then(|v| v.to_str().ok()) else {
+        return Ok(());
+    };
+    let origin_host = origin
+        .split_once("://")
+        .map(|(_, rest)| rest)
+        .unwrap_or(origin)
+        .split('/')
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+
+    let host_matches = |header_name: &str| -> bool {
+        headers
+            .get(header_name)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|raw| {
+                raw.split(',')
+                    .any(|h| h.trim().eq_ignore_ascii_case(&origin_host))
+            })
+    };
+
+    if !origin_host.is_empty() && (host_matches("host") || host_matches("x-forwarded-host")) {
+        return Ok(());
+    }
+    Err((
+        StatusCode::FORBIDDEN,
+        format!("Rejected cross-origin WebSocket from {origin}"),
+    ))
 }
 
 async fn index_html(State(state): State<AppState>) -> Result<Html<String>, (StatusCode, String)> {
@@ -114,7 +160,10 @@ async fn index_html(State(state): State<AppState>) -> Result<Html<String>, (Stat
         "rootDir": state.fs.root.as_ref().map(|r| r.to_string_lossy().into_owned()),
         "euxfel": state.euxfel.enabled,
     });
-    let snippet = format!("<script>window.__DIOPTAS_WEB__={bootstrap};</script>");
+    let snippet = format!(
+        "<script>window.__DIOPTAS_WEB__={};</script>",
+        safe_inline_json(&bootstrap)
+    );
     let html = if let Some(pos) = raw.find("</head>") {
         format!("{}{snippet}{}", &raw[..pos], &raw[pos..])
     } else {
@@ -154,23 +203,74 @@ async fn health() -> Json<Value> {
 
 async fn ws_upgrade(
     ws: WebSocketUpgrade,
+    headers: HeaderMap,
     State(state): State<AppState>,
     Query(query): Query<WsQuery>,
-) -> impl IntoResponse {
+) -> Result<impl IntoResponse, (StatusCode, String)> {
+    check_ws_origin(&headers)?;
     let allow_deflate = query.compress.as_deref() == Some("deflate-raw");
-    ws.max_message_size(64 * 1024 * 1024)
-        .max_frame_size(64 * 1024 * 1024)
-        .on_upgrade(move |socket| handle_socket(socket, state, allow_deflate))
+    Ok(ws
+        .max_message_size(MAX_REQUEST_BYTES)
+        .max_frame_size(MAX_REQUEST_BYTES)
+        .on_upgrade(move |socket| handle_socket(socket, state, allow_deflate)))
+}
+
+enum EuxfelAction {
+    Direct(Value),
+    StepFrame { direction: i64, step: i64 },
+    JumpFrame { frame: u64 },
+    SelectSource { dataset: String },
+    StepRun { direction: i64 },
 }
 
 async fn run_euxfel_step(
     euxfel_bridge: Arc<euxfel::EuxfelSessionBridge>,
     session: Arc<ProcessorSession>,
-    worker_req: Value,
+    action: EuxfelAction,
+    expected_gen: u64,
     defer_integration: bool,
     cached_buffers: Vec<String>,
     cached_products: Option<Value>,
 ) -> Vec<u8> {
+    // Hold per-session lock across (worker temp write -> processor open_external_frame)
+    // so rapid clicks compute from the latest frame and never unlink an unread temp file.
+    let _guard = euxfel_bridge.step_lock.lock().await;
+    if euxfel_bridge.generation() != expected_gen {
+        return metadata_packet(json!({ "ok": true, "cancelled": true }));
+    }
+
+    let worker_req = match action {
+        EuxfelAction::Direct(val) => val,
+        EuxfelAction::StepFrame { direction, step } => {
+            let Some(act) = euxfel_bridge.active() else {
+                return metadata_packet(json!({ "ok": false, "error": "No EuXFEL run is active." }));
+            };
+            let target = (act.frame as i64 + direction * step)
+                .clamp(0, act.frames.saturating_sub(1) as i64);
+            json!({ "op": "get_frame", "source": act.selected_source, "frame": target })
+        }
+        EuxfelAction::JumpFrame { frame } => {
+            let Some(act) = euxfel_bridge.active() else {
+                return metadata_packet(json!({ "ok": false, "error": "No EuXFEL run is active." }));
+            };
+            json!({ "op": "get_frame", "source": act.selected_source, "frame": frame })
+        }
+        EuxfelAction::SelectSource { dataset } => {
+            let Some(act) = euxfel_bridge.active() else {
+                return metadata_packet(json!({ "ok": false, "error": "No EuXFEL run is active." }));
+            };
+            let source = if dataset.is_empty() {
+                act.selected_source
+            } else {
+                dataset
+            };
+            json!({ "op": "get_frame", "source": source, "frame": act.frame })
+        }
+        EuxfelAction::StepRun { direction } => {
+            json!({ "op": "step_run", "direction": direction })
+        }
+    };
+
     let bridge_clone = euxfel_bridge.clone();
     let reply = match tokio::task::spawn_blocking(move || bridge_clone.call(worker_req)).await {
         Ok(Ok(val)) => val,
@@ -188,13 +288,6 @@ async fn run_euxfel_step(
     let frame = reply["frame"].as_u64().unwrap_or(0) as usize;
     let frames = reply["frames"].as_u64().unwrap_or(1).max(1) as usize;
 
-    euxfel_bridge.set_active(Some(euxfel::ActiveEuxfel {
-        display_path: display_path.clone(),
-        selected_source: selected_source.clone(),
-        frame,
-        frames,
-    }));
-
     let mut ext_payload = json!({
         "data_path": data_path,
         "display_path": display_path,
@@ -208,7 +301,7 @@ async fn run_euxfel_step(
         ext_payload["defer_integration"] = json!(true);
     }
 
-    match session
+    let packet = match session
         .call(
             "open_external_frame",
             ext_payload,
@@ -217,10 +310,23 @@ async fn run_euxfel_step(
         )
         .await
     {
-        Ok(packet) => euxfel::inject_euxfel_metadata(&packet, reply["euxfel"].clone())
-            .unwrap_or(packet),
-        Err(error) => metadata_packet(json!({ "ok": false, "error": error })),
+        Ok(packet) => packet,
+        Err(error) => return metadata_packet(json!({ "ok": false, "error": error })),
+    };
+
+    if !euxfel_bridge.set_active_if_generation(
+        expected_gen,
+        euxfel::ActiveEuxfel {
+            display_path,
+            selected_source,
+            frame,
+            frames,
+        },
+    ) {
+        return metadata_packet(json!({ "ok": true, "cancelled": true }));
     }
+
+    euxfel::inject_euxfel_metadata(&packet, reply["euxfel"].clone()).unwrap_or(packet)
 }
 
 async fn handle_socket(socket: WebSocket, state: AppState, allow_deflate: bool) {
@@ -239,7 +345,7 @@ async fn handle_socket(socket: WebSocket, state: AppState, allow_deflate: bool) 
     let euxfel_bridge = Arc::new(euxfel::EuxfelSessionBridge::new(state.euxfel.clone()));
 
     let (mut ws_tx, mut ws_rx) = socket.split();
-    let (out_tx, mut out_rx) = mpsc::unbounded_channel::<Message>();
+    let (out_tx, mut out_rx) = mpsc::channel::<Message>(64);
 
     let writer = tokio::spawn(async move {
         while let Some(msg) = out_rx.recv().await {
@@ -260,7 +366,9 @@ async fn handle_socket(socket: WebSocket, state: AppState, allow_deflate: bool) 
                             "ok": false,
                             "error": format!("Invalid request JSON: {error}")
                         }));
-                        let _ = out_tx.send(Message::Binary(frame_reply(0, &packet, false).into()));
+                        let _ = out_tx
+                            .send(Message::Binary(frame_reply(0, &packet, false).into()))
+                            .await;
                         continue;
                     }
                 };
@@ -270,55 +378,55 @@ async fn handle_socket(socket: WebSocket, state: AppState, allow_deflate: bool) 
                     req.payload
                 };
 
-                // Route explicit EuXFEL commands and active-run navigation through the EXtra-data worker.
-                let mut euxfel_req: Option<Value> = None;
-                let mut cleared_euxfel = false;
+                // 1. Explicit EuXFEL commands (only when enabled).
                 let defer_integration = payload["defer_integration"].as_bool().unwrap_or(false);
-
+                let mut euxfel_action: Option<EuxfelAction> = None;
                 match req.action.as_str() {
-                    "euxfel_open_run" => {
-                        let mut obj = payload.clone();
-                        obj["op"] = json!("open_run");
-                        euxfel_req = Some(obj);
-                    }
-                    "euxfel_configure" => {
-                        let mut obj = payload.clone();
-                        obj["op"] = json!("configure");
-                        euxfel_req = Some(obj);
-                    }
-                    "euxfel_step_run" => {
-                        let mut obj = payload.clone();
-                        obj["op"] = json!("step_run");
-                        euxfel_req = Some(obj);
-                    }
-                    "select_image_source" => {
-                        if let Some(act) = euxfel_bridge.active() {
-                            let source = payload["dataset"].as_str().unwrap_or(&act.selected_source);
-                            euxfel_req = Some(json!({
-                                "op": "get_frame",
-                                "source": source,
-                                "frame": act.frame,
+                    "euxfel_open_run" | "euxfel_configure" | "euxfel_step_run" => {
+                        if !euxfel_bridge.enabled() {
+                            let packet = metadata_packet(json!({
+                                "ok": false,
+                                "error": "EXtra-data integration is not enabled on this server."
                             }));
+                            let _ = out_tx
+                                .send(Message::Binary(frame_reply(req.id, &packet, false).into()))
+                                .await;
+                            continue;
+                        }
+                        let mut obj = payload.clone();
+                        obj["op"] = json!(match req.action.as_str() {
+                            "euxfel_open_run" => "open_run",
+                            "euxfel_configure" => "configure",
+                            _ => "step_run",
+                        });
+                        euxfel_action = Some(EuxfelAction::Direct(obj));
+                    }
+                    "select_image_source" if euxfel_bridge.active().is_some() => {
+                        let dataset = payload["dataset"].as_str().unwrap_or("").to_owned();
+                        euxfel_action = Some(EuxfelAction::SelectSource { dataset });
+                    }
+                    "next_image" if euxfel_bridge.active().is_some() => {
+                        let direction = payload["direction"].as_i64().unwrap_or(1);
+                        let step = payload["step"].as_i64().unwrap_or(1).max(1);
+                        if payload["files_only"].as_bool().unwrap_or(false) {
+                            euxfel_action = Some(EuxfelAction::StepRun { direction });
+                        } else {
+                            euxfel_action = Some(EuxfelAction::StepFrame { direction, step });
                         }
                     }
-                    "next_image" => {
-                        if let Some(act) = euxfel_bridge.active() {
-                            let direction = payload["direction"].as_i64().unwrap_or(1);
-                            let step = payload["step"].as_i64().unwrap_or(1).max(1);
-                            if payload["files_only"].as_bool().unwrap_or(false) {
-                                euxfel_req = Some(json!({
-                                    "op": "step_run",
-                                    "direction": direction,
-                                }));
+                    "integration_navigation" if euxfel_bridge.active().is_some() => {
+                        let target = payload["target"].as_str().unwrap_or("image");
+                        if target == "frame" {
+                            if let Some(frame) = payload["frame"].as_u64() {
+                                euxfel_action = Some(EuxfelAction::JumpFrame { frame });
                             } else {
-                                let target = (act.frame as i64 + direction * step)
-                                    .clamp(0, act.frames.saturating_sub(1) as i64);
-                                euxfel_req = Some(json!({
-                                    "op": "get_frame",
-                                    "source": act.selected_source,
-                                    "frame": target,
-                                }));
+                                let direction = payload["direction"].as_i64().unwrap_or(1);
+                                let step = payload["step"].as_i64().unwrap_or(1).max(1);
+                                euxfel_action = Some(EuxfelAction::StepFrame { direction, step });
                             }
+                        } else {
+                            let direction = payload["direction"].as_i64().unwrap_or(1);
+                            euxfel_action = Some(EuxfelAction::StepRun { direction });
                         }
                     }
                     "open_image" => {
@@ -327,29 +435,15 @@ async fn handle_socket(socket: WebSocket, state: AppState, allow_deflate: bool) 
                                 || payload["path"].is_null()
                                 || payload["path"].as_str() == Some(&act.display_path);
                             if same_or_no_path && let Some(frame) = payload["frame"].as_u64() {
-                                euxfel_req = Some(json!({
-                                    "op": "get_frame",
-                                    "source": act.selected_source,
-                                    "frame": frame,
-                                }));
-                            } else if payload.get("path").and_then(Value::as_str).is_some()
-                                || payload.get("paths").is_some()
-                            {
-                                euxfel_bridge.set_active(None);
-                                cleared_euxfel = true;
+                                euxfel_action = Some(EuxfelAction::JumpFrame { frame });
                             }
-                        }
-                    }
-                    "new_project" | "open_project" | "example" => {
-                        if euxfel_bridge.active().is_some() {
-                            euxfel_bridge.set_active(None);
-                            cleared_euxfel = true;
                         }
                     }
                     _ => {}
                 }
 
-                if let Some(worker_req) = euxfel_req {
+                if let Some(action) = euxfel_action {
+                    let expected_gen = euxfel_bridge.generation();
                     let euxfel_bridge = euxfel_bridge.clone();
                     let session = session.clone();
                     let out_tx = out_tx.clone();
@@ -357,7 +451,8 @@ async fn handle_socket(socket: WebSocket, state: AppState, allow_deflate: bool) 
                         let packet = run_euxfel_step(
                             euxfel_bridge,
                             session,
-                            worker_req,
+                            action,
+                            expected_gen,
                             defer_integration,
                             req.cached_buffers,
                             req.cached_products,
@@ -370,22 +465,39 @@ async fn handle_socket(socket: WebSocket, state: AppState, allow_deflate: bool) 
                         .unwrap_or_else(|_| {
                             frame_reply(
                                 req.id,
-                                &metadata_packet(json!({ "ok": false, "error": "Compression worker failed" })),
+                                &metadata_packet(
+                                    json!({ "ok": false, "error": "Compression worker failed" }),
+                                ),
                                 false,
                             )
                         });
-                        let _ = out_tx.send(Message::Binary(framed.into()));
+                        let _ = out_tx.send(Message::Binary(framed.into())).await;
                     });
                     continue;
                 }
 
+                // 2. Check file/folder chooser BEFORE clearing EuXFEL state, so a cancelled
+                // Open Image / Open Project dialog leaves the active EuXFEL run untouched.
                 if let Some(chooser) = file_choices::next_choice(&req.action, &payload) {
                     let packet = metadata_packet(json!({
                         "__dioptas_web_chooser": chooser,
                     }));
-                    let _ =
-                        out_tx.send(Message::Binary(frame_reply(req.id, &packet, false).into()));
+                    let _ = out_tx
+                        .send(Message::Binary(frame_reply(req.id, &packet, false).into()))
+                        .await;
                     continue;
+                }
+
+                // 3. Dispatching a real non-EuXFEL image/project clears the active EuXFEL run.
+                let mut cleared_euxfel = false;
+                if euxfel_bridge.active().is_some()
+                    && matches!(
+                        req.action.as_str(),
+                        "open_image" | "new_project" | "open_project" | "example"
+                    )
+                {
+                    euxfel_bridge.clear_active();
+                    cleared_euxfel = true;
                 }
 
                 let session = session.clone();
@@ -404,8 +516,8 @@ async fn handle_socket(socket: WebSocket, state: AppState, allow_deflate: bool) 
                         Err(error) => metadata_packet(json!({ "ok": false, "error": error })),
                     };
                     if cleared_euxfel {
-                        packet = euxfel::inject_euxfel_metadata(&packet, Value::Null)
-                            .unwrap_or(packet);
+                        packet =
+                            euxfel::inject_euxfel_metadata(&packet, Value::Null).unwrap_or(packet);
                     }
                     let framed = tokio::task::spawn_blocking(move || {
                         frame_reply(req.id, &packet, allow_deflate)
@@ -414,29 +526,39 @@ async fn handle_socket(socket: WebSocket, state: AppState, allow_deflate: bool) 
                     .unwrap_or_else(|_| {
                         frame_reply(
                             req.id,
-                            &metadata_packet(json!({ "ok": false, "error": "Compression worker failed" })),
+                            &metadata_packet(
+                                json!({ "ok": false, "error": "Compression worker failed" }),
+                            ),
                             false,
                         )
                     });
-                    let _ = out_tx.send(Message::Binary(framed.into()));
+                    let _ = out_tx.send(Message::Binary(framed.into())).await;
                 });
             }
             Message::Ping(payload) => {
-                let _ = out_tx.send(Message::Pong(payload));
+                let _ = out_tx.send(Message::Pong(payload)).await;
             }
             Message::Close(_) => break,
             _ => {}
         }
     }
 
+    // Close child processes immediately on disconnect (don't wait for slow in-flight tasks).
+    let session_close = session.clone();
+    let euxfel_close = euxfel_bridge.clone();
+    let _ = tokio::task::spawn_blocking(move || {
+        session_close.close();
+        euxfel_close.close_worker();
+    })
+    .await;
     drop(out_tx);
-    let _ = writer.await;
-    session.close();
+    writer.abort();
 }
 
 struct CliArgs {
     host: String,
     port: u16,
+    unix_socket: Option<PathBuf>,
     dist: Option<PathBuf>,
     processor: Option<PathBuf>,
     resource_dir: Option<PathBuf>,
@@ -453,6 +575,7 @@ fn parse_args() -> Result<CliArgs, String> {
     let mut cli = CliArgs {
         host: "127.0.0.1".into(),
         port: 8080,
+        unix_socket: None,
         dist: None,
         processor: None,
         resource_dir: None,
@@ -471,6 +594,11 @@ fn parse_args() -> Result<CliArgs, String> {
             "--port" => {
                 let val = args.next().ok_or("--port requires a value")?;
                 cli.port = val.parse().map_err(|_| format!("Invalid port: {val}"))?;
+            }
+            "--unix-socket" => {
+                cli.unix_socket = Some(PathBuf::from(
+                    args.next().ok_or("--unix-socket requires a value")?,
+                ));
             }
             "--dist" => {
                 cli.dist = Some(PathBuf::from(args.next().ok_or("--dist requires a value")?));
@@ -512,12 +640,16 @@ fn parse_args() -> Result<CliArgs, String> {
                      OPTIONS:\n\
                      \x20 --host <ADDR>           Bind address (default: 127.0.0.1)\n\
                      \x20 --port <PORT>           Bind port (default: 8080)\n\
+                     \x20 --unix-socket <PATH>    Bind a private Unix domain socket (Unix only)\n\
                      \x20 --dist <DIR>            Directory containing built dist/index.html\n\
                      \x20 --processor <PATH>      Path to dioptas-processor binary\n\
                      \x20 --resource-dir <DIR>    Packaged resource directory for dioptas-processor\n\
-                     \x20 --root <DIR>            Optional root jail for the server file browser\n\
+                     \x20 --root <DIR>            Optional root jail for /api/fs browsing & uploads\n\
                      \x20 --start-dir <DIR>       Initial directory for the server file browser\n\
-                     \x20 --example               Start each session with the CeO2 example image"
+                     \x20 --example               Start each session with the CeO2 example image\n\
+                     \x20 --euxfel                Enable EuXFEL EXtra-data integration\n\
+                     \x20 --euxfel-python <PATH>  Python interpreter with extra_data installed\n\
+                     \x20 --euxfel-worker <PATH>  Path to euxfel_worker.py"
                 );
                 std::process::exit(0);
             }
@@ -572,10 +704,7 @@ async fn main() {
         .processor
         .unwrap_or_else(|| resolve_default_processor(&root_dir));
     let cwd = std::env::current_dir().unwrap_or_else(|_| root_dir.clone());
-    let start_dir = cli
-        .start_dir
-        .or_else(|| cli.root.clone())
-        .unwrap_or(cwd);
+    let start_dir = cli.start_dir.or_else(|| cli.root.clone()).unwrap_or(cwd);
     let home_dir = std::env::var_os("HOME")
         .or_else(|| std::env::var_os("USERPROFILE"))
         .map(PathBuf::from);
@@ -619,6 +748,29 @@ async fn main() {
         .route("/ws", get(ws_upgrade))
         .with_state(state);
 
+    let shutdown = async {
+        let _ = tokio::signal::ctrl_c().await;
+    };
+
+    #[cfg(unix)]
+    if let Some(socket_path) = cli.unix_socket {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::remove_file(&socket_path);
+        let listener = tokio::net::UnixListener::bind(&socket_path)
+            .expect("Cannot bind dioptas-web Unix socket");
+        let _ = std::fs::set_permissions(&socket_path, std::fs::Permissions::from_mode(0o600));
+        eprintln!(
+            "Dioptas web server listening on unix://{}",
+            socket_path.display()
+        );
+        axum::serve(listener, app)
+            .with_graceful_shutdown(shutdown)
+            .await
+            .expect("dioptas-web server error");
+        let _ = std::fs::remove_file(&socket_path);
+        return;
+    }
+
     let addr: SocketAddr = format!("{}:{}", cli.host, cli.port)
         .parse()
         .expect("Invalid --host/--port");
@@ -628,9 +780,39 @@ async fn main() {
     eprintln!("Dioptas web server listening on http://{addr}");
 
     axum::serve(listener, app)
-        .with_graceful_shutdown(async {
-            let _ = tokio::signal::ctrl_c().await;
-        })
+        .with_graceful_shutdown(shutdown)
         .await
         .expect("dioptas-web server error");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn inline_json_escapes_script_breakout() {
+        let val = json!({ "startDir": "/tmp/</script><script>alert(1)</script>" });
+        let escaped = safe_inline_json(&val);
+        assert!(!escaped.contains("</script>"));
+        assert!(escaped.contains("\\u003c/script\\u003e"));
+    }
+
+    #[test]
+    fn ws_origin_check_allows_same_host_and_rejects_foreign_origin() {
+        let mut ok_headers = HeaderMap::new();
+        ok_headers.insert(header::HOST, HeaderValue::from_static("127.0.0.1:8080"));
+        ok_headers.insert(
+            header::ORIGIN,
+            HeaderValue::from_static("http://127.0.0.1:8080"),
+        );
+        assert!(check_ws_origin(&ok_headers).is_ok());
+
+        let mut bad_headers = HeaderMap::new();
+        bad_headers.insert(header::HOST, HeaderValue::from_static("127.0.0.1:8080"));
+        bad_headers.insert(
+            header::ORIGIN,
+            HeaderValue::from_static("https://evil.example"),
+        );
+        assert!(check_ws_origin(&bad_headers).is_err());
+    }
 }
