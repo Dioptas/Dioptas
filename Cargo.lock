@@ -644,7 +644,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d045de693cb712d0b22c6a64be5b953f67b3ce00ab5ad3dd5d8b441886ab8e1a"
 dependencies = [
  "quote",
- "syn 3.0.9",
+ "syn 2.0.119",
 ]
 
 [[package]]
@@ -886,8 +886,8 @@ dependencies = [
 
 [[package]]
 name = "dioptrin"
-version = "0.20.1"
-source = "git+https://github.com/CPrescher/Dioptrin?tag=v0.20.1#2d7e69ac9f13e951cc982e552036c68576c9049a"
+version = "0.20.2"
+source = "git+https://github.com/CPrescher/Dioptrin?tag=v0.20.2#b14aff34593ae0fac30b4c3a2365c325d31ebe33"
 dependencies = [
  "cudarc",
  "flate2",
@@ -4797,7 +4797,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
 dependencies = [
  "fastrand",
- "getrandom 0.4.3",
+ "getrandom 0.3.4",
  "once_cell",
  "rustix",
  "windows-sys 0.61.2",
