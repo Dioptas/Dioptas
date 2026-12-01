@@ -86,16 +86,16 @@ jobs:
         run: |
           python3 -m venv /tmp/dioptas-wheel-test
           /tmp/dioptas-wheel-test/bin/pip install --no-cache-dir artifacts/jupyter-wheel/*.whl
-          /tmp/dioptas-wheel-test/bin/python -c '
-            import subprocess
-            from dioptas_jupyter import setup_dioptas
-            cfg = setup_dioptas()
-            cmd = cfg["command"](unix_socket="/tmp/test.sock")
-            print("Configured command:", cmd)
-            out = subprocess.check_output([cmd[0], "--help"], text=True)
-            assert "--unix-socket" in out and "--euxfel-python" in out
-            print("Wheel smoke check passed.")
-          '
+          /tmp/dioptas-wheel-test/bin/python - <<'EOF'
+          import subprocess
+          from dioptas_jupyter import setup_dioptas
+          cfg = setup_dioptas()
+          cmd = cfg["command"](unix_socket="/tmp/test.sock")
+          print("Configured command:", cmd)
+          out = subprocess.check_output([cmd[0], "--help"], text=True)
+          assert "--unix-socket" in out and "--euxfel-python" in out
+          print("Wheel smoke check passed.")
+          EOF
       - name: Upload JupyterLab Linux wheel
         uses: actions/upload-artifact@v7
         with:
