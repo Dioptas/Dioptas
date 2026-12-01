@@ -5,14 +5,16 @@ export function LoadCalibrationButton({
   ready,
   onLoad,
   label,
+  variant = "secondary",
 }: {
   ready: boolean;
   onLoad: () => void;
   label: string;
+  variant?: "primary" | "secondary";
 }) {
   return (
     <Button
-      className="plot-tool-button"
+      variant={variant}
       aria-label={label}
       disabled={!ready}
       onClick={onLoad}

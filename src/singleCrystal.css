@@ -32,26 +32,7 @@
   min-width: 0;
 }
 .sc-empty {
-  margin: auto;
-  text-align: center;
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  gap: 16px;
-  max-width: 390px;
-  color: #c3c5c9;
-}
-.sc-empty > svg {
-  color: #f99b42;
-}
-.sc-empty h2 {
-  font-size: 20px;
-  margin: 0;
-  color: #eee;
-}
-.sc-empty p {
-  line-height: 1.6;
-  margin: 0;
+  width: 100%;
 }
 .sc-panel {
   display: flex;

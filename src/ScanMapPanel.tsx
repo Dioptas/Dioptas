@@ -4,6 +4,8 @@ import { unitLabel } from "./types";
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { Save } from "lucide-react";
 import { RasterView } from "./RasterView";
+import { EmptyPlot } from "./EmptyPlot";
+import { MapModeIcon } from "./ModeIcons";
 import { ImageIntensity } from "./ImageIntensity";
 import { MapLoadActions } from "./MapLoadActions";
 import { LoadCalibrationButton } from "./LoadCalibrationButton";
@@ -218,35 +220,39 @@ export function ScanMapPanel({
           />
         </div>
       ) : (
-        <div className="empty-view">
-          <h3>{allowLoad ? "Build a map" : "No map loaded"}</h3>
-          <p>
-            {allowLoad
+        <EmptyPlot
+          variant={allowLoad ? "primary" : "secondary"}
+          icon={<MapModeIcon size={allowLoad ? 26 : 24} />}
+          title={allowLoad ? "Build a map" : "No map loaded"}
+          description={
+            allowLoad
               ? calibrated
                 ? "Build a map from detector images or a folder."
                 : "Load a calibration to build a map from detector images."
-              : "Build a map in Map mode in the main window."}
-          </p>
-          {allowLoad &&
-            (calibrated ? (
-              <div className="integration-image-tools">
+              : "Build a map in Map mode in the main window."
+          }
+          actions={
+            allowLoad ? (
+              calibrated ? (
                 <MapLoadActions
                   ready={ready}
                   calibrated={calibrated}
                   run={run}
                   empty
                 />
-              </div>
-            ) : (
-              <LoadCalibrationButton
-                ready={ready}
-                label="Load calibration to build a map"
-                onLoad={() =>
-                  void run("open_calibration", {}, "Loading calibration…")
-                }
-              />
-            ))}
-        </div>
+              ) : (
+                <LoadCalibrationButton
+                  variant="primary"
+                  ready={ready}
+                  label="Load calibration to build a map"
+                  onLoad={() =>
+                    void run("open_calibration", {}, "Loading calibration…")
+                  }
+                />
+              )
+            ) : undefined
+          }
+        />
       )}
       <div className="integration-image-tools map-display-controls">
         <label>

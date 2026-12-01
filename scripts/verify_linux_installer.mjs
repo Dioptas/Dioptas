@@ -87,6 +87,15 @@ const sentinel = path.join(settings, "installer-preserve.txt");
 await writeFile(sentinel, "retain user settings");
 const denyDirectory = path.join(temporary, "deny-tools");
 await mkdir(denyDirectory);
+const fixturesDirectory = path.join(temporary, "fixtures");
+await mkdir(fixturesDirectory);
+for (const [source, name] of [
+  ["tests/data/CeO2_Pilatus1M.tif", "CeO2_Pilatus1M.tif"],
+  ["tests/data/CeO2_Pilatus1M.poni", "CeO2_Pilatus1M.poni"],
+  ["tests/data/jcpds/mo.jcpds", "mo.jcpds"],
+]) {
+  await copyFile(path.join(root, source), path.join(fixturesDirectory, name));
+}
 const denyLog = path.join(temporary, "denied-tools.log");
 for (const name of ["python", "python3", "node", "cargo", "rustc"]) {
   const file = path.join(denyDirectory, name);
@@ -140,6 +149,7 @@ try {
         directory: path.join(temporary, `deb-${b.version}`),
         profile,
         denyDirectory,
+        fixturesDirectory,
         logPath: `${reportPath}.deb-${b.version}.log`,
       });
       receipts.push({
@@ -202,6 +212,7 @@ try {
         directory: path.join(temporary, mode),
         profile,
         denyDirectory,
+        fixturesDirectory,
         logPath: `${reportPath}.${mode}.log`,
       });
       receipts.push({

@@ -186,7 +186,9 @@ export function DetachedMapWindow() {
       <footer className="detached-map-footer">
         <span data-testid="map-readout">
           {readout.reading?.text ??
-            "Select a map cell to inspect it in the main window."}
+            (map
+              ? "Select a map cell to inspect it in the main window."
+              : "No map loaded")}
         </span>
         {status.clicked && (
           <span className="map-click-reading" data-testid="map-click-readout">

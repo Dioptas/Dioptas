@@ -12,6 +12,8 @@ import {
   type ComponentProps,
 } from "react";
 import { invoke, isTauri } from "@tauri-apps/api/core";
+import { FileImage } from "lucide-react";
+import { EmptyPlot } from "./EmptyPlot";
 import { Button } from "./ui";
 import { RasterView, type RasterExport } from "./RasterView";
 import { ImageIntensity } from "./ImageIntensity";
@@ -344,9 +346,12 @@ export function DetachedDetectorWindow() {
             />
           </CakeProfileWorkspace>
         ) : (
-          <div className="empty-view">
-            <p>No detector image in the current workspace.</p>
-          </div>
+          <EmptyPlot
+            variant="secondary"
+            icon={<FileImage size={24} strokeWidth={1.5} />}
+            title="No detector image"
+            description="Open a detector image in the main window."
+          />
         )}
         {presentation?.controls ? (
           <IntegrationImageControls
@@ -373,8 +378,10 @@ export function DetachedDetectorWindow() {
         <span data-testid="detector-readout" title={status.reading?.text}>
           {status.reading ? (
             <ReadingFields reading={status.reading} />
-          ) : (
+          ) : presentation ? (
             "Move the pointer to inspect the detector."
+          ) : (
+            "No image loaded"
           )}
         </span>
         {status.clicked && (

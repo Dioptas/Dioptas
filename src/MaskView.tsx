@@ -1,7 +1,10 @@
 import { runCommand } from "./commandDispatch";
 import type { CommandRequest } from "./commandContracts";
 import { DetectorSurface } from "./DetectorWindow";
+import { EmptyPlot } from "./EmptyPlot";
+import { MaskModeIcon } from "./ModeIcons";
 import { Button } from "./ui";
+import { FolderOpen } from "lucide-react";
 import { useCallback, useEffect, useRef, useState } from "react";
 import {
   detectorViewport,
@@ -256,12 +259,21 @@ export function MaskView({
           />
         </DetectorSurface>
       ) : (
-        <div className="empty-view">
-          <h3>Open a detector image</h3>
-          <Button disabled={!ready} onClick={() => void run("open_image")}>
-            Open detector image
-          </Button>
-        </div>
+        <EmptyPlot
+          icon={<MaskModeIcon size={26} />}
+          title="Open a detector image"
+          description="Open a detector image to draw or edit a mask."
+          actions={
+            <Button
+              variant="primary"
+              disabled={!ready}
+              onClick={() => void run("open_image")}
+            >
+              <FolderOpen size={15} />
+              Open detector image
+            </Button>
+          }
+        />
       )}
     </section>
   );

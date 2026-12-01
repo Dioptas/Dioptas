@@ -10,7 +10,9 @@ import {
   useState,
   type CSSProperties,
 } from "react";
-import { ExternalLink, MoveHorizontal } from "lucide-react";
+import { ExternalLink, FileImage, MoveHorizontal } from "lucide-react";
+import { EmptyPlot } from "./EmptyPlot";
+import { IntegrationModeIcon } from "./ModeIcons";
 import { RasterView } from "./RasterView";
 import { PatternView } from "./PatternView";
 import { ImageIntensity } from "./ImageIntensity";
@@ -329,13 +331,16 @@ export function MapView({
           {intensity(image, detector, "detector")}
         </div>
       ) : (
-        <div className="empty-view">
-          <p>
-            {map
+        <EmptyPlot
+          variant="secondary"
+          icon={<FileImage size={24} strokeWidth={1.5} />}
+          title="Detector image"
+          description={
+            map
               ? "No raw detector image for this cell."
-              : "Select a map point to inspect its detector image."}
-          </p>
-        </div>
+              : "Build a map to inspect detector images."
+          }
+        />
       )}
       <div className="map-detector-tools">
         <label className="check-row">
@@ -519,11 +524,17 @@ export function MapView({
                 }}
               />
             ) : (
-              <div className="empty-pattern">
-                {map
-                  ? "Select a filled map cell to inspect its stored diffraction pattern."
-                  : "Build a map to inspect its diffraction patterns."}
-              </div>
+              <EmptyPlot
+                variant="secondary"
+                className="empty-pattern"
+                icon={<IntegrationModeIcon size={24} />}
+                title="Diffraction pattern"
+                description={
+                  map
+                    ? "Select a filled map cell to inspect its stored diffraction pattern."
+                    : "Build a map to inspect diffraction patterns."
+                }
+              />
             )}
             <div
               className="integration-pattern-tools map-pattern-tools"

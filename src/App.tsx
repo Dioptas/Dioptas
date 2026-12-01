@@ -105,11 +105,9 @@ import {
   FilePlus2,
   FolderOpen,
   Layers,
-  Plus,
   Save,
   SaveAll,
   Settings,
-  Sparkles,
 } from "lucide-react";
 import { isMacPlatform, shortcutKeyLabel } from "./shortcutKeys";
 import { isTauri } from "@tauri-apps/api/core";
@@ -204,6 +202,7 @@ import {
 import { DistortionDialog } from "./DistortionDialog";
 import type { RingOverlay } from "./types";
 import type { ZoomMode } from "./usePlotNavigation";
+import { EmptyPlot } from "./EmptyPlot";
 import { LoadCalibrationButton } from "./LoadCalibrationButton";
 
 export default function App() {
@@ -2197,7 +2196,9 @@ export default function App() {
               ? `${shapeHelp[maskTools.shape]} · ${number(state?.maskedPixels ?? 0, 0)} masked`
               : canIntegrate
                 ? "Ready"
-                : "Load a calibration to integrate this image."));
+                : state?.hasImage
+                  ? "Load a calibration to integrate this image."
+                  : "Open a detector image to begin."));
   const statusMessage =
     mode === "scxrd"
       ? error ||
@@ -2949,53 +2950,36 @@ export default function App() {
                             />
                           </DetectorSurface>
                         ) : (
-                          <div className="empty-view">
-                            <div className="empty-icon">
-                              <FileImage size={32} strokeWidth={1} />
-                            </div>
-                            <h3>
-                              {mode === "integration"
+                          <EmptyPlot
+                            icon={<FileImage size={26} strokeWidth={1.5} />}
+                            title={
+                              mode === "integration"
                                 ? "Open a detector image"
-                                : "Open a calibrant image"}
-                            </h3>
-                            <p>
-                              {mode === "integration" && batchWarning ? (
-                                batchWarning
-                              ) : (
-                                <>
-                                  Open a calibrant image to begin, or explore
-                                  <br />
-                                  the included CeO₂ reference measurement.
-                                </>
-                              )}
-                            </p>
-                            <Button
-                              variant="primary"
-                              disabled={!ready}
-                              onClick={() =>
-                                run("open_image", {}, "Opening detector image…")
-                              }
-                            >
-                              <Plus size={15} />
-                              Open detector image
-                            </Button>
-                            {state?.exampleAvailable && (
+                                : "Open a calibrant image"
+                            }
+                            description={
+                              mode === "integration"
+                                ? batchWarning ||
+                                  "Open a detector image to inspect and integrate."
+                                : "Open a detector image of a known calibrant to determine the geometry."
+                            }
+                            actions={
                               <Button
-                                className="text-button"
+                                variant="primary"
                                 disabled={!ready}
                                 onClick={() =>
                                   run(
-                                    "example",
+                                    "open_image",
                                     {},
-                                    "Loading CeO₂ reference data…",
+                                    "Opening detector image…",
                                   )
                                 }
                               >
-                                Explore example
-                                <ArrowUpRight size={14} />
+                                <FolderOpen size={15} />
+                                Open detector image
                               </Button>
-                            )}
-                          </div>
+                            }
+                          />
                         )}
                       </section>
                       {(mode === "integration" || calibrationStep === 1) && (
@@ -3134,15 +3118,31 @@ export default function App() {
                               />
                             </DetectorSurface>
                           ) : (
-                            <div className="empty-view secondary-empty">
-                              <Layers size={30} strokeWidth={1} />
-                              <h3>Azimuthal cake</h3>
-                              <p>
-                                Load an image and its calibration
-                                <br />
-                                to calculate the azimuthal cake.
-                              </p>
-                            </div>
+                            <EmptyPlot
+                              variant="secondary"
+                              icon={<Layers size={24} strokeWidth={1.5} />}
+                              title="Azimuthal cake"
+                              description={
+                                state?.hasImage && !state?.calibrated
+                                  ? "Load a calibration to calculate the azimuthal cake."
+                                  : "Open an image and load a calibration to calculate the azimuthal cake."
+                              }
+                              actions={
+                                state?.hasImage && !state?.calibrated ? (
+                                  <LoadCalibrationButton
+                                    ready={ready}
+                                    label="Load calibration to calculate the azimuthal cake"
+                                    onLoad={() =>
+                                      void run(
+                                        "open_calibration",
+                                        {},
+                                        "Loading calibration…",
+                                      )
+                                    }
+                                  />
+                                ) : undefined
+                              }
+                            />
                           )}
                         </section>
                       )}
@@ -3288,13 +3288,18 @@ export default function App() {
                             onPick={patternPlot!.inspect}
                           />
                         ) : (
-                          <div className="empty-pattern">
-                            <IntegrationModeIcon size={25} />
-                            {state?.hasImage && !state?.calibrated ? (
-                              <>
-                                <span>
-                                  Load a calibration to integrate this image.
-                                </span>
+                          <EmptyPlot
+                            variant="secondary"
+                            className="empty-pattern"
+                            icon={<IntegrationModeIcon size={24} />}
+                            title="Diffraction pattern"
+                            description={
+                              state?.hasImage && !state?.calibrated
+                                ? "Load a calibration to integrate this image."
+                                : "Open an image and load a calibration to integrate a diffraction pattern."
+                            }
+                            actions={
+                              state?.hasImage && !state?.calibrated ? (
                                 <LoadCalibrationButton
                                   ready={ready}
                                   label="Load calibration to integrate the image"
@@ -3306,14 +3311,9 @@ export default function App() {
                                     )
                                   }
                                 />
-                              </>
-                            ) : (
-                              <span>
-                                Your integrated diffraction pattern will appear
-                                here.
-                              </span>
-                            )}
-                          </div>
+                              ) : undefined
+                            }
+                          />
                         )}
                       </section>
                     )}
@@ -3484,23 +3484,6 @@ export default function App() {
                               >
                                 {state.imageName}
                               </div>
-                            )}
-                            {state?.exampleAvailable && !state?.hasImage && (
-                              <Button
-                                className="example-link"
-                                disabled={!ready}
-                                onClick={() =>
-                                  run(
-                                    "example",
-                                    {},
-                                    "Loading CeO₂ reference data…",
-                                  )
-                                }
-                              >
-                                <Sparkles size={12} />
-                                Try the CeO₂ example
-                                <ArrowUpRight size={12} />
-                              </Button>
                             )}
                           </section>
                         </>

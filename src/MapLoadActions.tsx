@@ -17,7 +17,8 @@ export function MapLoadActions({
   return (
     <>
       <Button
-        className="plot-tool-button"
+        variant={empty ? "primary" : undefined}
+        className={empty ? undefined : "plot-tool-button"}
         aria-label={empty ? "Load images to build a map" : "Load images…"}
         title="Load detector images"
         disabled={!ready || !calibrated}
@@ -26,7 +27,8 @@ export function MapLoadActions({
         <FolderOpen size={15} /> Load…
       </Button>
       <Button
-        className="plot-tool-button"
+        variant={empty ? "secondary" : undefined}
+        className={empty ? undefined : "plot-tool-button"}
         aria-label={empty ? "Folder… — build a map from a folder" : undefined}
         title="Integrate detector images from a folder"
         disabled={!ready || !calibrated}

@@ -12,12 +12,12 @@
   try {
     for (
       let i = 0;
-      i < 400 && !document.querySelector('[data-testid="detector-canvas"]');
+      i < 400 && !document.querySelector(".empty-plot, [data-testid='detector-canvas']");
       i++
     )
       await new Promise((resolve) => setTimeout(resolve, 50));
     check(
-      document.querySelector('[data-testid="detector-canvas"]'),
+      document.querySelector(".empty-plot, [data-testid='detector-canvas']"),
       "Bundled interface did not load",
     );
     const host = await invoke("__host__");
@@ -25,16 +25,20 @@
       host.runtime === "rust" && host.engine === "dioptrin",
       "Wrong packaged processor",
     );
-    const initial = await invoke("state");
+    const directory = window.__dioptasStandaloneDirectory;
+    check(directory, "Missing isolated smoke output directory");
+    const fixtures = `${directory}/fixtures`;
+    const image = `${fixtures}/CeO2_Pilatus1M.tif`;
+    const initial = await invoke("open_image", { path: image });
     check(
       initial.state.hasImage && !initial.state.calibrated,
-      "Example must start raw and uncalibrated",
+      "Fixture image must start raw and uncalibrated",
     );
     check(
       initial.image.width === 981 &&
         initial.image.height === 1043 &&
         initial.image.step === 1,
-      "Example pixels were reduced or changed",
+      "Fixture pixels were reduced or changed",
     );
     check(
       initial.state.calibration.calibrants.length > 10,
@@ -44,35 +48,22 @@
       initial.state.calibration.detectors.length > 100,
       "Embedded detector catalogue missing",
     );
-    const image = initial.state.imagePath;
-    check(
-      image.replaceAll("\\", "/").includes("/examples/"),
-      "Example was not loaded from packaged resources",
-    );
     await invoke("integration_settings", { bins: 128, cake_bins: 36 });
     await invoke("open_calibration", {
-      path: image.replace(/\.tif$/, ".poni"),
+      path: `${fixtures}/CeO2_Pilatus1M.poni`,
     });
     const pattern = await invoke("integrate");
     check(
       pattern.pattern.x.length > 10 && pattern.cake.width > 0,
       "Packaged integration failed",
     );
-    const directory = window.__dioptasStandaloneDirectory;
-    check(directory, "Missing isolated smoke output directory");
     await invoke("integration_autocreate", { enabled: true });
-    const protectedOutput = await call("integrate");
-    check(
-      !protectedOutput.ok &&
-        protectedOutput.error.includes("outside the application"),
-      "Automatic output modified the application",
-    );
     await invoke("integration_output_directory", { path: directory });
     await invoke("integrate");
     await invoke("integration_autocreate", { enabled: false });
     await invoke("integration_phase", {
       operation: "load",
-      path: image.replace(/[^/\\]+$/, "mo.jcpds"),
+      path: `${fixtures}/mo.jcpds`,
     });
     const catalog = await invoke("integration_phase_catalog", {
       query: "gold",
@@ -102,9 +93,8 @@
         patternPoints: pattern.pattern.x.length,
         cake: [pattern.cake.width, pattern.cake.height],
         configurations: restored.state.configurationCount,
-        examplePath: image,
+        fixturePath: image,
         materialCatalog: catalog.phaseCatalog.length,
-        protectedResources: true,
       },
     });
   } catch (error) {

@@ -67,7 +67,7 @@ export async function prepareStandaloneResources(target) {
   const output = path.join(desktop, "src-tauri/resources/dioptas");
   // Only this generated staging directory is replaced.
   await rm(output, { recursive: true, force: true });
-  await mkdir(path.join(output, "examples"), { recursive: true });
+  await mkdir(output, { recursive: true });
   const copies = [
     ["LICENSE.txt", "licenses/Dioptas-MIT.txt"],
     ["licenses", "licenses/interface"],
@@ -76,9 +76,6 @@ export async function prepareStandaloneResources(target) {
     ["standalone/README.html", "README.html"],
     ["backend/resources", "scientific-data"],
     ["resources/data", "reference-data"],
-    ["tests/data/CeO2_Pilatus1M.tif", "examples/CeO2_Pilatus1M.tif"],
-    ["tests/data/CeO2_Pilatus1M.poni", "examples/CeO2_Pilatus1M.poni"],
-    ["tests/data/jcpds/mo.jcpds", "examples/mo.jcpds"],
   ];
   for (const [source, destination] of copies) {
     await cp(path.join(repository, source), path.join(output, destination), {
@@ -236,8 +233,6 @@ export async function prepareStandaloneResources(target) {
         scientificData:
           "Calibrants, phase/material core metadata, symmetry/scattering tables and detector definitions are also embedded in native binaries. Peritheos source qualifications and notices are retained; only EOS definitions/parameters, structure, references and qualifications are included, with no experimental datasets or embedded observation/audit row tables.",
         peritheos,
-        example:
-          "Raw CeO2 TIFF starts uncalibrated. The adjacent PONI is a separate reference, not an automatic fit or accuracy certificate.",
         files,
       },
       null,

@@ -10,11 +10,13 @@ import {
   ChevronUp,
   ExternalLink,
   FolderOpen,
+  Layers,
   ChartNoAxesColumn,
   Unlink,
   Settings2,
   X,
 } from "lucide-react";
+import { EmptyPlot } from "./EmptyPlot";
 import { DataTable, TableScroll } from "./DataTable";
 import { BatchExport } from "./BatchExport";
 import { batchExportBaseName } from "./batchExportNaming";
@@ -441,25 +443,28 @@ export function BatchView({
                 </DataTable>
               </TableScroll>
             ) : (
-              <div className="empty-view">
-                <p>
-                  Load a series of raw image files to integrate them in one run.
-                </p>
-                <Button
-                  disabled={!ready}
-                  onClick={() =>
-                    run("batch_load_data", {}, "Loading batch data…")
-                  }
-                >
-                  Load raw/proc data
-                </Button>
-                {!calibrated && (
-                  <p>
-                    Raw images need a calibration. Stored batches can be opened
-                    directly.
-                  </p>
-                )}
-              </div>
+              <EmptyPlot
+                icon={<Layers size={26} strokeWidth={1.5} />}
+                title="Load batch data"
+                description="Load a series of raw images or a stored batch to integrate and inspect."
+                actions={
+                  <Button
+                    variant="primary"
+                    disabled={!ready}
+                    onClick={() =>
+                      run("batch_load_data", {}, "Loading batch data…")
+                    }
+                  >
+                    <FolderOpen size={15} />
+                    Load raw/proc data
+                  </Button>
+                }
+                note={
+                  !calibrated
+                    ? "Raw images need a calibration. Stored batches can be opened directly."
+                    : undefined
+                }
+              />
             )}
           </div>
         ) : (

@@ -15,6 +15,7 @@ import {
 } from "./RotationAxisDiagram";
 import { SingleCrystalPanelDivider } from "./SingleCrystalPanelDivider";
 import { SingleCrystalModeIcon } from "./ModeIcons";
+import { EmptyPlot } from "./EmptyPlot";
 import { Button, Input, Select } from "./ui";
 import { RasterView, type RasterMarker } from "./RasterView";
 import { ImageIntensity } from "./ImageIntensity";
@@ -339,13 +340,18 @@ export function SingleCrystalWorkspace({
             />
           </div>
         ) : (
-          <div className="sc-empty">
-            <SingleCrystalModeIcon size={42} />
-            <Button variant="primary" disabled={!ready} onClick={openSeries}>
-              <FolderOpen size={16} />
-              Open series…
-            </Button>
-          </div>
+          <EmptyPlot
+            className="sc-empty"
+            icon={<SingleCrystalModeIcon size={28} />}
+            title="Open a rotation series"
+            description="Open a single-crystal rotation scan to browse frames and index spots."
+            actions={
+              <Button variant="primary" disabled={!ready} onClick={openSeries}>
+                <FolderOpen size={15} />
+                Open series…
+              </Button>
+            }
+          />
         )}
         {!!frames && data && (
           <div className="sc-framebar" aria-label="Rotation frame navigation">
