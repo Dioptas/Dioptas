@@ -20,6 +20,14 @@ on:
         description: Run of "Native Windows artifacts"
         required: true
         type: string
+      windows_signing_policy:
+        description: Windows artifact signing policy from the selected run
+        required: true
+        type: choice
+        default: release-signing
+        options:
+          - release-signing
+          - unsigned
       linux_run_id:
         description: Run of "Native Linux artifacts" (deb and AppImage)
         required: true
@@ -63,6 +71,7 @@ jobs:
           MACOS_ARM64_RUN: ${{ inputs.macos_arm64_run_id }}
           MACOS_INTEL_RUN: ${{ inputs.macos_intel_run_id }}
           WINDOWS_RUN: ${{ inputs.windows_run_id }}
+          WINDOWS_SIGNING_POLICY: ${{ inputs.windows_signing_policy }}
           LINUX_RUN: ${{ inputs.linux_run_id }}
         run: |
           for run in "$MACOS_ARM64_RUN" "$MACOS_INTEL_RUN" "$WINDOWS_RUN" "$LINUX_RUN"; do
@@ -71,7 +80,7 @@ jobs:
           download() { gh run download "$1" --name "$2" --dir "candidates/$2"; }
           download "$MACOS_ARM64_RUN" Dioptas-native-aarch64-apple-darwin
           download "$MACOS_INTEL_RUN" Dioptas-native-x86_64-apple-darwin
-          download "$WINDOWS_RUN" Dioptas-native-windows-x64-unsigned-test
+          download "$WINDOWS_RUN" "Dioptas-native-windows-x64-$WINDOWS_SIGNING_POLICY"
           download "$LINUX_RUN" Dioptas-native-linux-x64-deb-test
           download "$LINUX_RUN" Dioptas-native-linux-x64-appimage-test
       - name: Sign the update packages and write the manifest
