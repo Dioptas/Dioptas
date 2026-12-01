@@ -84,9 +84,11 @@ import {
 } from "./IntegrationSettings";
 import { GeometryProvenance } from "./GeometryProvenance";
 import { BackendStatusMessage } from "./BackendStatusMessage";
+import { LayoutDivider } from "./LayoutDivider";
 import {
   layoutKeys,
   readLayoutFlag,
+  readLayoutNumber,
   saveLayoutValue,
 } from "./layoutPreferences";
 import { useNativePhaseEditorSync } from "./phaseEditorWindow";
@@ -97,6 +99,7 @@ import {
   useMemo,
   useRef,
   useState,
+  type CSSProperties,
 } from "react";
 import {
   RotateCcw,
@@ -204,6 +207,13 @@ import type { RingOverlay } from "./types";
 import type { ZoomMode } from "./usePlotNavigation";
 import { EmptyPlot } from "./EmptyPlot";
 import { LoadCalibrationButton } from "./LoadCalibrationButton";
+
+const VALIDATION_PATTERN_DEFAULT = 40;
+const VALIDATION_PATTERN_MIN = 20;
+const VALIDATION_PATTERN_MAX = 70;
+const VALIDATION_DIVIDER_HEIGHT = 8;
+const VALIDATION_TOP_MIN_PX = 180;
+const VALIDATION_PATTERN_MIN_PX = 160;
 
 export default function App() {
   const responseSnapshot = useResponseSnapshot();
@@ -358,6 +368,56 @@ export default function App() {
     "calibration" | "integration" | "mask" | "map" | "scxrd"
   >(() =>
     readLayoutFlag(layoutKeys.batchOpen) ? "integration" : "calibration",
+  );
+  const validationGridRef = useRef<HTMLDivElement>(null);
+  const [preferredValidationPattern, setPreferredValidationPattern] = useState(
+    () =>
+      readLayoutNumber(
+        layoutKeys.validationPatternShare,
+        VALIDATION_PATTERN_DEFAULT,
+        VALIDATION_PATTERN_MIN,
+        VALIDATION_PATTERN_MAX,
+      ),
+  );
+  const [validationGridHeight, setValidationGridHeight] = useState(800);
+  const validationSplitActive =
+    mode === "calibration" && calibrationStep === 1 && !!pattern;
+  useLayoutEffect(() => {
+    const node = validationGridRef.current;
+    if (!validationSplitActive || !node) return;
+    const measure = () =>
+      setValidationGridHeight((old) =>
+        old === node.clientHeight ? old : node.clientHeight,
+      );
+    measure();
+    const observer = new ResizeObserver(measure);
+    observer.observe(node);
+    return () => observer.disconnect();
+  }, [validationSplitActive]);
+  const validationTrackHeight = Math.max(
+    1,
+    validationGridHeight - VALIDATION_DIVIDER_HEIGHT,
+  );
+  const rawValidationMin = Math.max(
+    VALIDATION_PATTERN_MIN,
+    (VALIDATION_PATTERN_MIN_PX / validationTrackHeight) * 100,
+  );
+  const rawValidationMax = Math.min(
+    VALIDATION_PATTERN_MAX,
+    ((validationTrackHeight - VALIDATION_TOP_MIN_PX) / validationTrackHeight) *
+      100,
+  );
+  const validationPatternMin =
+    rawValidationMin <= rawValidationMax
+      ? rawValidationMin
+      : VALIDATION_PATTERN_DEFAULT;
+  const validationPatternMax =
+    rawValidationMin <= rawValidationMax
+      ? rawValidationMax
+      : VALIDATION_PATTERN_DEFAULT;
+  const validationPatternShare = Math.max(
+    validationPatternMin,
+    Math.min(validationPatternMax, preferredValidationPattern),
   );
   useEffect(() => {
     recordAction("Switch mode", { mode }).status = "completed";
@@ -2759,7 +2819,16 @@ export default function App() {
                       </div>
                     )}
                   <div
+                    ref={validationGridRef}
                     className={`views-grid ${mode === "calibration" ? (calibrationStep === 1 ? "validation-views" : "image-only") : ""}`}
+                    style={
+                      mode === "calibration" && calibrationStep === 1
+                        ? ({
+                            "--validation-top-share": `${100 - validationPatternShare}fr`,
+                            "--validation-pattern-share": `${validationPatternShare}fr`,
+                          } as CSSProperties)
+                        : undefined
+                    }
                   >
                     <IntegrationLeftPane
                       active={mode === "integration"}
@@ -3153,6 +3222,38 @@ export default function App() {
                         />
                       )}
                     </IntegrationLeftPane>
+                    {validationSplitActive && (
+                      <LayoutDivider
+                        className="integration-divider integration-divider-horizontal validation-divider"
+                        label="Validation images and pattern divider"
+                        orientation="horizontal"
+                        value={validationPatternShare}
+                        min={validationPatternMin}
+                        max={validationPatternMax}
+                        defaultValue={VALIDATION_PATTERN_DEFAULT}
+                        reverse
+                        onChange={(next) => {
+                          setPreferredValidationPattern(next);
+                          saveLayoutValue(
+                            layoutKeys.validationPatternShare,
+                            next,
+                          );
+                        }}
+                        pointerValue={(event) => {
+                          const box =
+                            validationGridRef.current?.getBoundingClientRect();
+                          if (!box || box.height <= VALIDATION_DIVIDER_HEIGHT)
+                            return null;
+                          return (
+                            ((box.bottom -
+                              event.clientY -
+                              VALIDATION_DIVIDER_HEIGHT / 2) /
+                              (box.height - VALIDATION_DIVIDER_HEIGHT)) *
+                            100
+                          );
+                        }}
+                      />
+                    )}
                     {((pattern && calibrationStep === 1) ||
                       mode === "integration") && (
                       <section className="panel pattern-panel">

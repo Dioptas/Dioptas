@@ -1749,7 +1749,19 @@ input[type="checkbox"] {
 .calibration-mode .views-grid.validation-views {
   min-height: 0;
   grid-template-columns: minmax(0, 1.2fr) minmax(0, 1fr);
-  grid-template-rows: minmax(290px, 1.5fr) minmax(200px, 0.8fr);
+  grid-template-rows: minmax(0, 1fr);
+}
+.calibration-mode .views-grid.validation-views:has(> .validation-divider) {
+  row-gap: 0;
+  column-gap: 10px;
+  grid-template-rows:
+    minmax(0, var(--validation-top-share, 60fr))
+    8px
+    minmax(0, var(--validation-pattern-share, 40fr));
+}
+.validation-divider {
+  grid-column: 1 / -1;
+  cursor: row-resize;
 }
 .detector-workspace {
   display: flex;
@@ -2029,10 +2041,15 @@ input[type="checkbox"] {
   .calibration-mode:has(.validation-views) {
     overflow-y: auto;
   }
-  .calibration-mode .views-grid.validation-views {
+  .calibration-mode .views-grid.validation-views,
+  .calibration-mode .views-grid.validation-views:has(> .validation-divider) {
+    row-gap: 10px;
     grid-template-columns: minmax(0, 1fr);
     grid-template-rows: 440px 330px 260px;
     flex: none;
+  }
+  .calibration-mode .validation-views .validation-divider {
+    display: none;
   }
   .calibration-mode .validation-views .pattern-panel {
     grid-column: auto;
