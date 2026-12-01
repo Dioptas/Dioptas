@@ -23,14 +23,10 @@ pub struct ProcessorHost {
     build: Mutex<Option<std::process::Child>>,
 }
 impl ProcessorHost {
-    pub fn start(
-        example: bool,
-        backend: Backend,
-        resources: Option<&Path>,
-    ) -> Result<Arc<Self>, String> {
+    pub fn start(backend: Backend, resources: Option<&Path>) -> Result<Arc<Self>, String> {
         Ok(Arc::new(Self {
             current: RwLock::new(Running {
-                processor: Processor::start_backend_at(example, backend, resources)?,
+                processor: Processor::start_backend_at(backend, resources)?,
                 _executable: None,
             }),
             operations: Mutex::new(()),
@@ -89,7 +85,6 @@ impl ProcessorHost {
         std::fs::copy(binary, &copy).map_err(|e| e.to_string())?;
         // Start/check the candidate before pausing commands or writing a checkpoint.
         let candidate = Processor::start_backend_binary(
-            false,
             Backend::Rust,
             None, // Live updates use the checkout's current scientific resources.
             Some(&copy),
@@ -340,7 +335,7 @@ mod tests {
     }
     #[test]
     fn automatic_rebuild_restores_session_and_keeps_it_running_through_failed_builds() {
-        let host = ProcessorHost::start(false, Backend::Rust, None).unwrap();
+        let host = ProcessorHost::start(Backend::Rust, None).unwrap();
         let fixture = Processor::source_root().join("backend/tests/fixtures/combined-counts.h5");
         call(
             &host,
@@ -432,7 +427,7 @@ mod tests {
     }
     #[test]
     fn queued_restart_allows_progress_and_cancel_and_failed_candidate_keeps_the_old_worker() {
-        let host = ProcessorHost::start(false, Backend::Rust, None).unwrap();
+        let host = ProcessorHost::start(Backend::Rust, None).unwrap();
         let before = call(&host, "state", json!({}));
         let pid = call(&host, "__host__", json!({}))["pid"].clone();
         let queued = host.operations.lock().unwrap();

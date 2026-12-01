@@ -2010,8 +2010,18 @@ mod massif_cache_tests {
         reply
     }
     fn session() -> Session {
-        let mut session = Session::new(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(".."));
-        call(&mut session, "example", json!({}));
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("..");
+        let mut session = Session::new(root.clone());
+        call(
+            &mut session,
+            "open_image",
+            json!({"path": root.join("tests/data/CeO2_Pilatus1M.tif")}),
+        );
+        call(
+            &mut session,
+            "calibration_setup",
+            json!({"calibrant": "CeO2", "wavelength": 0.406626, "pixel_x": 172.0, "pixel_y": 172.0}),
+        );
         session
     }
     fn cache_id(session: &Session) -> usize {
@@ -2067,7 +2077,7 @@ mod massif_cache_tests {
             ("integration_image_background", json!({"reset":true})),
             ("image_transform", json!({"operation":"flip_horizontal"})),
             ("image_transform", json!({"operation":"rotate_right"})),
-            ("example", json!({})),
+            ("open_image", json!({"path": source})),
         ] {
             let before = cache_id(&s);
             call(&mut s, action, payload);

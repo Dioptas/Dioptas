@@ -51,9 +51,9 @@ export function commandCompletion(
     );
   if (!result.cancelled && result.state) {
     const state = result.state;
-    if (["open_project", "example"].includes(command))
+    if (["open_project", "new_project"].includes(command))
       effects.push({ kind: "draft", target: "integration", state });
-    if (["open_project", "example", "open_calibration"].includes(command)) {
+    if (["open_project", "new_project", "open_calibration"].includes(command)) {
       effects.push({ kind: "draft", target: "geometry", state });
       effects.push({ kind: "draft", target: "fit", state });
     }
@@ -108,9 +108,10 @@ export function commandCompletion(
       "remove_pick",
       "remove_picks",
       "open_image",
+      "open_external_frame",
       "select_image_source",
-      "example",
       "image_transform",
+      "new_project",
       "open_project",
       "open_calibration",
     ].includes(command)

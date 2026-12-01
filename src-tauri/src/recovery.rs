@@ -291,7 +291,7 @@ mod tests {
         rx.recv_timeout(std::time::Duration::from_secs(2)).unwrap();
     }
     fn new_host() -> std::sync::Arc<ProcessorHost> {
-        ProcessorHost::start(false, Backend::Rust, None).unwrap()
+        ProcessorHost::start(Backend::Rust, None).unwrap()
     }
     fn edit(host: &ProcessorHost, bins: usize) {
         let result = host

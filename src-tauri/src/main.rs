@@ -51,6 +51,28 @@ struct Host {
     instance_lock: std::sync::Mutex<Option<std::path::PathBuf>>,
 }
 
+pub(crate) fn drain_active_commands(
+    commands: &Arc<recovery::ActiveCommands>,
+    processor: Option<&Arc<ProcessorHost>>,
+) -> bool {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let wait_commands = commands.clone();
+    std::thread::spawn(move || {
+        wait_commands.wait();
+        let _ = tx.send(());
+    });
+    if rx
+        .recv_timeout(std::time::Duration::from_millis(50))
+        .is_ok()
+    {
+        return true;
+    }
+    if let Some(processor) = processor {
+        let _ = processor.request_packet("cancel_refinement", json!({}), vec![]);
+    }
+    rx.recv_timeout(std::time::Duration::from_secs(5)).is_ok()
+}
+
 fn begin_close(app: &tauri::AppHandle) {
     let host = app.state::<Host>();
     if host.closing.swap(true, Ordering::SeqCst) {
@@ -62,11 +84,14 @@ fn begin_close(app: &tauri::AppHandle) {
     let processor = host.processor.clone();
     let app = app.clone();
     tauri::async_runtime::spawn_blocking(move || {
-        commands.wait();
-        if let Ok(processor) = processor {
+        let drained = drain_active_commands(&commands, processor.as_ref().ok());
+        if drained && let Ok(processor) = processor {
             use tauri::Emitter;
             let _ = app.emit_to("main", "dioptas-recovery-saving", json!(true));
             while let Err(error) = recovery.checkpoint(&processor, true) {
+                if processor::is_disconnected_error(&error) {
+                    break;
+                }
                 let retry = app
                     .dialog()
                     .message(format!(
@@ -219,7 +244,6 @@ fn main() {
     let batch_smoke = std::env::args().any(|arg| arg == "--batch-smoke");
     let detector_smoke = args.iter().any(|a| a == "--detector-smoke");
     let map_smoke = args.iter().any(|a| a == "--map-smoke");
-    let example = args.iter().any(|a| a == "--example");
     let mut context = tauri::generate_context!();
     let initial_title = format!("Dioptas {}", context.package_info().version);
     for window in &mut context.config_mut().app.windows {
@@ -275,7 +299,7 @@ fn main() {
         .setup(move |app| {
             let resources = app.path().resource_dir()?.join("dioptas");
             let backend = Backend::requested(&args, std::env::var("DIOPTAS_BACKEND").ok().as_deref());
-            let recovery_directory = if smoke || example || backend != Ok(Backend::Rust) { None } else {
+            let recovery_directory = if smoke || backend != Ok(Backend::Rust) { None } else {
                 Some(std::env::var_os("DIOPTAS_RECOVERY_DIRECTORY").map(std::path::PathBuf::from)
                     .unwrap_or(app.path().app_data_dir()?.join("recovery")))
             };
@@ -383,7 +407,7 @@ fn main() {
             let listener_dir = recovery_directory.clone();
             app.manage(Host {
                 processor: backend
-                    .and_then(|backend| ProcessorHost::start(example, backend, Some(&resources))),
+                    .and_then(|backend| ProcessorHost::start(backend, Some(&resources))),
                 smoke,
                 closing: AtomicBool::new(false),
                 exit_ready: AtomicBool::new(false),
@@ -683,5 +707,29 @@ mod tests {
             assert!(!window_action_allowed("detector-window", action));
         }
         assert!(window_action_allowed("main", "batch_select"));
+    }
+
+    #[test]
+    fn disconnected_processor_errors_skip_checkpoint_retry() {
+        assert!(processor::is_disconnected_error(
+            "The desktop session is closed."
+        ));
+        assert!(processor::is_disconnected_error(
+            "Local processing disconnected."
+        ));
+        assert!(processor::is_disconnected_error(
+            "Cannot read local processing: failed to fill whole buffer"
+        ));
+        assert!(processor::is_disconnected_error(
+            "Cannot send local processing command: Broken pipe"
+        ));
+        assert!(!processor::is_disconnected_error("Permission denied"));
+    }
+
+    #[test]
+    fn drain_active_commands_returns_immediately_when_idle() {
+        let commands = Arc::new(recovery::ActiveCommands::default());
+        commands.stop();
+        assert!(drain_active_commands(&commands, None));
     }
 }

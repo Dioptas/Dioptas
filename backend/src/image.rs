@@ -210,7 +210,20 @@ impl Image {
         }
         // Require exact equality for all reader-affecting options (including omission)
         // so switching back to automatic source or dropping bindings always re-prepares.
-        for key in ["dataset", "hdf5_bindings", "hdf5_printf", "cbf_dialect"] {
+        // Generic HDF5 files opened without an explicit dataset store the auto-selected
+        // first discovered source in `self.options["dataset"]` with `!self.automatic_source`;
+        // treat an omitted `dataset` argument as matching that default source.
+        let dataset_matches = match (args.get("dataset"), self.options.get("dataset")) {
+            (None, Some(current)) if !self.automatic_source => self
+                .sources
+                .first()
+                .is_some_and(|first| current.as_str() == Some(first.dataset.as_str())),
+            (requested, current) => requested == current,
+        };
+        if !dataset_matches {
+            return None;
+        }
+        for key in ["hdf5_bindings", "hdf5_printf", "cbf_dialect"] {
             if args.get(key) != self.options.get(key) {
                 return None;
             }
@@ -1397,5 +1410,70 @@ fn metadata_shape(metadata: Option<dioptrin_io::wrapped::Metadata<'_>>) -> [usiz
         Some(M::Raxis(m)) => m.shape,
         Some(M::Xsd(m)) => m.shape,
         _ => [0, 0],
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn reuse_same_file_matches_generic_hdf5_when_default_dataset_is_omitted() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("generic_stack.h5");
+        {
+            let file = hdf5::File::create(&path).unwrap();
+            let data: Vec<f32> = (0..2)
+                .flat_map(|f| {
+                    (0..4).flat_map(move |r| (0..4).map(move |c| (f * 100 + r * 10 + c) as f32))
+                })
+                .collect();
+            file.new_dataset::<f32>()
+                .shape((2, 4, 4))
+                .create("a_primary")
+                .unwrap()
+                .write_raw(&data)
+                .unwrap();
+            let alt: Vec<f32> = (0..2)
+                .flat_map(|f| {
+                    (0..4)
+                        .flat_map(move |r| (0..4).map(move |c| (500 + f * 100 + r * 10 + c) as f32))
+                })
+                .collect();
+            file.new_dataset::<f32>()
+                .shape((2, 4, 4))
+                .create("b_secondary")
+                .unwrap()
+                .write_raw(&alt)
+                .unwrap();
+        }
+        let first = Image::open(&path, &json!({})).unwrap();
+        assert!(!first.automatic_source);
+        assert_eq!(first.frames, 2);
+        assert_eq!(first.options["dataset"], json!("/a_primary"));
+
+        // Omitting `dataset` on frame step reuses the already-open reader for the first source.
+        let mut reused = first
+            .reuse_same_file(&path, &json!({"frame": 1}))
+            .expect("generic HDF5 default source should reuse reader")
+            .unwrap();
+        reused.read(reused.frame).unwrap();
+        assert_eq!(reused.frame, 1);
+        // Frame 1 is flipped vertically on read (row 3 -> 1*100 + 3*10 + 0 = 130).
+        assert_eq!(reused.values[0], 130.0);
+
+        // Explicitly opening the second dataset must NOT reuse when `dataset` is omitted.
+        let second = Image::open(&path, &json!({"dataset": "/b_secondary"})).unwrap();
+        assert!(
+            second
+                .reuse_same_file(&path, &json!({"frame": 1}))
+                .is_none()
+        );
+        assert!(
+            second
+                .reuse_same_file(&path, &json!({"dataset": "/b_secondary", "frame": 1}))
+                .is_some()
+        );
     }
 }

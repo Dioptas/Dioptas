@@ -542,13 +542,34 @@ export default function App() {
   const geometryDirty = geometryDraft.dirty;
   const activeGeometryDirty = geometryDraft.changed(validationConvention);
   const activeGeometryValid = geometryDraft.valid(validationConvention);
-  const [projectDirty, setProjectDirty] = useState(false);
+  const [cleanRevision, setCleanRevision] = useState<number | null>(null);
+  const [cleanScxrdRevision, setCleanScxrdRevision] = useState(0);
+  useEffect(() => {
+    if (state !== null && cleanRevision === null) {
+      setCleanRevision(state.revision);
+    }
+  }, [state, cleanRevision]);
+  const projectDirty =
+    (state !== null &&
+      cleanRevision !== null &&
+      state.revision !== cleanRevision) ||
+    (scxrd !== null && scxrd.revision !== cleanScxrdRevision);
   const draftReplacement = useDraftReplacement({
     geometry: geometryDirty,
     fit: fitEditor.dirty,
     integration: integrationDraft.dirty,
     appliedWork: projectDirty,
   });
+  const guardedAppUpdate = useMemo(
+    () => ({
+      ...appUpdate,
+      apply: () => {
+        if (draftReplacement.request("restart_update", appUpdate.apply)) return;
+        appUpdate.apply();
+      },
+    }),
+    [appUpdate, draftReplacement.request],
+  );
   const pendingOptionDrafts = useRef(false);
   pendingOptionDrafts.current =
     geometryDirty || fitEditor.dirty || integrationDraft.dirty;
@@ -903,7 +924,7 @@ export default function App() {
                   } else if (
                     [
                       "open_image",
-                      "example",
+                      "open_external_frame",
                       "new_project",
                       "open_project",
                       "reset_calibration",
@@ -921,9 +942,9 @@ export default function App() {
                   } else if (
                     [
                       "open_image",
+                      "open_external_frame",
                       "next_image",
                       "select_image_source",
-                      "example",
                       "new_project",
                       "open_project",
                       "reset_calibration",
@@ -950,7 +971,7 @@ export default function App() {
                       "calibration_setup",
                       "configuration",
                       "open_image",
-                      "example",
+                      "open_external_frame",
                       "new_project",
                       "open_project",
                     ].includes(command)
@@ -958,79 +979,29 @@ export default function App() {
                     setWavelengthHint(null);
                   }
                   if (
-                    ["save_project", "open_project", "new_project", "example"].includes(
+                    !result.cancelled &&
+                    ["save_project", "open_project", "new_project"].includes(
                       command,
                     )
                   ) {
-                    setProjectDirty(false);
+                    setCleanRevision(
+                      result.state?.revision ??
+                        currentState.current?.revision ??
+                        null,
+                    );
+                    if (
+                      command === "new_project" ||
+                      command === "open_project"
+                    ) {
+                      setCleanScxrdRevision(result.scxrd?.revision ?? 0);
+                    }
                   } else if (
-                    [
-                      "open_image",
-                      "next_image",
-                      "select_image_source",
-                      "image_transform",
-                      "open_calibration",
-                      "reset_calibration",
-                      "open_calibrant",
-                      "detector_file",
-                      "distortion_file",
-                      "calibration_setup",
-                      "fit_parameters",
-                      "pick",
-                      "delete_peaks",
-                      "reassign_peaks",
-                      "clear_peaks",
-                      "load_peaks",
-                      "calibrate",
-                      "auto_calibrate",
-                      "apply_distortion",
-                      "estimate_rot3",
-                      "manual_geometry",
-                      "undo_calibration",
-                      "redo_calibration",
-                      "settings",
-                      "integration_settings",
-                      "mask_stroke",
-                      "mask_edit",
-                      "mask_plugin",
-                      "clear_mask",
-                      "undo_mask",
-                      "redo_mask",
-                      "integration_image_background",
-                      "integration_flat_field",
-                      "integration_transfer",
-                      "integration_correction",
-                      "integration_overlay",
-                      "integration_open_pattern",
-                      "integration_phase",
-                      "integration_phase_edit",
-                      "integration_phase_record",
-                      "configuration",
-                      "combination_settings",
-                      "batch_load",
-                      "batch_load_data",
-                      "batch_open",
-                      "batch_folder",
-                      "batch_folder_step",
-                      "batch_background_extract",
-                      "batch_background_from_pattern",
-                      "map_load",
-                      "map_folder",
-                      "map_batch",
-                      "map_grid",
-                      "map_roi",
-                      "map_expression",
-                      "map_layer",
-                      "map_arrange",
-                      "map_normalize",
-                      "map_mask",
-                      "map_refresh",
-                    ].includes(command) ||
-                    (command === "mask_file" && !(args as { save?: boolean })?.save) ||
-                    (command === "integration_phase_list" &&
-                      !(args as { save?: boolean })?.save)
+                    !result.cancelled &&
+                    command === "scxrd_file" &&
+                    ((args as { operation?: string })?.operation === "save" ||
+                      (args as { operation?: string })?.operation === "open")
                   ) {
-                    setProjectDirty(true);
+                    setCleanScxrdRevision(result.scxrd?.revision ?? 0);
                   }
                   notifyScheduledSuccess(call, result);
                 },
@@ -2658,7 +2629,7 @@ export default function App() {
               )}
               </div>
             </div>
-            <AppUpdateNotice controller={appUpdate} ready={ready} />
+            <AppUpdateNotice controller={guardedAppUpdate} ready={ready} />
             <Button
               className={`workspace-nav navigation-settings ${settingsOpen ? "workspace-active" : ""}`}
               onClick={toggleSettings}
@@ -4368,7 +4339,7 @@ export default function App() {
               onSectionChange={setSettingsSection}
               integrationDraft={integrationDraft}
               onCustomActionsActiveChange={setCustomActionsOpen}
-              appUpdate={appUpdate}
+              appUpdate={guardedAppUpdate}
               customCommands={customCommands}
               state={state}
               ready={ready}

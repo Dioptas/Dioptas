@@ -40,7 +40,6 @@ pub fn execution(action: &str) -> CommandExecution {
         | "undo_mask"
         | "redo_mask"
         | "mask_plugin"
-        | "example"
         | "open_image"
         | "open_external_frame"
         | "next_image"

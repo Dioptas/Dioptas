@@ -235,8 +235,19 @@ impl Session {
                 fresh.revision = self.revision;
                 std::mem::swap(&mut self.project, &mut fresh.project);
                 self.restore_checkpoint(fresh.checkpoint());
+                self.scxrd = Default::default();
+                self.scxrd_undo.clear();
+                self.scxrd_redo.clear();
+                *self.detector_mask.borrow_mut() = None;
                 #[cfg(feature = "dioptrin")]
                 {
+                    self.combination_plans = None;
+                    *self.ring_cache.borrow_mut() = None;
+                    *self.massif_cache.borrow_mut() = None;
+                    *self.native_geometry_cache.borrow_mut() = None;
+                    *self.inspection_contour.borrow_mut() = None;
+                    *self.inspection_field.borrow_mut() = None;
+                    *self.phase_guide_field.borrow_mut() = None;
                     self.pending_distortion = None;
                 }
                 Ok(Some(self.configuration_reply()))

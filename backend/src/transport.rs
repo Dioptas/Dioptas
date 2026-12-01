@@ -101,7 +101,6 @@ pub fn serve(
     input: &mut impl BufRead,
     output: &mut (impl Write + Send),
     root: PathBuf,
-    example: bool,
 ) -> Result<(), String> {
     install_panic_report();
     let output = Mutex::new(output);
@@ -132,31 +131,14 @@ pub fn serve(
             Option<crate::metadata_products::CachedProducts>,
             Arc<Control>,
         )>(16);
-        let (ready_sender, ready_receiver) = mpsc::sync_channel(1);
+        let (ready_sender, ready_receiver) = mpsc::sync_channel::<()>(1);
         let worker_write = &write;
         let worker_running = &running;
         let worker_active = &active;
         let worker_closing = &closing;
         let worker = scope.spawn(move || -> Result<(), String> {
             let mut session = Session::new(root);
-            if example {
-                let request = Request {
-                    id: 0,
-                    action: "example".into(),
-                    payload: json!({}),
-                    cached_buffers: vec![],
-                };
-                let result = session.invoke(&request);
-                if result.result["ok"] != true {
-                    let error = result.result["error"]
-                        .as_str()
-                        .unwrap_or("Cannot load example")
-                        .to_string();
-                    let _ = ready_sender.send(Err(error.clone()));
-                    return Err(error);
-                }
-            }
-            let _ = ready_sender.send(Ok(()));
+            let _ = ready_sender.send(());
             for (request, products, control) in receiver {
                 // Readout/state requests must not appear to restart a completed
                 // calibration while the user moves the mouse over the result.
@@ -194,7 +176,7 @@ pub fn serve(
             Ok(())
         });
         let result = (|| {
-            ready_receiver.recv().map_err(|e| e.to_string())??;
+            ready_receiver.recv().map_err(|e| e.to_string())?;
             loop {
                 let mut line = Vec::new();
                 let n = input
@@ -331,7 +313,7 @@ mod request_tests {
         input.resize(input.len() + MAX_REQUEST_BYTES, b'x');
         input.extend_from_slice(b"\"}}\n{\"id\":3,\"action\":\"state\"}\n");
         let mut output = Vec::new();
-        serve(&mut Cursor::new(input), &mut output, root, false).unwrap();
+        serve(&mut Cursor::new(input), &mut output, root).unwrap();
         let mut packets = HashMap::<u64, Value>::new();
         let mut offset = 0;
         while offset < output.len() {

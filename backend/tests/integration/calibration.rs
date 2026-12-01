@@ -398,12 +398,26 @@ fn editing_is_available_without_an_engine_but_fitting_never_uses_python() {
 }
 
 #[cfg(feature = "dioptrin")]
+fn load_ceo2_sample(s: &mut Session) {
+    call(
+        s,
+        "open_image",
+        json!({"path": root().join("tests/data/CeO2_Pilatus1M.tif")}),
+    );
+    call(
+        s,
+        "calibration_setup",
+        json!({"calibrant": "CeO2", "distance": 200.0, "wavelength": 0.406626, "pixel_x": 172.0, "pixel_y": 172.0}),
+    );
+}
+
+#[cfg(feature = "dioptrin")]
 #[test]
 fn automatic_massif_and_blob_search_keep_controls_and_rollback_empty_searches() {
     // 1. Automatic refinement from manual picks on a real powder image uses
     //    Dioptrin's zero-config refine_image and converges cleanly.
     let mut s = Session::new(root());
-    call(&mut s, "example", json!({}));
+    load_ceo2_sample(&mut s);
     for (x, y, ring) in [
         (637.0, 564.0, 1),
         (671.0, 511.0, 2),
@@ -462,7 +476,7 @@ fn live_progress_is_detached_and_cancellation_restores_geometry_picks_and_histor
     let worker_control = control.clone();
     let worker = std::thread::spawn(move || {
         let mut s = Session::new(root());
-        call(&mut s, "example", json!({}));
+        load_ceo2_sample(&mut s);
         for (x, y, ring) in [
             (637.0, 564.0, 1),
             (671.0, 511.0, 2),
@@ -1000,7 +1014,7 @@ fn recorded_rotation_on_a_non_square_image_rotates_instead_of_refusing() {
 fn auto_calibrate_recovers_ceo2_and_lab6_without_manual_picks_and_supports_undo() {
     // 1. CeO2_Pilatus1M via the raw example setup (zero picked peaks).
     let mut s = Session::new(root());
-    call(&mut s, "example", json!({}));
+    load_ceo2_sample(&mut s);
     assert_eq!(state(&mut s)["calibrated"], false);
     assert!(
         state(&mut s)["calibration"]["picks"]
@@ -1336,7 +1350,7 @@ O1 O 0.25 0.25 0.25 1
 #[test]
 fn refine_from_image_refines_perturbed_geometry_with_zero_manual_picks() {
     let mut s = Session::new(root());
-    call(&mut s, "example", json!({}));
+    load_ceo2_sample(&mut s);
     // Apply a slightly perturbed initial geometry (off by ~2 mm in distance and ~0.5 mm in poni)
     // with zero manual picks.
     call(
@@ -1434,13 +1448,13 @@ fn refine_from_image_refines_perturbed_geometry_with_zero_manual_picks() {
 #[test]
 fn estimate_apply_and_save_distortion_works_across_single_and_multi_configurations() {
     let mut s = Session::new(root());
-    call(&mut s, "example", json!({}));
+    load_ceo2_sample(&mut s);
     call(&mut s, "auto_calibrate", json!({}));
 
     // Add a second configuration with the same detector image & calibrate it too
     // to exercise multi-configuration joint distortion estimation.
     call(&mut s, "configuration", json!({"operation": "add"}));
-    call(&mut s, "example", json!({}));
+    load_ceo2_sample(&mut s);
     call(&mut s, "auto_calibrate", json!({}));
 
     let est = call(

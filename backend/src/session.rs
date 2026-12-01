@@ -219,15 +219,6 @@ struct MaskSnapshot {
     plugins: Vec<PluginState>,
 }
 impl Session {
-    fn example_path(&self) -> PathBuf {
-        let packaged = self.root.join("examples/CeO2_Pilatus1M.tif");
-        if packaged.is_file() {
-            packaged
-        } else {
-            // Explicit source-root clients and reference tests retain their fixture layout.
-            self.root.join("tests/data/CeO2_Pilatus1M.tif")
-        }
-    }
     pub fn new(root: PathBuf) -> Self {
         Self {
             scxrd: Default::default(),
@@ -716,31 +707,6 @@ impl Session {
                     self.ensure_cake()?;
                 }
                 return Ok(self.snapshot(false));
-            }
-            "example" => {
-                let path = self.example_path();
-                let candidate = Image::open(&path, &json!({}))?;
-                let mut settings = Settings::default();
-                settings.geometry.pixel1 = 172e-6;
-                settings.geometry.pixel2 = 172e-6;
-                settings.geometry.wavelength = 0.406626e-10;
-                self.settings = settings;
-                self.calibration = Calibration::default();
-                self.calibration.reference = self.calibration.choose("CeO2")?;
-                self.calibration.reference_chosen = true;
-                self.calibration.start[6] = self.settings.geometry.wavelength;
-                self.calibration.reference_wavelength = self.settings.geometry.wavelength;
-                self.calibration.confirmed = true;
-                self.workflow = Workflow::default();
-                self.plugins = Plugins::default();
-                self.processing = Default::default();
-                self.patterns = Default::default();
-                self.calibration_history = History::default();
-                self.undo.clear();
-                self.redo.clear();
-                self.image = None;
-                self.publish_image(candidate)?;
-                self.refresh_masks(&Control::default())?;
             }
             "select_image_source" => {
                 check_keys(args, &["dataset", "defer_integration"])?;
@@ -2615,7 +2581,7 @@ impl Session {
             "calibrationName": s.calibration_name, "calibrated": s.calibrated, "projectName": self.project.path.as_ref().and_then(|p|p.file_name()).map(|p|p.to_string_lossy()), "projectPath": self.project.path.as_ref().map(|p|p.to_string_lossy()), "customCommandContext": self.custom_action_context(), "unit": s.unit,
             "bins": if s.automatic_binning {Value::Null}else{json!(s.bins)}, "useMask": s.use_mask, "transparentMask": s.transparent_mask,
             "maskedPixels": self.mask_raster.as_ref().and_then(|r|r.cached_mask_count(&self.effective_mask)).unwrap_or_else(||self.effective_mask.iter().filter(|&&v| v != 0).count()), "canUndoMask": !self.undo.is_empty(), "canRedoMask": !self.redo.is_empty(),
-            "maskDetails": {"mode": self.mask_mode, "filename": null, "plugins": self.plugins.details()}, "exampleAvailable": self.example_path().is_file(),
+            "maskDetails": {"mode": self.mask_mode, "filename": null, "plugins": self.plugins.details()}, "exampleAvailable": false,
             "elapsedMs": self.elapsed_ms, "integrationDirty": self.image.is_some() && s.calibrated && self.pattern.is_none(), "configurationCount": self.project.configurations.len(), "configurationIndex": self.project.selected,
             "configurationLabels": self.project.labels(),"configurationSummaries": self.configuration_summaries(),"configurationContext":self.project.active_id,
             "geometry": {"dist":g.dist,"poni1":g.poni1,"poni2":g.poni2,"rot1":g.rot1,"rot2":g.rot2,"rot3":g.rot3,"wavelength":g.wavelength},

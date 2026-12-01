@@ -138,7 +138,6 @@ export interface CommandContracts {
       qtApplication: boolean;
     }
   >;
-  example: Spec<P.EmptyPayload, ProjectDelta>;
   open_image: Spec<
     P.ImageOpenPayload,
     ProjectDelta &

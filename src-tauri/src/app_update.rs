@@ -177,9 +177,26 @@ pub async fn update_apply(
     };
     // The Windows installer replaces files in place and the plugin exits this
     // process as soon as the installer starts, without the normal exit events.
-    // Release the processor first so its executable is not locked.
+    // Checkpoint recovery and release the processor first so recent edits are
+    // preserved and the executable is not locked.
     #[cfg(windows)]
-    crate::release_host(&app);
+    {
+        use tauri::Manager;
+        let host = app.state::<crate::Host>();
+        host.active_commands.stop();
+        let commands = host.active_commands.clone();
+        let recovery = host.recovery.clone();
+        let processor = host.processor.clone();
+        let _ = tauri::async_runtime::spawn_blocking(move || {
+            if crate::drain_active_commands(&commands, processor.as_ref().ok())
+                && let Ok(processor) = processor
+            {
+                let _ = recovery.checkpoint(&processor, true);
+            }
+        })
+        .await;
+        crate::release_host(&app);
+    }
     let version = update.version.clone();
     let installed = tauri::async_runtime::spawn_blocking(move || {
         let result = update.install(&bytes);

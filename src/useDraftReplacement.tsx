@@ -18,6 +18,8 @@ export function useDraftReplacement({
   const [pending, setPending] = useState<{
     action: string;
     drafts: string[];
+    unsavedWork: boolean;
+    restarting: boolean;
     proceed: () => void;
   } | null>(null);
   const request = useCallback((command: string, proceed: () => void) => {
@@ -26,7 +28,7 @@ export function useDraftReplacement({
         "open_calibration",
         "open_project",
         "new_project",
-        "example",
+        "restart_update",
       ].includes(command)
     )
       return false;
@@ -37,21 +39,25 @@ export function useDraftReplacement({
       ...(state.integration && command !== "open_calibration"
         ? ["integration options"]
         : []),
-      ...(state.appliedWork && command === "new_project"
-        ? ["unsaved workspace changes"]
-        : []),
     ];
-    if (!drafts.length) return false;
+    const unsavedWork =
+      state.appliedWork &&
+      (command === "new_project" ||
+        command === "open_project" ||
+        command === "restart_update");
+    if (!drafts.length && !unsavedWork) return false;
     setPending({
       action:
         command === "open_project"
           ? "Open project"
           : command === "new_project"
             ? "New project"
-            : command === "example"
-              ? "Load example"
+            : command === "restart_update"
+              ? "Restart and update"
               : "Load calibration",
       drafts,
+      unsavedWork,
+      restarting: command === "restart_update",
       proceed,
     });
     return true;
@@ -62,6 +68,8 @@ export function useDraftReplacement({
       <ConfirmDraftReplacement
         action={pending.action}
         drafts={pending.drafts}
+        unsavedWork={pending.unsavedWork}
+        restarting={pending.restarting}
         onCancel={() => setPending(null)}
         onContinue={() => {
           setPending(null);

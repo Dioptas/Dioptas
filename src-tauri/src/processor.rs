@@ -169,6 +169,13 @@ struct Replies {
     waiting: HashMap<u64, mpsc::Sender<Reply>>,
 }
 
+pub fn is_disconnected_error(error: &str) -> bool {
+    error == "The desktop session is closed."
+        || error == "Local processing disconnected."
+        || error.starts_with("Cannot read local processing:")
+        || error.starts_with("Cannot send local processing command:")
+}
+
 /// A local, multiplexed pipe. Never hold the writer lock while awaiting a fit:
 /// the progress and cancellation requests must be able to pass it.
 pub struct Processor {
@@ -192,28 +199,23 @@ impl Processor {
     }
 
     #[cfg(test)]
-    pub fn start(example: bool) -> Result<Self, String> {
-        Self::start_backend(
-            example,
-            Backend::requested(&[], std::env::var("DIOPTAS_BACKEND").ok().as_deref())?,
-        )
+    pub fn start() -> Result<Self, String> {
+        Self::start_backend(Backend::requested(
+            &[],
+            std::env::var("DIOPTAS_BACKEND").ok().as_deref(),
+        )?)
     }
 
     #[cfg(test)]
-    pub fn start_backend(example: bool, backend: Backend) -> Result<Self, String> {
-        Self::start_backend_at(example, backend, None)
+    pub fn start_backend(backend: Backend) -> Result<Self, String> {
+        Self::start_backend_at(backend, None)
     }
 
-    pub fn start_backend_at(
-        example: bool,
-        backend: Backend,
-        resources: Option<&Path>,
-    ) -> Result<Self, String> {
-        Self::start_backend_binary(example, backend, resources, None)
+    pub fn start_backend_at(backend: Backend, resources: Option<&Path>) -> Result<Self, String> {
+        Self::start_backend_binary(backend, resources, None)
     }
 
     pub(super) fn start_backend_binary(
-        example: bool,
         backend: Backend,
         resources: Option<&Path>,
         binary: Option<&Path>,
@@ -274,9 +276,6 @@ impl Processor {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit());
-        if example {
-            command.arg("--example");
-        }
         #[cfg(windows)]
         {
             use std::os::windows::process::CommandExt;
@@ -441,7 +440,7 @@ mod tests {
 
     #[test]
     fn structural_payload_errors_never_mutate_or_disconnect_the_live_session() {
-        let processor = Processor::start(false).unwrap();
+        let processor = Processor::start().unwrap();
         let before = processor.request("state", json!({})).unwrap();
         let identity = processor.request("__host__", json!({})).unwrap();
         let next_id = processor.next_id.load(Ordering::Relaxed);
@@ -501,11 +500,14 @@ mod tests {
 
     #[test]
     fn default_processor_uses_rust_and_releases_its_child() {
-        let processor = Processor::start(false).unwrap();
+        let processor = Processor::start().unwrap();
         let host = processor.request("__host__", json!({})).unwrap();
         assert_eq!(host["runtime"], "rust");
         assert_eq!(host["protocol"], 2);
-        let image = processor.request("example", json!({})).unwrap();
+        let path = Processor::source_root().join("tests/data/CeO2_Pilatus1M.tif");
+        let image = processor
+            .request("open_image", json!({"path": path}))
+            .unwrap();
         assert_eq!(image["ok"], true);
         assert_eq!(image["image"]["width"], 981);
         assert_eq!(image["image"]["height"], 1043);
@@ -531,7 +533,6 @@ mod tests {
     #[test]
     fn incomplete_packaged_resources_fail_before_starting_a_processor() {
         let error = Processor::start_backend_at(
-            false,
             Backend::Rust,
             Some(Path::new("/nonexistent/dioptas-resources")),
         )
@@ -542,13 +543,14 @@ mod tests {
 
     #[test]
     fn real_session_multiplexes_responses_and_closes_its_child() {
-        let processor = Arc::new(Processor::start(false).unwrap());
+        let processor = Arc::new(Processor::start().unwrap());
         let pid = processor.request("__host__", json!({})).unwrap();
         assert_eq!(pid["transport"], "stdio");
         assert_eq!(pid["qtApplication"], false);
         let image_job = {
             let p = processor.clone();
-            thread::spawn(move || p.request("example", json!({})))
+            let path = Processor::source_root().join("tests/data/CeO2_Pilatus1M.tif");
+            thread::spawn(move || p.request("open_image", json!({"path": path})))
         };
         let progress_job = {
             let p = processor.clone();
@@ -580,7 +582,7 @@ mod tests {
 
     #[test]
     fn metadata_products_roundtrip_without_changing_legacy_results() {
-        let processor = Processor::start_backend(false, Backend::Rust).unwrap();
+        let processor = Processor::start_backend(Backend::Rust).unwrap();
         let path =
             Processor::source_root().join("backend/tests/fixtures/batch_background_input.h5");
         assert_eq!(
@@ -642,7 +644,7 @@ mod tests {
 
     #[test]
     fn raw_buffers_roundtrip_and_cached_images_are_not_resent() {
-        let processor = Processor::start(false).unwrap();
+        let processor = Processor::start().unwrap();
         let path = Processor::source_root().join("tests/data/image_001.tif");
         let first = processor
             .request_packet("open_image", json!({"path": path}), vec![])
@@ -726,7 +728,7 @@ mod tests {
 
     #[test]
     fn child_exit_rejects_pending_and_future_commands() {
-        let processor = Processor::start(false).unwrap();
+        let processor = Processor::start().unwrap();
         processor.child.lock().unwrap().kill().unwrap();
         assert!(processor.request("state", json!({})).is_err());
         assert!(processor.request("state", json!({})).is_err());
@@ -735,7 +737,7 @@ mod tests {
 
     #[test]
     fn oversized_commands_preserve_the_child_and_unsaved_configuration() {
-        let processor = Processor::start(false).unwrap();
+        let processor = Processor::start().unwrap();
         let identity = processor.request("__host__", json!({})).unwrap();
         let renamed = processor
             .request(
@@ -764,7 +766,7 @@ mod tests {
 
     #[test]
     fn transfer_processing_exposes_progress_and_cancel_restores_its_session() {
-        let processor = Arc::new(Processor::start(false).unwrap());
+        let processor = Arc::new(Processor::start().unwrap());
         let requested = json!({"cake":false,"rings":false});
         for (action, payload) in [
             (

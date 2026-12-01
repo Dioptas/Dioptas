@@ -92,7 +92,11 @@ fn original_samples_stay_in_stored_order_and_scientific_rows_flip_once() {
 #[test]
 fn actual_tiff_fixture_has_original_full_resolution() {
     let mut session = Session::new(root());
-    let reply = call(&mut session, "example", json!({}));
+    let reply = call(
+        &mut session,
+        "open_image",
+        json!({"path": root().join("tests/data/CeO2_Pilatus1M.tif")}),
+    );
     assert_eq!(reply.result["state"]["shape"], json!([1043, 981]));
     assert_eq!(reply.result["state"]["calibrated"], false);
     assert_eq!(reply.result["image"]["step"], 1);
@@ -117,8 +121,12 @@ fn packaged_resources_support_example_integration_and_project_without_a_checkout
         .unwrap();
     }
     let mut session = Session::new(resources.clone());
-    let example = call(&mut session, "example", json!({}));
-    assert_eq!(example.result["state"]["exampleAvailable"], true);
+    let example = call(
+        &mut session,
+        "open_image",
+        json!({"path": resources.join("examples/CeO2_Pilatus1M.tif")}),
+    );
+    assert_eq!(example.result["state"]["exampleAvailable"], false);
     assert_eq!(example.result["state"]["calibrated"], false);
     assert!(
         example.result["state"]["imagePath"]
@@ -190,7 +198,11 @@ fn packaged_resources_support_example_integration_and_project_without_a_checkout
 #[test]
 fn detached_phase_refresh_preserves_detector_buffers_and_revision() {
     let mut session = Session::new(root());
-    call(&mut session, "example", json!({}));
+    call(
+        &mut session,
+        "open_image",
+        json!({"path": root().join("tests/data/CeO2_Pilatus1M.tif")}),
+    );
     call(
         &mut session,
         "integration_phase",
