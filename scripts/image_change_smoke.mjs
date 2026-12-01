@@ -103,7 +103,7 @@ async function ready() {
 const report = { browser: browserName, headless: true, checks: [] };
 try {
   assert.equal((await call("__host__")).runtime, "rust");
-  await call("example");
+  await call("open_image", { path: largeImage });
   await call("open_calibration", {
     path: path.join(root, "tests/data/CeO2_Pilatus1M.poni"),
   });

@@ -15,7 +15,14 @@ for (const [name, type] of [["chromium", chromium], ...withWebkit(webkit)]) {
   const errors = [],
     commandErrors = [];
   try {
-    assert.equal((await native.invoke("example")).ok, true);
+    assert.equal(
+      (
+        await native.invoke("open_image", {
+          path: path.join(root, "tests/data/CeO2_Pilatus1M.tif"),
+        })
+      ).ok,
+      true,
+    );
     assert.equal(
       (
         await native.invoke("open_calibration", {

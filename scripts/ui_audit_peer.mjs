@@ -244,7 +244,14 @@ export async function verifyPeerFindings({
     ),
     "Unfocused directories reveal the useful tail",
   );
-  assert.equal((await invoke("example")).ok, true);
+  assert.equal(
+    (
+      await invoke("open_image", {
+        path: path.join(root, "tests/data/CeO2_Pilatus1M.tif"),
+      })
+    ).ok,
+    true,
+  );
   assert.equal(
     (
       await invoke("open_calibration", {

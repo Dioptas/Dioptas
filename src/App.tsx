@@ -1347,6 +1347,7 @@ export default function App() {
   useWorkspaceShortcuts({
     run,
     currentState,
+    hasSeries: Boolean(map || batch),
     canPick: canSwitchToPick,
     mode,
     setMode,
@@ -2736,6 +2737,7 @@ export default function App() {
                   ready={ready}
                   busy={!!busy}
                   run={run}
+                  request={requestMap}
                   tools={maskTools}
                   resetKey={resetKey}
                   onHover={onHover}

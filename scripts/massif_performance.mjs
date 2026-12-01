@@ -53,7 +53,18 @@ async function measure(executable, fixture) {
         await call("open_image", { path: fixture.path });
         await call("calibration_setup", fixture.setup);
         await call("clear_peaks");
-      } else await call("example");
+      } else {
+        await call("open_image", {
+          path: path.join(root, "tests/data/CeO2_Pilatus1M.tif"),
+        });
+        await call("calibration_setup", {
+          calibrant: "CeO2",
+          wavelength: 0.406626,
+          pixel_x: 172,
+          pixel_y: 172,
+        });
+        await call("clear_peaks");
+      }
       for (const [index, [x, y, ring]] of fixture.seeds.entries()) {
         const start = performance.now();
         const result = await call("pick_peak", { x, y, ring });

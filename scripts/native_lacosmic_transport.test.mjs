@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
+import path from "node:path";
 import test from "node:test";
-import { nativeClient } from "./native_backend_client.mjs";
+import { nativeClient, root } from "./native_backend_client.mjs";
 test(
   "LA Cosmic second-pass progress and cancellation retain exact data and history",
   { timeout: 45000 },
@@ -12,7 +13,9 @@ test(
       return r;
     };
     try {
-      await call("example");
+      await call("open_image", {
+        path: path.join(root, "tests/data/CeO2_Pilatus1M.tif"),
+      });
       await call("mask_stroke", { points: [[25, 35]], radius: 3 });
       await call("undo_mask");
       const baseline = await call("state");

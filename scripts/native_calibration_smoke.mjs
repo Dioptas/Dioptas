@@ -140,7 +140,26 @@ for (const [name, type] of [["chromium", chromium], ...withWebkit(webkit)]) {
     await notice
       .filter({ hasText: "No peaks found in this area" })
       .waitFor({ state: "hidden", timeout: 7000 });
-    assert.equal((await native.invoke("example")).ok, true);
+    assert.equal(
+      (
+        await native.invoke("open_image", {
+          path: path.join(root, "tests/data/CeO2_Pilatus1M.tif"),
+        })
+      ).ok,
+      true,
+    );
+    assert.equal(
+      (
+        await native.invoke("calibration_setup", {
+          calibrant: "CeO2",
+          wavelength: 0.406626,
+          pixel_x: 172,
+          pixel_y: 172,
+        })
+      ).ok,
+      true,
+    );
+    assert.equal((await native.invoke("clear_peaks")).ok, true);
     await page.reload();
     await page.getByTestId("detector-canvas").waitFor();
     await ready();

@@ -39,7 +39,9 @@ try {
       return result;
     };
     try {
-      await call("example");
+      await call("open_image", {
+        path: path.join(root, "tests/data/CeO2_Pilatus1M.tif"),
+      });
       const page = await browser.newPage({
         viewport: { width: 1100, height: 760 },
       });

@@ -20,7 +20,9 @@ for (const [name, type] of [["chromium", chromium], ...withWebkit(webkit)]) {
     return r;
   };
   try {
-    await call("example");
+    await call("open_image", {
+      path: path.join(root, "tests/data/CeO2_Pilatus1M.tif"),
+    });
     const page = await browser.newPage({
       viewport: { width: 1440, height: 1000 },
     });
