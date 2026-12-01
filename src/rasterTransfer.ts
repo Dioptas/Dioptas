@@ -8,6 +8,11 @@ import type {
 import type { Raster, Response } from "./types";
 import { navigationTrace } from "./navigationTiming.ts";
 import { pointBufferSize } from "./phaseGuidePoints.ts";
+import {
+  claimProgressiveRasterBytes,
+  isProgressiveIncomplete,
+  subscribeProgressiveComplete,
+} from "./webTransport.ts";
 
 // Bound retained source buffers, including images we have just browsed away from.
 export class ByteCache<K, V> {
@@ -115,6 +120,9 @@ export class RasterTransfer {
     this.invoke = invoke;
     this.buffers = new ByteCache(maxBytes, maxEntries);
     this.products = new ByteCache(maxProductBytes, 2);
+    subscribeProgressiveComplete((id, bytes) => {
+      this.remember(id, bytes);
+    });
   }
   private remember(id: string, data: RasterBytes) {
     const owner = data instanceof ArrayBuffer ? data : data.buffer;
@@ -141,14 +149,18 @@ export class RasterTransfer {
     // Pin them along with the ordinary per-request advertised buffers.
     for (const product of knownProducts.values())
       for (const [id, bytes] of product.buffers) {
+        if (isProgressiveIncomplete(id)) continue;
         known.delete(id);
         known.set(id, bytes);
       }
+    const advertisedBuffers = [...known.keys()]
+      .filter((id) => !isProgressiveIncomplete(id))
+      .slice(-64);
     navigationTrace("ipc-start", { action });
     const frame = await this.invoke(
       action,
       payload,
-      [...known.keys()].slice(-64),
+      advertisedBuffers,
       Object.fromEntries(
         [...knownProducts].map(([field, product]) => [field, product.id]),
       ),
@@ -223,17 +235,24 @@ export class RasterTransfer {
         size > frame.byteLength - offset
       )
         throw Error("Truncated binary image buffer.");
+      const claimed = claimProgressiveRasterBytes(id);
       const data =
-        known.get(id) ??
-        this.buffers.get(id) ??
-        // Preloaded corrections need standalone storage to remain cacheable
-        // even when the surrounding source packet exceeds the byte budget.
-        // Keep other large images as views; copy small companions (usually masks).
-        (preparedIds.has(id) || size <= frame.byteLength / 4
-          ? frame.slice(offset, offset + size)
-          : new Uint8Array(frame, offset, size));
+        claimed && claimed.bytes.byteLength === size
+          ? claimed.bytes
+          : (known.get(id) ??
+            this.buffers.get(id) ??
+            // Preloaded corrections need standalone storage to remain cacheable
+            // even when the surrounding source packet exceeds the byte budget.
+            // Keep other large images as views; copy small companions (usually masks).
+            (preparedIds.has(id) || size <= frame.byteLength / 4
+              ? frame.slice(offset, offset + size)
+              : new Uint8Array(frame, offset, size)));
       incoming.set(id, data);
-      this.remember(id, data);
+      // Do not cache or advertise an incomplete progressive pass under the
+      // full-resolution content hash; once Pass 3 finishes it is promoted.
+      if (!isProgressiveIncomplete(id)) {
+        this.remember(id, data);
+      }
       offset += size;
     }
     if (offset !== frame.byteLength)
@@ -279,7 +298,9 @@ export class RasterTransfer {
           Number(obj.width) * Number(obj.height) * (obj.dtype === "u8" ? 1 : 4);
         if (!data || data.byteLength !== expected)
           throw Error("Missing or invalid cached image buffer.");
-        this.remember(obj.bufferId, data);
+        if (!isProgressiveIncomplete(obj.bufferId)) {
+          this.remember(obj.bufferId, data);
+        }
         return { ...obj, data };
       }
       let result: Record<string, unknown> | undefined;

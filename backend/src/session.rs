@@ -1780,17 +1780,25 @@ impl Session {
         };
         let mut trace =
             crate::frame_trace::FrameTrace::new("open-image", args["frame"].as_u64().unwrap_or(0));
-        let mut image = match Image::prepare(&file, args) {
-            Ok(image) => image,
-            Err(error) => {
-                self.control.check()?;
-                if let Ok(Some(request)) = Image::binding_request(&file, args) {
-                    return Ok(Some(Reply::deferred(
-                        crate::protocol::wire_contract::DecisionKind::Hdf5Source,
-                        request,
-                    )));
+        let mut image = if let Some(reused) = self
+            .image
+            .as_ref()
+            .and_then(|current| current.reuse_same_file(&file, args))
+        {
+            reused?
+        } else {
+            match Image::prepare(&file, args) {
+                Ok(image) => image,
+                Err(error) => {
+                    self.control.check()?;
+                    if let Ok(Some(request)) = Image::binding_request(&file, args) {
+                        return Ok(Some(Reply::deferred(
+                            crate::protocol::wire_contract::DecisionKind::Hdf5Source,
+                            request,
+                        )));
+                    }
+                    return Err(error);
                 }
-                return Err(error);
             }
         };
         if let Some(frame) = args.get("source_frame") {

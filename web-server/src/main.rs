@@ -207,7 +207,15 @@ const FLAG_RAW: u8 = 0;
 const FLAG_DEFLATE_RAW: u8 = 1;
 const FLAG_CHUNK_RAW: u8 = 2;
 const FLAG_CHUNK_DEFLATE_RAW: u8 = 3;
+const FLAG_PROG_RAW: u8 = 4;
+const FLAG_PROG_DEFLATE_RAW: u8 = 5;
+const FLAG_PROG_CHUNK_RAW: u8 = 6;
+const FLAG_PROG_CHUNK_DEFLATE_RAW: u8 = 7;
 const COMPRESS_MIN_BYTES: usize = 64 * 1024;
+const PROGRESSIVE_MIN_BYTES: usize = 256 * 1024;
+/// Bound progressive eligibility per raster so a single reply's in-flight
+/// buffers never exceed the client's 128 MiB progressive buffer budget.
+const PROGRESSIVE_MAX_BYTES: usize = 64 * 1024 * 1024;
 /// Keep every WebSocket frame well below Tornado / jupyter-server-proxy's 10 MiB limit
 /// (and typical nginx/JupyterHub proxy caps), even for 33-64 MiB Varex/Eiger frames.
 const MAX_WS_CHUNK_BYTES: usize = 2 * 1024 * 1024;
@@ -216,24 +224,61 @@ const MAX_WS_CHUNK_BYTES: usize = 2 * 1024 * 1024;
 struct WsQuery {
     compress: Option<String>,
     bf16: Option<String>,
+    progressive: Option<String>,
     session: Option<String>,
 }
 
-fn collect_f32_buffer_ids(value: &Value, ids: &mut std::collections::HashSet<String>) {
+#[derive(Clone)]
+struct ProgressiveRasterSpec {
+    buffer_id: String,
+    width: usize,
+    height: usize,
+    offset: usize,
+    length: usize,
+}
+
+#[inline]
+fn f32_bits_to_bf16(bits: u32) -> u16 {
+    if (bits & 0x7f80_0000) == 0x7f80_0000 && (bits & 0x007f_ffff) != 0 {
+        0x7fc0 // canonical quiet NaN
+    } else {
+        let round = bits.wrapping_add(0x7fff + ((bits >> 16) & 1));
+        (round >> 16) as u16
+    }
+}
+
+fn collect_f32_rasters(
+    value: &Value,
+    rasters: &mut std::collections::HashMap<String, Option<(usize, usize)>>,
+) {
     match value {
         Value::Object(map) => {
-            if map.get("dtype").and_then(Value::as_str) == Some("f32")
-                && let Some(id) = map.get("bufferId").and_then(Value::as_str)
+            if matches!(
+                map.get("dtype").and_then(Value::as_str),
+                Some("f32" | "f32le")
+            ) && let Some(id) = map.get("bufferId").and_then(Value::as_str)
             {
-                ids.insert(id.to_owned());
+                let dims = map
+                    .get("width")
+                    .and_then(Value::as_u64)
+                    .zip(map.get("height").and_then(Value::as_u64))
+                    .map(|(w, h)| (w as usize, h as usize));
+                rasters
+                    .entry(id.to_owned())
+                    .and_modify(|existing| {
+                        if existing.is_none() {
+                            *existing = dims;
+                        }
+                    })
+                    .or_insert(dims);
             }
             for v in map.values() {
-                collect_f32_buffer_ids(v, ids);
+                collect_f32_rasters(v, rasters);
             }
         }
         Value::Array(arr) => {
             for v in arr {
-                collect_f32_buffer_ids(v, ids);
+                collect_f32_rasters(v, rasters);
             }
         }
         _ => {}
@@ -242,10 +287,13 @@ fn collect_f32_buffer_ids(value: &Value, ids: &mut std::collections::HashSet<Str
 
 /// Convert large `f32` display raster buffers in a `dioptas-processor` packet to
 /// BFloat16 (`bf16`, top 16 bits of IEEE-754 float32) on the web wire.
-/// Preserves exact float32 dynamic range (±3.4e38, negatives, 0, NaN) while
-/// halving raw size and removing noisy low mantissa bits so deflate compresses 3-6x better.
-/// Desktop Tauri IPC never runs this path.
-fn encode_bf16_packet(packet: &[u8]) -> Option<Vec<u8>> {
+/// When `progressive` is true, large 2D rasters emit only Pass 1 (stride 4x4, 1/16
+/// of pixels) inline and return `ProgressiveRasterSpec` entries for Passes 2 & 3
+/// (3/16 and 12/16 of pixels, zero duplicates). Desktop Tauri IPC never runs this path.
+fn encode_bf16_packet_with_mode(
+    packet: &[u8],
+    progressive: bool,
+) -> Option<(Vec<u8>, Vec<ProgressiveRasterSpec>)> {
     if packet.len() < 4 {
         return None;
     }
@@ -254,39 +302,86 @@ fn encode_bf16_packet(packet: &[u8]) -> Option<Vec<u8>> {
         return None;
     }
     let mut header: Value = serde_json::from_slice(&packet[4..4 + header_len]).ok()?;
-    let mut f32_ids = std::collections::HashSet::new();
+    let mut f32_rasters = std::collections::HashMap::new();
+    let mut progressive_ids = std::collections::HashSet::new();
     if let Some(result) = header.get("result") {
-        collect_f32_buffer_ids(result, &mut f32_ids);
+        collect_f32_rasters(result, &mut f32_rasters);
+        // Restrict 3-pass progressive streaming to primary detector images
+        // rendered by RasterView (which observes progressive updates). Batch
+        // matrices, shifted cakes, and small previews stay single-shot bf16.
+        for key in ["image", "rawImage"] {
+            if let Some(id) = result
+                .get(key)
+                .and_then(|v| v.get("bufferId"))
+                .and_then(Value::as_str)
+            {
+                progressive_ids.insert(id.to_owned());
+            }
+        }
     }
-    if f32_ids.is_empty() {
+    if f32_rasters.is_empty() {
         return None;
     }
     let buffers = header.get_mut("buffers")?.as_array_mut()?;
     let mut any_encoded = false;
+    let mut progressive_specs = Vec::new();
     let mut src_offset = 4 + header_len;
-    let mut out_payload = Vec::with_capacity((packet.len() - src_offset) / 2 + 1024);
+    let mut out_payload = Vec::with_capacity(if progressive {
+        (packet.len() - src_offset) / 16 + 4096
+    } else {
+        (packet.len() - src_offset) / 2 + 1024
+    });
 
     for entry in buffers.iter_mut() {
-        let id = entry.get("id").and_then(Value::as_str)?;
+        let id = entry.get("id").and_then(Value::as_str)?.to_owned();
         let len = entry.get("length").and_then(Value::as_u64)? as usize;
         if src_offset + len > packet.len() {
             return None;
         }
+        let slice_start = src_offset;
         let slice = &packet[src_offset..src_offset + len];
         src_offset += len;
 
-        if f32_ids.contains(id) && len >= 65_536 && len.is_multiple_of(4) {
+        let dims = f32_rasters.get(&id).copied().flatten();
+        if progressive
+            && progressive_ids.contains(&id)
+            && let Some((w, h)) = dims
+            && w >= 64
+            && h >= 64
+            && w.checked_mul(h).and_then(|n| n.checked_mul(4)) == Some(len)
+            && (PROGRESSIVE_MIN_BYTES..=PROGRESSIVE_MAX_BYTES).contains(&len)
+        {
+            any_encoded = true;
+            let p1_start = out_payload.len();
+            let row_bytes = w * 4;
+            for r in (0..h).step_by(4) {
+                let row = &slice[r * row_bytes..(r + 1) * row_bytes];
+                for c in (0..w).step_by(4) {
+                    let off = c * 4;
+                    let bits =
+                        u32::from_le_bytes([row[off], row[off + 1], row[off + 2], row[off + 3]]);
+                    out_payload.extend_from_slice(&f32_bits_to_bf16(bits).to_le_bytes());
+                }
+            }
+            let p1_len = out_payload.len() - p1_start;
+            if let Some(obj) = entry.as_object_mut() {
+                obj.insert("length".into(), json!(p1_len));
+                obj.insert("wireEncoding".into(), json!("bf16-p1"));
+                obj.insert("width".into(), json!(w));
+                obj.insert("height".into(), json!(h));
+            }
+            progressive_specs.push(ProgressiveRasterSpec {
+                buffer_id: id,
+                width: w,
+                height: h,
+                offset: slice_start,
+                length: len,
+            });
+        } else if f32_rasters.contains_key(&id) && len >= 65_536 && len.is_multiple_of(4) {
             any_encoded = true;
             for chunk in slice.as_chunks::<4>().0 {
                 let bits = u32::from_le_bytes(*chunk);
-                let bf16: u16 = if (bits & 0x7f80_0000) == 0x7f80_0000 && (bits & 0x007f_ffff) != 0
-                {
-                    0x7fc0 // canonical quiet NaN
-                } else {
-                    let round = bits.wrapping_add(0x7fff + ((bits >> 16) & 1));
-                    (round >> 16) as u16
-                };
-                out_payload.extend_from_slice(&bf16.to_le_bytes());
+                out_payload.extend_from_slice(&f32_bits_to_bf16(bits).to_le_bytes());
             }
             if let Some(obj) = entry.as_object_mut() {
                 obj.insert("length".into(), json!(len / 2));
@@ -305,22 +400,67 @@ fn encode_bf16_packet(packet: &[u8]) -> Option<Vec<u8>> {
     out.extend_from_slice(&(new_header.len() as u32).to_le_bytes());
     out.extend_from_slice(&new_header);
     out.extend_from_slice(&out_payload);
-    Some(out)
+    Some((out, progressive_specs))
 }
 
-fn frame_reply(
-    client_id: u64,
-    packet: &[u8],
-    allow_deflate: bool,
-    allow_bf16: bool,
-) -> Vec<Vec<u8>> {
-    let bf16_buf = if allow_bf16 {
-        encode_bf16_packet(packet)
-    } else {
-        None
-    };
-    let effective = bf16_buf.as_deref().unwrap_or(packet);
+#[cfg(test)]
+fn encode_bf16_packet(packet: &[u8]) -> Option<Vec<u8>> {
+    encode_bf16_packet_with_mode(packet, false).map(|(out, _)| out)
+}
 
+fn encode_progressive_pass(spec: &ProgressiveRasterSpec, packet: &[u8], pass: u8) -> Vec<u8> {
+    let slice = &packet[spec.offset..spec.offset + spec.length];
+    let w = spec.width;
+    let h = spec.height;
+    let row_bytes = w * 4;
+    let id_bytes = spec.buffer_id.as_bytes();
+    let est_pixels = match pass {
+        2 => (w.div_ceil(2) * h.div_ceil(2)).saturating_sub(w.div_ceil(4) * h.div_ceil(4)),
+        _ => (w * h).saturating_sub(w.div_ceil(2) * h.div_ceil(2)),
+    };
+    let mut out = Vec::with_capacity(11 + id_bytes.len() + est_pixels * 2);
+    out.push(pass);
+    out.extend_from_slice(&(w as u32).to_le_bytes());
+    out.extend_from_slice(&(h as u32).to_le_bytes());
+    out.extend_from_slice(&(id_bytes.len() as u16).to_le_bytes());
+    out.extend_from_slice(id_bytes);
+    if pass == 2 {
+        for r in (0..h).step_by(2) {
+            let row = &slice[r * row_bytes..(r + 1) * row_bytes];
+            let r_mod4 = r & 3;
+            for c in (0..w).step_by(2) {
+                if r_mod4 == 0 && (c & 3) == 0 {
+                    continue;
+                }
+                let off = c * 4;
+                let bits = u32::from_le_bytes([row[off], row[off + 1], row[off + 2], row[off + 3]]);
+                out.extend_from_slice(&f32_bits_to_bf16(bits).to_le_bytes());
+            }
+        }
+    } else {
+        for r in 0..h {
+            let row = &slice[r * row_bytes..(r + 1) * row_bytes];
+            let even_row = (r & 1) == 0;
+            for c in 0..w {
+                if even_row && (c & 1) == 0 {
+                    continue;
+                }
+                let off = c * 4;
+                let bits = u32::from_le_bytes([row[off], row[off + 1], row[off + 2], row[off + 3]]);
+                out.extend_from_slice(&f32_bits_to_bf16(bits).to_le_bytes());
+            }
+        }
+    }
+    out
+}
+
+fn frame_body_timed(
+    stream_id: u64,
+    effective: &[u8],
+    allow_deflate: bool,
+    is_progressive: bool,
+) -> (Vec<Vec<u8>>, f64, usize) {
+    let t1 = std::time::Instant::now();
     let mut compressed_buf: Option<Vec<u8>> = None;
     if allow_deflate && effective.len() >= COMPRESS_MIN_BYTES {
         let mut encoder =
@@ -332,42 +472,91 @@ fn frame_reply(
             compressed_buf = Some(compressed);
         }
     }
+    let deflate_ms = t1.elapsed().as_secs_f64() * 1000.0;
 
     let (is_deflate, body): (bool, &[u8]) = match compressed_buf.as_deref() {
         Some(c) => (true, c),
         None => (false, effective),
     };
+    let wire_bytes = body.len();
+
+    let (raw_flag, deflate_flag, chunk_raw_flag, chunk_deflate_flag) = if is_progressive {
+        (
+            FLAG_PROG_RAW,
+            FLAG_PROG_DEFLATE_RAW,
+            FLAG_PROG_CHUNK_RAW,
+            FLAG_PROG_CHUNK_DEFLATE_RAW,
+        )
+    } else {
+        (
+            FLAG_RAW,
+            FLAG_DEFLATE_RAW,
+            FLAG_CHUNK_RAW,
+            FLAG_CHUNK_DEFLATE_RAW,
+        )
+    };
 
     if body.len() <= MAX_WS_CHUNK_BYTES {
         let mut out = Vec::with_capacity(9 + body.len());
-        out.extend_from_slice(&client_id.to_le_bytes());
-        out.push(if is_deflate {
-            FLAG_DEFLATE_RAW
-        } else {
-            FLAG_RAW
-        });
+        out.extend_from_slice(&stream_id.to_le_bytes());
+        out.push(if is_deflate { deflate_flag } else { raw_flag });
         out.extend_from_slice(body);
-        return vec![out];
+        return (vec![out], deflate_ms, wire_bytes);
     }
 
     let flag = if is_deflate {
-        FLAG_CHUNK_DEFLATE_RAW
+        chunk_deflate_flag
     } else {
-        FLAG_CHUNK_RAW
+        chunk_raw_flag
     };
     let total_chunks = body.len().div_ceil(MAX_WS_CHUNK_BYTES) as u32;
-    body.chunks(MAX_WS_CHUNK_BYTES)
+    let frames = body
+        .chunks(MAX_WS_CHUNK_BYTES)
         .enumerate()
         .map(|(index, chunk)| {
             let mut out = Vec::with_capacity(17 + chunk.len());
-            out.extend_from_slice(&client_id.to_le_bytes());
+            out.extend_from_slice(&stream_id.to_le_bytes());
             out.push(flag);
             out.extend_from_slice(&(index as u32).to_le_bytes());
             out.extend_from_slice(&total_chunks.to_le_bytes());
             out.extend_from_slice(chunk);
             out
         })
-        .collect()
+        .collect();
+    (frames, deflate_ms, wire_bytes)
+}
+
+fn frame_reply_timed(
+    client_id: u64,
+    packet: &[u8],
+    allow_deflate: bool,
+    allow_bf16: bool,
+    allow_progressive: bool,
+) -> (Vec<Vec<u8>>, Vec<ProgressiveRasterSpec>, f64, f64, usize) {
+    let t0 = std::time::Instant::now();
+    let encoded = if allow_bf16 {
+        encode_bf16_packet_with_mode(packet, allow_progressive)
+    } else {
+        None
+    };
+    let bf16_ms = t0.elapsed().as_secs_f64() * 1000.0;
+    let (bf16_buf, progressive_specs) = match encoded {
+        Some((buf, specs)) => (Some(buf), specs),
+        None => (None, Vec::new()),
+    };
+    let effective = bf16_buf.as_deref().unwrap_or(packet);
+    let (frames, deflate_ms, wire_bytes) =
+        frame_body_timed(client_id, effective, allow_deflate, false);
+    (frames, progressive_specs, bf16_ms, deflate_ms, wire_bytes)
+}
+
+fn frame_reply(
+    client_id: u64,
+    packet: &[u8],
+    allow_deflate: bool,
+    allow_bf16: bool,
+) -> Vec<Vec<u8>> {
+    frame_reply_timed(client_id, packet, allow_deflate, allow_bf16, false).0
 }
 
 async fn send_reply_frames(out_tx: &mpsc::Sender<Message>, frames: Vec<Vec<u8>>) {
@@ -376,6 +565,45 @@ async fn send_reply_frames(out_tx: &mpsc::Sender<Message>, frames: Vec<Vec<u8>>)
             break;
         }
     }
+}
+
+async fn send_reply_frames_cancellable(
+    out_tx: &mpsc::Sender<Message>,
+    frames: Vec<Vec<u8>>,
+    generation: &std::sync::atomic::AtomicU64,
+    expected_gen: u64,
+) -> bool {
+    for frame in frames {
+        if generation.load(std::sync::atomic::Ordering::Acquire) != expected_gen {
+            return false;
+        }
+        if out_tx.send(Message::Binary(frame.into())).await.is_err() {
+            return false;
+        }
+    }
+    true
+}
+
+fn action_supersedes_progressive(action: &str) -> bool {
+    // Only explicit read-only / non-image-replacing queries keep an in-flight
+    // progressive refinement alive; everything else supersedes it.
+    !matches!(
+        action,
+        "progress"
+            | "pixel"
+            | "validation_position"
+            | "image_levels"
+            | "map_levels"
+            | "batch_levels"
+            | "map_display"
+            | "map_snapshot"
+            | "batch_snapshot"
+            | "integration_diagnostics"
+            | "integration_phase_guides"
+            | "integration_correction_preview"
+            | "integration_correction_preload"
+            | "display_products"
+    )
 }
 
 /// Escape JSON for safe inline `<script>` embedding (prevents `</script>` breakout).
@@ -490,6 +718,7 @@ async fn ws_upgrade(
     check_ws_origin(&headers)?;
     let allow_deflate = query.compress.as_deref() == Some("deflate-raw");
     let allow_bf16 = query.bf16.as_deref() == Some("1");
+    let allow_progressive = allow_bf16 && query.progressive.as_deref() == Some("1");
     let session_key = query
         .session
         .as_deref()
@@ -506,7 +735,14 @@ async fn ws_upgrade(
         .max_message_size(MAX_REQUEST_BYTES)
         .max_frame_size(MAX_REQUEST_BYTES)
         .on_upgrade(move |socket| {
-            handle_socket(socket, state, allow_deflate, allow_bf16, session_key)
+            handle_socket(
+                socket,
+                state,
+                allow_deflate,
+                allow_bf16,
+                allow_progressive,
+                session_key,
+            )
         }))
 }
 
@@ -636,6 +872,7 @@ async fn handle_socket(
     state: AppState,
     allow_deflate: bool,
     allow_bf16: bool,
+    allow_progressive: bool,
     session_key: String,
 ) {
     let live = match state
@@ -659,6 +896,9 @@ async fn handle_socket(
 
     let (mut ws_tx, mut ws_rx) = socket.split();
     let (out_tx, mut out_rx) = mpsc::channel::<Message>(64);
+    let progressive_gen = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let progressive_msg_id = Arc::new(std::sync::atomic::AtomicU64::new(0x4000_0000));
+    let progressive_send_lock = Arc::new(tokio::sync::Mutex::new(()));
 
     let writer = tokio::spawn(async move {
         while let Some(msg) = out_rx.recv().await {
@@ -753,6 +993,7 @@ async fn handle_socket(
                 }
 
                 if let Some(action) = euxfel_action {
+                    progressive_gen.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
                     let expected_gen = euxfel_bridge.generation();
                     let euxfel_bridge = euxfel_bridge.clone();
                     let session = session.clone();
@@ -817,7 +1058,19 @@ async fn handle_socket(
 
                 let session = session.clone();
                 let out_tx = out_tx.clone();
+                let progressive_gen = progressive_gen.clone();
+                let progressive_msg_id = progressive_msg_id.clone();
+                let progressive_send_lock = progressive_send_lock.clone();
+                let supersedes = action_supersedes_progressive(&req.action);
+                let my_gen = if supersedes {
+                    progressive_gen.fetch_add(1, std::sync::atomic::Ordering::AcqRel) + 1
+                } else {
+                    progressive_gen.load(std::sync::atomic::Ordering::Acquire)
+                };
+                let use_progressive = allow_progressive && req.action != "progress";
+                let trace = std::env::var_os("DIOPTAS_WEB_TRACE").is_some();
                 tokio::spawn(async move {
+                    let t_start = std::time::Instant::now();
                     let mut packet = match session
                         .call(
                             &req.action,
@@ -830,27 +1083,120 @@ async fn handle_socket(
                         Ok(bytes) => bytes,
                         Err(error) => metadata_packet(json!({ "ok": false, "error": error })),
                     };
+                    let proc_ms = t_start.elapsed().as_secs_f64() * 1000.0;
                     if cleared_euxfel {
                         packet =
                             euxfel::inject_euxfel_metadata(&packet, Value::Null).unwrap_or(packet);
                     } else if let Some(meta) = state_euxfel_meta {
                         packet = euxfel::inject_euxfel_metadata(&packet, meta).unwrap_or(packet);
                     }
-                    let framed = tokio::task::spawn_blocking(move || {
-                        frame_reply(req.id, &packet, allow_deflate, allow_bf16)
-                    })
-                    .await
-                    .unwrap_or_else(|_| {
-                        frame_reply(
-                            req.id,
-                            &metadata_packet(
-                                json!({ "ok": false, "error": "Compression worker failed" }),
-                            ),
-                            false,
-                            false,
-                        )
-                    });
+                    let raw_bytes = packet.len();
+                    let packet = Arc::new(packet);
+                    let packet_for_p1 = packet.clone();
+                    let (framed, progressive_specs, bf16_ms, deflate_ms, wire_bytes) =
+                        tokio::task::spawn_blocking(move || {
+                            frame_reply_timed(
+                                req.id,
+                                &packet_for_p1,
+                                allow_deflate,
+                                allow_bf16,
+                                use_progressive,
+                            )
+                        })
+                        .await
+                        .unwrap_or_else(|_| {
+                            (
+                                frame_reply(
+                                    req.id,
+                                    &metadata_packet(
+                                        json!({ "ok": false, "error": "Compression worker failed" }),
+                                    ),
+                                    false,
+                                    false,
+                                ),
+                                Vec::new(),
+                                0.0,
+                                0.0,
+                                0,
+                            )
+                        });
+                    let chunks = framed.len();
+                    let t_send = std::time::Instant::now();
                     send_reply_frames(&out_tx, framed).await;
+                    let send_ms = t_send.elapsed().as_secs_f64() * 1000.0;
+                    if trace && raw_bytes >= 32 * 1024 {
+                        eprintln!(
+                            "[dioptas-web] action={} proc={:.1}ms bf16={:.1}ms deflate={:.1}ms queue={:.1}ms raw={:.2}MB wire={:.2}MB chunks={} prog={}",
+                            req.action,
+                            proc_ms,
+                            bf16_ms,
+                            deflate_ms,
+                            send_ms,
+                            raw_bytes as f64 / (1024.0 * 1024.0),
+                            wire_bytes as f64 / (1024.0 * 1024.0),
+                            chunks,
+                            !progressive_specs.is_empty(),
+                        );
+                    }
+                    if !progressive_specs.is_empty() {
+                        // Serialize progressive sends per socket so chunked passes
+                        // from concurrent replies can never interleave on `out_tx`.
+                        let _send_guard = progressive_send_lock.lock().await;
+                        let pass_gen = my_gen;
+                        'passes: for pass in [2u8, 3u8] {
+                            if progressive_gen.load(std::sync::atomic::Ordering::Acquire)
+                                != pass_gen
+                            {
+                                if trace {
+                                    eprintln!(
+                                        "[dioptas-web] progressive pass={} cancelled (superseded)",
+                                        pass
+                                    );
+                                }
+                                break;
+                            }
+                            for spec in &progressive_specs {
+                                if progressive_gen.load(std::sync::atomic::Ordering::Acquire)
+                                    != pass_gen
+                                {
+                                    break 'passes;
+                                }
+                                let spec_c = spec.clone();
+                                let pkt_c = packet.clone();
+                                let stream_id = progressive_msg_id
+                                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                let Ok((p_frames, p_deflate_ms, p_wire)) =
+                                    tokio::task::spawn_blocking(move || {
+                                        let body = encode_progressive_pass(&spec_c, &pkt_c, pass);
+                                        frame_body_timed(stream_id, &body, allow_deflate, true)
+                                    })
+                                    .await
+                                else {
+                                    break 'passes;
+                                };
+                                let p_chunks = p_frames.len();
+                                if !send_reply_frames_cancellable(
+                                    &out_tx,
+                                    p_frames,
+                                    &progressive_gen,
+                                    pass_gen,
+                                )
+                                .await
+                                {
+                                    break 'passes;
+                                }
+                                if trace {
+                                    eprintln!(
+                                        "[dioptas-web] progressive pass={} deflate={:.1}ms wire={:.2}MB chunks={}",
+                                        pass,
+                                        p_deflate_ms,
+                                        p_wire as f64 / (1024.0 * 1024.0),
+                                        p_chunks,
+                                    );
+                                }
+                            }
+                        }
+                    }
                 });
             }
             Message::Ping(payload) => {
@@ -1178,7 +1524,7 @@ mod tests {
             raw.extend_from_slice(&v.to_le_bytes());
         }
         let header = json!({
-            "result": { "ok": true, "image": { "bufferId": "img1", "dtype": "f32", "width": 200, "height": 100 } },
+            "result": { "ok": true, "image": { "bufferId": "img1", "dtype": "f32le", "width": 200, "height": 100 } },
             "buffers": [{ "id": "img1", "length": raw.len() }]
         })
         .to_string()
@@ -1202,5 +1548,83 @@ mod tests {
         assert_eq!(decode(1), 0.0);
         assert!((decode(2) - 1_500_000.0).abs() / 1_500_000.0 < 0.01);
         assert!(decode(3).is_nan());
+    }
+
+    #[test]
+    fn progressive_interleaved_passes_cover_every_pixel_once() {
+        let w = 263usize;
+        let h = 259usize;
+        let count = w * h; // 272,468 bytes > PROGRESSIVE_MIN_BYTES
+        let mut raw = Vec::with_capacity(count * 4);
+        for i in 0..count {
+            raw.extend_from_slice(&((i as f32) * 0.5 - 100.0).to_le_bytes());
+        }
+        let header = json!({
+            "result": { "ok": true, "image": { "bufferId": "img-prog", "dtype": "f32le", "width": w, "height": h } },
+            "buffers": [{ "id": "img-prog", "length": raw.len() }]
+        })
+        .to_string()
+        .into_bytes();
+        let mut packet = (header.len() as u32).to_le_bytes().to_vec();
+        packet.extend_from_slice(&header);
+        packet.extend_from_slice(&raw);
+
+        let (p1_pkt, specs) =
+            encode_bf16_packet_with_mode(&packet, true).expect("expected progressive encoding");
+        assert_eq!(specs.len(), 1);
+        let p1_hdr_len = u32::from_le_bytes(p1_pkt[..4].try_into().unwrap()) as usize;
+        let p1_hdr: Value = serde_json::from_slice(&p1_pkt[4..4 + p1_hdr_len]).unwrap();
+        assert_eq!(p1_hdr["buffers"][0]["wireEncoding"], "bf16-p1");
+        let p1_bytes = &p1_pkt[4 + p1_hdr_len..];
+        let p2_pkt = encode_progressive_pass(&specs[0], &packet, 2);
+        let p3_pkt = encode_progressive_pass(&specs[0], &packet, 3);
+        let p2_id_len = u16::from_le_bytes([p2_pkt[9], p2_pkt[10]]) as usize;
+        let p2_bytes = &p2_pkt[11 + p2_id_len..];
+        let p3_id_len = u16::from_le_bytes([p3_pkt[9], p3_pkt[10]]) as usize;
+        let p3_bytes = &p3_pkt[11 + p3_id_len..];
+
+        // Total pixel count across all 3 passes must equal w * h with zero duplicates.
+        assert_eq!(
+            (p1_bytes.len() + p2_bytes.len() + p3_bytes.len()) / 2,
+            count
+        );
+
+        // Reconstruct and verify bit-for-bit equality with contiguous bf16.
+        let mut recon = vec![0u16; count];
+        let mut hits = vec![0u8; count];
+        let mut i1 = 0;
+        for r in (0..h).step_by(4) {
+            for c in (0..w).step_by(4) {
+                recon[r * w + c] = u16::from_le_bytes([p1_bytes[i1], p1_bytes[i1 + 1]]);
+                hits[r * w + c] += 1;
+                i1 += 2;
+            }
+        }
+        let mut i2 = 0;
+        for r in (0..h).step_by(2) {
+            for c in (0..w).step_by(2) {
+                if (r & 3) == 0 && (c & 3) == 0 {
+                    continue;
+                }
+                recon[r * w + c] = u16::from_le_bytes([p2_bytes[i2], p2_bytes[i2 + 1]]);
+                hits[r * w + c] += 1;
+                i2 += 2;
+            }
+        }
+        let mut i3 = 0;
+        for r in 0..h {
+            for c in 0..w {
+                if (r & 1) == 0 && (c & 1) == 0 {
+                    continue;
+                }
+                recon[r * w + c] = u16::from_le_bytes([p3_bytes[i3], p3_bytes[i3 + 1]]);
+                hits[r * w + c] += 1;
+                i3 += 2;
+            }
+        }
+        assert!(hits.iter().all(|&h| h == 1));
+        for (idx, chunk) in raw.as_chunks::<4>().0.iter().enumerate() {
+            assert_eq!(recon[idx], f32_bits_to_bf16(u32::from_le_bytes(*chunk)));
+        }
     }
 }

@@ -116,6 +116,7 @@ pub struct Image {
     pub sources: Vec<crate::hdf5_sources::Source>,
     pub source_discovery_error: Option<String>,
     pub automatic_source: bool,
+    file_identity: Option<FileIdentity>,
 }
 impl Image {
     pub(crate) fn orient(
@@ -171,6 +172,110 @@ impl Image {
         let mut image = Self::prepare(path, options)?;
         image.read(image.frame)?;
         Ok(image)
+    }
+    /// Fast path for stepping or selecting another frame within an already-open
+    /// multi-frame container (e.g. Eiger/HDF5) without re-running HDF5 link discovery.
+    pub fn reuse_same_file(&self, path: &Path, args: &Value) -> Option<Result<Self, String>> {
+        if self.reader.is_none() || self.derived || self.frames <= 1 {
+            return None;
+        }
+        if self.options.get("external") == Some(&serde_json::json!(true)) {
+            return None;
+        }
+        if args.get("reset_image_state") == Some(&serde_json::json!(true))
+            || args.get("reset_calibration") == Some(&serde_json::json!(true))
+            || args.get("source_frame").is_some()
+        {
+            return None;
+        }
+        let canonical = dunce::canonicalize(path).ok()?;
+        if canonical != self.path {
+            return None;
+        }
+        // Validate follow_external_links strictly (matching Image::prepare).
+        let follow = match args.get("follow_external_links") {
+            None => true,
+            Some(v) => match v.as_bool() {
+                Some(b) => b,
+                None => return Some(Err("follow_external_links must be a boolean.".into())),
+            },
+        };
+        let current_follow = self
+            .options
+            .get("follow_external_links")
+            .and_then(Value::as_bool)
+            .unwrap_or(true);
+        if follow != current_follow {
+            return None;
+        }
+        // Require exact equality for all reader-affecting options (including omission)
+        // so switching back to automatic source or dropping bindings always re-prepares.
+        for key in ["dataset", "hdf5_bindings", "hdf5_printf", "cbf_dialect"] {
+            if args.get(key) != self.options.get(key) {
+                return None;
+            }
+        }
+        // Verify root file identity on disk; if modified/replaced, reopen cleanly.
+        let stored_identity = self.file_identity.as_ref()?;
+        match FileIdentity::read(&canonical) {
+            Ok(current) if &current == stored_identity => {}
+            _ => return None,
+        }
+        // Verify HDF5 snapshot / external companion identities. If anything
+        // changed on disk, fall back to Image::prepare so snapshot errors and
+        // binding-request recovery dialogs follow the exact full-open path.
+        if args.get("hdf5_snapshot").is_some()
+            && crate::hdf5_loading::check_snapshot(&canonical, args).is_err()
+        {
+            return None;
+        }
+        if self.check_sources().is_err() {
+            return None;
+        }
+        let frame = match args.get("frame") {
+            None => 0,
+            Some(v) => match v.as_u64().and_then(|n| usize::try_from(n).ok()) {
+                Some(n) => n,
+                None => return Some(Err("frame must be a nonnegative integer.".into())),
+            },
+        };
+        // Fall back to Image::prepare for out-of-range frames so growing files can re-read count.
+        if frame >= self.frames {
+            return None;
+        }
+        // Verify frame dimensions match; multi-shape containers must go through Image::prepare
+        // so image_change / reset_image_coordinates run.
+        let shape = metadata_shape(self.reader.as_ref()?.lock().unwrap().metadata(frame));
+        if shape != [0, 0] && shape != self.source_shape {
+            return None;
+        }
+        let mut next_options = self.options.clone();
+        next_options["frame"] = serde_json::json!(frame);
+        Some(Ok(Self {
+            reader: self.reader.clone(),
+            buffer: Arc::new(FrameBuffer::default()),
+            combined_pixels: None,
+            path: self.path.clone(),
+            frame,
+            frames: self.frames,
+            shape: self.source_shape,
+            source_shape: self.source_shape,
+            source_values: Arc::new(vec![]),
+            transformations: vec![],
+            values: Arc::new(vec![]),
+            source_dtype: self.source_dtype.clone(),
+            derived: false,
+            source_variance: None,
+            ordinary_decodes: 0,
+            combined: false,
+            parallel_pixels: false,
+            file_info: self.file_info.clone(),
+            options: next_options,
+            sources: self.sources.clone(),
+            source_discovery_error: self.source_discovery_error.clone(),
+            automatic_source: self.automatic_source,
+            file_identity: self.file_identity.clone(),
+        }))
     }
     /// Discover authoritative metadata and freeze sources without decoding pixels.
     pub fn prepare(path: &Path, options: &Value) -> Result<Self, String> {
@@ -345,6 +450,7 @@ impl Image {
                 "Detector plane exceeds the native session's 64-million-pixel bound.".into(),
             );
         }
+        let file_identity = FileIdentity::read(&path).ok();
         let image = Self {
             reader: Some(Arc::new(Mutex::new(reader))),
             buffer: Arc::new(FrameBuffer::default()),
@@ -367,6 +473,7 @@ impl Image {
             sources,
             source_discovery_error,
             automatic_source,
+            file_identity,
             options: Value::Object(
                 [
                     "dataset",
@@ -500,6 +607,7 @@ impl Image {
             sources: vec![],
             source_discovery_error: None,
             automatic_source: false,
+            file_identity: None,
             options,
         })
     }
