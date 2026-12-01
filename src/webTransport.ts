@@ -167,6 +167,10 @@ export function resolveWebSocketUrl(): string {
     url.searchParams.set("compress", "deflate-raw");
   }
   url.searchParams.set("bf16", "1");
+  const session = new URLSearchParams(window.location.search).get("session");
+  if (session) {
+    url.searchParams.set("session", session);
+  }
   return url.toString();
 }
 
@@ -300,8 +304,6 @@ interface ChunkAssembly {
 export class WebSocketTransport {
   private socket: WebSocket | null = null;
   private connecting: Promise<WebSocket> | null = null;
-  private hasConnectedOnce = false;
-  private sessionLost = false;
   private nextId = 1;
   private pending = new Map<number, PendingCall>();
   private chunks = new Map<number, ChunkAssembly>();
@@ -330,13 +332,6 @@ export class WebSocketTransport {
   }
 
   private connect(): Promise<WebSocket> {
-    if (this.sessionLost) {
-      return Promise.reject(
-        new Error(
-          "The Dioptas server session disconnected and was reset. Reload this tab to start a fresh session.",
-        ),
-      );
-    }
     if (this.socket && this.socket.readyState === WebSocket.OPEN) {
       return Promise.resolve(this.socket);
     }
@@ -348,7 +343,6 @@ export class WebSocketTransport {
       ws.binaryType = "arraybuffer";
       ws.onopen = () => {
         settled = true;
-        this.hasConnectedOnce = true;
         this.socket = ws;
         this.connecting = null;
         resolve(ws);
@@ -369,12 +363,8 @@ export class WebSocketTransport {
         if (this.socket === ws) {
           this.socket = null;
         }
-        if (this.hasConnectedOnce) {
-          this.sessionLost = true;
-          publishEuxfelState(null);
-        }
         const error = new Error(
-          "The Dioptas server session disconnected. Reload this tab to start a fresh session.",
+          "WebSocket connection interrupted; retrying on next action.",
         );
         for (const waiter of this.pending.values()) waiter.reject(error);
         this.pending.clear();

@@ -27,12 +27,151 @@ use processor::{ProcessorConfig, ProcessorSession, metadata_packet, resolve_defa
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
+    collections::HashMap,
     io::Write,
     net::SocketAddr,
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{Arc, Mutex},
 };
 use tokio::sync::mpsc;
+
+struct LiveSession {
+    processor: Arc<ProcessorSession>,
+    euxfel: Arc<euxfel::EuxfelSessionBridge>,
+    checkpoint_path: Option<PathBuf>,
+}
+
+struct SessionPool {
+    sessions: Mutex<HashMap<String, Arc<LiveSession>>>,
+    checkpoint_dir: Option<PathBuf>,
+}
+
+const MAX_SESSIONS: usize = 8;
+
+impl SessionPool {
+    fn new(checkpoint_dir: Option<PathBuf>) -> Self {
+        Self {
+            sessions: Mutex::new(HashMap::new()),
+            checkpoint_dir,
+        }
+    }
+
+    fn checkpoint_path_for(&self, key: &str) -> Option<PathBuf> {
+        let dir = self.checkpoint_dir.as_ref()?;
+        Some(dir.join(format!("session_{key}.dio")))
+    }
+
+    async fn get_or_spawn(
+        &self,
+        key: &str,
+        processor_cfg: &ProcessorConfig,
+        euxfel_cfg: &euxfel::EuxfelConfig,
+    ) -> Result<Arc<LiveSession>, String> {
+        if let Some(existing) = self.sessions.lock().unwrap().get(key).cloned() {
+            return Ok(existing);
+        }
+        let checkpoint_path = self.checkpoint_path_for(key);
+        let cfg = processor_cfg.clone();
+        let processor = tokio::task::spawn_blocking(move || ProcessorSession::spawn(&cfg))
+            .await
+            .map_err(|e| e.to_string())??;
+        let processor = Arc::new(processor);
+
+        // Restore persisted recovery checkpoint if present (and not launched with --example).
+        if !processor_cfg.example
+            && let Some(path) = &checkpoint_path
+            && path.is_file()
+        {
+            let _ = processor
+                .call(
+                    "open_project",
+                    json!({ "path": path.to_string_lossy() }),
+                    Vec::new(),
+                    None,
+                )
+                .await;
+        }
+
+        let euxfel = Arc::new(euxfel::EuxfelSessionBridge::new(euxfel_cfg.clone()));
+        let live = Arc::new(LiveSession {
+            processor,
+            euxfel,
+            checkpoint_path,
+        });
+
+        let mut map = self.sessions.lock().unwrap();
+        if let Some(existing) = map.get(key) {
+            // Another concurrent connect won the race; drop our newly spawned duplicate.
+            let dup = live.clone();
+            tokio::task::spawn_blocking(move || {
+                dup.processor.close();
+                dup.euxfel.close_worker();
+            });
+            return Ok(existing.clone());
+        }
+        if map.len() >= MAX_SESSIONS {
+            let dup = live.clone();
+            tokio::task::spawn_blocking(move || {
+                dup.processor.close();
+                dup.euxfel.close_worker();
+            });
+            return Err(format!(
+                "Maximum concurrent sessions ({MAX_SESSIONS}) reached."
+            ));
+        }
+        map.insert(key.to_owned(), live.clone());
+        Ok(live)
+    }
+
+    async fn checkpoint_session(live: &Arc<LiveSession>) {
+        let Some(path) = &live.checkpoint_path else {
+            return;
+        };
+        if let Some(parent) = path.parent() {
+            let _ = tokio::fs::create_dir_all(parent).await;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
+            }
+        }
+        let tmp = path.with_extension("dio.tmp");
+        let saved = live
+            .processor
+            .call(
+                "save_project",
+                json!({ "path": tmp.to_string_lossy() }),
+                Vec::new(),
+                None,
+            )
+            .await;
+        if saved.is_ok() && tmp.is_file() {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
+            }
+            let _ = tokio::fs::rename(&tmp, path).await;
+        } else {
+            let _ = tokio::fs::remove_file(&tmp).await;
+        }
+    }
+
+    async fn checkpoint_and_close_all(&self) {
+        let sessions: Vec<Arc<LiveSession>> = {
+            let mut map = self.sessions.lock().unwrap();
+            map.drain().map(|(_, v)| v).collect()
+        };
+        for live in sessions {
+            Self::checkpoint_session(&live).await;
+            let _ = tokio::task::spawn_blocking(move || {
+                live.processor.close();
+                live.euxfel.close_worker();
+            })
+            .await;
+        }
+    }
+}
 
 #[derive(Clone)]
 struct AppState {
@@ -40,6 +179,7 @@ struct AppState {
     processor: ProcessorConfig,
     fs: fs_api::FsConfig,
     euxfel: euxfel::EuxfelConfig,
+    sessions: Arc<SessionPool>,
 }
 
 impl axum::extract::FromRef<AppState> for fs_api::FsConfig {
@@ -80,6 +220,7 @@ const MAX_WS_CHUNK_BYTES: usize = 2 * 1024 * 1024;
 struct WsQuery {
     compress: Option<String>,
     bf16: Option<String>,
+    session: Option<String>,
 }
 
 fn collect_f32_buffer_ids(value: &Value, ids: &mut std::collections::HashSet<String>) {
@@ -353,10 +494,24 @@ async fn ws_upgrade(
     check_ws_origin(&headers)?;
     let allow_deflate = query.compress.as_deref() == Some("deflate-raw");
     let allow_bf16 = query.bf16.as_deref() == Some("1");
+    let session_key = query
+        .session
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| {
+            !s.is_empty()
+                && s.len() <= 64
+                && s.chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+        })
+        .unwrap_or("default")
+        .to_owned();
     Ok(ws
         .max_message_size(MAX_REQUEST_BYTES)
         .max_frame_size(MAX_REQUEST_BYTES)
-        .on_upgrade(move |socket| handle_socket(socket, state, allow_deflate, allow_bf16)))
+        .on_upgrade(move |socket| {
+            handle_socket(socket, state, allow_deflate, allow_bf16, session_key)
+        }))
 }
 
 enum EuxfelAction {
@@ -472,6 +627,7 @@ async fn run_euxfel_step(
             frame,
             frames,
         },
+        reply["euxfel"].clone(),
     ) {
         return metadata_packet(json!({ "ok": true, "cancelled": true }));
     }
@@ -479,9 +635,19 @@ async fn run_euxfel_step(
     euxfel::inject_euxfel_metadata(&packet, reply["euxfel"].clone()).unwrap_or(packet)
 }
 
-async fn handle_socket(socket: WebSocket, state: AppState, allow_deflate: bool, allow_bf16: bool) {
-    let session = match ProcessorSession::spawn(&state.processor) {
-        Ok(session) => Arc::new(session),
+async fn handle_socket(
+    socket: WebSocket,
+    state: AppState,
+    allow_deflate: bool,
+    allow_bf16: bool,
+    session_key: String,
+) {
+    let live = match state
+        .sessions
+        .get_or_spawn(&session_key, &state.processor, &state.euxfel)
+        .await
+    {
+        Ok(live) => live,
         Err(error) => {
             let (mut sender, _) = socket.split();
             let packet = metadata_packet(json!({ "ok": false, "error": error }));
@@ -492,7 +658,8 @@ async fn handle_socket(socket: WebSocket, state: AppState, allow_deflate: bool, 
             return;
         }
     };
-    let euxfel_bridge = Arc::new(euxfel::EuxfelSessionBridge::new(state.euxfel.clone()));
+    let session = live.processor.clone();
+    let euxfel_bridge = live.euxfel.clone();
 
     let (mut ws_tx, mut ws_rx) = socket.split();
     let (out_tx, mut out_rx) = mpsc::channel::<Message>(64);
@@ -646,6 +813,12 @@ async fn handle_socket(socket: WebSocket, state: AppState, allow_deflate: bool, 
                     cleared_euxfel = true;
                 }
 
+                let state_euxfel_meta = if req.action == "state" {
+                    euxfel_bridge.last_meta()
+                } else {
+                    None
+                };
+
                 let session = session.clone();
                 let out_tx = out_tx.clone();
                 tokio::spawn(async move {
@@ -664,6 +837,8 @@ async fn handle_socket(socket: WebSocket, state: AppState, allow_deflate: bool, 
                     if cleared_euxfel {
                         packet =
                             euxfel::inject_euxfel_metadata(&packet, Value::Null).unwrap_or(packet);
+                    } else if let Some(meta) = state_euxfel_meta {
+                        packet = euxfel::inject_euxfel_metadata(&packet, meta).unwrap_or(packet);
                     }
                     let framed = tokio::task::spawn_blocking(move || {
                         frame_reply(req.id, &packet, allow_deflate, allow_bf16)
@@ -690,14 +865,13 @@ async fn handle_socket(socket: WebSocket, state: AppState, allow_deflate: bool, 
         }
     }
 
-    // Close child processes immediately on disconnect (don't wait for slow in-flight tasks).
-    let session_close = session.clone();
-    let euxfel_close = euxfel_bridge.clone();
-    let _ = tokio::task::spawn_blocking(move || {
-        session_close.close();
-        euxfel_close.close_worker();
-    })
-    .await;
+    // Keep `dioptas-processor` alive in `state.sessions` for instant tab reloads,
+    // and write a background recovery `.dio` checkpoint so work also survives
+    // JupyterHub server restarts.
+    let live_checkpoint = live.clone();
+    tokio::spawn(async move {
+        SessionPool::checkpoint_session(&live_checkpoint).await;
+    });
     drop(out_tx);
     writer.abort();
 }
@@ -859,6 +1033,17 @@ async fn main() {
     let euxfel =
         euxfel::EuxfelConfig::detect(cli.euxfel_python, cli.euxfel_worker, cli.euxfel, &root_dir);
 
+    let checkpoint_dir = if cli.example {
+        None
+    } else {
+        std::env::var_os("XDG_CACHE_HOME")
+            .map(PathBuf::from)
+            .or_else(|| home_dir.as_ref().map(|h| h.join(".cache")))
+            .map(|base| base.join("dioptas-web"))
+    };
+    let sessions = Arc::new(SessionPool::new(checkpoint_dir));
+    let shutdown_sessions = sessions.clone();
+
     let state = AppState {
         dist_dir,
         processor: ProcessorConfig {
@@ -873,6 +1058,7 @@ async fn main() {
             home_dir,
         },
         euxfel,
+        sessions,
     };
 
     let app = Router::new()
@@ -910,6 +1096,7 @@ async fn main() {
             .with_graceful_shutdown(shutdown)
             .await
             .expect("dioptas-web server error");
+        shutdown_sessions.checkpoint_and_close_all().await;
         let _ = std::fs::remove_file(&socket_path);
         return;
     }
@@ -926,6 +1113,7 @@ async fn main() {
         .with_graceful_shutdown(shutdown)
         .await
         .expect("dioptas-web server error");
+    shutdown_sessions.checkpoint_and_close_all().await;
 }
 
 #[cfg(test)]

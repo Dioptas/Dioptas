@@ -171,6 +171,7 @@ pub struct EuxfelSessionBridge {
     config: EuxfelConfig,
     worker: Mutex<Option<EuxfelWorker>>,
     active: Mutex<Option<ActiveEuxfel>>,
+    last_meta: Mutex<Option<Value>>,
     generation: AtomicU64,
     /// Serializes (worker frame write -> processor open_external_frame) per WS session.
     pub step_lock: tokio::sync::Mutex<()>,
@@ -182,6 +183,7 @@ impl EuxfelSessionBridge {
             config,
             worker: Mutex::new(None),
             active: Mutex::new(None),
+            last_meta: Mutex::new(None),
             generation: AtomicU64::new(1),
             step_lock: tokio::sync::Mutex::new(()),
         }
@@ -199,17 +201,28 @@ impl EuxfelSessionBridge {
         self.active.lock().unwrap().clone()
     }
 
-    pub fn set_active_if_generation(&self, expected_gen: u64, state: ActiveEuxfel) -> bool {
+    pub fn last_meta(&self) -> Option<Value> {
+        self.last_meta.lock().unwrap().clone()
+    }
+
+    pub fn set_active_if_generation(
+        &self,
+        expected_gen: u64,
+        state: ActiveEuxfel,
+        meta: Value,
+    ) -> bool {
         if self.generation.load(Ordering::SeqCst) != expected_gen {
             return false;
         }
         *self.active.lock().unwrap() = Some(state);
+        *self.last_meta.lock().unwrap() = Some(meta);
         true
     }
 
     pub fn clear_active(&self) {
         self.generation.fetch_add(1, Ordering::SeqCst);
         *self.active.lock().unwrap() = None;
+        *self.last_meta.lock().unwrap() = None;
     }
 
     pub fn close_worker(&self) {
