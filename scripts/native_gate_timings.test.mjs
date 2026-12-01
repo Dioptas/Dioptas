@@ -412,9 +412,11 @@ function scratchGate() {
 }
 
 const processorCalls = [
-  ".: cargo fmt -p dioptas-backend -p dioptas-contract -- --check",
+  ".: cargo fmt -p dioptas-backend -p dioptas-contract -p dioptas-web -- --check",
   ".: cargo clippy --locked --manifest-path contract/Cargo.toml --all-targets -- -D warnings",
   ".: cargo test --locked --manifest-path contract/Cargo.toml",
+  ".: cargo clippy --locked --manifest-path web-server/Cargo.toml --all-targets -- -D warnings",
+  ".: cargo test --locked --manifest-path web-server/Cargo.toml",
   ".: cargo clippy --locked --manifest-path backend/Cargo.toml --no-default-features --all-targets -- -D warnings",
   ".: cargo test --locked --manifest-path backend/Cargo.toml --no-default-features --lib",
   ".: cargo clippy --locked --manifest-path backend/Cargo.toml --all-features --all-targets -- -D warnings",
@@ -427,6 +429,8 @@ const processorSteps = [
   "rust-format",
   "contract-clippy",
   "contract-tests",
+  "web-server-clippy",
+  "web-server-tests",
   "rust-core-clippy",
   "rust-core-tests",
   "rust-clippy",

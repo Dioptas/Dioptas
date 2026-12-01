@@ -18,7 +18,7 @@
 
 .server-file-dialog-header h2 {
   margin: 0;
-  font-size: 16px;
+  font-size: var(--text-heading);
   font-weight: 600;
 }
 
@@ -97,7 +97,7 @@
 }
 
 .server-file-places-heading {
-  font-size: 11px;
+  font-size: var(--text-meta);
   font-weight: 600;
   text-transform: uppercase;
   letter-spacing: 0.04em;
@@ -105,19 +105,22 @@
   padding: 4px 6px 2px;
 }
 
-.server-file-place {
+.server-file-place-row {
   display: flex;
   align-items: center;
+  gap: 2px;
+  min-width: 0;
+}
+
+.server-file-place {
+  flex: 1 1 auto;
+  min-width: 0;
+  justify-content: flex-start;
   gap: 6px;
   padding: 5px 6px;
   border-radius: 3px;
-  cursor: pointer;
-  user-select: none;
-  font-size: 13px;
-}
-
-.server-file-place:hover {
-  background: rgba(255, 255, 255, 0.06);
+  font-size: var(--text-small);
+  text-align: left;
 }
 
 .server-file-place.active {
@@ -133,21 +136,19 @@
 }
 
 .server-file-place-remove {
-  display: inline-flex;
-  align-items: center;
+  flex-shrink: 0;
   color: var(--muted);
-  padding: 2px;
+  padding: 4px;
   border-radius: 3px;
 }
 
 .server-file-place-remove:hover {
   color: var(--accent);
-  background: rgba(255, 255, 255, 0.08);
 }
 
 .server-file-places-empty {
   padding: 4px 6px;
-  font-size: 12px;
+  font-size: var(--text-meta);
   color: var(--muted);
 }
 
@@ -170,17 +171,19 @@
   gap: 8px;
   padding: 5px 12px;
   border-bottom: 1px solid var(--border);
-  font-size: 12px;
+  font-size: var(--text-meta);
   font-weight: 600;
   color: var(--muted);
   user-select: none;
 }
 
 .server-file-col-sort {
-  cursor: pointer;
-  display: inline-flex;
-  align-items: center;
+  justify-content: flex-start;
   gap: 4px;
+  padding: 2px 0;
+  font-size: var(--text-meta);
+  font-weight: 600;
+  color: var(--muted);
 }
 
 .server-file-col-sort:hover {
@@ -208,7 +211,7 @@
   border-radius: 3px;
   cursor: pointer;
   user-select: none;
-  font-size: 14px;
+  font-size: var(--text-body);
 }
 
 .server-file-row:hover {
@@ -241,7 +244,7 @@
 .server-file-row-size {
   text-align: right;
   font-variant-numeric: tabular-nums;
-  font-size: 12px;
+  font-size: var(--text-meta);
   color: var(--muted);
   white-space: nowrap;
 }
@@ -250,17 +253,17 @@
   padding: 24px 12px;
   text-align: center;
   color: var(--muted);
-  font-size: 14px;
+  font-size: var(--text-body);
 }
 
 .server-file-error {
-  color: #ff6b6b;
-  font-size: 13px;
+  color: var(--ui-danger, #ff6b6b);
+  font-size: var(--text-small);
 }
 
 .server-file-status {
   color: var(--muted);
-  font-size: 13px;
+  font-size: var(--text-small);
 }
 
 .server-file-star-active {
@@ -275,7 +278,7 @@
 }
 
 .server-file-save-row label {
-  font-size: 14px;
+  font-size: var(--text-body);
   white-space: nowrap;
 }
 

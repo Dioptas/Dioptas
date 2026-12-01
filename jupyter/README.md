@@ -29,10 +29,10 @@ Launch Dioptas from JupyterLab's **`+` Launcher** into its own full browser tab,
 ## Standalone web mode (without JupyterLab)
 
 ```sh
-cargo run -p dioptas-web -- --port 8080 --example
+cargo run -p dioptas-web -- --port 8080
 ```
 
-Then open `http://127.0.0.1:8080/` in your browser.
+Then open the tokenized URL printed by `dioptas-web` (for example `http://127.0.0.1:8080/?token=...`) in your browser.
 
 ## Building a self-contained wheel
 
@@ -53,7 +53,8 @@ python jupyter/stage_wheel_assets.py --clean
 - `DIOPTAS_WEB_DIST`: explicit path to the built `dist/` directory
 - `DIOPTAS_NATIVE_PROCESSOR`: explicit path to `dioptas-processor`
 - `DIOPTAS_RESOURCE_DIR`: explicit path to packaged processor resources
-- `DIOPTAS_WEB_ROOT`: restrict the server file browser to a root directory (unrestricted by default)
-- `DIOPTAS_WEB_EXAMPLE=1`: start each session with the CeO2 example image
+- `DIOPTAS_WEB_ROOT`: restrict the server file browser and processor paths to a root directory (unrestricted by default)
+- `DIOPTAS_WEB_TOKEN`: explicit access token for TCP mode (auto-generated per launch if unset)
+- `DIOPTAS_WEB_ALLOWED_HOSTS`: comma-separated extra allowed proxy hostnames for TCP mode
 
 Binary WebSocket frames larger than 64 KiB are automatically compressed with raw DEFLATE when the browser supports `DecompressionStream("deflate-raw")`.

@@ -278,6 +278,8 @@ jobs:
       # at opt-level=2 in rust-cache) to cut MSVC compile time by ~3x.
       - name: Test native processor on Windows
         run: cargo test --locked --manifest-path backend/Cargo.toml --all-features --no-fail-fast ${{ github.event_name == 'pull_request' && '--config profile.dev.package.dioptas-backend.opt-level=0' || '' }}
+      - name: Test dioptas-web on Windows
+        run: cargo test --locked --manifest-path web-server/Cargo.toml
       - if: github.event_name != 'pull_request'
         run: npm ci
       # Chromium only: Tauri renders with WebView2 (Chromium) on Windows, so

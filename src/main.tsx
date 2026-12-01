@@ -40,8 +40,6 @@ if (
   createRoot(document.getElementById("root")!).render(
     <>
       <ErrorReportHost />
-      <ServerFileDialogHost />
-      <EuxfelRunBar />
       <ApplicationErrorBoundary>
         {(isTauri() && getCurrentWindow().label === "detector-window") ||
         new URLSearchParams(location.search).has("detector_window") ? (
@@ -60,6 +58,8 @@ if (
           <App />
         )}
       </ApplicationErrorBoundary>
+      <ServerFileDialogHost />
+      <EuxfelRunBar />
     </>,
   );
 }

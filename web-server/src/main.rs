@@ -13,10 +13,11 @@ use axum::{
     Json, Router,
     body::Body,
     extract::{
-        DefaultBodyLimit, Path as AxumPath, Query, State, WebSocketUpgrade,
+        DefaultBodyLimit, Path as AxumPath, Query, Request, State, WebSocketUpgrade,
         ws::{Message, WebSocket},
     },
     http::{HeaderMap, HeaderValue, StatusCode, header},
+    middleware::{self, Next},
     response::{Html, IntoResponse, Response},
     routing::{get, post},
 };
@@ -31,22 +32,70 @@ use std::{
     io::Write,
     net::SocketAddr,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicUsize, Ordering},
+    },
+    time::{Duration, Instant},
 };
 use tokio::sync::mpsc;
+
+const MAX_SESSIONS: usize = 8;
+const SESSION_IDLE_TTL: Duration = Duration::from_secs(30 * 60);
+const SESSION_COOKIE_NAME: &str = "dioptas_web_token";
 
 struct LiveSession {
     processor: Arc<ProcessorSession>,
     euxfel: Arc<euxfel::EuxfelSessionBridge>,
     checkpoint_path: Option<PathBuf>,
+    active_connections: AtomicUsize,
+    last_activity: Mutex<Instant>,
+}
+
+impl LiveSession {
+    fn touch(&self) {
+        if let Ok(mut guard) = self.last_activity.lock() {
+            *guard = Instant::now();
+        }
+    }
+
+    fn is_disconnected(&self) -> bool {
+        self.active_connections.load(Ordering::SeqCst) == 0
+    }
+
+    fn last_activity(&self) -> Instant {
+        self.last_activity
+            .lock()
+            .map(|guard| *guard)
+            .unwrap_or_else(|_| Instant::now())
+    }
+}
+
+struct SessionLease {
+    session: Arc<LiveSession>,
+}
+
+impl SessionLease {
+    fn acquire(session: Arc<LiveSession>) -> Self {
+        session.active_connections.fetch_add(1, Ordering::SeqCst);
+        session.touch();
+        Self { session }
+    }
+}
+
+impl Drop for SessionLease {
+    fn drop(&mut self) {
+        self.session
+            .active_connections
+            .fetch_sub(1, Ordering::SeqCst);
+        self.session.touch();
+    }
 }
 
 struct SessionPool {
     sessions: Mutex<HashMap<String, Arc<LiveSession>>>,
     checkpoint_dir: Option<PathBuf>,
 }
-
-const MAX_SESSIONS: usize = 8;
 
 impl SessionPool {
     fn new(checkpoint_dir: Option<PathBuf>) -> Self {
@@ -61,15 +110,80 @@ impl SessionPool {
         Some(dir.join(format!("session_{key}.dio")))
     }
 
+    fn close_evicted_async(evicted: Vec<Arc<LiveSession>>, checkpoint: bool) {
+        for live in evicted {
+            tokio::spawn(async move {
+                if checkpoint && live.processor.is_alive() {
+                    Self::checkpoint_session(&live).await;
+                }
+                let _ = tokio::task::spawn_blocking(move || {
+                    live.processor.close();
+                    live.euxfel.close_worker();
+                })
+                .await;
+            });
+        }
+    }
+
+    fn sweep_map(
+        map: &mut HashMap<String, Arc<LiveSession>>,
+        idle_ttl: Duration,
+    ) -> Vec<Arc<LiveSession>> {
+        let now = Instant::now();
+        let stale_keys: Vec<String> = map
+            .iter()
+            .filter_map(|(k, v)| {
+                let dead = !v.processor.is_alive();
+                let idle_expired = v.is_disconnected()
+                    && now.saturating_duration_since(v.last_activity()) >= idle_ttl;
+                (dead || idle_expired).then(|| k.clone())
+            })
+            .collect();
+        let mut evicted = Vec::with_capacity(stale_keys.len());
+        for k in stale_keys {
+            if let Some(v) = map.remove(&k) {
+                evicted.push(v);
+            }
+        }
+        evicted
+    }
+
+    fn evict_lru_disconnected(
+        map: &mut HashMap<String, Arc<LiveSession>>,
+    ) -> Option<Arc<LiveSession>> {
+        let lru_key = map
+            .iter()
+            .filter(|(_, v)| v.is_disconnected())
+            .min_by_key(|(_, v)| v.last_activity())
+            .map(|(k, _)| k.clone())?;
+        map.remove(&lru_key)
+    }
+
     async fn get_or_spawn(
         &self,
         key: &str,
         processor_cfg: &ProcessorConfig,
         euxfel_cfg: &euxfel::EuxfelConfig,
-    ) -> Result<Arc<LiveSession>, String> {
-        if let Some(existing) = self.sessions.lock().unwrap().get(key).cloned() {
-            return Ok(existing);
+    ) -> Result<SessionLease, String> {
+        let mut evicted = Vec::new();
+        {
+            let mut map = self.sessions.lock().unwrap();
+            if let Some(existing) = map.get(key).cloned() {
+                if existing.processor.is_alive() {
+                    let lease = SessionLease::acquire(existing);
+                    evicted.extend(Self::sweep_map(&mut map, SESSION_IDLE_TTL));
+                    drop(map);
+                    Self::close_evicted_async(evicted, true);
+                    return Ok(lease);
+                }
+                if let Some(dead) = map.remove(key) {
+                    evicted.push(dead);
+                }
+            }
+            evicted.extend(Self::sweep_map(&mut map, SESSION_IDLE_TTL));
         }
+        Self::close_evicted_async(evicted, true);
+
         let checkpoint_path = self.checkpoint_path_for(key);
         let cfg = processor_cfg.clone();
         let processor = tokio::task::spawn_blocking(move || ProcessorSession::spawn(&cfg))
@@ -77,9 +191,8 @@ impl SessionPool {
             .map_err(|e| e.to_string())??;
         let processor = Arc::new(processor);
 
-        // Restore persisted recovery checkpoint if present (and not launched with --example).
-        if !processor_cfg.example
-            && let Some(path) = &checkpoint_path
+        // Restore persisted recovery checkpoint if present.
+        if let Some(path) = &checkpoint_path
             && path.is_file()
         {
             let _ = processor
@@ -97,33 +210,55 @@ impl SessionPool {
             processor,
             euxfel,
             checkpoint_path,
+            active_connections: AtomicUsize::new(0),
+            last_activity: Mutex::new(Instant::now()),
         });
 
-        let mut map = self.sessions.lock().unwrap();
-        if let Some(existing) = map.get(key) {
-            // Another concurrent connect won the race; drop our newly spawned duplicate.
-            let dup = live.clone();
-            tokio::task::spawn_blocking(move || {
-                dup.processor.close();
-                dup.euxfel.close_worker();
-            });
-            return Ok(existing.clone());
-        }
-        if map.len() >= MAX_SESSIONS {
-            let dup = live.clone();
-            tokio::task::spawn_blocking(move || {
-                dup.processor.close();
-                dup.euxfel.close_worker();
-            });
-            return Err(format!(
-                "Maximum concurrent sessions ({MAX_SESSIONS}) reached."
-            ));
-        }
-        map.insert(key.to_owned(), live.clone());
-        Ok(live)
+        let mut evicted_on_insert = Vec::new();
+        let result = {
+            let mut map = self.sessions.lock().unwrap();
+            if let Some(existing) = map.get(key).cloned() {
+                if existing.processor.is_alive() {
+                    // Another concurrent connect won the race; drop our newly spawned duplicate.
+                    evicted_on_insert.push(live);
+                    Ok(SessionLease::acquire(existing))
+                } else {
+                    if let Some(dead) = map.remove(key) {
+                        evicted_on_insert.push(dead);
+                    }
+                    let lease = SessionLease::acquire(live.clone());
+                    map.insert(key.to_owned(), live);
+                    Ok(lease)
+                }
+            } else {
+                evicted_on_insert.extend(Self::sweep_map(&mut map, SESSION_IDLE_TTL));
+                while map.len() >= MAX_SESSIONS {
+                    if let Some(lru) = Self::evict_lru_disconnected(&mut map) {
+                        evicted_on_insert.push(lru);
+                    } else {
+                        break;
+                    }
+                }
+                if map.len() >= MAX_SESSIONS {
+                    evicted_on_insert.push(live);
+                    Err(format!(
+                        "Maximum concurrent sessions ({MAX_SESSIONS}) reached."
+                    ))
+                } else {
+                    let lease = SessionLease::acquire(live.clone());
+                    map.insert(key.to_owned(), live);
+                    Ok(lease)
+                }
+            }
+        };
+        Self::close_evicted_async(evicted_on_insert, true);
+        result
     }
 
     async fn checkpoint_session(live: &Arc<LiveSession>) {
+        if !live.processor.is_alive() {
+            return;
+        }
         let Some(path) = &live.checkpoint_path else {
             return;
         };
@@ -169,6 +304,13 @@ impl SessionPool {
     }
 }
 
+#[derive(Clone, Debug)]
+struct AuthConfig {
+    tcp_mode: bool,
+    token: Option<String>,
+    allowed_hosts: Vec<String>,
+}
+
 #[derive(Clone)]
 struct AppState {
     dist_dir: PathBuf,
@@ -176,6 +318,8 @@ struct AppState {
     fs: fs_api::FsConfig,
     euxfel: euxfel::EuxfelConfig,
     sessions: Arc<SessionPool>,
+    auth: AuthConfig,
+    allow_custom_commands: bool,
 }
 
 impl axum::extract::FromRef<AppState> for fs_api::FsConfig {
@@ -617,20 +761,312 @@ fn safe_inline_json(value: &Value) -> String {
         .replace('\u{2029}', "\\u2029")
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AuthSource {
+    Exempt,
+    HeaderOrQuery,
+    Cookie,
+}
+
+fn ct_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+fn generate_random_token() -> String {
+    let mut bytes = [0u8; 32];
+    #[cfg(unix)]
+    {
+        use std::io::Read;
+        let mut f = std::fs::File::open("/dev/urandom")
+            .expect("Cannot open /dev/urandom to generate dioptas-web access token");
+        f.read_exact(&mut bytes)
+            .expect("Cannot read /dev/urandom to generate dioptas-web access token");
+    }
+    #[cfg(windows)]
+    {
+        #[link(name = "bcrypt")]
+        unsafe extern "system" {
+            fn BCryptGenRandom(
+                h_algorithm: *mut std::ffi::c_void,
+                pb_buffer: *mut u8,
+                cb_buffer: u32,
+                dw_flags: u32,
+            ) -> i32;
+        }
+        const BCRYPT_USE_SYSTEM_PREFERRED_RNG: u32 = 0x0000_0002;
+        let status = unsafe {
+            BCryptGenRandom(
+                std::ptr::null_mut(),
+                bytes.as_mut_ptr(),
+                bytes.len() as u32,
+                BCRYPT_USE_SYSTEM_PREFERRED_RNG,
+            )
+        };
+        assert_eq!(
+            status, 0,
+            "BCryptGenRandom failed while generating dioptas-web access token"
+        );
+    }
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0f) as usize] as char);
+    }
+    out
+}
+
+/// Extract a lowercased hostname (preserving brackets for IPv6 literals, stripping `:port`).
+fn extract_hostname(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed
+            .bytes()
+            .any(|b| b.is_ascii_whitespace() || matches!(b, b'/' | b'\\' | b'@' | b'?' | b'#'))
+    {
+        return None;
+    }
+    if let Some(rest) = trimmed.strip_prefix('[') {
+        let (addr, after) = rest.split_once(']')?;
+        if addr.is_empty() {
+            return None;
+        }
+        if !after.is_empty() {
+            let port = after.strip_prefix(':')?;
+            if port.is_empty() || !port.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+        }
+        return Some(format!("[{}]", addr.to_ascii_lowercase()));
+    }
+    let host = match trimmed.rsplit_once(':') {
+        Some((h, port)) if !h.contains(':') => {
+            if port.is_empty() || !port.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            h
+        }
+        _ => trimmed,
+    };
+    if host.is_empty() {
+        return None;
+    }
+    Some(host.to_ascii_lowercase())
+}
+
+fn is_host_allowed(raw_host: &str, allowed_hosts: &[String]) -> bool {
+    let Some(hostname) = extract_hostname(raw_host) else {
+        return false;
+    };
+    if matches!(hostname.as_str(), "127.0.0.1" | "localhost" | "[::1]") {
+        return true;
+    }
+    allowed_hosts
+        .iter()
+        .any(|allowed| allowed.eq_ignore_ascii_case(&hostname))
+}
+
+fn validate_tcp_host(headers: &HeaderMap, auth: &AuthConfig) -> Result<(), (StatusCode, String)> {
+    if !auth.tcp_mode {
+        return Ok(());
+    }
+    let Some(host) = headers.get(header::HOST).and_then(|v| v.to_str().ok()) else {
+        return Err((
+            StatusCode::FORBIDDEN,
+            "Rejected request without Host header.".into(),
+        ));
+    };
+    if !is_host_allowed(host, &auth.allowed_hosts) {
+        return Err((
+            StatusCode::FORBIDDEN,
+            format!("Rejected request with disallowed Host header: {host}"),
+        ));
+    }
+    Ok(())
+}
+
+fn query_token(query: Option<&str>) -> Option<&str> {
+    let q = query?;
+    for pair in q.split('&') {
+        if let Some((k, v)) = pair.split_once('=')
+            && k == "token"
+            && !v.is_empty()
+        {
+            return Some(v);
+        }
+    }
+    None
+}
+
+fn cookie_token(headers: &HeaderMap) -> Option<&str> {
+    for raw in headers.get_all(header::COOKIE) {
+        let Ok(s) = raw.to_str() else { continue };
+        for part in s.split(';') {
+            let part = part.trim();
+            if let Some((name, value)) = part.split_once('=')
+                && name.trim() == SESSION_COOKIE_NAME
+            {
+                let v = value.trim();
+                if !v.is_empty() {
+                    return Some(v);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn check_auth(
+    headers: &HeaderMap,
+    query: Option<&str>,
+    auth: &AuthConfig,
+) -> Result<AuthSource, (StatusCode, String)> {
+    if !auth.tcp_mode {
+        return Ok(AuthSource::Exempt);
+    }
+    let Some(expected) = auth.token.as_deref() else {
+        return Ok(AuthSource::Exempt);
+    };
+    let expected_bytes = expected.as_bytes();
+
+    if let Some(auth_hdr) = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        && let Some(bearer) = auth_hdr
+            .strip_prefix("Bearer ")
+            .or_else(|| auth_hdr.strip_prefix("bearer "))
+        && ct_eq(bearer.trim().as_bytes(), expected_bytes)
+    {
+        return Ok(AuthSource::HeaderOrQuery);
+    }
+    if let Some(hdr_token) = headers.get("x-dioptas-token").and_then(|v| v.to_str().ok())
+        && ct_eq(hdr_token.trim().as_bytes(), expected_bytes)
+    {
+        return Ok(AuthSource::HeaderOrQuery);
+    }
+    if let Some(q_tok) = query_token(query)
+        && ct_eq(q_tok.as_bytes(), expected_bytes)
+    {
+        return Ok(AuthSource::HeaderOrQuery);
+    }
+    if let Some(c_tok) = cookie_token(headers)
+        && ct_eq(c_tok.as_bytes(), expected_bytes)
+    {
+        return Ok(AuthSource::Cookie);
+    }
+    Err((
+        StatusCode::UNAUTHORIZED,
+        "Unauthorized: valid dioptas-web token required.".into(),
+    ))
+}
+
+async fn tcp_security_middleware(
+    State(state): State<AppState>,
+    req: Request,
+    next: Next,
+) -> Response {
+    if !state.auth.tcp_mode {
+        return next.run(req).await;
+    }
+    if let Err(err) = validate_tcp_host(req.headers(), &state.auth) {
+        return err.into_response();
+    }
+    let path = req.uri().path().to_owned();
+    if path == "/api/health" {
+        return next.run(req).await;
+    }
+    let auth_source = match check_auth(req.headers(), req.uri().query(), &state.auth) {
+        Ok(src) => src,
+        Err(err) => return err.into_response(),
+    };
+    let set_cookie = matches!(path.as_str(), "/" | "/index.html")
+        && auth_source == AuthSource::HeaderOrQuery
+        && state.auth.token.is_some();
+    let mut response = next.run(req).await;
+    if set_cookie && let Some(token) = &state.auth.token {
+        let cookie_val =
+            format!("{SESSION_COOKIE_NAME}={token}; HttpOnly; SameSite=Strict; Path=/");
+        if let Ok(hdr) = HeaderValue::from_str(&cookie_val) {
+            response.headers_mut().append(header::SET_COOKIE, hdr);
+        }
+    }
+    response
+}
+
 /// Verify that a browser WebSocket upgrade's `Origin` matches the request's `Host`
-/// (or `X-Forwarded-Host` behind JupyterHub) to block Cross-Site WebSocket Hijacking.
-fn check_ws_origin(headers: &HeaderMap) -> Result<(), (StatusCode, String)> {
+/// (or `X-Forwarded-Host` behind JupyterHub) to block Cross-Site WebSocket Hijacking
+/// and DNS rebinding.
+fn check_ws_origin(
+    headers: &HeaderMap,
+    auth: &AuthConfig,
+    authed_via_cookie: bool,
+) -> Result<(), (StatusCode, String)> {
     let Some(origin) = headers.get(header::ORIGIN).and_then(|v| v.to_str().ok()) else {
+        if auth.tcp_mode && authed_via_cookie {
+            return Err((
+                StatusCode::FORBIDDEN,
+                "Rejected WebSocket without Origin header.".into(),
+            ));
+        }
         return Ok(());
     };
-    let origin_host = origin
-        .split_once("://")
-        .map(|(_, rest)| rest)
-        .unwrap_or(origin)
-        .split('/')
-        .next()
-        .unwrap_or("")
-        .to_ascii_lowercase();
+    let Some((scheme, rest)) = origin.split_once("://") else {
+        return Err((
+            StatusCode::FORBIDDEN,
+            format!("Rejected malformed Origin header: {origin}"),
+        ));
+    };
+    if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") {
+        return Err((
+            StatusCode::FORBIDDEN,
+            format!("Rejected cross-origin WebSocket from {origin}"),
+        ));
+    }
+    let origin_host = rest.split('/').next().unwrap_or("").to_ascii_lowercase();
+    if origin_host.is_empty() {
+        return Err((
+            StatusCode::FORBIDDEN,
+            format!("Rejected cross-origin WebSocket from {origin}"),
+        ));
+    }
+
+    if auth.tcp_mode {
+        if !is_host_allowed(&origin_host, &auth.allowed_hosts) {
+            return Err((
+                StatusCode::FORBIDDEN,
+                format!("Rejected WebSocket Origin outside allowed hosts: {origin}"),
+            ));
+        }
+        let host_matches = headers
+            .get(header::HOST)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|raw| raw.trim().eq_ignore_ascii_case(&origin_host));
+        let forwarded_matches = !auth.allowed_hosts.is_empty()
+            && headers
+                .get("x-forwarded-host")
+                .and_then(|v| v.to_str().ok())
+                .is_some_and(|raw| {
+                    raw.split(',').any(|h| {
+                        let h = h.trim();
+                        h.eq_ignore_ascii_case(&origin_host)
+                            && is_host_allowed(h, &auth.allowed_hosts)
+                    })
+                });
+        if host_matches || forwarded_matches {
+            return Ok(());
+        }
+        return Err((
+            StatusCode::FORBIDDEN,
+            format!("Rejected cross-origin WebSocket from {origin}"),
+        ));
+    }
 
     let host_matches = |header_name: &str| -> bool {
         headers
@@ -642,13 +1078,20 @@ fn check_ws_origin(headers: &HeaderMap) -> Result<(), (StatusCode, String)> {
             })
     };
 
-    if !origin_host.is_empty() && (host_matches("host") || host_matches("x-forwarded-host")) {
+    if host_matches("host") || host_matches("x-forwarded-host") {
         return Ok(());
     }
     Err((
         StatusCode::FORBIDDEN,
         format!("Rejected cross-origin WebSocket from {origin}"),
     ))
+}
+
+fn is_blocked_custom_command(action: &str, payload: &Value, allow_custom_commands: bool) -> bool {
+    if allow_custom_commands || action != "custom_command" {
+        return false;
+    }
+    matches!(payload["operation"].as_str(), Some("save" | "run"))
 }
 
 async fn index_html(State(state): State<AppState>) -> Result<Html<String>, (StatusCode, String)> {
@@ -711,11 +1154,13 @@ async fn health() -> Json<Value> {
 
 async fn ws_upgrade(
     ws: WebSocketUpgrade,
+    uri: axum::http::Uri,
     headers: HeaderMap,
     State(state): State<AppState>,
     Query(query): Query<WsQuery>,
 ) -> Result<impl IntoResponse, (StatusCode, String)> {
-    check_ws_origin(&headers)?;
+    let auth_source = check_auth(&headers, uri.query(), &state.auth)?;
+    check_ws_origin(&headers, &state.auth, auth_source == AuthSource::Cookie)?;
     let allow_deflate = query.compress.as_deref() == Some("deflate-raw");
     let allow_bf16 = query.bf16.as_deref() == Some("1");
     let allow_progressive = allow_bf16 && query.progressive.as_deref() == Some("1");
@@ -875,12 +1320,12 @@ async fn handle_socket(
     allow_progressive: bool,
     session_key: String,
 ) {
-    let live = match state
+    let lease = match state
         .sessions
         .get_or_spawn(&session_key, &state.processor, &state.euxfel)
         .await
     {
-        Ok(live) => live,
+        Ok(lease) => lease,
         Err(error) => {
             let (mut sender, _) = socket.split();
             let packet = metadata_packet(json!({ "ok": false, "error": error }));
@@ -891,6 +1336,7 @@ async fn handle_socket(
             return;
         }
     };
+    let live = lease.session.clone();
     let session = live.processor.clone();
     let euxfel_bridge = live.euxfel.clone();
 
@@ -928,6 +1374,29 @@ async fn handle_socket(
                 } else {
                     req.payload
                 };
+                live.touch();
+
+                // 0a. Block custom_command save/run unless explicitly enabled.
+                if is_blocked_custom_command(&req.action, &payload, state.allow_custom_commands) {
+                    let packet = metadata_packet(json!({
+                        "ok": false,
+                        "error": "Custom commands are disabled on this web server. Start dioptas-web with --allow-custom-commands to enable them."
+                    }));
+                    send_reply_frames(&out_tx, frame_reply(req.id, &packet, false, false)).await;
+                    continue;
+                }
+
+                // 0b. Enforce --root jail on all path-bearing fields in WS command payloads.
+                if let Some(root) = state.fs.root.as_deref()
+                    && let Err(error) = fs_api::validate_ws_payload_paths(&payload, root)
+                {
+                    let packet = metadata_packet(json!({
+                        "ok": false,
+                        "error": error
+                    }));
+                    send_reply_frames(&out_tx, frame_reply(req.id, &packet, false, false)).await;
+                    continue;
+                }
 
                 // 1. Explicit EuXFEL commands (only when enabled).
                 let defer_integration = payload["defer_integration"].as_bool().unwrap_or(false);
@@ -1038,14 +1507,14 @@ async fn handle_socket(
                     continue;
                 }
 
-                // 3. Dispatching a real non-EuXFEL image/project clears the active EuXFEL run.
+                // 3. Dispatching a real non-EuXFEL image/project clears any active or
+                // in-flight EuXFEL run unconditionally so an in-flight `euxfel_open_run`
+                // cannot race and overwrite the newly opened local image/project.
                 let mut cleared_euxfel = false;
-                if euxfel_bridge.active().is_some()
-                    && matches!(
-                        req.action.as_str(),
-                        "open_image" | "new_project" | "open_project" | "example"
-                    )
-                {
+                if matches!(
+                    req.action.as_str(),
+                    "open_image" | "new_project" | "open_project"
+                ) {
                     euxfel_bridge.clear_active();
                     cleared_euxfel = true;
                 }
@@ -1210,6 +1679,7 @@ async fn handle_socket(
     // Keep `dioptas-processor` alive in `state.sessions` for instant tab reloads,
     // and write a background recovery `.dio` checkpoint so work also survives
     // JupyterHub server restarts.
+    drop(lease);
     let live_checkpoint = live.clone();
     tokio::spawn(async move {
         SessionPool::checkpoint_session(&live_checkpoint).await;
@@ -1227,7 +1697,10 @@ struct CliArgs {
     resource_dir: Option<PathBuf>,
     root: Option<PathBuf>,
     start_dir: Option<PathBuf>,
-    example: bool,
+    token: Option<String>,
+    allow_unauthenticated_local: bool,
+    allowed_hosts: Vec<String>,
+    allow_custom_commands: bool,
     euxfel: bool,
     euxfel_python: Option<PathBuf>,
     euxfel_worker: Option<PathBuf>,
@@ -1244,7 +1717,10 @@ fn parse_args() -> Result<CliArgs, String> {
         resource_dir: None,
         root: None,
         start_dir: None,
-        example: false,
+        token: None,
+        allow_unauthenticated_local: false,
+        allowed_hosts: Vec::new(),
+        allow_custom_commands: false,
         euxfel: false,
         euxfel_python: None,
         euxfel_worker: None,
@@ -1284,7 +1760,19 @@ fn parse_args() -> Result<CliArgs, String> {
                     args.next().ok_or("--start-dir requires a value")?,
                 ));
             }
-            "--example" => cli.example = true,
+            "--token" => {
+                cli.token = Some(args.next().ok_or("--token requires a value")?);
+            }
+            "--allow-unauthenticated-local" => cli.allow_unauthenticated_local = true,
+            "--allowed-host" => {
+                let val = args.next().ok_or("--allowed-host requires a value")?;
+                for item in val.split(',') {
+                    if let Some(host) = extract_hostname(item) {
+                        cli.allowed_hosts.push(host);
+                    }
+                }
+            }
+            "--allow-custom-commands" => cli.allow_custom_commands = true,
             "--euxfel" => cli.euxfel = true,
             "--euxfel-python" => {
                 cli.euxfel_python = Some(PathBuf::from(
@@ -1301,18 +1789,21 @@ fn parse_args() -> Result<CliArgs, String> {
                     "dioptas-web [OPTIONS]\n\
                      \n\
                      OPTIONS:\n\
-                     \x20 --host <ADDR>           Bind address (default: 127.0.0.1)\n\
-                     \x20 --port <PORT>           Bind port (default: 8080)\n\
-                     \x20 --unix-socket <PATH>    Bind a private Unix domain socket (Unix only)\n\
-                     \x20 --dist <DIR>            Directory containing built dist/index.html\n\
-                     \x20 --processor <PATH>      Path to dioptas-processor binary\n\
-                     \x20 --resource-dir <DIR>    Packaged resource directory for dioptas-processor\n\
-                     \x20 --root <DIR>            Optional root jail for /api/fs browsing & uploads\n\
-                     \x20 --start-dir <DIR>       Initial directory for the server file browser\n\
-                     \x20 --example               Start each session with the CeO2 example image\n\
-                     \x20 --euxfel                Enable EuXFEL EXtra-data integration\n\
-                     \x20 --euxfel-python <PATH>  Python interpreter with extra_data installed\n\
-                     \x20 --euxfel-worker <PATH>  Path to euxfel_worker.py"
+                     \x20 --host <ADDR>                  Bind address (default: 127.0.0.1)\n\
+                     \x20 --port <PORT>                  Bind port (default: 8080)\n\
+                     \x20 --unix-socket <PATH>           Bind a private Unix domain socket (Unix only)\n\
+                     \x20 --dist <DIR>                   Directory containing built dist/index.html\n\
+                     \x20 --processor <PATH>             Path to dioptas-processor binary\n\
+                     \x20 --resource-dir <DIR>           Packaged resource directory for dioptas-processor\n\
+                     \x20 --root <DIR>                   Optional root jail for /api/fs and WS command paths\n\
+                     \x20 --start-dir <DIR>              Initial directory for the server file browser\n\
+                     \x20 --token <SECRET>               Explicit access token for TCP mode (or DIOPTAS_WEB_TOKEN)\n\
+                     \x20 --allow-unauthenticated-local  Disable token auth in TCP mode (local dev only)\n\
+                     \x20 --allowed-host <HOST>          Additional allowed Host/Origin hostname in TCP mode\n\
+                     \x20 --allow-custom-commands        Allow custom_command save/run over WebSocket\n\
+                     \x20 --euxfel                       Enable EuXFEL EXtra-data integration\n\
+                     \x20 --euxfel-python <PATH>         Python interpreter with extra_data installed\n\
+                     \x20 --euxfel-worker <PATH>         Path to euxfel_worker.py"
                 );
                 std::process::exit(0);
             }
@@ -1351,6 +1842,31 @@ fn resolve_dist(explicit: Option<PathBuf>, source_root: &Path) -> PathBuf {
     source_root.join("dist")
 }
 
+async fn shutdown_signal() {
+    let ctrl_c = async {
+        let _ = tokio::signal::ctrl_c().await;
+    };
+
+    #[cfg(unix)]
+    let terminate = async {
+        if let Ok(mut sigterm) =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+        {
+            sigterm.recv().await;
+        } else {
+            std::future::pending::<()>().await;
+        }
+    };
+
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+
+    tokio::select! {
+        () = ctrl_c => {}
+        () = terminate => {}
+    }
+}
+
 #[tokio::main]
 async fn main() {
     let cli = match parse_args() {
@@ -1375,16 +1891,46 @@ async fn main() {
     let euxfel =
         euxfel::EuxfelConfig::detect(cli.euxfel_python, cli.euxfel_worker, cli.euxfel, &root_dir);
 
-    let checkpoint_dir = if cli.example {
-        None
-    } else {
-        std::env::var_os("XDG_CACHE_HOME")
-            .map(PathBuf::from)
-            .or_else(|| home_dir.as_ref().map(|h| h.join(".cache")))
-            .map(|base| base.join("dioptas-web"))
-    };
+    let checkpoint_dir = std::env::var_os("XDG_CACHE_HOME")
+        .map(PathBuf::from)
+        .or_else(|| home_dir.as_ref().map(|h| h.join(".cache")))
+        .map(|base| base.join("dioptas-web"));
     let sessions = Arc::new(SessionPool::new(checkpoint_dir));
     let shutdown_sessions = sessions.clone();
+
+    #[cfg(unix)]
+    let tcp_mode = cli.unix_socket.is_none();
+    #[cfg(not(unix))]
+    let tcp_mode = true;
+
+    let mut allowed_hosts = cli.allowed_hosts;
+    if let Ok(env_hosts) = std::env::var("DIOPTAS_WEB_ALLOWED_HOSTS") {
+        for item in env_hosts.split(',') {
+            if let Some(host) = extract_hostname(item) {
+                allowed_hosts.push(host);
+            }
+        }
+    }
+
+    let explicit_token = cli
+        .token
+        .or_else(|| std::env::var("DIOPTAS_WEB_TOKEN").ok())
+        .map(|t| t.trim().to_owned())
+        .filter(|t| !t.is_empty());
+
+    let (token, generated_token) = if !tcp_mode || cli.allow_unauthenticated_local {
+        (None, false)
+    } else if let Some(tok) = explicit_token {
+        (Some(tok), false)
+    } else {
+        (Some(generate_random_token()), true)
+    };
+
+    let auth = AuthConfig {
+        tcp_mode,
+        token: token.clone(),
+        allowed_hosts,
+    };
 
     let state = AppState {
         dist_dir,
@@ -1392,7 +1938,6 @@ async fn main() {
             binary: processor_binary,
             resource_dir: cli.resource_dir,
             source_root: Some(root_dir),
-            example: cli.example,
         },
         fs: fs_api::FsConfig {
             root: cli.root,
@@ -1401,6 +1946,8 @@ async fn main() {
         },
         euxfel,
         sessions,
+        auth,
+        allow_custom_commands: cli.allow_custom_commands,
     };
 
     let app = Router::new()
@@ -1409,6 +1956,7 @@ async fn main() {
         .route("/licenses/{*path}", get(license_asset))
         .route("/api/health", get(health))
         .route("/api/fs", get(fs_api::list_directory))
+        .route("/api/fs/stat", get(fs_api::stat_path))
         .route("/api/fs/mkdir", post(fs_api::create_directory))
         .route("/api/download", get(fs_api::download_file))
         .route(
@@ -1417,11 +1965,13 @@ async fn main() {
         )
         .route("/api/euxfel/runs", get(euxfel::list_runs))
         .route("/ws", get(ws_upgrade))
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            tcp_security_middleware,
+        ))
         .with_state(state);
 
-    let shutdown = async {
-        let _ = tokio::signal::ctrl_c().await;
-    };
+    let shutdown = shutdown_signal();
 
     #[cfg(unix)]
     if let Some(socket_path) = cli.unix_socket {
@@ -1449,7 +1999,11 @@ async fn main() {
     let listener = tokio::net::TcpListener::bind(addr)
         .await
         .expect("Cannot bind dioptas-web listener");
-    eprintln!("Dioptas web server listening on http://{addr}");
+    if generated_token && let Some(tok) = &token {
+        eprintln!("Dioptas web server listening on http://{addr}/?token={tok}");
+    } else {
+        eprintln!("Dioptas web server listening on http://{addr}");
+    }
 
     axum::serve(listener, app)
         .with_graceful_shutdown(shutdown)
@@ -1471,22 +2025,168 @@ mod tests {
     }
 
     #[test]
-    fn ws_origin_check_allows_same_host_and_rejects_foreign_origin() {
+    fn ws_origin_check_allows_same_host_and_rejects_foreign_and_rebinding_origins() {
+        let tcp_auth = AuthConfig {
+            tcp_mode: true,
+            token: Some("secret".into()),
+            allowed_hosts: vec![],
+        };
         let mut ok_headers = HeaderMap::new();
         ok_headers.insert(header::HOST, HeaderValue::from_static("127.0.0.1:8080"));
         ok_headers.insert(
             header::ORIGIN,
             HeaderValue::from_static("http://127.0.0.1:8080"),
         );
-        assert!(check_ws_origin(&ok_headers).is_ok());
+        assert!(check_ws_origin(&ok_headers, &tcp_auth, true).is_ok());
 
+        // Foreign Origin rejected.
         let mut bad_headers = HeaderMap::new();
         bad_headers.insert(header::HOST, HeaderValue::from_static("127.0.0.1:8080"));
         bad_headers.insert(
             header::ORIGIN,
             HeaderValue::from_static("https://evil.example"),
         );
-        assert!(check_ws_origin(&bad_headers).is_err());
+        assert!(check_ws_origin(&bad_headers, &tcp_auth, true).is_err());
+
+        // DNS rebinding: Origin matches attacker Host, but Host is not loopback/allowed.
+        let mut rebind_headers = HeaderMap::new();
+        rebind_headers.insert(header::HOST, HeaderValue::from_static("evil.example:8080"));
+        rebind_headers.insert(
+            header::ORIGIN,
+            HeaderValue::from_static("http://evil.example:8080"),
+        );
+        assert!(check_ws_origin(&rebind_headers, &tcp_auth, true).is_err());
+        assert!(validate_tcp_host(&rebind_headers, &tcp_auth).is_err());
+
+        // Missing Origin rejected in TCP mode when authenticated via cookie.
+        let mut no_origin = HeaderMap::new();
+        no_origin.insert(header::HOST, HeaderValue::from_static("127.0.0.1:8080"));
+        assert!(check_ws_origin(&no_origin, &tcp_auth, true).is_err());
+        // Allowed for non-cookie (e.g. Bearer header) WS clients.
+        assert!(check_ws_origin(&no_origin, &tcp_auth, false).is_ok());
+
+        // Explicitly allowed proxy host passes in TCP mode.
+        let proxy_auth = AuthConfig {
+            tcp_mode: true,
+            token: Some("secret".into()),
+            allowed_hosts: vec!["hub.example.org".into()],
+        };
+        let mut proxy_headers = HeaderMap::new();
+        proxy_headers.insert(header::HOST, HeaderValue::from_static("127.0.0.1:8080"));
+        proxy_headers.insert(
+            "x-forwarded-host",
+            HeaderValue::from_static("hub.example.org"),
+        );
+        proxy_headers.insert(
+            header::ORIGIN,
+            HeaderValue::from_static("https://hub.example.org"),
+        );
+        assert!(check_ws_origin(&proxy_headers, &proxy_auth, true).is_ok());
+
+        // Unix-socket mode allows JupyterHub X-Forwarded-Host seamlessly.
+        let unix_auth = AuthConfig {
+            tcp_mode: false,
+            token: None,
+            allowed_hosts: vec![],
+        };
+        assert!(check_ws_origin(&proxy_headers, &unix_auth, false).is_ok());
+    }
+
+    #[test]
+    fn tcp_host_and_token_auth_enforce_loopback_and_secret() {
+        let tcp_auth = AuthConfig {
+            tcp_mode: true,
+            token: Some("top-secret-token".into()),
+            allowed_hosts: vec![],
+        };
+        assert!(is_host_allowed("127.0.0.1:8080", &[]));
+        assert!(is_host_allowed("localhost:8080", &[]));
+        assert!(is_host_allowed("[::1]:8080", &[]));
+        assert!(!is_host_allowed("evil.example:8080", &[]));
+        assert!(is_host_allowed(
+            "hub.example.org:443",
+            &["hub.example.org".into()]
+        ));
+
+        // Missing auth rejected.
+        let empty = HeaderMap::new();
+        assert_eq!(
+            check_auth(&empty, None, &tcp_auth).unwrap_err().0,
+            StatusCode::UNAUTHORIZED
+        );
+
+        // Query token accepted.
+        assert_eq!(
+            check_auth(&empty, Some("session=a&token=top-secret-token"), &tcp_auth).unwrap(),
+            AuthSource::HeaderOrQuery
+        );
+
+        // Bearer and X-Dioptas-Token headers accepted.
+        let mut bearer = HeaderMap::new();
+        bearer.insert(
+            header::AUTHORIZATION,
+            HeaderValue::from_static("Bearer top-secret-token"),
+        );
+        assert_eq!(
+            check_auth(&bearer, None, &tcp_auth).unwrap(),
+            AuthSource::HeaderOrQuery
+        );
+
+        let mut x_hdr = HeaderMap::new();
+        x_hdr.insert(
+            "x-dioptas-token",
+            HeaderValue::from_static("top-secret-token"),
+        );
+        assert_eq!(
+            check_auth(&x_hdr, None, &tcp_auth).unwrap(),
+            AuthSource::HeaderOrQuery
+        );
+
+        // Cookie accepted and tagged as AuthSource::Cookie.
+        let mut cookie = HeaderMap::new();
+        cookie.insert(
+            header::COOKIE,
+            HeaderValue::from_static("other=1; dioptas_web_token=top-secret-token"),
+        );
+        assert_eq!(
+            check_auth(&cookie, None, &tcp_auth).unwrap(),
+            AuthSource::Cookie
+        );
+
+        // Random token generator produces 64 unique hex chars.
+        let t1 = generate_random_token();
+        let t2 = generate_random_token();
+        assert_eq!(t1.len(), 64);
+        assert_ne!(t1, t2);
+    }
+
+    #[test]
+    fn custom_command_blocks_save_and_run_by_default() {
+        assert!(is_blocked_custom_command(
+            "custom_command",
+            &json!({"operation": "save"}),
+            false
+        ));
+        assert!(is_blocked_custom_command(
+            "custom_command",
+            &json!({"operation": "run"}),
+            false
+        ));
+        assert!(!is_blocked_custom_command(
+            "custom_command",
+            &json!({"operation": "list"}),
+            false
+        ));
+        assert!(!is_blocked_custom_command(
+            "custom_command",
+            &json!({"operation": "run"}),
+            true
+        ));
+        assert!(!is_blocked_custom_command(
+            "open_image",
+            &json!({"operation": "run"}),
+            false
+        ));
     }
 
     #[test]

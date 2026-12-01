@@ -25,7 +25,6 @@ pub struct ProcessorConfig {
     pub binary: PathBuf,
     pub resource_dir: Option<PathBuf>,
     pub source_root: Option<PathBuf>,
-    pub example: bool,
 }
 
 #[derive(serde::Deserialize)]
@@ -105,9 +104,6 @@ impl ProcessorSession {
         } else if let Some(root) = &config.source_root {
             command.arg("--source-root").arg(root);
         }
-        if config.example {
-            command.arg("--example");
-        }
         command
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -155,6 +151,26 @@ impl ProcessorSession {
         })
     }
 
+    pub fn is_alive(&self) -> bool {
+        if self.closed.load(Ordering::SeqCst) {
+            return false;
+        }
+        if self
+            .replies
+            .lock()
+            .map(|guard| guard.failed.is_some())
+            .unwrap_or(true)
+        {
+            return false;
+        }
+        if let Ok(mut child) = self.child.lock()
+            && matches!(child.try_wait(), Ok(Some(_)) | Err(_))
+        {
+            return false;
+        }
+        true
+    }
+
     pub async fn call(
         &self,
         action: &str,
@@ -163,6 +179,11 @@ impl ProcessorSession {
         cached_products: Option<Value>,
     ) -> Result<Vec<u8>, String> {
         if let Err(error) = wire_contract::validate_payload(action, &payload) {
+            return Ok(metadata_packet(wire_contract::failure_metadata(error)));
+        }
+        if let Some(products) = &cached_products
+            && let Err(error) = wire_contract::validate_cached_products(products)
+        {
             return Ok(metadata_packet(wire_contract::failure_metadata(error)));
         }
 

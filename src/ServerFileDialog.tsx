@@ -12,7 +12,7 @@ import {
   Upload,
   X,
 } from "lucide-react";
-import { Button, Dialog, Input, Select } from "./ui";
+import { Button, Dialog, Input, Portal, Select } from "./ui";
 import {
   isEuxfelEnabled,
   isWebHost,
@@ -109,6 +109,40 @@ function formatModified(ms: number | null): string {
   return `${yyyy}-${mm}-${dd} ${hh}:${min}`;
 }
 
+interface FsStat {
+  path: string;
+  exists: boolean;
+  isDir: boolean;
+  isFile: boolean;
+  size: number | null;
+}
+
+function defaultSaveExtension(
+  filter: { extensions: string[] } | undefined,
+  defaultName: string | null | undefined,
+): string | null {
+  const fromFilter = filter?.extensions.find((ext) => ext && ext !== "*");
+  if (fromFilter) return fromFilter.replace(/^\./, "");
+  if (defaultName) {
+    const dot = defaultName.lastIndexOf(".");
+    if (dot > 0 && dot < defaultName.length - 1) {
+      return defaultName.slice(dot + 1);
+    }
+  }
+  return null;
+}
+
+async function statServerPath(targetPath: string): Promise<FsStat | null> {
+  const url = resolveWebUrl("api/fs/stat");
+  url.searchParams.set("path", targetPath);
+  const res = await fetch(url.toString());
+  if (!res.ok) {
+    const text = await res.text();
+    throw new Error(text || `HTTP ${res.status}`);
+  }
+  return (await res.json()) as FsStat;
+}
+
 function joinServerPath(dir: string, filename: string): string {
   const clean = filename.trim();
   if (!clean) return dir;
@@ -194,6 +228,7 @@ function ServerFileDialogModal({
   const [creatingFolder, setCreatingFolder] = useState(false);
   const [newFolderName, setNewFolderName] = useState("");
   const [overwriteTarget, setOverwriteTarget] = useState<string | null>(null);
+  const [checkingSave, setCheckingSave] = useState(false);
   const [busyMessage, setBusyMessage] = useState("");
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState("");
@@ -472,7 +507,7 @@ function ServerFileDialogModal({
     );
   };
 
-  const confirm = () => {
+  const confirm = async () => {
     if (tab === "euxfel") {
       openSelectedEuxfelRun();
       return;
@@ -485,16 +520,49 @@ function ServerFileDialogModal({
     }
     if (isSaveMode) {
       const name = saveName.trim();
-      if (!name || !currentDir) return;
+      if (!name || !currentDir || checkingSave) return;
       const target = joinServerPath(currentDir, name);
-      const exists = listing?.entries.some(
-        (e) => !e.isDir && (e.name === name || e.path === target),
-      );
-      if (exists && overwriteTarget !== target) {
-        setOverwriteTarget(target);
+      const defaultExt = defaultSaveExtension(activeFilter, request.defaultName);
+      const baseName = folderLabel(name);
+      const withExt =
+        defaultExt && !baseName.includes(".")
+          ? `${target}.${defaultExt}`
+          : null;
+
+      if (overwriteTarget === target || (withExt && overwriteTarget === withExt)) {
+        onDone([target], currentDir);
         return;
       }
-      onDone([target], currentDir);
+
+      setCheckingSave(true);
+      setError("");
+      try {
+        const directStat = await statServerPath(target);
+        if (directStat?.exists) {
+          if (directStat.isDir) {
+            setError("A folder with that name already exists.");
+            return;
+          }
+          setOverwriteTarget(target);
+          return;
+        }
+        if (withExt) {
+          const extStat = await statServerPath(withExt);
+          if (extStat?.exists) {
+            if (extStat.isDir) {
+              setError("A folder with that name already exists.");
+              return;
+            }
+            setOverwriteTarget(withExt);
+            return;
+          }
+        }
+        onDone([target], currentDir);
+      } catch (err) {
+        setError(err instanceof Error ? err.message : String(err));
+      } finally {
+        setCheckingSave(false);
+      }
       return;
     }
     const chosenFiles = selectedPaths.filter((p) => {
@@ -590,12 +658,13 @@ function ServerFileDialogModal({
     sortKey === key ? (sortDir === "asc" ? "▲" : "▼") : "";
 
   return (
-    <Dialog
-      open
-      className="server-file-dialog"
-      aria-labelledby="server-file-dialog-title"
-      onCancel={() => onDone(null, currentDir)}
-    >
+    <Portal>
+      <Dialog
+        open
+        className="server-file-dialog"
+        aria-labelledby="server-file-dialog-title"
+        onCancel={() => onDone(null, currentDir)}
+      >
       <div className="server-file-dialog-header">
         <h2 id="server-file-dialog-title">
           {tab === "euxfel" ? "Open EuXFEL Run (EXtra-data)" : request.title}
@@ -738,7 +807,7 @@ function ServerFileDialogModal({
               onKeyDown={(e) => {
                 if (e.key === "Enter" && canConfirm) {
                   e.preventDefault();
-                  confirm();
+                  void confirm();
                 }
               }}
             />
@@ -750,6 +819,7 @@ function ServerFileDialogModal({
       <div className="server-file-toolbar">
         <Button
           type="button"
+          aria-label="Parent folder"
           title="Parent folder"
           disabled={!listing?.parent || loading}
           onClick={() => listing?.parent && void fetchDir(listing.parent)}
@@ -770,6 +840,7 @@ function ServerFileDialogModal({
         />
         <Button
           type="button"
+          aria-label={isBookmarked ? "Remove bookmark" : "Bookmark this folder"}
           title={isBookmarked ? "Remove bookmark" : "Bookmark this folder"}
           disabled={!currentDir}
           onClick={toggleBookmark}
@@ -782,6 +853,7 @@ function ServerFileDialogModal({
         </Button>
         <Button
           type="button"
+          aria-label="New folder"
           title="New folder"
           disabled={!currentDir || loading}
           onClick={() => {
@@ -793,6 +865,7 @@ function ServerFileDialogModal({
         </Button>
         <Button
           type="button"
+          aria-label="Upload files"
           title="Upload file(s) from your computer into this folder"
           disabled={!currentDir || loading || Boolean(busyMessage)}
           onClick={handleUpload}
@@ -801,6 +874,7 @@ function ServerFileDialogModal({
         </Button>
         <Button
           type="button"
+          aria-label="Download selected file"
           title="Download selected file to your computer"
           disabled={!selectedSingleFile}
           onClick={handleDownload}
@@ -809,6 +883,7 @@ function ServerFileDialogModal({
         </Button>
         <Button
           type="button"
+          aria-label="Refresh"
           title="Refresh"
           disabled={loading}
           onClick={() => void fetchDir(pathInput)}
@@ -864,6 +939,7 @@ function ServerFileDialogModal({
         {searchQuery && (
           <Button
             type="button"
+            aria-label="Clear filter"
             title="Clear filter"
             onClick={() => setSearchQuery("")}
           >
@@ -883,36 +959,28 @@ function ServerFileDialogModal({
         <div className="server-file-places" aria-label="Places and bookmarks">
           <div className="server-file-places-heading">Places</div>
           {listing?.startDir && (
-            <div
-              role="button"
-              tabIndex={0}
+            <Button
+              type="button"
+              variant="quiet"
               className={`server-file-place${currentDir === listing.startDir ? " active" : ""}`}
               title={listing.startDir}
               onClick={() => void fetchDir(listing.startDir)}
-              onKeyDown={(e) => {
-                if (e.key === "Enter") void fetchDir(listing.startDir);
-              }}
             >
               <HardDrive size={14} />
               <span className="server-file-place-label">Workspace</span>
-            </div>
+            </Button>
           )}
           {listing?.homeDir && (
-            <div
-              role="button"
-              tabIndex={0}
+            <Button
+              type="button"
+              variant="quiet"
               className={`server-file-place${currentDir === listing.homeDir ? " active" : ""}`}
               title={listing.homeDir}
               onClick={() => listing.homeDir && void fetchDir(listing.homeDir)}
-              onKeyDown={(e) => {
-                if (e.key === "Enter" && listing.homeDir) {
-                  void fetchDir(listing.homeDir);
-                }
-              }}
             >
               <Home size={14} />
               <span className="server-file-place-label">Home</span>
-            </div>
+            </Button>
           )}
 
           <div className="server-file-places-heading">Favorites</div>
@@ -922,39 +990,29 @@ function ServerFileDialogModal({
             </div>
           ) : (
             bookmarks.map((bm) => (
-              <div
-                key={bm}
-                role="button"
-                tabIndex={0}
-                className={`server-file-place${currentDir === bm ? " active" : ""}`}
-                title={bm}
-                onClick={() => void fetchDir(bm)}
-                onKeyDown={(e) => {
-                  if (e.key === "Enter") void fetchDir(bm);
-                }}
-              >
-                <Folder size={14} />
-                <span className="server-file-place-label">
-                  {folderLabel(bm)}
-                </span>
-                <span
-                  role="button"
-                  tabIndex={0}
+              <div key={bm} className="server-file-place-row">
+                <Button
+                  type="button"
+                  variant="quiet"
+                  className={`server-file-place${currentDir === bm ? " active" : ""}`}
+                  title={bm}
+                  onClick={() => void fetchDir(bm)}
+                >
+                  <Folder size={14} />
+                  <span className="server-file-place-label">
+                    {folderLabel(bm)}
+                  </span>
+                </Button>
+                <Button
+                  type="button"
+                  variant="quiet"
                   className="server-file-place-remove"
+                  aria-label={`Remove ${folderLabel(bm)} from favorites`}
                   title="Remove favorite"
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    removeBookmark(bm);
-                  }}
-                  onKeyDown={(e) => {
-                    if (e.key === "Enter") {
-                      e.stopPropagation();
-                      removeBookmark(bm);
-                    }
-                  }}
+                  onClick={() => removeBookmark(bm)}
                 >
                   <X size={12} />
-                </span>
+                </Button>
               </div>
             ))
           )}
@@ -963,24 +1021,30 @@ function ServerFileDialogModal({
         <div className="server-file-main">
           <div className="server-file-columns">
             <span />
-            <span
+            <Button
+              type="button"
+              variant="quiet"
               className="server-file-col-sort"
               onClick={() => toggleSort("name")}
             >
               Name {sortIndicator("name")}
-            </span>
-            <span
+            </Button>
+            <Button
+              type="button"
+              variant="quiet"
               className="server-file-col-sort server-file-col-right"
               onClick={() => toggleSort("modified")}
             >
               Modified {sortIndicator("modified")}
-            </span>
-            <span
+            </Button>
+            <Button
+              type="button"
+              variant="quiet"
               className="server-file-col-sort server-file-col-right"
               onClick={() => toggleSort("size")}
             >
               Size {sortIndicator("size")}
-            </span>
+            </Button>
           </div>
 
           <div
@@ -1051,7 +1115,7 @@ function ServerFileDialogModal({
             onKeyDown={(e) => {
               if (e.key === "Enter" && canConfirm) {
                 e.preventDefault();
-                confirm();
+                void confirm();
               }
             }}
           />
@@ -1059,7 +1123,8 @@ function ServerFileDialogModal({
       )}
       {isSaveMode && overwriteTarget && (
         <div role="alert" className="server-file-error">
-          File already exists. Click &ldquo;Replace file&rdquo; to overwrite it.
+          File &ldquo;{folderLabel(overwriteTarget)}&rdquo; already exists. Click
+          &ldquo;Replace file&rdquo; to overwrite it.
         </div>
       )}
         </>
@@ -1100,13 +1165,14 @@ function ServerFileDialogModal({
           <Button
             type="button"
             variant="primary"
-            disabled={!canConfirm}
-            onClick={confirm}
+            disabled={!canConfirm || checkingSave}
+            onClick={() => void confirm()}
           >
             {confirmLabel}
           </Button>
         </div>
       </div>
-    </Dialog>
+      </Dialog>
+    </Portal>
   );
 }

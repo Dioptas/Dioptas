@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import { ChevronLeft, ChevronRight } from "lucide-react";
-import { Button, Input, Select } from "./ui";
+import { Button, Input, Portal, Select } from "./ui";
 import {
   isEuxfelEnabled,
   runEuxfelAction,
@@ -95,25 +95,28 @@ export function EuxfelRunBar() {
   };
 
   return (
-    <div className="euxfel-run-bar" role="region" aria-label="EuXFEL run controls">
-      <span className="euxfel-run-badge">{state.label}</span>
+    <Portal>
+      <div className="euxfel-run-bar" role="region" aria-label="EuXFEL run controls">
+        <span className="euxfel-run-badge">{state.label}</span>
 
-      <Button
-        type="button"
-        title="Previous EuXFEL run"
-        disabled={busy || !state.hasPrevRun}
-        onClick={() => void stepRun(-1)}
-      >
-        <ChevronLeft size={14} />
-      </Button>
-      <Button
-        type="button"
-        title="Next EuXFEL run"
-        disabled={busy || !state.hasNextRun}
-        onClick={() => void stepRun(1)}
-      >
-        <ChevronRight size={14} />
-      </Button>
+        <Button
+          type="button"
+          aria-label="Previous EuXFEL run"
+          title="Previous EuXFEL run"
+          disabled={busy || !state.hasPrevRun}
+          onClick={() => void stepRun(-1)}
+        >
+          <ChevronLeft size={14} />
+        </Button>
+        <Button
+          type="button"
+          aria-label="Next EuXFEL run"
+          title="Next EuXFEL run"
+          disabled={busy || !state.hasNextRun}
+          onClick={() => void stepRun(1)}
+        >
+          <ChevronRight size={14} />
+        </Button>
 
       <span className="euxfel-run-meta">
         Train {state.trainId}
@@ -226,6 +229,7 @@ export function EuxfelRunBar() {
           {error}
         </span>
       )}
-    </div>
+      </div>
+    </Portal>
   );
 }

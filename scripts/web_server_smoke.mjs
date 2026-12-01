@@ -37,6 +37,8 @@ async function waitForHealth(baseUrl, timeoutMs = 15000) {
 
 const port = await freePort();
 const baseUrl = `http://127.0.0.1:${port}`;
+const smokeToken = "smoke-test-token-0123456789abcdef";
+const authHeaders = { "X-Dioptas-Token": smokeToken };
 const webBin = path.join(
   root,
   "target",
@@ -55,7 +57,8 @@ const server = spawn(
     path.join(root, "dist"),
     "--start-dir",
     root,
-    "--example",
+    "--token",
+    smokeToken,
   ],
   {
     cwd: root,
@@ -74,8 +77,12 @@ try {
   const health = await waitForHealth(baseUrl);
   assert.equal(health.ok, true);
 
-  // Verify /api/fs lists the repository directory.
-  const fsRes = await fetch(`${baseUrl}/api/fs`);
+  // Verify unauthenticated TCP access is rejected with 401.
+  const unauthRes = await fetch(`${baseUrl}/api/fs`);
+  assert.equal(unauthRes.status, 401);
+
+  // Verify /api/fs lists the repository directory with a valid token.
+  const fsRes = await fetch(`${baseUrl}/api/fs`, { headers: authHeaders });
   assert.equal(fsRes.status, 200);
   const listing = await fsRes.json();
   assert.ok(listing.entries.some((e) => e.name === "package.json"));
@@ -83,7 +90,7 @@ try {
   // Verify CSRF header enforcement on POST /api/fs/mkdir and /api/upload.
   const noCsrf = await fetch(`${baseUrl}/api/fs/mkdir`, {
     method: "POST",
-    headers: { "Content-Type": "application/json" },
+    headers: { "Content-Type": "application/json", ...authHeaders },
     body: JSON.stringify({ parent: tmpDir, name: "blocked" }),
   });
   assert.equal(noCsrf.status, 403);
@@ -93,6 +100,7 @@ try {
     headers: {
       "Content-Type": "application/json",
       "X-Dioptas-Request": "1",
+      ...authHeaders,
     },
     body: JSON.stringify({ parent: tmpDir, name: "sub" }),
   });
@@ -105,15 +113,30 @@ try {
   uploadUrl.searchParams.set("filename", "sample.txt");
   const uploadRes = await fetch(uploadUrl, {
     method: "POST",
-    headers: { "X-Dioptas-Request": "1" },
+    headers: { "X-Dioptas-Request": "1", ...authHeaders },
     body: uploadPayload,
   });
   assert.equal(uploadRes.status, 200);
   const uploadedPath = (await uploadRes.json()).path;
 
+  // Verify /api/fs/stat reports existing and non-existing paths accurately.
+  const statExistsUrl = new URL(`${baseUrl}/api/fs/stat`);
+  statExistsUrl.searchParams.set("path", uploadedPath);
+  const statExists = await (
+    await fetch(statExistsUrl, { headers: authHeaders })
+  ).json();
+  assert.equal(statExists.exists, true);
+  assert.equal(statExists.isFile, true);
+  const statMissingUrl = new URL(`${baseUrl}/api/fs/stat`);
+  statMissingUrl.searchParams.set("path", path.join(createdDir, "missing.txt"));
+  const statMissing = await (
+    await fetch(statMissingUrl, { headers: authHeaders })
+  ).json();
+  assert.equal(statMissing.exists, false);
+
   const dlUrl = new URL(`${baseUrl}/api/download`);
   dlUrl.searchParams.set("path", uploadedPath);
-  const dlRes = await fetch(dlUrl);
+  const dlRes = await fetch(dlUrl, { headers: authHeaders });
   assert.equal(dlRes.status, 200);
   assert.equal(await dlRes.text(), uploadPayload);
 
@@ -133,21 +156,18 @@ try {
   const pageErrors = [];
   page.on("pageerror", (err) => pageErrors.push(err.message));
 
-  await page.goto(`${baseUrl}/`, { waitUntil: "domcontentloaded" });
+  await page.goto(`${baseUrl}/?token=${smokeToken}`, {
+    waitUntil: "domcontentloaded",
+  });
 
-  // Wait for the example detector image to load over compressed binary WebSocket.
-  await page.waitForFunction(
-    () => {
-      const canvas = document.querySelector("canvas");
-      return (
-        Boolean(canvas && canvas.width > 0 && canvas.height > 0) &&
-        document.title.includes("CeO2")
-      );
-    },
-    { timeout: 20000 },
-  );
+  // Wait for the workspace to bootstrap over the cookie-authenticated WebSocket.
+  await page.locator(".setup-open-image").first().waitFor({
+    state: "visible",
+    timeout: 20000,
+  });
 
-  // Verify open_external_frame decodes real non-empty pixels through dioptas-processor.
+  // Verify open_external_frame decodes real non-empty pixels through dioptas-processor
+  // and custom_command run is blocked by default.
   const extCheck = await page.evaluate(async (framePath) => {
     const ws = new WebSocket(`${location.origin.replace(/^http/, "ws")}/ws`);
     ws.binaryType = "arraybuffer";
@@ -155,32 +175,46 @@ try {
       ws.onopen = res;
       ws.onerror = rej;
     });
-    const reply = await new Promise((res, rej) => {
-      ws.onmessage = (ev) => res(ev.data);
-      ws.onerror = rej;
-      ws.send(
-        JSON.stringify({
-          id: 1,
-          action: "open_external_frame",
-          payload: {
-            data_path: framePath,
-            display_path: "/virtual/p003045/r0042",
-            frame: 0,
-            frames: 5,
-            selected_source: "VAREX::image.data",
-            sources: [{ dataset: "VAREX::image.data", frames: 5, shape: [16, 16] }],
-          },
-          cachedBuffers: [],
-          cachedProducts: {},
-        }),
-      );
+    const sendAndWait = (payload) =>
+      new Promise((res, rej) => {
+        ws.onmessage = (ev) => res(ev.data);
+        ws.onerror = rej;
+        ws.send(JSON.stringify(payload));
+      });
+    const reply = await sendAndWait({
+      id: 1,
+      action: "open_external_frame",
+      payload: {
+        data_path: framePath,
+        display_path: "/virtual/p003045/r0042",
+        frame: 0,
+        frames: 5,
+        selected_source: "VAREX::image.data",
+        sources: [{ dataset: "VAREX::image.data", frames: 5, shape: [16, 16] }],
+      },
+      cachedBuffers: [],
+      cachedProducts: {},
+    });
+    const customReply = await sendAndWait({
+      id: 2,
+      action: "custom_command",
+      payload: { operation: "run", name: "test" },
+      cachedBuffers: [],
+      cachedProducts: {},
     });
     ws.close();
-    const view = new DataView(reply);
-    const headerLen = view.getUint32(9, true);
-    const header = JSON.parse(
-      new TextDecoder().decode(new Uint8Array(reply, 13, headerLen)),
-    );
+    const decodeHeader = (buf) => {
+      const view = new DataView(buf);
+      const headerLen = view.getUint32(9, true);
+      return {
+        headerLen,
+        header: JSON.parse(
+          new TextDecoder().decode(new Uint8Array(buf, 13, headerLen)),
+        ),
+      };
+    };
+    const { headerLen, header } = decodeHeader(reply);
+    const { header: customHeader } = decodeHeader(customReply);
     const pixelBytes = reply.byteLength - 13 - headerLen;
     return {
       ok: header.result?.ok,
@@ -188,12 +222,14 @@ try {
       shape: header.result?.state?.shape,
       pixelBytes,
       sourcesCount: header.result?.state?.imageSources?.length ?? 0,
+      customBlocked: customHeader.result?.ok === false,
     };
   }, npyPath);
   assert.equal(extCheck.ok, true, `open_external_frame failed: ${extCheck.error}`);
   assert.deepEqual(extCheck.shape, [16, 16]);
   assert.ok(extCheck.pixelBytes >= 16 * 16 * 4, "expected decoded float32 pixels");
   assert.equal(extCheck.sourcesCount, 1);
+  assert.equal(extCheck.customBlocked, true, "expected custom_command run to be blocked");
 
   // Click the Setup Load image button and verify the ServerFileDialog opens via __dioptas_web_chooser.
   const loadButton = page.locator(".setup-open-image").first();

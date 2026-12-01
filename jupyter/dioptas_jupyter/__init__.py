@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import importlib.util
 import os
+import secrets
 import shutil
 import sys
 from pathlib import Path
@@ -95,8 +96,6 @@ def setup_dioptas() -> dict:
         root = os.environ.get("DIOPTAS_WEB_ROOT")
         if root:
             cmd.extend(["--root", root])
-        if os.environ.get("DIOPTAS_WEB_EXAMPLE") == "1":
-            cmd.append("--example")
         worker_script = _PKG_DIR / "euxfel_worker.py"
         if worker_script.is_file():
             cmd.extend(
@@ -122,4 +121,8 @@ def setup_dioptas() -> dict:
     }
     if use_unix_socket:
         cfg["unix_socket"] = True
+    else:
+        token = os.environ.get("DIOPTAS_WEB_TOKEN") or secrets.token_urlsafe(32)
+        cfg["environment"] = {"DIOPTAS_WEB_TOKEN": token}
+        cfg["request_headers_override"] = {"X-Dioptas-Token": token}
     return cfg

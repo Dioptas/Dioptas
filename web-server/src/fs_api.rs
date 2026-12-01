@@ -64,6 +64,21 @@ pub struct DownloadQuery {
 }
 
 #[derive(Deserialize)]
+pub struct StatQuery {
+    pub path: String,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FsStat {
+    pub path: String,
+    pub exists: bool,
+    pub is_dir: bool,
+    pub is_file: bool,
+    pub size: Option<u64>,
+}
+
+#[derive(Deserialize)]
 pub struct MkdirRequest {
     pub parent: String,
     pub name: String,
@@ -140,6 +155,141 @@ fn canonical_within_root(
         }
     }
     Ok(resolved)
+}
+
+/// Validate that a path (which may not exist yet, e.g. a save destination) resolves
+/// within `root`, rejecting symlink escapes and `..` traversal in non-existent suffixes.
+pub fn validate_path_within_root(raw: &str, root: &Path) -> Result<PathBuf, (StatusCode, String)> {
+    if raw.contains('\0') {
+        return Err((StatusCode::BAD_REQUEST, "Path contains NUL byte.".into()));
+    }
+    let canonical_root = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    let target = Path::new(raw);
+    let abs_target = if target.is_absolute() {
+        target.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .unwrap_or_else(|_| canonical_root.clone())
+            .join(target)
+    };
+
+    if fs::symlink_metadata(&abs_target).is_ok() {
+        let resolved = fs::canonicalize(&abs_target).map_err(|e| {
+            (
+                StatusCode::FORBIDDEN,
+                format!("Cannot resolve path {}: {e}", abs_target.display()),
+            )
+        })?;
+        if !resolved.starts_with(&canonical_root) {
+            return Err((
+                StatusCode::FORBIDDEN,
+                format!("Path is outside allowed root {}", canonical_root.display()),
+            ));
+        }
+        return Ok(resolved);
+    }
+
+    // Target does not exist yet: walk up to the deepest existing ancestor,
+    // rejecting any `..` components in the non-existent tail.
+    let mut existing = abs_target.as_path();
+    let mut tail = Vec::new();
+    while !existing.exists() {
+        let Some(name) = existing.file_name() else {
+            return Err((
+                StatusCode::FORBIDDEN,
+                format!("Path is outside allowed root {}", canonical_root.display()),
+            ));
+        };
+        if name == ".." {
+            return Err((
+                StatusCode::FORBIDDEN,
+                "Path traversal ('..') is not allowed.".into(),
+            ));
+        }
+        tail.push(name.to_os_string());
+        let Some(parent) = existing.parent() else {
+            return Err((
+                StatusCode::FORBIDDEN,
+                format!("Path is outside allowed root {}", canonical_root.display()),
+            ));
+        };
+        existing = parent;
+    }
+
+    let mut resolved = fs::canonicalize(existing).map_err(|e| {
+        (
+            StatusCode::FORBIDDEN,
+            format!("Cannot resolve path {}: {e}", existing.display()),
+        )
+    })?;
+    if !resolved.starts_with(&canonical_root) {
+        return Err((
+            StatusCode::FORBIDDEN,
+            format!("Path is outside allowed root {}", canonical_root.display()),
+        ));
+    }
+    for segment in tail.into_iter().rev() {
+        if segment == "." {
+            continue;
+        }
+        resolved.push(segment);
+    }
+    Ok(resolved)
+}
+
+const WS_PATH_KEYS: &[&str] = &[
+    "path",
+    "paths",
+    "data_path",
+    "directory",
+    "output_directory",
+    "output_dir",
+    "folder",
+    "file_path",
+    "file_paths",
+    "mask_path",
+    "poni_path",
+    "calibration_path",
+    "source_path",
+    "target_path",
+    "background_path",
+];
+
+/// Validate all path-bearing fields in a WebSocket command payload against `root`.
+pub fn validate_ws_payload_paths(payload: &serde_json::Value, root: &Path) -> Result<(), String> {
+    match payload {
+        serde_json::Value::Object(map) => {
+            for (key, value) in map {
+                if WS_PATH_KEYS.contains(&key.as_str()) {
+                    match value {
+                        serde_json::Value::String(s) if !s.trim().is_empty() => {
+                            validate_path_within_root(s.trim(), root).map_err(|(_, msg)| msg)?;
+                        }
+                        serde_json::Value::Array(arr) => {
+                            for item in arr {
+                                if let Some(s) = item.as_str()
+                                    && !s.trim().is_empty()
+                                {
+                                    validate_path_within_root(s.trim(), root)
+                                        .map_err(|(_, msg)| msg)?;
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                } else {
+                    validate_ws_payload_paths(value, root)?;
+                }
+            }
+        }
+        serde_json::Value::Array(arr) => {
+            for item in arr {
+                validate_ws_payload_paths(item, root)?;
+            }
+        }
+        _ => {}
+    }
+    Ok(())
 }
 
 fn matches_extensions(name: &str, allowed: &[String]) -> bool {
@@ -337,6 +487,55 @@ fn list_directory_blocking(
     })
 }
 
+pub async fn stat_path(
+    State(config): State<FsConfig>,
+    Query(query): Query<StatQuery>,
+) -> Result<Json<FsStat>, (StatusCode, String)> {
+    tokio::task::spawn_blocking(move || stat_path_blocking(&config, &query.path))
+        .await
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+        .map(Json)
+}
+
+fn stat_path_blocking(config: &FsConfig, raw_path: &str) -> Result<FsStat, (StatusCode, String)> {
+    let trimmed = raw_path.trim();
+    if trimmed.is_empty() {
+        return Err((StatusCode::BAD_REQUEST, "Path is required.".into()));
+    }
+    if trimmed.contains('\0') {
+        return Err((StatusCode::BAD_REQUEST, "Path contains NUL byte.".into()));
+    }
+    let resolved = if let Some(root) = config.root.as_deref() {
+        validate_path_within_root(trimmed, root)?
+    } else {
+        PathBuf::from(trimmed)
+    };
+    match fs::metadata(&resolved) {
+        Ok(meta) => Ok(FsStat {
+            path: resolved.to_string_lossy().into_owned(),
+            exists: true,
+            is_dir: meta.is_dir(),
+            is_file: meta.is_file(),
+            size: if meta.is_file() {
+                Some(meta.len())
+            } else {
+                None
+            },
+        }),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(FsStat {
+            path: resolved.to_string_lossy().into_owned(),
+            exists: false,
+            is_dir: false,
+            is_file: false,
+            size: None,
+        }),
+        Err(err) => Err((
+            StatusCode::BAD_REQUEST,
+            format!("Cannot stat {}: {err}", resolved.display()),
+        )),
+    }
+}
+
 pub async fn download_file(
     State(config): State<FsConfig>,
     Query(query): Query<DownloadQuery>,
@@ -492,5 +691,65 @@ mod tests {
         assert!(validate_single_segment("..").is_err());
         assert!(validate_single_segment("a/b").is_err());
         assert!(validate_single_segment("a\\b").is_err());
+    }
+
+    #[test]
+    fn root_validation_enforces_jail_for_existing_new_and_ws_paths() {
+        let base =
+            std::env::temp_dir().join(format!("dioptas-fs-root-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let root = base.join("jail");
+        let outside = base.join("outside");
+        fs::create_dir_all(&root).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        let inside_file = root.join("sample.tif");
+        let outside_file = outside.join("secret.txt");
+        fs::write(&inside_file, b"ok").unwrap();
+        fs::write(&outside_file, b"secret").unwrap();
+
+        // Existing file inside root passes.
+        assert!(validate_path_within_root(inside_file.to_str().unwrap(), &root).is_ok());
+        // Non-existent save target inside root passes.
+        let save_target = root.join("new_subdir").join("output.poni");
+        assert!(validate_path_within_root(save_target.to_str().unwrap(), &root).is_ok());
+        // Outside file fails.
+        assert!(validate_path_within_root(outside_file.to_str().unwrap(), &root).is_err());
+        // Traversal via non-existent suffix fails.
+        let traversal = root
+            .join("missing")
+            .join("..")
+            .join("..")
+            .join("outside")
+            .join("secret.txt");
+        assert!(validate_path_within_root(traversal.to_str().unwrap(), &root).is_err());
+
+        // WS payload validation checks path, paths, and output_directory.
+        let ok_payload = serde_json::json!({
+            "path": inside_file.to_str().unwrap(),
+            "output_directory": root.to_str().unwrap(),
+            "paths": [inside_file.to_str().unwrap()],
+        });
+        assert!(validate_ws_payload_paths(&ok_payload, &root).is_ok());
+
+        let bad_payload = serde_json::json!({
+            "paths": [inside_file.to_str().unwrap(), outside_file.to_str().unwrap()],
+        });
+        assert!(validate_ws_payload_paths(&bad_payload, &root).is_err());
+
+        // stat_path_blocking respects root jail and reports existence accurately.
+        let cfg = FsConfig {
+            root: Some(root.clone()),
+            start_dir: root.clone(),
+            home_dir: None,
+        };
+        let existing_stat = stat_path_blocking(&cfg, inside_file.to_str().unwrap()).unwrap();
+        assert!(existing_stat.exists && existing_stat.is_file);
+        assert_eq!(existing_stat.size, Some(2));
+        let missing_stat = stat_path_blocking(&cfg, save_target.to_str().unwrap()).unwrap();
+        assert!(!missing_stat.exists && !missing_stat.is_file && !missing_stat.is_dir);
+        let outside_err = stat_path_blocking(&cfg, outside_file.to_str().unwrap());
+        assert_eq!(outside_err.unwrap_err().0, StatusCode::FORBIDDEN);
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

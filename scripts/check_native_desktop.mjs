@@ -249,6 +249,8 @@ if (selected.has("--processor")) {
     "dioptas-backend",
     "-p",
     "dioptas-contract",
+    "-p",
+    "dioptas-web",
     "--",
     "--check",
   ]);
@@ -269,6 +271,22 @@ if (selected.has("--processor")) {
     "--locked",
     "--manifest-path",
     "contract/Cargo.toml",
+  ]);
+  run("web-server-clippy", "cargo", [
+    "clippy",
+    "--locked",
+    "--manifest-path",
+    "web-server/Cargo.toml",
+    "--all-targets",
+    "--",
+    "-D",
+    "warnings",
+  ]);
+  run("web-server-tests", "cargo", [
+    "test",
+    "--locked",
+    "--manifest-path",
+    "web-server/Cargo.toml",
   ]);
   // Keep the portable core healthy as native-only helpers evolve. Clippy and
   // library tests cannot replace the processor executable used by later gates.
