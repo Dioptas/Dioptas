@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import {
+  SIGNPATH_CONFIG,
+  signPathSigningMode,
   windowsConfig,
   windowsSigning,
   peMachine,
@@ -28,6 +30,15 @@ test("signed mode requires an expected signer; unsigned mode clears signing conf
       .certificateThumbprint,
     "A".repeat(40),
   );
+});
+test("SignPath signing policies map to explicit verification modes", () => {
+  assert.equal(SIGNPATH_CONFIG.projectSlug, "Dioptas");
+  assert.equal(SIGNPATH_CONFIG.binariesArtifactSlug, "portable-binary");
+  assert.equal(SIGNPATH_CONFIG.installerArtifactSlug, "nsis-installer");
+  assert.equal(signPathSigningMode("unsigned"), "unsigned-test");
+  assert.equal(signPathSigningMode("test-signing"), "signpath-test");
+  assert.equal(signPathSigningMode("release-signing"), "authenticode");
+  assert.throws(() => signPathSigningMode("unknown"), /Unsupported/);
 });
 test("PE inspection rejects invalid headers and distinguishes x64 from x86", () => {
   const bytes = Buffer.alloc(160);

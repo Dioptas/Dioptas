@@ -2,6 +2,15 @@ name: Native Windows artifacts (no publishing)
 
 on:
   workflow_dispatch:
+    inputs:
+      signing_policy:
+        description: 'Windows signing mode (unsigned, test-signing, or release-signing)'
+        type: choice
+        default: unsigned
+        options:
+          - unsigned
+          - test-signing
+          - release-signing
 
 permissions:
   contents: read
@@ -61,13 +70,99 @@ jobs:
         if: failure()
         run: cargo test --release --locked --manifest-path backend/Cargo.toml --test integration -- hdf5_master_vds --test-threads=1 --nocapture
       - name: Build unsigned offline installer and upgrade fixture
+        if: ${{ (inputs.signing_policy || 'unsigned') == 'unsigned' }}
         run: npm run release:windows -- --unsigned --test-upgrade
+      - name: Check SignPath API token
+        if: ${{ (inputs.signing_policy || 'unsigned') != 'unsigned' }}
+        env:
+          SIGNPATH_API_TOKEN: ${{ secrets.SIGNPATH_API_TOKEN }}
+        run: |
+          if ([string]::IsNullOrWhiteSpace($env:SIGNPATH_API_TOKEN)) {
+            throw 'SIGNPATH_API_TOKEN secret is required for SignPath signing'
+          }
+      - name: Build and stage unsigned Windows executables for SignPath
+        if: ${{ (inputs.signing_policy || 'unsigned') != 'unsigned' }}
+        run: npm run release:windows -- --prepare-binaries --stage-dir "${{ runner.temp }}/signpath/unsigned-binaries"
+      - name: Upload unsigned Windows executables for SignPath
+        if: ${{ (inputs.signing_policy || 'unsigned') != 'unsigned' }}
+        id: upload-unsigned-binaries
+        uses: actions/upload-artifact@v7
+        with:
+          name: Dioptas-unsigned-binaries-${{ github.run_id }}
+          path: ${{ runner.temp }}/signpath/unsigned-binaries
+          if-no-files-found: error
+          retention-days: 1
+      - name: Sign Windows executables via SignPath
+        if: ${{ (inputs.signing_policy || 'unsigned') != 'unsigned' }}
+        uses: signpath/github-action-submit-signing-request@v3
+        with:
+          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
+          organization-id: 418d37a7-af54-4102-b5e1-a46215a7538b
+          project-slug: Dioptas
+          signing-policy-slug: ${{ inputs.signing_policy }}
+          artifact-configuration-slug: portable-binary
+          github-artifact-id: ${{ steps.upload-unsigned-binaries.outputs.artifact-id }}
+          wait-for-completion: true
+          output-artifact-directory: ${{ runner.temp }}/signpath/signed-binaries-download
+      - name: Unpack signed Windows executables
+        if: ${{ (inputs.signing_policy || 'unsigned') != 'unsigned' }}
+        run: |
+          $download = Join-Path $env:RUNNER_TEMP 'signpath/signed-binaries-download'
+          $dest = Join-Path $env:RUNNER_TEMP 'signpath/signed-binaries'
+          New-Item -ItemType Directory -Path $dest -Force | Out-Null
+          $zips = @(Get-ChildItem -Path $download -Filter '*.zip' -File)
+          if ($zips.Count -gt 0) {
+            Expand-Archive -Path $zips[0].FullName -DestinationPath $dest -Force
+          } else {
+            Copy-Item -Path (Join-Path $download '*') -Destination $dest -Recurse -Force
+          }
+          Get-ChildItem -Path $dest
+      - name: Bundle NSIS installer with signed Windows executables
+        if: ${{ (inputs.signing_policy || 'unsigned') != 'unsigned' }}
+        run: npm run release:windows -- --bundle-signed-binaries "${{ runner.temp }}/signpath/signed-binaries" --stage-dir "${{ runner.temp }}/signpath/unsigned-installer"
+      - name: Upload unsigned NSIS installer for SignPath
+        if: ${{ (inputs.signing_policy || 'unsigned') != 'unsigned' }}
+        id: upload-unsigned-installer
+        uses: actions/upload-artifact@v7
+        with:
+          name: Dioptas-unsigned-installer-${{ github.run_id }}
+          path: ${{ runner.temp }}/signpath/unsigned-installer
+          if-no-files-found: error
+          retention-days: 1
+      - name: Sign NSIS installer via SignPath
+        if: ${{ (inputs.signing_policy || 'unsigned') != 'unsigned' }}
+        uses: signpath/github-action-submit-signing-request@v3
+        with:
+          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
+          organization-id: 418d37a7-af54-4102-b5e1-a46215a7538b
+          project-slug: Dioptas
+          signing-policy-slug: ${{ inputs.signing_policy }}
+          artifact-configuration-slug: nsis-installer
+          github-artifact-id: ${{ steps.upload-unsigned-installer.outputs.artifact-id }}
+          wait-for-completion: true
+          output-artifact-directory: ${{ runner.temp }}/signpath/signed-installer-download
+      - name: Unpack signed NSIS installer
+        if: ${{ (inputs.signing_policy || 'unsigned') != 'unsigned' }}
+        run: |
+          $download = Join-Path $env:RUNNER_TEMP 'signpath/signed-installer-download'
+          $dest = Join-Path $env:RUNNER_TEMP 'signpath/signed-installer'
+          New-Item -ItemType Directory -Path $dest -Force | Out-Null
+          $zips = @(Get-ChildItem -Path $download -Filter '*.zip' -File)
+          if ($zips.Count -gt 0) {
+            Expand-Archive -Path $zips[0].FullName -DestinationPath $dest -Force
+          } else {
+            Copy-Item -Path (Join-Path $download '*') -Destination $dest -Recurse -Force
+          }
+          Get-ChildItem -Path $dest
+      - name: Finalize signed Windows installer candidate
+        if: ${{ (inputs.signing_policy || 'unsigned') != 'unsigned' }}
+        run: npm run release:windows -- --finalize-signed-installer "${{ runner.temp }}/signpath/signed-installer" --signing-policy "${{ inputs.signing_policy }}"
       - name: Test install, native WebView2, upgrade and uninstall
         run: ./scripts/verify_windows_installer.ps1
       - name: Retain verified test installers
         uses: actions/upload-artifact@v7
         with:
-          name: Dioptas-native-windows-x64-unsigned-test
+          name: Dioptas-native-windows-x64-${{ inputs.signing_policy || 'unsigned' }}
           path: |
             artifacts/native-windows/**/*.exe
             artifacts/native-windows/**/SHA256SUMS

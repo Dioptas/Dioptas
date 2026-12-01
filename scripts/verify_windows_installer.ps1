@@ -1,4 +1,4 @@
-$ErrorActionPreference = 'Stop'
+﻿$ErrorActionPreference = 'Stop'
 $metadataPath = Join-Path $PSScriptRoot '../artifacts/native-windows/latest.json'
 $metadata = Get-Content $metadataPath -Raw | ConvertFrom-Json
 $output = $metadata.output
@@ -15,6 +15,44 @@ $originalDirectory = Get-Location
 $originalProcessDirectory = [Environment]::CurrentDirectory
 $receipts = @()
 $installed = $false
+$expectedThumbprint = $metadata.signerThumbprint
+$observedSigner = $null
+function Assert-BinarySignature([string]$Path, [string]$Label) {
+    $signature = Get-AuthenticodeSignature $Path
+    if ($metadata.signing -eq 'unsigned-test') {
+        if ($signature.Status -ne 'NotSigned') { throw "Unexpected unsigned-test signature ($Label): $($signature.Status)" }
+        return @{ status = $signature.Status.ToString(); subject = $null; thumbprint = $null; timestamped = $false }
+    }
+    if ($metadata.signing -eq 'authenticode') {
+        if ($signature.Status -ne 'Valid' -or !$signature.SignerCertificate -or !$signature.TimeStamperCertificate) {
+            throw "Authenticode signing verification failed ($Label): $($signature.Status) ($($signature.StatusMessage))"
+        }
+    } elseif ($metadata.signing -eq 'signpath-test') {
+        if ($signature.Status -notin @('Valid', 'UnknownError') -or !$signature.SignerCertificate) {
+            throw "SignPath test-signing verification failed ($Label): $($signature.Status) ($($signature.StatusMessage))"
+        }
+    } else {
+        throw "Unsupported signing mode: $($metadata.signing)"
+    }
+    $thumbprint = $signature.SignerCertificate.Thumbprint
+    if ($script:expectedThumbprint -and $thumbprint -ne $script:expectedThumbprint) {
+        throw "Unexpected signer thumbprint ($Label): $thumbprint (expected $($script:expectedThumbprint))"
+    }
+    if (!$script:expectedThumbprint) { $script:expectedThumbprint = $thumbprint }
+    if (!$script:observedSigner) {
+        $script:observedSigner = @{
+            subject = $signature.SignerCertificate.Subject
+            thumbprint = $thumbprint
+            timestamped = [bool]$signature.TimeStamperCertificate
+        }
+    }
+    return @{
+        status = $signature.Status.ToString()
+        subject = $signature.SignerCertificate.Subject
+        thumbprint = $thumbprint
+        timestamped = [bool]$signature.TimeStamperCertificate
+    }
+}
 try {
     Set-Location $temporary
     [Environment]::CurrentDirectory = $temporary
@@ -24,11 +62,8 @@ try {
         Copy-Item $build.installer $file
         $hash = (Get-FileHash $file -Algorithm SHA256).Hash.ToLowerInvariant()
         if ($hash -ne $build.sha256) { throw 'Installer checksum mismatch' }
-        $signature = Get-AuthenticodeSignature $file
-        if ($metadata.signing -eq 'authenticode') {
-            if ($signature.Status -ne 'Valid' -or $signature.SignerCertificate.Thumbprint -ne $metadata.signerThumbprint -or !$signature.TimeStamperCertificate) { throw 'Installer signing verification failed' }
-        } elseif ($signature.Status -ne 'NotSigned') { throw "Unexpected test-installer signature status: $($signature.Status)" }
-        $installers += @{ version = $build.version; file = $file; signing = $signature.Status.ToString() }
+        $sigInfo = Assert-BinarySignature $file (Split-Path $file -Leaf)
+        $installers += @{ version = $build.version; file = $file; signing = $sigInfo }
     }
 
     # Inspect the actual compressed payload, including the Microsoft-signed
@@ -58,15 +93,14 @@ try {
         if (!(Test-Path $sentinel)) { throw 'Installation or upgrade removed user settings' }
         $links = @(Get-ChildItem ([Environment]::GetFolderPath('StartMenu')) -Filter '*.lnk' -Recurse | Where-Object { $_.BaseName -eq $metadata.productName })
         if ($links.Count -lt 1) { throw 'Start menu shortcut is missing' }
+        $binarySignatures = @{}
         foreach ($name in @('dioptas-desktop.exe', 'dioptas-processor.exe')) {
-            $signature = Get-AuthenticodeSignature (Join-Path $installation $name)
-            if ($metadata.signing -eq 'authenticode' -and ($signature.Status -ne 'Valid' -or $signature.SignerCertificate.Thumbprint -ne $metadata.signerThumbprint -or !$signature.TimeStamperCertificate)) { throw "Application signing failed: $name" }
-            if ($metadata.signing -eq 'unsigned-test' -and $signature.Status -ne 'NotSigned') { throw "Unexpected unsigned-test signature: $name" }
+            $binarySignatures[$name] = Assert-BinarySignature (Join-Path $installation $name) $name
         }
         $report = Join-Path $temporary ("installed-$($build.version).json")
         & $node $smokeScript $installation $report
         if ($LASTEXITCODE -ne 0) { throw 'Installed processor/WebView2 checks failed' }
-        $receipts += @{ version = $build.version; registration = $true; startMenuShortcut = $true; runtime = (Get-Content $report -Raw | ConvertFrom-Json) }
+        $receipts += @{ version = $build.version; registration = $true; startMenuShortcut = $true; installerSignature = $build.signing; binarySignatures = $binarySignatures; runtime = (Get-Content $report -Raw | ConvertFrom-Json) }
     }
 
     if ($installers.Count -gt 1) {
@@ -85,7 +119,7 @@ try {
     foreach ($link in $links) { if (Test-Path $link.FullName) { throw 'Uninstall left a shortcut behind' } }
     if (!(Test-Path $sentinel)) { throw 'Silent uninstall removed user settings' }
     $installed = $false
-    @{ ok = $true; published = $false; signing = $metadata.signing; offlineWebView2Payload = @{ bytes = $webviews[0].Length; signature = 'Microsoft; Valid' }; installedVersions = $receipts; upgrade = ($receipts.Count -gt 1); downgradeBlocked = ($receipts.Count -gt 1); uninstall = $true; userSettingsPreserved = $true } |
+    @{ ok = $true; published = $false; signing = $metadata.signing; signingPolicy = $metadata.signingPolicy; signer = $observedSigner; offlineWebView2Payload = @{ bytes = $webviews[0].Length; signature = 'Microsoft; Valid' }; installedVersions = $receipts; upgrade = ($receipts.Count -gt 1); downgradeBlocked = ($receipts.Count -gt 1); uninstall = $true; userSettingsPreserved = $true } |
         ConvertTo-Json -Depth 25 | Set-Content (Join-Path $output 'verification.json') -Encoding utf8
     Remove-Item $sentinel
 } finally {
