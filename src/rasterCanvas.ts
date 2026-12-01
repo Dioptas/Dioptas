@@ -1,6 +1,7 @@
 import type { Raster } from "./types";
 import { ByteCache } from "./rasterTransfer";
 import { colorsFor } from "./colorMaps";
+import { isProgressiveIncomplete } from "./webTransport";
 
 // Used only by PNG export and the Canvas fallback, never the normal GPU path.
 const rendered = new ByteCache<string, HTMLCanvasElement>(96 * 1024 * 1024, 12);
@@ -15,23 +16,27 @@ export function rasterCanvas(
   palette: string,
   maskOpacity: number,
   precolored?: HTMLCanvasElement,
+  dataVersion = 0,
 ) {
+  const incomplete = isProgressiveIncomplete(raster.bufferId);
   const colourImage =
     precolored ??
     (() => {
-      const cacheKey = raster.bufferId
-        ? JSON.stringify([
-            "colour",
-            raster.bufferId,
-            raster.dtype,
-            raster.width,
-            raster.height,
-            lower,
-            upper,
-            log,
-            palette,
-          ])
-        : null;
+      const cacheKey =
+        raster.bufferId && !incomplete
+          ? JSON.stringify([
+              "colour",
+              raster.bufferId,
+              dataVersion,
+              raster.dtype,
+              raster.width,
+              raster.height,
+              lower,
+              upper,
+              log,
+              palette,
+            ])
+          : null;
       const cached = cacheKey ? rendered.get(cacheKey) : undefined;
       if (cached) return cached;
       const offscreen = document.createElement("canvas");
@@ -74,10 +79,11 @@ export function rasterCanvas(
   return (() => {
     if (!maskData) return colourImage;
     const cacheKey =
-      raster.bufferId && mask?.bufferId
+      raster.bufferId && mask?.bufferId && !incomplete
         ? JSON.stringify([
             "mask",
             raster.bufferId,
+            dataVersion,
             raster.dtype,
             raster.width,
             raster.height,

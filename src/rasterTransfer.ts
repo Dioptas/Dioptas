@@ -8,6 +8,10 @@ import type {
 import type { Raster, Response } from "./types";
 import { navigationTrace } from "./navigationTiming.ts";
 import { pointBufferSize } from "./phaseGuidePoints.ts";
+import {
+  getProgressiveRasterBytes,
+  isProgressiveIncomplete,
+} from "./webTransport.ts";
 
 // Bound retained source buffers, including images we have just browsed away from.
 export class ByteCache<K, V> {
@@ -223,17 +227,24 @@ export class RasterTransfer {
         size > frame.byteLength - offset
       )
         throw Error("Truncated binary image buffer.");
+      const progressiveBytes = getProgressiveRasterBytes(id);
       const data =
-        known.get(id) ??
-        this.buffers.get(id) ??
-        // Preloaded corrections need standalone storage to remain cacheable
-        // even when the surrounding source packet exceeds the byte budget.
-        // Keep other large images as views; copy small companions (usually masks).
-        (preparedIds.has(id) || size <= frame.byteLength / 4
-          ? frame.slice(offset, offset + size)
-          : new Uint8Array(frame, offset, size));
+        progressiveBytes && progressiveBytes.byteLength === size
+          ? progressiveBytes
+          : (known.get(id) ??
+            this.buffers.get(id) ??
+            // Preloaded corrections need standalone storage to remain cacheable
+            // even when the surrounding source packet exceeds the byte budget.
+            // Keep other large images as views; copy small companions (usually masks).
+            (preparedIds.has(id) || size <= frame.byteLength / 4
+              ? frame.slice(offset, offset + size)
+              : new Uint8Array(frame, offset, size)));
       incoming.set(id, data);
-      this.remember(id, data);
+      // Do not cache or advertise an incomplete progressive pass under the
+      // full-resolution content hash; once Pass 3 finishes it is complete.
+      if (!isProgressiveIncomplete(id)) {
+        this.remember(id, data);
+      }
       offset += size;
     }
     if (offset !== frame.byteLength)

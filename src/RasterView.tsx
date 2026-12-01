@@ -6,6 +6,10 @@ import { usePlotTypography } from "./usePlotTypography";
 import { useCakeProfileResize } from "./useCakeProfileResize";
 import { navigationTrace } from "./navigationTiming";
 import {
+  getProgressiveRasterVersion,
+  subscribeProgressiveRaster,
+} from "./webTransport";
+import {
   useCallback,
   useEffect,
   useImperativeHandle,
@@ -194,6 +198,17 @@ export function RasterView({
     y: number;
     points: [number, number][];
   } | null>(null);
+  const [progressiveTick, setProgressiveTick] = useState(() =>
+    getProgressiveRasterVersion(raster.bufferId),
+  );
+  useLayoutEffect(() => {
+    const id = raster.bufferId;
+    setProgressiveTick(getProgressiveRasterVersion(id));
+    if (!id) return;
+    return subscribeProgressiveRaster(id, (version) =>
+      setProgressiveTick(version),
+    );
+  }, [raster.bufferId]);
   const data = useMemo(() => decodeRaster(raster), [raster.data, raster.dtype]);
   const maskData = useMemo(
     () => (mask ? decodeRaster(mask) : null),
@@ -212,6 +227,7 @@ export function RasterView({
   const softwareImage = useCallback(() => {
     const colourKey = [
       data,
+      progressiveTick,
       raster.width,
       raster.height,
       lower,
@@ -236,6 +252,8 @@ export function RasterView({
             log,
             palette,
             0,
+            undefined,
+            progressiveTick,
           );
     const image = maskData
       ? rasterCanvas(
@@ -249,11 +267,23 @@ export function RasterView({
           palette,
           maskOpacity,
           colour,
+          progressiveTick,
         )
       : colour;
     softwareCache.current = { colourKey, key, colour, image };
     return image;
-  }, [raster, data, mask, maskData, lower, upper, log, palette, maskOpacity]);
+  }, [
+    raster,
+    data,
+    progressiveTick,
+    mask,
+    maskData,
+    lower,
+    upper,
+    log,
+    palette,
+    maskOpacity,
+  ]);
   const gpuCanvas = useRef<HTMLCanvasElement>(null);
   const gpu = useRef<WebGLRaster | null>(null);
   const [renderer, setRenderer] = useState("pending");
@@ -399,6 +429,7 @@ export function RasterView({
       });
       gpu.current.draw({
         data,
+        dataVersion: progressiveTick,
         mask: maskData,
         width: raster.width,
         height: raster.height,
@@ -427,6 +458,7 @@ export function RasterView({
     }
   }, [
     data,
+    progressiveTick,
     maskData,
     raster.width,
     raster.height,

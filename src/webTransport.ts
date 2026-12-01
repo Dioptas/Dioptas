@@ -167,11 +167,216 @@ export function resolveWebSocketUrl(): string {
     url.searchParams.set("compress", "deflate-raw");
   }
   url.searchParams.set("bf16", "1");
+  url.searchParams.set("progressive", "1");
   const session = new URLSearchParams(window.location.search).get("session");
   if (session) {
     url.searchParams.set("session", session);
   }
   return url.toString();
+}
+
+interface ProgressiveRasterEntry {
+  bytes: Uint8Array<ArrayBuffer>;
+  width: number;
+  height: number;
+  version: number;
+  pass2Done: boolean;
+  pass3Done: boolean;
+}
+
+const isLittleEndian = new Uint8Array(new Uint32Array([1]).buffer)[0] === 1;
+const PROGRESSIVE_MAX_ENTRIES = 8;
+const PROGRESSIVE_MAX_BYTES = 128 * 1024 * 1024;
+const progressiveBuffers = new Map<string, ProgressiveRasterEntry>();
+const progressiveVersions = new Map<string, number>();
+const incompleteProgressiveIds = new Set<string>();
+const progressiveListeners = new Map<string, Set<(version: number) => void>>();
+let progressiveTotalBytes = 0;
+
+export function getProgressiveRasterBytes(
+  id: string,
+): Uint8Array<ArrayBuffer> | undefined {
+  return progressiveBuffers.get(id)?.bytes;
+}
+
+export function isProgressiveIncomplete(id: string | undefined): boolean {
+  return typeof id === "string" && incompleteProgressiveIds.has(id);
+}
+
+export function getProgressiveRasterVersion(id: string | undefined): number {
+  return typeof id === "string" ? (progressiveVersions.get(id) ?? 0) : 0;
+}
+
+export function subscribeProgressiveRaster(
+  bufferId: string | undefined,
+  onUpdate: (version: number) => void,
+): () => void {
+  if (!bufferId) return () => {};
+  let set = progressiveListeners.get(bufferId);
+  if (!set) {
+    set = new Set();
+    progressiveListeners.set(bufferId, set);
+  }
+  set.add(onUpdate);
+  return () => {
+    set?.delete(onUpdate);
+    if (set && set.size === 0) progressiveListeners.delete(bufferId);
+  };
+}
+
+function notifyProgressiveRaster(bufferId: string, version: number) {
+  const set = progressiveListeners.get(bufferId);
+  if (!set) return;
+  for (const cb of set) cb(version);
+}
+
+function deleteProgressiveBuffer(id: string) {
+  const existing = progressiveBuffers.get(id);
+  if (existing) {
+    progressiveTotalBytes -= existing.bytes.byteLength;
+    progressiveBuffers.delete(id);
+  }
+}
+
+function clearProgressiveBuffers() {
+  progressiveBuffers.clear();
+  incompleteProgressiveIds.clear();
+  progressiveTotalBytes = 0;
+}
+
+function recordProgressiveVersion(id: string, version: number) {
+  progressiveVersions.delete(id);
+  progressiveVersions.set(id, version);
+  while (progressiveVersions.size > 64) {
+    const oldest = progressiveVersions.keys().next().value;
+    if (oldest === undefined) break;
+    progressiveVersions.delete(oldest);
+  }
+}
+
+function registerProgressiveBuffer(
+  id: string,
+  bytes: Uint8Array<ArrayBuffer>,
+  width: number,
+  height: number,
+) {
+  deleteProgressiveBuffer(id);
+  const version = (progressiveVersions.get(id) ?? 0) + 1;
+  progressiveBuffers.set(id, {
+    bytes,
+    width,
+    height,
+    version,
+    pass2Done: false,
+    pass3Done: false,
+  });
+  progressiveTotalBytes += bytes.byteLength;
+  incompleteProgressiveIds.add(id);
+  recordProgressiveVersion(id, version);
+  while (
+    progressiveBuffers.size > PROGRESSIVE_MAX_ENTRIES ||
+    (progressiveTotalBytes > PROGRESSIVE_MAX_BYTES && progressiveBuffers.size > 1)
+  ) {
+    const oldest = progressiveBuffers.keys().next().value;
+    if (oldest === undefined) break;
+    deleteProgressiveBuffer(oldest);
+  }
+}
+
+async function applyProgressivePass(
+  body: ArrayBuffer,
+  deflateRaw: boolean,
+): Promise<void> {
+  const decoded = deflateRaw
+    ? await new Response(
+        new Blob([body])
+          .stream()
+          .pipeThrough(new DecompressionStream("deflate-raw")),
+      ).arrayBuffer()
+    : body;
+  if (decoded.byteLength < 11) return;
+  const view = new DataView(decoded);
+  const pass = view.getUint8(0);
+  const width = view.getUint32(1, true);
+  const height = view.getUint32(5, true);
+  const idLen = view.getUint16(9, true);
+  const dataOffset = 11 + idLen;
+  if (dataOffset > decoded.byteLength) return;
+  const bufferId = decoder.decode(new Uint8Array(decoded, 11, idLen));
+  const entry = progressiveBuffers.get(bufferId);
+  if (!entry || entry.width !== width || entry.height !== height) return;
+
+  const srcLen = decoded.byteLength - dataOffset;
+  const srcView = new DataView(decoded, dataOffset, srcLen);
+  const fastU32 = isLittleEndian && (entry.bytes.byteOffset & 3) === 0;
+  const dstU32 = fastU32
+    ? new Uint32Array(
+        entry.bytes.buffer,
+        entry.bytes.byteOffset,
+        width * height,
+      )
+    : null;
+  const dstView = fastU32
+    ? null
+    : new DataView(
+        entry.bytes.buffer,
+        entry.bytes.byteOffset,
+        entry.bytes.byteLength,
+      );
+
+  let srcByte = 0;
+  if (pass === 2) {
+    for (let r = 0; r < height; r += 2) {
+      const rMod4 = r & 3;
+      const rEnd = Math.min(r + 2, height);
+      for (let c = 0; c < width; c += 2) {
+        if (rMod4 === 0 && (c & 3) === 0) continue;
+        if (srcByte + 2 > srcLen) break;
+        const val = srcView.getUint16(srcByte, true) << 16;
+        srcByte += 2;
+        const cEnd = Math.min(c + 2, width);
+        if (dstU32) {
+          for (let rr = r; rr < rEnd; rr++) {
+            const rowOff = rr * width;
+            for (let cc = c; cc < cEnd; cc++) dstU32[rowOff + cc] = val;
+          }
+        } else if (dstView) {
+          for (let rr = r; rr < rEnd; rr++) {
+            const rowOff = rr * width;
+            for (let cc = c; cc < cEnd; cc++)
+              dstView.setUint32((rowOff + cc) * 4, val, true);
+          }
+        }
+      }
+    }
+    entry.pass2Done = true;
+  } else if (pass === 3) {
+    for (let r = 0; r < height; r++) {
+      const evenRow = (r & 1) === 0;
+      const rowOff = r * width;
+      for (let c = 0; c < width; c++) {
+        if (evenRow && (c & 1) === 0) continue;
+        if (srcByte + 2 > srcLen) break;
+        const val = srcView.getUint16(srcByte, true) << 16;
+        srcByte += 2;
+        if (dstU32) {
+          dstU32[rowOff + c] = val;
+        } else if (dstView) {
+          dstView.setUint32((rowOff + c) * 4, val, true);
+        }
+      }
+    }
+    entry.pass3Done = true;
+  } else {
+    return;
+  }
+  entry.version += 1;
+  recordProgressiveVersion(bufferId, entry.version);
+  if (entry.pass2Done && entry.pass3Done) {
+    incompleteProgressiveIds.delete(bufferId);
+    deleteProgressiveBuffer(bufferId);
+  }
+  notifyProgressiveRaster(bufferId, entry.version);
 }
 
 function expandBf16Packet(packet: ArrayBuffer): ArrayBuffer {
@@ -180,7 +385,13 @@ function expandBf16Packet(packet: ArrayBuffer): ArrayBuffer {
   const headerLen = view.getUint32(0, true);
   if (4 + headerLen > packet.byteLength) return packet;
   let header: {
-    buffers?: { id?: string; length?: number; wireEncoding?: string }[];
+    buffers?: {
+      id?: string;
+      length?: number;
+      wireEncoding?: string;
+      width?: number;
+      height?: number;
+    }[];
     [key: string]: unknown;
   };
   try {
@@ -189,41 +400,123 @@ function expandBf16Packet(packet: ArrayBuffer): ArrayBuffer {
     return packet;
   }
   const buffers = header.buffers;
-  if (!Array.isArray(buffers) || !buffers.some((b) => b.wireEncoding === "bf16")) {
+  if (
+    !Array.isArray(buffers) ||
+    !buffers.some(
+      (b) => b.wireEncoding === "bf16" || b.wireEncoding === "bf16-p1",
+    )
+  ) {
     return packet;
   }
 
   let totalExpandedBytes = 0;
   for (const b of buffers) {
     const len = Number(b.length ?? 0);
-    totalExpandedBytes += b.wireEncoding === "bf16" ? len * 2 : len;
+    if (b.wireEncoding === "bf16-p1") {
+      totalExpandedBytes += Number(b.width ?? 0) * Number(b.height ?? 0) * 4;
+    } else if (b.wireEncoding === "bf16") {
+      totalExpandedBytes += len * 2;
+    } else {
+      totalExpandedBytes += len;
+    }
   }
 
   const newBuffers = buffers.map((b) => {
+    if (b.wireEncoding === "bf16-p1") {
+      const {
+        wireEncoding: _dropped,
+        width: _w,
+        height: _h,
+        ...rest
+      } = b;
+      return {
+        ...rest,
+        length: Number(b.width ?? 0) * Number(b.height ?? 0) * 4,
+      };
+    }
     if (b.wireEncoding === "bf16") {
       const { wireEncoding: _dropped, ...rest } = b;
       return { ...rest, length: Number(b.length ?? 0) * 2 };
     }
     return b;
   });
-  const newHeaderBytes = encoder.encode(
+  const rawHeaderBytes = encoder.encode(
     JSON.stringify({ ...header, buffers: newBuffers }),
   );
-  const out = new ArrayBuffer(4 + newHeaderBytes.byteLength + totalExpandedBytes);
+  // Pad header with trailing JSON whitespace so payload starts on a 4-byte boundary.
+  const pad = (4 - (rawHeaderBytes.byteLength & 3)) & 3;
+  const paddedHeaderLen = rawHeaderBytes.byteLength + pad;
+  const out = new ArrayBuffer(4 + paddedHeaderLen + totalExpandedBytes);
   const outBytes = new Uint8Array(out);
-  new DataView(out).setUint32(0, newHeaderBytes.byteLength, true);
-  outBytes.set(newHeaderBytes, 4);
+  new DataView(out).setUint32(0, paddedHeaderLen, true);
+  outBytes.set(rawHeaderBytes, 4);
+  for (let i = 0; i < pad; i++) {
+    outBytes[4 + rawHeaderBytes.byteLength + i] = 0x20;
+  }
 
   let srcOffset = 4 + headerLen;
-  let dstOffset = 4 + newHeaderBytes.byteLength;
+  let dstOffset = 4 + paddedHeaderLen;
   for (const b of buffers) {
     const len = Number(b.length ?? 0);
-    if (b.wireEncoding === "bf16") {
-      const count = len >>> 1;
+    if (len < 0 || srcOffset + len > packet.byteLength) {
+      return packet;
+    }
+    if (b.wireEncoding === "bf16-p1") {
+      const width = Number(b.width ?? 0);
+      const height = Number(b.height ?? 0);
+      const fullBytes = width * height * 4;
       const srcView = new DataView(packet, srcOffset, len);
-      const dstView = new DataView(out, dstOffset, len * 2);
-      for (let i = 0; i < count; i++) {
-        dstView.setUint32(i * 4, srcView.getUint16(i * 2, true) << 16, true);
+      // Allocate a standalone 4-byte-aligned ArrayBuffer so RasterTransfer
+      // never slices/detaches it, never hits odd-mask alignment copies, and
+      // never pins the surrounding packet.
+      const standalone = new ArrayBuffer(fullBytes);
+      const standaloneBytes = new Uint8Array(standalone);
+      const dstU32 = isLittleEndian
+        ? new Uint32Array(standalone, 0, width * height)
+        : null;
+      const dstView = isLittleEndian ? null : new DataView(standalone);
+      let srcByte = 0;
+      for (let r = 0; r < height; r += 4) {
+        const rEnd = Math.min(r + 4, height);
+        for (let c = 0; c < width; c += 4) {
+          if (srcByte + 2 > len) break;
+          const val = srcView.getUint16(srcByte, true) << 16;
+          srcByte += 2;
+          const cEnd = Math.min(c + 4, width);
+          if (dstU32) {
+            for (let rr = r; rr < rEnd; rr++) {
+              const rowOff = rr * width;
+              for (let cc = c; cc < cEnd; cc++) dstU32[rowOff + cc] = val;
+            }
+          } else if (dstView) {
+            for (let rr = r; rr < rEnd; rr++) {
+              const rowOff = rr * width;
+              for (let cc = c; cc < cEnd; cc++)
+                dstView.setUint32((rowOff + cc) * 4, val, true);
+            }
+          }
+        }
+      }
+      outBytes.set(standaloneBytes, dstOffset);
+      if (typeof b.id === "string" && width > 0 && height > 0) {
+        registerProgressiveBuffer(b.id, standaloneBytes, width, height);
+      }
+      srcOffset += len;
+      dstOffset += fullBytes;
+    } else if (b.wireEncoding === "bf16") {
+      const count = len >>> 1;
+      if (isLittleEndian && (srcOffset & 1) === 0 && (dstOffset & 3) === 0) {
+        const srcU16 = new Uint16Array(packet, srcOffset, count);
+        const dstU32 = new Uint32Array(out, dstOffset, count);
+        for (let i = 0; i < count; i++) {
+          dstU32[i] = srcU16[i] << 16;
+        }
+      } else {
+        const srcView = new DataView(packet, srcOffset, len);
+        const dstView = new DataView(out, dstOffset, len * 2);
+        for (let i = 0; i < count; i++) {
+          dstView.setUint32(i * 4, srcView.getUint16(i * 2, true) << 16, true);
+        }
       }
       srcOffset += len;
       dstOffset += len * 2;
@@ -296,6 +589,7 @@ interface PendingCall {
 interface ChunkAssembly {
   total: number;
   deflateRaw: boolean;
+  progressive: boolean;
   parts: (Uint8Array | undefined)[];
   received: number;
   totalBytes: number;
@@ -307,28 +601,45 @@ export class WebSocketTransport {
   private nextId = 1;
   private pending = new Map<number, PendingCall>();
   private chunks = new Map<number, ChunkAssembly>();
+  private decodeChain: Promise<void> = Promise.resolve();
+
+  private enqueueProgressivePass(body: ArrayBuffer, deflateRaw: boolean) {
+    this.decodeChain = this.decodeChain
+      .then(() => applyProgressivePass(body, deflateRaw))
+      .catch(() => {});
+  }
 
   private deliverMessage(id: number, body: ArrayBuffer, deflateRaw: boolean) {
     if (id === 0) {
-      void decodeWireBody(body, deflateRaw).then((buf) => {
-        const res = inspectHeaderResult(buf);
-        const msg =
-          typeof res?.error === "string"
-            ? res.error
-            : "Dioptas server failed to start the processor.";
-        const err = new Error(msg);
-        for (const waiter of this.pending.values()) waiter.reject(err);
-        this.pending.clear();
-        this.chunks.clear();
-      });
+      this.decodeChain = this.decodeChain
+        .then(async () => {
+          const buf = await decodeWireBody(body, deflateRaw);
+          const res = inspectHeaderResult(buf);
+          const msg =
+            typeof res?.error === "string"
+              ? res.error
+              : "Dioptas server failed to start the processor.";
+          const err = new Error(msg);
+          for (const waiter of this.pending.values()) waiter.reject(err);
+          this.pending.clear();
+          this.chunks.clear();
+        })
+        .catch(() => {});
       return;
     }
     const waiter = this.pending.get(id);
     if (!waiter) return;
     this.pending.delete(id);
-    void decodeWireBody(body, deflateRaw).then(waiter.resolve, (err) =>
-      waiter.reject(err instanceof Error ? err : new Error(String(err))),
-    );
+    this.decodeChain = this.decodeChain
+      .then(async () => {
+        try {
+          const buf = await decodeWireBody(body, deflateRaw);
+          waiter.resolve(buf);
+        } catch (err) {
+          waiter.reject(err instanceof Error ? err : new Error(String(err)));
+        }
+      })
+      .catch(() => {});
   }
 
   private connect(): Promise<WebSocket> {
@@ -369,6 +680,7 @@ export class WebSocketTransport {
         for (const waiter of this.pending.values()) waiter.reject(error);
         this.pending.clear();
         this.chunks.clear();
+        clearProgressiveBuffers();
       };
       ws.onmessage = (event) => {
         if (!(event.data instanceof ArrayBuffer) || event.data.byteLength < 9) {
@@ -385,7 +697,15 @@ export class WebSocketTransport {
           return;
         }
 
-        if ((flags === 2 || flags === 3) && event.data.byteLength >= 17) {
+        if (flags === 4 || flags === 5) {
+          this.enqueueProgressivePass(event.data.slice(9), flags === 5);
+          return;
+        }
+
+        if (
+          (flags === 2 || flags === 3 || flags === 6 || flags === 7) &&
+          event.data.byteLength >= 17
+        ) {
           const chunkIndex = view.getUint32(9, true);
           const totalChunks = view.getUint32(13, true);
           if (totalChunks === 0 || chunkIndex >= totalChunks) return;
@@ -394,7 +714,8 @@ export class WebSocketTransport {
           if (!entry || entry.total !== totalChunks) {
             entry = {
               total: totalChunks,
-              deflateRaw: flags === 3,
+              deflateRaw: flags === 3 || flags === 7,
+              progressive: flags === 6 || flags === 7,
               parts: new Array<Uint8Array | undefined>(totalChunks),
               received: 0,
               totalBytes: 0,
@@ -415,7 +736,11 @@ export class WebSocketTransport {
               merged.set(part, offset);
               offset += part.byteLength;
             }
-            this.deliverMessage(id, merged.buffer, entry.deflateRaw);
+            if (entry.progressive) {
+              this.enqueueProgressivePass(merged.buffer, entry.deflateRaw);
+            } else {
+              this.deliverMessage(id, merged.buffer, entry.deflateRaw);
+            }
           }
         }
       };
