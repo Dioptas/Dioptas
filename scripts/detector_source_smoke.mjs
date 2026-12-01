@@ -222,14 +222,11 @@ try {
           throw error;
         });
       await child.getByRole("button", { name: "Image", exact: true }).click();
+      await profile.waitFor({ state: "hidden" });
+      await child
+        .getByRole("button", { name: "Azimuthal profile", exact: true })
+        .waitFor({ state: "detached" });
       await ready();
-      assert.equal(await profile.isVisible(), false);
-      assert.equal(
-        await child
-          .getByRole("button", { name: "Azimuthal profile", exact: true })
-          .count(),
-        0,
-      );
       const hiddenProfileReads = profileRequests;
       await child.getByTestId("detector-canvas").click();
       await ready();
@@ -438,8 +435,8 @@ try {
         .click();
       await ready();
       await child.getByRole("button", { name: "Image", exact: true }).click();
+      await profile.waitFor({ state: "hidden" });
       await ready();
-      assert.equal(await profile.isVisible(), false);
       await page.getByRole("tab", { name: "Image", exact: true }).click();
       await page
         .getByRole("button", { name: "Calibration", exact: true })
