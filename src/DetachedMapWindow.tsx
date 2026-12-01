@@ -19,6 +19,7 @@ import type {
 import { forwardInvoke } from "./commandDispatch";
 import { WindowCommandRpc, type WindowRunInvocation } from "./windowCommandRpc";
 import type { MapData, MapRun } from "./mapDomain";
+import "./sharedFooter.css";
 import "./map.css";
 
 export function DetachedMapWindow() {
@@ -184,11 +185,18 @@ export function DetachedMapWindow() {
         />
       </div>
       <footer className="detached-map-footer">
-        <span data-testid="map-readout">
-          {readout.reading?.text ??
-            (map
-              ? "Select a map cell to inspect it in the main window."
-              : "No map loaded")}
+        <span
+          className="plot-status-reading"
+          data-testid="map-readout"
+          title={readout.reading?.text}
+        >
+          {readout.reading ? (
+            <ReadingFields reading={readout.reading} />
+          ) : map ? (
+            "Select a map cell to inspect it in the main window."
+          ) : (
+            "No map loaded"
+          )}
         </span>
         {status.clicked && (
           <span className="map-click-reading" data-testid="map-click-readout">

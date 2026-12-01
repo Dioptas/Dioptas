@@ -36,6 +36,7 @@ export interface WorkspaceShortcutOptions {
   changeConfigurationControls: (visible: boolean) => void;
   showConfigurationControls: boolean;
   scxrdDraftDirty: boolean;
+  hasSeries?: boolean;
   setNotice: (message: string) => void;
   imageFileStep: number;
 }
@@ -59,6 +60,7 @@ export function useWorkspaceShortcuts({
   changeConfigurationControls,
   showConfigurationControls,
   scxrdDraftDirty,
+  hasSeries,
   setNotice,
   imageFileStep,
 }: WorkspaceShortcutOptions) {
@@ -153,7 +155,12 @@ export function useWorkspaceShortcuts({
               { save: true, flipud: maskTools.flipud },
               "Saving…",
             );
-        } else if (s?.configurationLabels || s?.hasImage || s?.projectPath) {
+        } else if (
+          s?.configurationLabels ||
+          s?.hasImage ||
+          s?.projectPath ||
+          hasSeries
+        ) {
           const projectPath = s?.projectPath ?? null;
           if (!event.shiftKey && projectPath) {
             void run("save_project", { path: projectPath }, "Saving project…");
@@ -221,6 +228,7 @@ export function useWorkspaceShortcuts({
         }
         return;
       } else if (mod || event.altKey || event.shiftKey) return;
+      else if (mode === "scxrd") return;
       else if (key === "b" || key === "e") {
         setMode("mask");
         maskTools.setShape("point");
@@ -269,6 +277,7 @@ export function useWorkspaceShortcuts({
     changeConfigurationControls,
     showConfigurationControls,
     scxrdDraftDirty,
+    hasSeries,
     imageFileStep,
   ]);
 }

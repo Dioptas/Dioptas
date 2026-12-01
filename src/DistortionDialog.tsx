@@ -412,7 +412,6 @@ export function DistortionDialog({
       <Dialog
         open={open}
         onDismiss={onClose}
-        onClose={onClose}
         className="distortion-dialog"
         aria-labelledby="distortion-dialog-title"
       >

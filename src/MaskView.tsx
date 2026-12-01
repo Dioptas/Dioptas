@@ -1,5 +1,10 @@
 import { runCommand } from "./commandDispatch";
-import type { CommandRequest } from "./commandContracts";
+import { connect } from "./bridge";
+import type {
+  CommandRequest,
+  CommandRequestReader,
+  Invoke,
+} from "./commandContracts";
 import { DetectorSurface } from "./DetectorWindow";
 import { EmptyPlot } from "./EmptyPlot";
 import { MaskModeIcon } from "./ModeIcons";
@@ -35,6 +40,7 @@ export function MaskView({
   ready,
   busy,
   run,
+  request,
   tools,
   resetKey,
   onHover,
@@ -54,6 +60,7 @@ export function MaskView({
   ready: boolean;
   busy: boolean;
   run: MaskRun;
+  request?: CommandRequestReader;
   tools: MaskTools;
   resetKey: number;
   onHover: (point: { x: number; y: number } | null) => void;
@@ -71,6 +78,7 @@ export function MaskView({
     null,
   );
   const drawingSequence = useRef(0);
+  const autoBridge = useRef<Promise<Invoke> | null>(null);
   const orientationContext = plotViewContext(state);
   const [preferences, setPreferences] = useImageDisplayPreferences(
     "mask-detector",
@@ -251,10 +259,13 @@ export function MaskView({
             onPalette={setPalette}
             onAuto={async (settings) => {
               // Limits are display-only and independent of the other images.
-              const result = await import("./bridge")
-                .then(({ connect }) => connect())
-                .then((invoke) => invoke("image_levels", { ...settings }));
-              if (result.ok && result.levels) setLimits(result.levels);
+              const result = request
+                ? await request("image_levels", { ...settings })
+                : await (autoBridge.current ??= connect().catch((error) => {
+                    autoBridge.current = null;
+                    throw error;
+                  })).then((invoke) => invoke("image_levels", { ...settings }));
+              if (result?.ok && result.levels) setLimits(result.levels);
             }}
           />
         </DetectorSurface>
