@@ -15,7 +15,7 @@
     "tauri:native-dev": "tauri dev --config src-tauri/tauri.native-dev.conf.json -- -- --backend=rust",
     "tauri": "tauri",
     "tauri:dev": "tauri dev",
-    "tauri:phase-dev": "tauri dev --config src-tauri/tauri.phase-dev.conf.json -- -- --example",
+    "tauri:phase-dev": "tauri dev --config src-tauri/tauri.phase-dev.conf.json",
     "tauri:build": "tauri build --no-bundle",
     "tauri:smoke": "node scripts/tauri_smoke.mjs",
     "dev": "vite --host 127.0.0.1",

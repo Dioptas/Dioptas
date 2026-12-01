@@ -1,9 +1,9 @@
 ---
 title: Installation and first start
-description: Install the native Dioptas desktop on macOS, Windows or Linux and open the example.
+description: Install the native Dioptas desktop on macOS, Windows or Linux and start your first session.
 ---
 
-Dioptas is installed with a native installer. It contains the processing engine, example data and scientific resources. You do not need Python, Node or Rust.
+Dioptas is installed with a native installer. It contains the processing engine and scientific resources. You do not need Python, Node or Rust.
 
 Download the installer for your system from the [Dioptas releases page](https://github.com/Dioptas/Dioptas/releases).
 
@@ -15,7 +15,7 @@ Choose the DMG that matches your Mac: **Apple Silicon (arm64)** or **Intel (x64)
 
 On 64-bit x86 Windows, run the `-setup.exe` installer and start **Dioptas** from the Start menu. The installer includes the WebView2 runtime installer and the Visual C++ runtime libraries.
 
-The Windows installer is currently **unsigned**, so Windows may show a publisher or SmartScreen warning.
+Stable Windows releases are Authenticode-signed through SignPath Foundation (prereleases may be unsigned). Even for signed releases, Windows SmartScreen can occasionally warn while a new release builds reputation.
 
 ## Linux
 

@@ -15,16 +15,15 @@ Install Node/npm, Rust, a C/C++ compiler, CMake and Git, then:
 
 ```sh
 npm ci
-npm run tauri:dev -- -- -- --example
+npm run tauri:dev
 ```
 
-The example opens the **raw** `CeO2_Pilatus1M.tif` fixture, without loading its
-reference PONI. The explicit example setup is CeO2, wavelength 0.406626 Å,
-172 × 172 µm pixels, and a starting distance of 200 mm. These are starting
-inputs, not a previously fitted geometry.
+To open a sample image at startup, pass `--image` (for example,
+`npm run tauri:dev -- -- -- --image tests/data/CeO2_Pilatus1M.tif`). For the
+CeO2 Pilatus 1M test image, the starting calibration values are CeO2,
+wavelength 0.406626 Å, 172 × 172 µm pixels, and a starting distance of 200 mm.
 
-For an empty workspace, use `npm run tauri:dev`. On macOS, after setup, double-click
-`launch.command` to reopen the raw-image example in **Live preview**.
+On macOS, after setup, double-click `launch.command` to open **Live preview**.
 The launcher now opens **Tauri**, using WKWebView on macOS. Its first run compiles
 the Rust host and requires the Rust toolchain and platform build prerequisites.
 The Tauri CLI owns a loopback Vite frontend on port 1420; React/CSS edits appear
@@ -40,7 +39,7 @@ restart the host/window; bundled snapshot apps do not watch source files.
 Neither application processing nor its active test suite requires Python.
 
 For phase-editor work in its assigned checkout, use `npm run tauri:phase-dev`.
-This opens the raw-image example with live React/CSS updates on its dedicated
+This opens a live preview with React/CSS updates on its dedicated
 port 1426, including the detached phase-editor window. It leaves the primary
 preview's port 1420 and existing bundled windows alone. Bundled `.app` previews
 contain the UI from their build and do not receive live edits.
@@ -49,7 +48,7 @@ contain the UI from their build and do not receive live edits.
 
 A [standalone macOS Rust application](docs/parity/NATIVE_STANDALONE_PARITY.md) is now available.
 `npm run tauri:bundle` builds the complete `.app` with processor, resources,
-examples, offline guide and dependency notices. Move the entire application;
+offline guide and dependency notices. Move the entire application;
 it runs without Python or a source checkout. Local bundles are ad-hoc signed,
 with no publication/notarization step. Qualified macOS, Windows and Linux
 installer pipelines are documented below; universal macOS is not provided.
@@ -64,8 +63,10 @@ from `package.json`; the current candidate is `0.14.0-rc.6`. See the
 
 The [native Windows installer pipeline](docs/release/NATIVE_WINDOWS_RELEASE.md) adds an x64
 NSIS candidate with offline WebView2, bundled Visual C++ runtime, and automated
-install/upgrade/uninstall and native WebView2 checks. Windows candidates are
-explicitly unsigned until a Windows signing provider is configured.
+install/upgrade/uninstall and native WebView2 checks. Signed Windows releases
+use SignPath Foundation (`signing_policy: release-signing` in
+`native_windows_artifacts.yml`), while `unsigned` remains available for local
+and CI qualification.
 
 The [native Linux pipeline](docs/release/NATIVE_LINUX_RELEASE.md) builds x64 `.deb` and
 AppImage candidates using Ubuntu 22.04 and 24.04 build baselines respectively.
@@ -82,7 +83,7 @@ To build a local executable with embedded UI (no development server):
 
 ```sh
 npm run tauri:build -- --debug
-target/debug/dioptas-desktop --example
+target/debug/dioptas-desktop
 ```
 
 ## Tests and CI

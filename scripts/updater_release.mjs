@@ -169,6 +169,20 @@ export async function collectCandidates(directory, version, revision) {
     assert.equal(report.version, version, `Candidate version in ${folder}`);
     assert.equal(report.sourceDirty, false, `${folder} was built from edits`);
     assert.equal(report.identifier, "org.dioptas.desktop");
+    try {
+      const raw = await readFile(
+        path.join(folder, "verification.json"),
+        "utf8",
+      );
+      const verification = JSON.parse(raw.replace(/^\uFEFF/, ""));
+      assert.equal(
+        verification.ok,
+        true,
+        `Candidate verification failed in ${folder}`,
+      );
+    } catch (error) {
+      if (error.code !== "ENOENT") throw error;
+    }
     revisions.add(report.sourceRevision);
     if (report.dmg) {
       assert.equal(report.notarized, true, `${report.dmg} is not notarized`);
@@ -203,6 +217,20 @@ export async function collectCandidates(directory, version, revision) {
         (build.installer ?? build.file).replaceAll("\\", "/"),
       );
       const windows = original.endsWith("-setup.exe");
+      if (windows) {
+        assert.notEqual(
+          report.signing,
+          "signpath-test",
+          `${original} uses SignPath test signing and must not be published`,
+        );
+        if (!isPrerelease(version)) {
+          assert.equal(
+            report.signing,
+            "authenticode",
+            `${original} is not Authenticode-signed for stable release ${version}`,
+          );
+        }
+      }
       const kind = windows ? "nsis" : build.kind;
       assert(["nsis", "deb", "appimage"].includes(kind), `Unknown ${original}`);
       add({

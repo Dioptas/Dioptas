@@ -161,6 +161,7 @@ async function candidates(version, change = () => {}) {
     {
       ...common,
       target: "x86_64-pc-windows-msvc",
+      signing: "authenticode",
       builds: [
         {
           version,
@@ -260,6 +261,12 @@ test("incomplete, mixed, unnotarized or edited candidates are not released", asy
       /different commits/,
     ],
     [(r) => (r["mac-arm64"][1].version = "0.15.1"), /Candidate version/],
+    [
+      (r) => (r.windows[1].signing = "unsigned-test"),
+      /not Authenticode-signed/,
+    ],
+    [(r) => delete r.windows[1].signing, /not Authenticode-signed/],
+    [(r) => (r.windows[1].signing = "signpath-test"), /SignPath test signing/],
   ]) {
     const root = await candidates("0.15.0", change);
     try {
@@ -276,6 +283,52 @@ test("incomplete, mixed, unnotarized or edited candidates are not released", asy
     );
   } finally {
     await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("Windows signing policy allows unsigned prereleases, rejects signpath-test, and checks verification.json", async () => {
+  const prereleaseUnsigned = await candidates("0.15.0-rc.1", (r) => {
+    r.windows[1].signing = "unsigned-test";
+  });
+  try {
+    await writeFile(
+      path.join(prereleaseUnsigned, "windows", "run", "verification.json"),
+      "\uFEFF" + JSON.stringify({ ok: true }),
+    );
+    const { assets } = await collectCandidates(
+      prereleaseUnsigned,
+      "0.15.0-rc.1",
+      "a".repeat(40),
+    );
+    assert(assets.some((asset) => asset.updater === "windows-x86_64"));
+  } finally {
+    await rm(prereleaseUnsigned, { recursive: true, force: true });
+  }
+
+  const prereleaseTestSigned = await candidates("0.15.0-rc.1", (r) => {
+    r.windows[1].signing = "signpath-test";
+  });
+  try {
+    await assert.rejects(
+      collectCandidates(prereleaseTestSigned, "0.15.0-rc.1"),
+      /SignPath test signing/,
+    );
+  } finally {
+    await rm(prereleaseTestSigned, { recursive: true, force: true });
+  }
+
+  const failedVerification = await candidates("0.15.0");
+  try {
+    await writeFile(
+      path.join(failedVerification, "windows", "run", "verification.json"),
+      JSON.stringify({ ok: false }),
+    );
+    await assert.rejects(
+      collectCandidates(failedVerification, "0.15.0"),
+      /Candidate verification failed/,
+    );
+  } finally {
+    await rm(failedVerification, { recursive: true, force: true });
   }
 });
 

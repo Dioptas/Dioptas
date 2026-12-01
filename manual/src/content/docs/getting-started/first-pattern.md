@@ -1,9 +1,9 @@
 ---
 title: Your first pattern
-description: Calibrate the CeO2 example, check the result and integrate the image.
+description: Calibrate a CeO2 diffraction image, check the result and integrate the image.
 ---
 
-This walk-through goes from a calibrant image to an integrated pattern. It uses the CeO₂ image that ships with Dioptas, `CeO2_Pilatus1M.tif`. For your own data, use an image of your calibrant and the values of your experiment.
+This walk-through goes from a calibrant image to an integrated pattern, using a CeO₂ Pilatus 1M image (`CeO2_Pilatus1M.tif`, available in the repository's `tests/data/` directory) as an example. For your own data, use an image of your calibrant and the values of your experiment.
 
 The values needed for this image are:
 

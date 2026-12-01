@@ -57,3 +57,42 @@ test("release inspection rejects ad-hoc, wrong-team, untimestamped and unhardene
   ])
     assert.throws(() => requireDeveloperId(invalid, "ABCDEFGHIJ"));
 });
+
+function tomlSectionVersion(relativePath, section) {
+  const text = readFileSync(new URL(relativePath, import.meta.url), "utf8");
+  const header = new RegExp(`^\\[${section}\\]\\r?$`, "m");
+  const start = text.search(header);
+  assert(start >= 0, `Missing [${section}] in ${relativePath}`);
+  const after = text.slice(start).replace(header, "");
+  const next = after.search(/^\[/m);
+  const body = next >= 0 ? after.slice(0, next) : after;
+  const match = body.match(/^version\s*=\s*"([^"]+)"\s*$/m);
+  assert(match, `Missing version in [${section}] of ${relativePath}`);
+  return match[1];
+}
+
+function semverToPep440(semver) {
+  const match = semver.match(/^(\d+\.\d+\.\d+)(?:-(alpha|beta|rc)\.(\d+))?$/);
+  assert(match, `Unsupported semver for PEP 440 mapping: ${semver}`);
+  const [, base, pre, num] = match;
+  if (!pre) return base;
+  const tag = { alpha: "a", beta: "b", rc: "rc" }[pre];
+  return `${base}${tag}${num}`;
+}
+
+test("all release manifests stay aligned with package.json version", () => {
+  assert.equal(
+    tomlSectionVersion("../src-tauri/Cargo.toml", "package"),
+    version,
+  );
+  assert.equal(
+    tomlSectionVersion("../web-server/Cargo.toml", "package"),
+    version,
+  );
+  assert.equal(
+    tomlSectionVersion("../jupyter/pyproject.toml", "project"),
+    semverToPep440(version),
+  );
+  const baseVersion = version.split("-")[0];
+  assert.equal(releaseConfig.bundle.macOS.bundleVersion, baseVersion);
+});

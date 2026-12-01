@@ -7,6 +7,9 @@ import { createInterface } from "node:readline";
 import { fileURLToPath } from "node:url";
 
 const desktop = fileURLToPath(new URL("../", import.meta.url));
+const sampleImage = fileURLToPath(
+  new URL("../tests/data/CeO2_Pilatus1M.tif", import.meta.url),
+);
 const live = process.argv.includes("--live");
 const batchSmoke = process.argv.includes("--batch");
 const mapSmoke = process.argv.includes("--map");
@@ -60,12 +63,14 @@ const child = spawn(
         "--",
         "--",
         "--backend=rust",
-        "--example",
+        "--image",
+        sampleImage,
         "--smoke",
       ]
     : [
         "--backend=rust",
-        "--example",
+        "--image",
+        sampleImage,
         "--smoke",
         ...(mapSmoke ? ["--map-smoke"] : batchSmoke ? ["--batch-smoke"] : []),
       ],

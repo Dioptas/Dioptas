@@ -15,7 +15,7 @@ tag, package-registry upload or updater publication is performed.
 - App-local Visual C++ runtime DLLs. PE architecture and transitive import
   inspection reject missing third-party dependencies and reliance on a
   machine-installed Visual C++ runtime.
-- Rust processor, scientific resources, examples, offline guide and notices.
+- Rust processor, scientific resources, offline guide and notices.
   Python, Node and Rust tooling are not application runtime dependencies.
 - Shared application identifier `org.dioptas.desktop`, separate from the
   preview and legacy Qt identities.
@@ -64,7 +64,7 @@ material lookup, combined patterns/cakes, std propagation, project round trips
 and export.
 
 One isolated native WebView2 instance tests the actual installed Tauri host,
-binary IPC, full-resolution example, calibration loading, integration, phases,
+binary IPC, full-resolution image loading, calibration loading, integration, phases,
 project persistence, protection of bundled resources and processor cleanup.
 This Windows-specific integration check cannot be replaced by headless
 Chromium alone. It runs only on the isolated Windows runner; no local preview
@@ -162,24 +162,30 @@ those test-only corrections, with identical application code and catalog.
 
 ## Signing boundary
 
-The repository currently has no Windows signing credentials. CI deliberately
-uses `--unsigned`, passes Tauri's `--no-sign`, and checks `NotSigned` on the
-installer and installed application executables. These candidates can produce
-Windows publisher/SmartScreen warnings and are not signed public releases.
+The workflow supports three `signing_policy` modes:
 
-The CLI defaults to requiring a signing configuration when `--unsigned` is
-absent. `DIOPTAS_WINDOWS_SIGNER_THUMBPRINT` identifies the expected certificate;
-the certificate/private key must already be available to SignTool. An optional
-`DIOPTAS_WINDOWS_SIGN_COMMAND` supplies a provider-specific Tauri signing command
-containing `%1`. Signed mode configures SHA-256 and timestamping, and lifecycle
-verification requires valid timestamped signatures from the expected signer.
-Real signed mode remains unqualified until credentials/provider integration are
-available; no Windows certificate or signing-service subscription was purchased.
+- `unsigned` (default for local and CI test runs): passes `--unsigned` / Tauri's
+  `--no-sign` and checks `NotSigned` on the installer and installed executables.
+  Unsigned candidates can trigger Windows publisher/SmartScreen warnings and are
+  blocked from stable publication by `scripts/updater_release.mjs`.
+- `test-signing`: submits executables and the NSIS installer to
+  [SignPath Foundation](https://signpath.org/) under the test-signing policy
+  (`signing: "signpath-test"`). Test-signed candidates are unconditionally
+  rejected from publication by `scripts/updater_release.mjs`.
+- `release-signing`: submits executables and the NSIS installer to SignPath
+  Foundation under the release-signing policy (`signing: "authenticode"`),
+  requiring valid timestamped Authenticode signatures on the installer and
+  installed executables. `scripts/updater_release.mjs` requires
+  `signing === "authenticode"` (and `verification.json` `ok === true`) for all
+  stable releases.
 
-See [Microsoft's signing options](https://learn.microsoft.com/en-us/windows/apps/package-and-deploy/code-signing-options)
-and [SignPath Foundation's open-source program](https://signpath.org/) when
-choosing a signing provider. Signing establishes publisher identity/integrity;
-SmartScreen warnings can still appear while a new release builds reputation.
+For local SignTool signing outside SignPath, the CLI defaults to requiring a
+signing configuration when `--unsigned` is absent.
+`DIOPTAS_WINDOWS_SIGNER_THUMBPRINT` identifies the expected certificate; an
+optional `DIOPTAS_WINDOWS_SIGN_COMMAND` supplies a provider-specific Tauri
+signing command containing `%1`. Signing establishes publisher
+identity/integrity; SmartScreen warnings can still appear while a new release
+builds reputation.
 
 The bundled offline WebView2 prerequisite is inspected, but the Actions image
 may already have WebView2 installed. A fully disconnected first installation

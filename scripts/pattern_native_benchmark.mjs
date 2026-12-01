@@ -4,6 +4,9 @@ import { createInterface } from "node:readline";
 import { mkdir, writeFile } from "node:fs/promises";
 import { fileURLToPath } from "node:url";
 const desktop = fileURLToPath(new URL("../", import.meta.url));
+const sampleImage = fileURLToPath(
+  new URL("../tests/data/CeO2_Pilatus1M.tif", import.meta.url),
+);
 await mkdir(`${desktop}artifacts`, { recursive: true });
 const cleanupBaseline = await preparePatternBaseline();
 if (!process.argv.includes("--no-build")) {
@@ -23,7 +26,7 @@ if (!process.argv.includes("--no-build")) {
 }
 const child = spawn(
   "target/debug/dioptas-desktop",
-  ["--example", "--pattern-benchmark"],
+  ["--image", sampleImage, "--pattern-benchmark"],
   { cwd: desktop, stdio: ["ignore", "pipe", "pipe"] },
 );
 let final;

@@ -94,7 +94,7 @@ jobs:
           retention-days: 1
       - name: Sign Windows executables via SignPath
         if: ${{ (inputs.signing_policy || 'unsigned') != 'unsigned' }}
-        uses: signpath/github-action-submit-signing-request@v3
+        uses: signpath/github-action-submit-signing-request@a2c5b60d9c75f073142b653c354b632eedce097b # v3
         with:
           api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
           organization-id: 418d37a7-af54-4102-b5e1-a46215a7538b
@@ -131,7 +131,7 @@ jobs:
           retention-days: 1
       - name: Sign NSIS installer via SignPath
         if: ${{ (inputs.signing_policy || 'unsigned') != 'unsigned' }}
-        uses: signpath/github-action-submit-signing-request@v3
+        uses: signpath/github-action-submit-signing-request@a2c5b60d9c75f073142b653c354b632eedce097b # v3
         with:
           api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
           organization-id: 418d37a7-af54-4102-b5e1-a46215a7538b

@@ -4,6 +4,9 @@ import { mkdir, writeFile } from "node:fs/promises";
 import { fileURLToPath } from "node:url";
 import { nativeTestProfile } from "./native_test_profile.mjs";
 const desktop = fileURLToPath(new URL("../", import.meta.url));
+const sampleImage = fileURLToPath(
+  new URL("../tests/data/CeO2_Pilatus1M.tif", import.meta.url),
+);
 const profile = await nativeTestProfile("detector-window");
 const permissions = [
   "core:window:allow-outer-position",
@@ -37,7 +40,7 @@ await new Promise((resolve, reject) => {
 });
 const child = spawn(
   "target/debug/dioptas-desktop",
-  ["--backend=rust", "--smoke", "--example", "--detector-smoke"],
+  ["--backend=rust", "--smoke", "--image", sampleImage, "--detector-smoke"],
   { cwd: desktop, env: profile.env, stdio: ["ignore", "pipe", "pipe"] },
 );
 let output = "";
