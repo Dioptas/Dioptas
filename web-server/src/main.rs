@@ -84,7 +84,7 @@ impl SessionPool {
         {
             let _ = processor
                 .call(
-                    "open_project",
+                    "recovery_restore",
                     json!({ "path": path.to_string_lossy() }),
                     Vec::new(),
                     None,
@@ -135,25 +135,21 @@ impl SessionPool {
                 let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
             }
         }
-        let tmp = path.with_extension("dio.tmp");
         let saved = live
             .processor
             .call(
-                "save_project",
-                json!({ "path": tmp.to_string_lossy() }),
+                "recovery_checkpoint",
+                json!({ "path": path.to_string_lossy(), "ui": {} }),
                 Vec::new(),
                 None,
             )
             .await;
-        if saved.is_ok() && tmp.is_file() {
+        if saved.is_ok() && path.is_file() {
             #[cfg(unix)]
             {
                 use std::os::unix::fs::PermissionsExt;
-                let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
+                let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
             }
-            let _ = tokio::fs::rename(&tmp, path).await;
-        } else {
-            let _ = tokio::fs::remove_file(&tmp).await;
         }
     }
 

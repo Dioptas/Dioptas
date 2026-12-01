@@ -230,7 +230,7 @@ impl Session {
                 Ok(Some(reply))
             }
             "new_project" => {
-                check_keys(args, &[])?;
+                check_keys(args, &["defer_integration"])?;
                 let mut fresh = Session::new(self.root.clone());
                 fresh.revision = self.revision;
                 std::mem::swap(&mut self.project, &mut fresh.project);
