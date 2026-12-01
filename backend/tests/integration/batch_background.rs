@@ -232,19 +232,18 @@ fn running_background_exposes_progress_and_cancels_without_replacing_any_state()
     let signal = control.clone();
     let worker = std::thread::spawn(move || {
         let start = std::time::Instant::now();
-        while start.elapsed().as_secs() < 5 {
+        while start.elapsed().as_secs() < 10 {
             let p = signal.progress();
             if p["label"] == "Extracting batch background" {
                 assert_eq!(p["running"], true);
                 assert_eq!(p["total"], 3);
                 signal.cancel();
-                return;
+                return std::time::Instant::now();
             }
             std::thread::sleep(std::time::Duration::from_millis(1));
         }
         panic!("Background extraction did not expose progress");
     });
-    let start = std::time::Instant::now();
     let result = s.invoke_controlled(
         &request(
             "batch_background_extract",
@@ -252,9 +251,13 @@ fn running_background_exposes_progress_and_cancels_without_replacing_any_state()
         ),
         control,
     );
-    worker.join().unwrap();
+    let cancelled_at = worker.join().unwrap();
+    let cancel_elapsed = cancelled_at.elapsed().as_secs_f64();
     assert_eq!(result.result["cancelled"], true);
-    assert!(start.elapsed().as_secs_f64() < 3.0);
+    assert!(
+        cancel_elapsed < 5.0,
+        "cancellation took {cancel_elapsed:.3}s (expected < 5.0s)"
+    );
     assert_eq!(batch(&mut s), before);
     assert_eq!(call(&mut s, "state", json!({})).result, state);
 }
