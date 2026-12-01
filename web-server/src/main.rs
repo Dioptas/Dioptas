@@ -213,6 +213,9 @@ const FLAG_PROG_CHUNK_RAW: u8 = 6;
 const FLAG_PROG_CHUNK_DEFLATE_RAW: u8 = 7;
 const COMPRESS_MIN_BYTES: usize = 64 * 1024;
 const PROGRESSIVE_MIN_BYTES: usize = 256 * 1024;
+/// Bound progressive eligibility per raster so a single reply's in-flight
+/// buffers never exceed the client's 128 MiB progressive buffer budget.
+const PROGRESSIVE_MAX_BYTES: usize = 64 * 1024 * 1024;
 /// Keep every WebSocket frame well below Tornado / jupyter-server-proxy's 10 MiB limit
 /// (and typical nginx/JupyterHub proxy caps), even for 33-64 MiB Varex/Eiger frames.
 const MAX_WS_CHUNK_BYTES: usize = 2 * 1024 * 1024;
@@ -300,8 +303,21 @@ fn encode_bf16_packet_with_mode(
     }
     let mut header: Value = serde_json::from_slice(&packet[4..4 + header_len]).ok()?;
     let mut f32_rasters = std::collections::HashMap::new();
+    let mut progressive_ids = std::collections::HashSet::new();
     if let Some(result) = header.get("result") {
         collect_f32_rasters(result, &mut f32_rasters);
+        // Restrict 3-pass progressive streaming to primary detector images
+        // rendered by RasterView (which observes progressive updates). Batch
+        // matrices, shifted cakes, and small previews stay single-shot bf16.
+        for key in ["image", "rawImage"] {
+            if let Some(id) = result
+                .get(key)
+                .and_then(|v| v.get("bufferId"))
+                .and_then(Value::as_str)
+            {
+                progressive_ids.insert(id.to_owned());
+            }
+        }
     }
     if f32_rasters.is_empty() {
         return None;
@@ -328,11 +344,12 @@ fn encode_bf16_packet_with_mode(
 
         let dims = f32_rasters.get(&id).copied().flatten();
         if progressive
+            && progressive_ids.contains(&id)
             && let Some((w, h)) = dims
             && w >= 64
             && h >= 64
             && w.checked_mul(h).and_then(|n| n.checked_mul(4)) == Some(len)
-            && len >= PROGRESSIVE_MIN_BYTES
+            && (PROGRESSIVE_MIN_BYTES..=PROGRESSIVE_MAX_BYTES).contains(&len)
         {
             any_encoded = true;
             let p1_start = out_payload.len();
@@ -1118,11 +1135,10 @@ async fn handle_socket(
                         );
                     }
                     if !progressive_specs.is_empty() {
-                        let pass_gen = if supersedes {
-                            my_gen
-                        } else {
-                            progressive_gen.fetch_add(1, std::sync::atomic::Ordering::AcqRel) + 1
-                        };
+                        // Associate refinement with the generation captured at
+                        // dispatch so a slow non-superseding reply (e.g. `state`)
+                        // never cancels a newer image's progressive passes.
+                        let pass_gen = my_gen;
                         'passes: for pass in [2u8, 3u8] {
                             if progressive_gen.load(std::sync::atomic::Ordering::Acquire)
                                 != pass_gen

@@ -145,14 +145,18 @@ export class RasterTransfer {
     // Pin them along with the ordinary per-request advertised buffers.
     for (const product of knownProducts.values())
       for (const [id, bytes] of product.buffers) {
+        if (isProgressiveIncomplete(id)) continue;
         known.delete(id);
         known.set(id, bytes);
       }
+    const advertisedBuffers = [...known.keys()]
+      .filter((id) => !isProgressiveIncomplete(id))
+      .slice(-64);
     navigationTrace("ipc-start", { action });
     const frame = await this.invoke(
       action,
       payload,
-      [...known.keys()].slice(-64),
+      advertisedBuffers,
       Object.fromEntries(
         [...knownProducts].map(([field, product]) => [field, product.id]),
       ),
@@ -290,7 +294,9 @@ export class RasterTransfer {
           Number(obj.width) * Number(obj.height) * (obj.dtype === "u8" ? 1 : 4);
         if (!data || data.byteLength !== expected)
           throw Error("Missing or invalid cached image buffer.");
-        this.remember(obj.bufferId, data);
+        if (!isProgressiveIncomplete(obj.bufferId)) {
+          this.remember(obj.bufferId, data);
+        }
         return { ...obj, data };
       }
       let result: Record<string, unknown> | undefined;

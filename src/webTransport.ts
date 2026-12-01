@@ -706,16 +706,27 @@ export class WebSocketTransport {
           (flags === 2 || flags === 3 || flags === 6 || flags === 7) &&
           event.data.byteLength >= 17
         ) {
+          const isProgressiveChunk = flags === 6 || flags === 7;
           const chunkIndex = view.getUint32(9, true);
           const totalChunks = view.getUint32(13, true);
           if (totalChunks === 0 || chunkIndex >= totalChunks) return;
           const slice = new Uint8Array(event.data, 17);
           let entry = this.chunks.get(id);
           if (!entry || entry.total !== totalChunks) {
+            // Progressive streams are sent sequentially; starting a new stream
+            // means any older incomplete progressive chunk assembly was cancelled
+            // mid-transfer on the server and can be discarded immediately.
+            if (isProgressiveChunk) {
+              for (const [otherId, other] of this.chunks) {
+                if (other.progressive && otherId !== id) {
+                  this.chunks.delete(otherId);
+                }
+              }
+            }
             entry = {
               total: totalChunks,
               deflateRaw: flags === 3 || flags === 7,
-              progressive: flags === 6 || flags === 7,
+              progressive: isProgressiveChunk,
               parts: new Array<Uint8Array | undefined>(totalChunks),
               received: 0,
               totalBytes: 0,
