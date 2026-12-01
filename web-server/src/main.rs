@@ -79,16 +79,118 @@ const MAX_WS_CHUNK_BYTES: usize = 2 * 1024 * 1024;
 #[derive(Deserialize, Default)]
 struct WsQuery {
     compress: Option<String>,
+    bf16: Option<String>,
 }
 
-fn frame_reply(client_id: u64, packet: &[u8], allow_deflate: bool) -> Vec<Vec<u8>> {
+fn collect_f32_buffer_ids(value: &Value, ids: &mut std::collections::HashSet<String>) {
+    match value {
+        Value::Object(map) => {
+            if map.get("dtype").and_then(Value::as_str) == Some("f32")
+                && let Some(id) = map.get("bufferId").and_then(Value::as_str)
+            {
+                ids.insert(id.to_owned());
+            }
+            for v in map.values() {
+                collect_f32_buffer_ids(v, ids);
+            }
+        }
+        Value::Array(arr) => {
+            for v in arr {
+                collect_f32_buffer_ids(v, ids);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Convert large `f32` display raster buffers in a `dioptas-processor` packet to
+/// BFloat16 (`bf16`, top 16 bits of IEEE-754 float32) on the web wire.
+/// Preserves exact float32 dynamic range (±3.4e38, negatives, 0, NaN) while
+/// halving raw size and removing noisy low mantissa bits so deflate compresses 3-6x better.
+/// Desktop Tauri IPC never runs this path.
+fn encode_bf16_packet(packet: &[u8]) -> Option<Vec<u8>> {
+    if packet.len() < 4 {
+        return None;
+    }
+    let header_len = u32::from_le_bytes(packet[..4].try_into().ok()?) as usize;
+    if 4 + header_len > packet.len() {
+        return None;
+    }
+    let mut header: Value = serde_json::from_slice(&packet[4..4 + header_len]).ok()?;
+    let mut f32_ids = std::collections::HashSet::new();
+    if let Some(result) = header.get("result") {
+        collect_f32_buffer_ids(result, &mut f32_ids);
+    }
+    if f32_ids.is_empty() {
+        return None;
+    }
+    let buffers = header.get_mut("buffers")?.as_array_mut()?;
+    let mut any_encoded = false;
+    let mut src_offset = 4 + header_len;
+    let mut out_payload = Vec::with_capacity((packet.len() - src_offset) / 2 + 1024);
+
+    for entry in buffers.iter_mut() {
+        let id = entry.get("id").and_then(Value::as_str)?;
+        let len = entry.get("length").and_then(Value::as_u64)? as usize;
+        if src_offset + len > packet.len() {
+            return None;
+        }
+        let slice = &packet[src_offset..src_offset + len];
+        src_offset += len;
+
+        if f32_ids.contains(id) && len >= 65_536 && len.is_multiple_of(4) {
+            any_encoded = true;
+            for chunk in slice.as_chunks::<4>().0 {
+                let bits = u32::from_le_bytes(*chunk);
+                let bf16: u16 = if (bits & 0x7f80_0000) == 0x7f80_0000 && (bits & 0x007f_ffff) != 0
+                {
+                    0x7fc0 // canonical quiet NaN
+                } else {
+                    let round = bits.wrapping_add(0x7fff + ((bits >> 16) & 1));
+                    (round >> 16) as u16
+                };
+                out_payload.extend_from_slice(&bf16.to_le_bytes());
+            }
+            if let Some(obj) = entry.as_object_mut() {
+                obj.insert("length".into(), json!(len / 2));
+                obj.insert("wireEncoding".into(), json!("bf16"));
+            }
+        } else {
+            out_payload.extend_from_slice(slice);
+        }
+    }
+
+    if !any_encoded {
+        return None;
+    }
+    let new_header = serde_json::to_vec(&header).ok()?;
+    let mut out = Vec::with_capacity(4 + new_header.len() + out_payload.len());
+    out.extend_from_slice(&(new_header.len() as u32).to_le_bytes());
+    out.extend_from_slice(&new_header);
+    out.extend_from_slice(&out_payload);
+    Some(out)
+}
+
+fn frame_reply(
+    client_id: u64,
+    packet: &[u8],
+    allow_deflate: bool,
+    allow_bf16: bool,
+) -> Vec<Vec<u8>> {
+    let bf16_buf = if allow_bf16 {
+        encode_bf16_packet(packet)
+    } else {
+        None
+    };
+    let effective = bf16_buf.as_deref().unwrap_or(packet);
+
     let mut compressed_buf: Option<Vec<u8>> = None;
-    if allow_deflate && packet.len() >= COMPRESS_MIN_BYTES {
+    if allow_deflate && effective.len() >= COMPRESS_MIN_BYTES {
         let mut encoder =
-            DeflateEncoder::new(Vec::with_capacity(packet.len() / 2), Compression::fast());
-        if encoder.write_all(packet).is_ok()
+            DeflateEncoder::new(Vec::with_capacity(effective.len() / 2), Compression::fast());
+        if encoder.write_all(effective).is_ok()
             && let Ok(compressed) = encoder.finish()
-            && compressed.len() < (packet.len() * 9) / 10
+            && compressed.len() < (effective.len() * 9) / 10
         {
             compressed_buf = Some(compressed);
         }
@@ -96,7 +198,7 @@ fn frame_reply(client_id: u64, packet: &[u8], allow_deflate: bool) -> Vec<Vec<u8
 
     let (is_deflate, body): (bool, &[u8]) = match compressed_buf.as_deref() {
         Some(c) => (true, c),
-        None => (false, packet),
+        None => (false, effective),
     };
 
     if body.len() <= MAX_WS_CHUNK_BYTES {
@@ -250,10 +352,11 @@ async fn ws_upgrade(
 ) -> Result<impl IntoResponse, (StatusCode, String)> {
     check_ws_origin(&headers)?;
     let allow_deflate = query.compress.as_deref() == Some("deflate-raw");
+    let allow_bf16 = query.bf16.as_deref() == Some("1");
     Ok(ws
         .max_message_size(MAX_REQUEST_BYTES)
         .max_frame_size(MAX_REQUEST_BYTES)
-        .on_upgrade(move |socket| handle_socket(socket, state, allow_deflate)))
+        .on_upgrade(move |socket| handle_socket(socket, state, allow_deflate, allow_bf16)))
 }
 
 enum EuxfelAction {
@@ -376,13 +479,13 @@ async fn run_euxfel_step(
     euxfel::inject_euxfel_metadata(&packet, reply["euxfel"].clone()).unwrap_or(packet)
 }
 
-async fn handle_socket(socket: WebSocket, state: AppState, allow_deflate: bool) {
+async fn handle_socket(socket: WebSocket, state: AppState, allow_deflate: bool, allow_bf16: bool) {
     let session = match ProcessorSession::spawn(&state.processor) {
         Ok(session) => Arc::new(session),
         Err(error) => {
             let (mut sender, _) = socket.split();
             let packet = metadata_packet(json!({ "ok": false, "error": error }));
-            for frame in frame_reply(0, &packet, false) {
+            for frame in frame_reply(0, &packet, false, false) {
                 let _ = sender.send(Message::Binary(frame.into())).await;
             }
             let _ = sender.close().await;
@@ -413,7 +516,7 @@ async fn handle_socket(socket: WebSocket, state: AppState, allow_deflate: bool) 
                             "ok": false,
                             "error": format!("Invalid request JSON: {error}")
                         }));
-                        send_reply_frames(&out_tx, frame_reply(0, &packet, false)).await;
+                        send_reply_frames(&out_tx, frame_reply(0, &packet, false, false)).await;
                         continue;
                     }
                 };
@@ -433,7 +536,8 @@ async fn handle_socket(socket: WebSocket, state: AppState, allow_deflate: bool) 
                                 "ok": false,
                                 "error": "EXtra-data integration is not enabled on this server."
                             }));
-                            send_reply_frames(&out_tx, frame_reply(req.id, &packet, false)).await;
+                            send_reply_frames(&out_tx, frame_reply(req.id, &packet, false, false))
+                                .await;
                             continue;
                         }
                         let mut obj = payload.clone();
@@ -502,7 +606,7 @@ async fn handle_socket(socket: WebSocket, state: AppState, allow_deflate: bool) 
                         )
                         .await;
                         let framed = tokio::task::spawn_blocking(move || {
-                            frame_reply(req.id, &packet, allow_deflate)
+                            frame_reply(req.id, &packet, allow_deflate, allow_bf16)
                         })
                         .await
                         .unwrap_or_else(|_| {
@@ -511,6 +615,7 @@ async fn handle_socket(socket: WebSocket, state: AppState, allow_deflate: bool) 
                                 &metadata_packet(
                                     json!({ "ok": false, "error": "Compression worker failed" }),
                                 ),
+                                false,
                                 false,
                             )
                         });
@@ -525,7 +630,7 @@ async fn handle_socket(socket: WebSocket, state: AppState, allow_deflate: bool) 
                     let packet = metadata_packet(json!({
                         "__dioptas_web_chooser": chooser,
                     }));
-                    send_reply_frames(&out_tx, frame_reply(req.id, &packet, false)).await;
+                    send_reply_frames(&out_tx, frame_reply(req.id, &packet, false, false)).await;
                     continue;
                 }
 
@@ -561,7 +666,7 @@ async fn handle_socket(socket: WebSocket, state: AppState, allow_deflate: bool) 
                             euxfel::inject_euxfel_metadata(&packet, Value::Null).unwrap_or(packet);
                     }
                     let framed = tokio::task::spawn_blocking(move || {
-                        frame_reply(req.id, &packet, allow_deflate)
+                        frame_reply(req.id, &packet, allow_deflate, allow_bf16)
                     })
                     .await
                     .unwrap_or_else(|_| {
@@ -570,6 +675,7 @@ async fn handle_socket(socket: WebSocket, state: AppState, allow_deflate: bool) 
                             &metadata_packet(
                                 json!({ "ok": false, "error": "Compression worker failed" }),
                             ),
+                            false,
                             false,
                         )
                     });
@@ -856,7 +962,7 @@ mod tests {
     #[test]
     fn frame_reply_chunks_large_payloads_under_two_mib() {
         let payload = vec![42u8; 5 * 1024 * 1024];
-        let frames = frame_reply(7, &payload, false);
+        let frames = frame_reply(7, &payload, false, false);
         assert_eq!(frames.len(), 3);
         let mut reassembled = Vec::new();
         for (i, frame) in frames.iter().enumerate() {
@@ -871,5 +977,46 @@ mod tests {
             reassembled.extend_from_slice(&frame[17..]);
         }
         assert_eq!(reassembled, payload);
+    }
+
+    #[test]
+    fn bf16_encoding_halves_f32_raster_and_preserves_dynamic_range() {
+        let count = 20_000usize; // > 65,536 bytes as f32
+        let mut raw = Vec::with_capacity(count * 4);
+        for i in 0..count {
+            let v: f32 = match i {
+                0 => -123.45,
+                1 => 0.0,
+                2 => 1_500_000.0,
+                3 => f32::NAN,
+                _ => (i as f32) * 0.25,
+            };
+            raw.extend_from_slice(&v.to_le_bytes());
+        }
+        let header = json!({
+            "result": { "ok": true, "image": { "bufferId": "img1", "dtype": "f32", "width": 200, "height": 100 } },
+            "buffers": [{ "id": "img1", "length": raw.len() }]
+        })
+        .to_string()
+        .into_bytes();
+        let mut packet = (header.len() as u32).to_le_bytes().to_vec();
+        packet.extend_from_slice(&header);
+        packet.extend_from_slice(&raw);
+
+        let encoded = encode_bf16_packet(&packet).expect("expected bf16 encoding");
+        let enc_hdr_len = u32::from_le_bytes(encoded[..4].try_into().unwrap()) as usize;
+        let enc_hdr: Value = serde_json::from_slice(&encoded[4..4 + enc_hdr_len]).unwrap();
+        assert_eq!(enc_hdr["buffers"][0]["wireEncoding"], "bf16");
+        assert_eq!(enc_hdr["buffers"][0]["length"], (count * 2) as u64);
+
+        let body = &encoded[4 + enc_hdr_len..];
+        let decode = |idx: usize| -> f32 {
+            let hi = u16::from_le_bytes([body[idx * 2], body[idx * 2 + 1]]) as u32;
+            f32::from_bits(hi << 16)
+        };
+        assert!((decode(0) - (-123.45)).abs() < 1.0);
+        assert_eq!(decode(1), 0.0);
+        assert!((decode(2) - 1_500_000.0).abs() / 1_500_000.0 < 0.01);
+        assert!(decode(3).is_nan());
     }
 }

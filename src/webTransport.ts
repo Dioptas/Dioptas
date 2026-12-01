@@ -166,18 +166,84 @@ export function resolveWebSocketUrl(): string {
   if (supportsDeflateRaw()) {
     url.searchParams.set("compress", "deflate-raw");
   }
+  url.searchParams.set("bf16", "1");
   return url.toString();
+}
+
+function expandBf16Packet(packet: ArrayBuffer): ArrayBuffer {
+  if (packet.byteLength < 4) return packet;
+  const view = new DataView(packet);
+  const headerLen = view.getUint32(0, true);
+  if (4 + headerLen > packet.byteLength) return packet;
+  let header: {
+    buffers?: { id?: string; length?: number; wireEncoding?: string }[];
+    [key: string]: unknown;
+  };
+  try {
+    header = JSON.parse(decoder.decode(new Uint8Array(packet, 4, headerLen)));
+  } catch {
+    return packet;
+  }
+  const buffers = header.buffers;
+  if (!Array.isArray(buffers) || !buffers.some((b) => b.wireEncoding === "bf16")) {
+    return packet;
+  }
+
+  let totalExpandedBytes = 0;
+  for (const b of buffers) {
+    const len = Number(b.length ?? 0);
+    totalExpandedBytes += b.wireEncoding === "bf16" ? len * 2 : len;
+  }
+
+  const newBuffers = buffers.map((b) => {
+    if (b.wireEncoding === "bf16") {
+      const { wireEncoding: _dropped, ...rest } = b;
+      return { ...rest, length: Number(b.length ?? 0) * 2 };
+    }
+    return b;
+  });
+  const newHeaderBytes = encoder.encode(
+    JSON.stringify({ ...header, buffers: newBuffers }),
+  );
+  const out = new ArrayBuffer(4 + newHeaderBytes.byteLength + totalExpandedBytes);
+  const outBytes = new Uint8Array(out);
+  new DataView(out).setUint32(0, newHeaderBytes.byteLength, true);
+  outBytes.set(newHeaderBytes, 4);
+
+  let srcOffset = 4 + headerLen;
+  let dstOffset = 4 + newHeaderBytes.byteLength;
+  for (const b of buffers) {
+    const len = Number(b.length ?? 0);
+    if (b.wireEncoding === "bf16") {
+      const count = len >>> 1;
+      const srcView = new DataView(packet, srcOffset, len);
+      const dstView = new DataView(out, dstOffset, len * 2);
+      for (let i = 0; i < count; i++) {
+        dstView.setUint32(i * 4, srcView.getUint16(i * 2, true) << 16, true);
+      }
+      srcOffset += len;
+      dstOffset += len * 2;
+    } else {
+      outBytes.set(new Uint8Array(packet, srcOffset, len), dstOffset);
+      srcOffset += len;
+      dstOffset += len;
+    }
+  }
+  return out;
 }
 
 async function decodeWireBody(
   body: ArrayBuffer,
   deflateRaw: boolean,
 ): Promise<ArrayBuffer> {
-  if (!deflateRaw) return body;
-  const stream = new Blob([body])
-    .stream()
-    .pipeThrough(new DecompressionStream("deflate-raw"));
-  return new Response(stream).arrayBuffer();
+  const decoded = deflateRaw
+    ? await new Response(
+        new Blob([body])
+          .stream()
+          .pipeThrough(new DecompressionStream("deflate-raw")),
+      ).arrayBuffer()
+    : body;
+  return expandBf16Packet(decoded);
 }
 
 type ChooserHandler = (
