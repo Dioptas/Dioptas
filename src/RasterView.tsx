@@ -208,7 +208,7 @@ export function RasterView({
     return subscribeProgressiveRaster(id, (version) =>
       setProgressiveTick(version),
     );
-  }, [raster.bufferId]);
+  }, [raster.bufferId, raster.data]);
   const data = useMemo(() => decodeRaster(raster), [raster.data, raster.dtype]);
   const maskData = useMemo(
     () => (mask ? decodeRaster(mask) : null),

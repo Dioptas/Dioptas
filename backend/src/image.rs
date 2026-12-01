@@ -221,18 +221,15 @@ impl Image {
             Ok(current) if &current == stored_identity => {}
             _ => return None,
         }
-        // Verify HDF5 snapshot / external companion identities.
-        // Navigation with a retained snapshot preserves validation errors; an
-        // explicit reopen (no hdf5_snapshot) falls back to Image::prepare to
-        // freeze a fresh snapshot if an external companion changed.
-        if args.get("hdf5_snapshot").is_some() {
-            if let Err(error) = crate::hdf5_loading::check_snapshot(&canonical, args) {
-                return Some(Err(error));
-            }
-            if let Err(error) = self.check_sources() {
-                return Some(Err(error));
-            }
-        } else if self.check_sources().is_err() {
+        // Verify HDF5 snapshot / external companion identities. If anything
+        // changed on disk, fall back to Image::prepare so snapshot errors and
+        // binding-request recovery dialogs follow the exact full-open path.
+        if args.get("hdf5_snapshot").is_some()
+            && crate::hdf5_loading::check_snapshot(&canonical, args).is_err()
+        {
+            return None;
+        }
+        if self.check_sources().is_err() {
             return None;
         }
         let frame = match args.get("frame") {

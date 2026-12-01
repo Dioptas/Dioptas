@@ -182,6 +182,7 @@ interface ProgressiveRasterEntry {
   version: number;
   pass2Done: boolean;
   pass3Done: boolean;
+  claimed: boolean;
 }
 
 const isLittleEndian = new Uint8Array(new Uint32Array([1]).buffer)[0] === 1;
@@ -191,12 +192,31 @@ const progressiveBuffers = new Map<string, ProgressiveRasterEntry>();
 const progressiveVersions = new Map<string, number>();
 const incompleteProgressiveIds = new Set<string>();
 const progressiveListeners = new Map<string, Set<(version: number) => void>>();
+const progressiveCompleteListeners = new Set<
+  (id: string, bytes: Uint8Array<ArrayBuffer>) => void
+>();
 let progressiveTotalBytes = 0;
 
-export function getProgressiveRasterBytes(
+export function claimProgressiveRasterBytes(
   id: string,
-): Uint8Array<ArrayBuffer> | undefined {
-  return progressiveBuffers.get(id)?.bytes;
+): { bytes: Uint8Array<ArrayBuffer>; complete: boolean } | undefined {
+  const entry = progressiveBuffers.get(id);
+  if (!entry) return undefined;
+  entry.claimed = true;
+  const complete = entry.pass2Done && entry.pass3Done;
+  if (complete) {
+    deleteProgressiveBuffer(id);
+  }
+  return { bytes: entry.bytes, complete };
+}
+
+export function subscribeProgressiveComplete(
+  onComplete: (id: string, bytes: Uint8Array<ArrayBuffer>) => void,
+): () => void {
+  progressiveCompleteListeners.add(onComplete);
+  return () => {
+    progressiveCompleteListeners.delete(onComplete);
+  };
 }
 
 export function isProgressiveIncomplete(id: string | undefined): boolean {
@@ -236,6 +256,7 @@ function deleteProgressiveBuffer(id: string) {
     progressiveTotalBytes -= existing.bytes.byteLength;
     progressiveBuffers.delete(id);
   }
+  incompleteProgressiveIds.delete(id);
 }
 
 function clearProgressiveBuffers() {
@@ -269,6 +290,7 @@ function registerProgressiveBuffer(
     version,
     pass2Done: false,
     pass3Done: false,
+    claimed: false,
   });
   progressiveTotalBytes += bytes.byteLength;
   incompleteProgressiveIds.add(id);
@@ -374,7 +396,13 @@ async function applyProgressivePass(
   recordProgressiveVersion(bufferId, entry.version);
   if (entry.pass2Done && entry.pass3Done) {
     incompleteProgressiveIds.delete(bufferId);
-    deleteProgressiveBuffer(bufferId);
+    const completedBytes = entry.bytes;
+    if (entry.claimed) {
+      deleteProgressiveBuffer(bufferId);
+    }
+    for (const cb of progressiveCompleteListeners) {
+      cb(bufferId, completedBytes);
+    }
   }
   notifyProgressiveRaster(bufferId, entry.version);
 }
@@ -603,6 +631,14 @@ export class WebSocketTransport {
   private chunks = new Map<number, ChunkAssembly>();
   private decodeChain: Promise<void> = Promise.resolve();
 
+  private purgeProgressiveChunks(exceptId?: number) {
+    for (const [otherId, other] of this.chunks) {
+      if (other.progressive && otherId !== exceptId) {
+        this.chunks.delete(otherId);
+      }
+    }
+  }
+
   private enqueueProgressivePass(body: ArrayBuffer, deflateRaw: boolean) {
     this.decodeChain = this.decodeChain
       .then(() => applyProgressivePass(body, deflateRaw))
@@ -613,12 +649,14 @@ export class WebSocketTransport {
     if (id === 0) {
       this.decodeChain = this.decodeChain
         .then(async () => {
-          const buf = await decodeWireBody(body, deflateRaw);
-          const res = inspectHeaderResult(buf);
-          const msg =
-            typeof res?.error === "string"
-              ? res.error
-              : "Dioptas server failed to start the processor.";
+          let msg = "Dioptas server failed to start the processor.";
+          try {
+            const buf = await decodeWireBody(body, deflateRaw);
+            const res = inspectHeaderResult(buf);
+            if (typeof res?.error === "string") msg = res.error;
+          } catch (err) {
+            if (err instanceof Error && err.message) msg = err.message;
+          }
           const err = new Error(msg);
           for (const waiter of this.pending.values()) waiter.reject(err);
           this.pending.clear();
@@ -698,6 +736,7 @@ export class WebSocketTransport {
         }
 
         if (flags === 4 || flags === 5) {
+          this.purgeProgressiveChunks();
           this.enqueueProgressivePass(event.data.slice(9), flags === 5);
           return;
         }
@@ -713,15 +752,8 @@ export class WebSocketTransport {
           const slice = new Uint8Array(event.data, 17);
           let entry = this.chunks.get(id);
           if (!entry || entry.total !== totalChunks) {
-            // Progressive streams are sent sequentially; starting a new stream
-            // means any older incomplete progressive chunk assembly was cancelled
-            // mid-transfer on the server and can be discarded immediately.
             if (isProgressiveChunk) {
-              for (const [otherId, other] of this.chunks) {
-                if (other.progressive && otherId !== id) {
-                  this.chunks.delete(otherId);
-                }
-              }
+              this.purgeProgressiveChunks(id);
             }
             entry = {
               total: totalChunks,

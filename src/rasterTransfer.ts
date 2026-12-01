@@ -9,8 +9,9 @@ import type { Raster, Response } from "./types";
 import { navigationTrace } from "./navigationTiming.ts";
 import { pointBufferSize } from "./phaseGuidePoints.ts";
 import {
-  getProgressiveRasterBytes,
+  claimProgressiveRasterBytes,
   isProgressiveIncomplete,
+  subscribeProgressiveComplete,
 } from "./webTransport.ts";
 
 // Bound retained source buffers, including images we have just browsed away from.
@@ -119,6 +120,9 @@ export class RasterTransfer {
     this.invoke = invoke;
     this.buffers = new ByteCache(maxBytes, maxEntries);
     this.products = new ByteCache(maxProductBytes, 2);
+    subscribeProgressiveComplete((id, bytes) => {
+      this.remember(id, bytes);
+    });
   }
   private remember(id: string, data: RasterBytes) {
     const owner = data instanceof ArrayBuffer ? data : data.buffer;
@@ -231,10 +235,10 @@ export class RasterTransfer {
         size > frame.byteLength - offset
       )
         throw Error("Truncated binary image buffer.");
-      const progressiveBytes = getProgressiveRasterBytes(id);
+      const claimed = claimProgressiveRasterBytes(id);
       const data =
-        progressiveBytes && progressiveBytes.byteLength === size
-          ? progressiveBytes
+        claimed && claimed.bytes.byteLength === size
+          ? claimed.bytes
           : (known.get(id) ??
             this.buffers.get(id) ??
             // Preloaded corrections need standalone storage to remain cacheable
@@ -245,7 +249,7 @@ export class RasterTransfer {
               : new Uint8Array(frame, offset, size)));
       incoming.set(id, data);
       // Do not cache or advertise an incomplete progressive pass under the
-      // full-resolution content hash; once Pass 3 finishes it is complete.
+      // full-resolution content hash; once Pass 3 finishes it is promoted.
       if (!isProgressiveIncomplete(id)) {
         this.remember(id, data);
       }

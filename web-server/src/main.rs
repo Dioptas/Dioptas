@@ -585,23 +585,24 @@ async fn send_reply_frames_cancellable(
 }
 
 fn action_supersedes_progressive(action: &str) -> bool {
-    matches!(
+    // Only explicit read-only / non-image-replacing queries keep an in-flight
+    // progressive refinement alive; everything else supersedes it.
+    !matches!(
         action,
-        "open_image"
-            | "open_external_frame"
-            | "map_select"
-            | "batch_select"
-            | "next_image"
-            | "integration_navigation"
-            | "scxrd_frame"
-            | "new_project"
-            | "load_project"
-            | "select_configuration"
-            | "select_image_source"
-            | "reset_calibration"
-            | "euxfel_open_run"
-            | "euxfel_step_run"
-            | "euxfel_configure"
+        "progress"
+            | "pixel"
+            | "validation_position"
+            | "image_levels"
+            | "map_levels"
+            | "batch_levels"
+            | "map_display"
+            | "map_snapshot"
+            | "batch_snapshot"
+            | "integration_diagnostics"
+            | "integration_phase_guides"
+            | "integration_correction_preview"
+            | "integration_correction_preload"
+            | "display_products"
     )
 }
 
@@ -897,6 +898,7 @@ async fn handle_socket(
     let (out_tx, mut out_rx) = mpsc::channel::<Message>(64);
     let progressive_gen = Arc::new(std::sync::atomic::AtomicU64::new(0));
     let progressive_msg_id = Arc::new(std::sync::atomic::AtomicU64::new(0x4000_0000));
+    let progressive_send_lock = Arc::new(tokio::sync::Mutex::new(()));
 
     let writer = tokio::spawn(async move {
         while let Some(msg) = out_rx.recv().await {
@@ -991,6 +993,7 @@ async fn handle_socket(
                 }
 
                 if let Some(action) = euxfel_action {
+                    progressive_gen.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
                     let expected_gen = euxfel_bridge.generation();
                     let euxfel_bridge = euxfel_bridge.clone();
                     let session = session.clone();
@@ -1057,6 +1060,7 @@ async fn handle_socket(
                 let out_tx = out_tx.clone();
                 let progressive_gen = progressive_gen.clone();
                 let progressive_msg_id = progressive_msg_id.clone();
+                let progressive_send_lock = progressive_send_lock.clone();
                 let supersedes = action_supersedes_progressive(&req.action);
                 let my_gen = if supersedes {
                     progressive_gen.fetch_add(1, std::sync::atomic::Ordering::AcqRel) + 1
@@ -1135,9 +1139,9 @@ async fn handle_socket(
                         );
                     }
                     if !progressive_specs.is_empty() {
-                        // Associate refinement with the generation captured at
-                        // dispatch so a slow non-superseding reply (e.g. `state`)
-                        // never cancels a newer image's progressive passes.
+                        // Serialize progressive sends per socket so chunked passes
+                        // from concurrent replies can never interleave on `out_tx`.
+                        let _send_guard = progressive_send_lock.lock().await;
                         let pass_gen = my_gen;
                         'passes: for pass in [2u8, 3u8] {
                             if progressive_gen.load(std::sync::atomic::Ordering::Acquire)
