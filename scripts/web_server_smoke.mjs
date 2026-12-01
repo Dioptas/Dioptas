@@ -184,12 +184,13 @@ try {
     const pixelBytes = reply.byteLength - 13 - headerLen;
     return {
       ok: header.result?.ok,
+      error: header.result?.error,
       shape: header.result?.state?.shape,
       pixelBytes,
       sourcesCount: header.result?.state?.imageSources?.length ?? 0,
     };
   }, npyPath);
-  assert.equal(extCheck.ok, true);
+  assert.equal(extCheck.ok, true, `open_external_frame failed: ${extCheck.error}`);
   assert.deepEqual(extCheck.shape, [16, 16]);
   assert.ok(extCheck.pixelBytes >= 16 * 16 * 4, "expected decoded float32 pixels");
   assert.equal(extCheck.sourcesCount, 1);
@@ -201,6 +202,13 @@ try {
   const dialog = page.getByRole("dialog", { name: /Open Detector images/i });
   await dialog.waitFor({ state: "visible", timeout: 10000 });
   const pathBox = dialog.getByRole("textbox", { name: /Server directory path/i });
+  await page.waitForFunction(
+    () => {
+      const el = document.querySelector('input[aria-label="Server directory path"]');
+      return Boolean(el && el.value.length > 0);
+    },
+    { timeout: 10000 },
+  );
   assert.ok((await pathBox.inputValue()).length > 0);
 
   // Cancel the server file dialog cleanly.

@@ -169,19 +169,15 @@ export function resolveWebSocketUrl(): string {
   return url.toString();
 }
 
-async function decodeWirePayload(
-  buffer: ArrayBuffer,
-  flags: number,
+async function decodeWireBody(
+  body: ArrayBuffer,
+  deflateRaw: boolean,
 ): Promise<ArrayBuffer> {
-  const body = buffer.slice(9);
-  if (flags === 0) return body;
-  if (flags === 1) {
-    const stream = new Blob([body])
-      .stream()
-      .pipeThrough(new DecompressionStream("deflate-raw"));
-    return new Response(stream).arrayBuffer();
-  }
-  throw new Error(`Unsupported dioptas-web compression flag: ${flags}`);
+  if (!deflateRaw) return body;
+  const stream = new Blob([body])
+    .stream()
+    .pipeThrough(new DecompressionStream("deflate-raw"));
+  return new Response(stream).arrayBuffer();
 }
 
 type ChooserHandler = (
@@ -227,6 +223,14 @@ interface PendingCall {
   reject: (error: Error) => void;
 }
 
+interface ChunkAssembly {
+  total: number;
+  deflateRaw: boolean;
+  parts: (Uint8Array | undefined)[];
+  received: number;
+  totalBytes: number;
+}
+
 export class WebSocketTransport {
   private socket: WebSocket | null = null;
   private connecting: Promise<WebSocket> | null = null;
@@ -234,6 +238,30 @@ export class WebSocketTransport {
   private sessionLost = false;
   private nextId = 1;
   private pending = new Map<number, PendingCall>();
+  private chunks = new Map<number, ChunkAssembly>();
+
+  private deliverMessage(id: number, body: ArrayBuffer, deflateRaw: boolean) {
+    if (id === 0) {
+      void decodeWireBody(body, deflateRaw).then((buf) => {
+        const res = inspectHeaderResult(buf);
+        const msg =
+          typeof res?.error === "string"
+            ? res.error
+            : "Dioptas server failed to start the processor.";
+        const err = new Error(msg);
+        for (const waiter of this.pending.values()) waiter.reject(err);
+        this.pending.clear();
+        this.chunks.clear();
+      });
+      return;
+    }
+    const waiter = this.pending.get(id);
+    if (!waiter) return;
+    this.pending.delete(id);
+    void decodeWireBody(body, deflateRaw).then(waiter.resolve, (err) =>
+      waiter.reject(err instanceof Error ? err : new Error(String(err))),
+    );
+  }
 
   private connect(): Promise<WebSocket> {
     if (this.sessionLost) {
@@ -284,6 +312,7 @@ export class WebSocketTransport {
         );
         for (const waiter of this.pending.values()) waiter.reject(error);
         this.pending.clear();
+        this.chunks.clear();
       };
       ws.onmessage = (event) => {
         if (!(event.data instanceof ArrayBuffer) || event.data.byteLength < 9) {
@@ -294,27 +323,45 @@ export class WebSocketTransport {
         const high = view.getUint32(4, true);
         const id = low + high * 0x1_0000_0000;
         const flags = view.getUint8(8);
-        if (id === 0) {
-          void decodeWirePayload(event.data, flags).then((buf) => {
-            const res = inspectHeaderResult(buf);
-            const msg =
-              typeof res?.error === "string"
-                ? res.error
-                : "Dioptas server failed to start the processor.";
-            const err = new Error(msg);
-            for (const waiter of this.pending.values()) waiter.reject(err);
-            this.pending.clear();
-          });
+
+        if (flags === 0 || flags === 1) {
+          this.deliverMessage(id, event.data.slice(9), flags === 1);
           return;
         }
-        const waiter = this.pending.get(id);
-        if (!waiter) return;
-        this.pending.delete(id);
-        void decodeWirePayload(event.data, flags).then(
-          waiter.resolve,
-          (err) =>
-            waiter.reject(err instanceof Error ? err : new Error(String(err))),
-        );
+
+        if ((flags === 2 || flags === 3) && event.data.byteLength >= 17) {
+          const chunkIndex = view.getUint32(9, true);
+          const totalChunks = view.getUint32(13, true);
+          if (totalChunks === 0 || chunkIndex >= totalChunks) return;
+          const slice = new Uint8Array(event.data, 17);
+          let entry = this.chunks.get(id);
+          if (!entry || entry.total !== totalChunks) {
+            entry = {
+              total: totalChunks,
+              deflateRaw: flags === 3,
+              parts: new Array<Uint8Array | undefined>(totalChunks),
+              received: 0,
+              totalBytes: 0,
+            };
+            this.chunks.set(id, entry);
+          }
+          if (!entry.parts[chunkIndex]) {
+            entry.parts[chunkIndex] = slice;
+            entry.received += 1;
+            entry.totalBytes += slice.byteLength;
+          }
+          if (entry.received === entry.total) {
+            this.chunks.delete(id);
+            const merged = new Uint8Array(entry.totalBytes);
+            let offset = 0;
+            for (const part of entry.parts) {
+              if (!part) return;
+              merged.set(part, offset);
+              offset += part.byteLength;
+            }
+            this.deliverMessage(id, merged.buffer, entry.deflateRaw);
+          }
+        }
       };
     });
     return this.connecting;

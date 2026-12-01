@@ -116,6 +116,7 @@ def setup_dioptas() -> dict:
         "launcher_entry": {
             "enabled": True,
             "title": "Dioptas",
+            "category": "Other",
             "icon_path": str(icon_path),
         },
     }

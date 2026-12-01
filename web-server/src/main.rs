@@ -69,14 +69,20 @@ struct WsRequest {
 
 const FLAG_RAW: u8 = 0;
 const FLAG_DEFLATE_RAW: u8 = 1;
+const FLAG_CHUNK_RAW: u8 = 2;
+const FLAG_CHUNK_DEFLATE_RAW: u8 = 3;
 const COMPRESS_MIN_BYTES: usize = 64 * 1024;
+/// Keep every WebSocket frame well below Tornado / jupyter-server-proxy's 10 MiB limit
+/// (and typical nginx/JupyterHub proxy caps), even for 33-64 MiB Varex/Eiger frames.
+const MAX_WS_CHUNK_BYTES: usize = 2 * 1024 * 1024;
 
 #[derive(Deserialize, Default)]
 struct WsQuery {
     compress: Option<String>,
 }
 
-fn frame_reply(client_id: u64, packet: &[u8], allow_deflate: bool) -> Vec<u8> {
+fn frame_reply(client_id: u64, packet: &[u8], allow_deflate: bool) -> Vec<Vec<u8>> {
+    let mut compressed_buf: Option<Vec<u8>> = None;
     if allow_deflate && packet.len() >= COMPRESS_MIN_BYTES {
         let mut encoder =
             DeflateEncoder::new(Vec::with_capacity(packet.len() / 2), Compression::fast());
@@ -84,18 +90,53 @@ fn frame_reply(client_id: u64, packet: &[u8], allow_deflate: bool) -> Vec<u8> {
             && let Ok(compressed) = encoder.finish()
             && compressed.len() < (packet.len() * 9) / 10
         {
-            let mut out = Vec::with_capacity(9 + compressed.len());
-            out.extend_from_slice(&client_id.to_le_bytes());
-            out.push(FLAG_DEFLATE_RAW);
-            out.extend_from_slice(&compressed);
-            return out;
+            compressed_buf = Some(compressed);
         }
     }
-    let mut out = Vec::with_capacity(9 + packet.len());
-    out.extend_from_slice(&client_id.to_le_bytes());
-    out.push(FLAG_RAW);
-    out.extend_from_slice(packet);
-    out
+
+    let (is_deflate, body): (bool, &[u8]) = match compressed_buf.as_deref() {
+        Some(c) => (true, c),
+        None => (false, packet),
+    };
+
+    if body.len() <= MAX_WS_CHUNK_BYTES {
+        let mut out = Vec::with_capacity(9 + body.len());
+        out.extend_from_slice(&client_id.to_le_bytes());
+        out.push(if is_deflate {
+            FLAG_DEFLATE_RAW
+        } else {
+            FLAG_RAW
+        });
+        out.extend_from_slice(body);
+        return vec![out];
+    }
+
+    let flag = if is_deflate {
+        FLAG_CHUNK_DEFLATE_RAW
+    } else {
+        FLAG_CHUNK_RAW
+    };
+    let total_chunks = body.len().div_ceil(MAX_WS_CHUNK_BYTES) as u32;
+    body.chunks(MAX_WS_CHUNK_BYTES)
+        .enumerate()
+        .map(|(index, chunk)| {
+            let mut out = Vec::with_capacity(17 + chunk.len());
+            out.extend_from_slice(&client_id.to_le_bytes());
+            out.push(flag);
+            out.extend_from_slice(&(index as u32).to_le_bytes());
+            out.extend_from_slice(&total_chunks.to_le_bytes());
+            out.extend_from_slice(chunk);
+            out
+        })
+        .collect()
+}
+
+async fn send_reply_frames(out_tx: &mpsc::Sender<Message>, frames: Vec<Vec<u8>>) {
+    for frame in frames {
+        if out_tx.send(Message::Binary(frame.into())).await.is_err() {
+            break;
+        }
+    }
 }
 
 /// Escape JSON for safe inline `<script>` embedding (prevents `</script>` breakout).
@@ -341,9 +382,9 @@ async fn handle_socket(socket: WebSocket, state: AppState, allow_deflate: bool) 
         Err(error) => {
             let (mut sender, _) = socket.split();
             let packet = metadata_packet(json!({ "ok": false, "error": error }));
-            let _ = sender
-                .send(Message::Binary(frame_reply(0, &packet, false).into()))
-                .await;
+            for frame in frame_reply(0, &packet, false) {
+                let _ = sender.send(Message::Binary(frame.into())).await;
+            }
             let _ = sender.close().await;
             return;
         }
@@ -372,9 +413,7 @@ async fn handle_socket(socket: WebSocket, state: AppState, allow_deflate: bool) 
                             "ok": false,
                             "error": format!("Invalid request JSON: {error}")
                         }));
-                        let _ = out_tx
-                            .send(Message::Binary(frame_reply(0, &packet, false).into()))
-                            .await;
+                        send_reply_frames(&out_tx, frame_reply(0, &packet, false)).await;
                         continue;
                     }
                 };
@@ -394,9 +433,7 @@ async fn handle_socket(socket: WebSocket, state: AppState, allow_deflate: bool) 
                                 "ok": false,
                                 "error": "EXtra-data integration is not enabled on this server."
                             }));
-                            let _ = out_tx
-                                .send(Message::Binary(frame_reply(req.id, &packet, false).into()))
-                                .await;
+                            send_reply_frames(&out_tx, frame_reply(req.id, &packet, false)).await;
                             continue;
                         }
                         let mut obj = payload.clone();
@@ -477,7 +514,7 @@ async fn handle_socket(socket: WebSocket, state: AppState, allow_deflate: bool) 
                                 false,
                             )
                         });
-                        let _ = out_tx.send(Message::Binary(framed.into())).await;
+                        send_reply_frames(&out_tx, framed).await;
                     });
                     continue;
                 }
@@ -488,9 +525,7 @@ async fn handle_socket(socket: WebSocket, state: AppState, allow_deflate: bool) 
                     let packet = metadata_packet(json!({
                         "__dioptas_web_chooser": chooser,
                     }));
-                    let _ = out_tx
-                        .send(Message::Binary(frame_reply(req.id, &packet, false).into()))
-                        .await;
+                    send_reply_frames(&out_tx, frame_reply(req.id, &packet, false)).await;
                     continue;
                 }
 
@@ -538,7 +573,7 @@ async fn handle_socket(socket: WebSocket, state: AppState, allow_deflate: bool) 
                             false,
                         )
                     });
-                    let _ = out_tx.send(Message::Binary(framed.into())).await;
+                    send_reply_frames(&out_tx, framed).await;
                 });
             }
             Message::Ping(payload) => {
@@ -816,5 +851,25 @@ mod tests {
             HeaderValue::from_static("https://evil.example"),
         );
         assert!(check_ws_origin(&bad_headers).is_err());
+    }
+
+    #[test]
+    fn frame_reply_chunks_large_payloads_under_two_mib() {
+        let payload = vec![42u8; 5 * 1024 * 1024];
+        let frames = frame_reply(7, &payload, false);
+        assert_eq!(frames.len(), 3);
+        let mut reassembled = Vec::new();
+        for (i, frame) in frames.iter().enumerate() {
+            assert!(frame.len() <= MAX_WS_CHUNK_BYTES + 17);
+            assert_eq!(u64::from_le_bytes(frame[..8].try_into().unwrap()), 7);
+            assert_eq!(frame[8], FLAG_CHUNK_RAW);
+            assert_eq!(
+                u32::from_le_bytes(frame[9..13].try_into().unwrap()),
+                i as u32
+            );
+            assert_eq!(u32::from_le_bytes(frame[13..17].try_into().unwrap()), 3);
+            reassembled.extend_from_slice(&frame[17..]);
+        }
+        assert_eq!(reassembled, payload);
     }
 }
