@@ -97,6 +97,7 @@
 }
 
 .server-file-places-heading {
+  flex-shrink: 0;
   font-size: var(--text-meta);
   font-weight: 600;
   text-transform: uppercase;
@@ -106,6 +107,7 @@
 }
 
 .server-file-place-row {
+  flex-shrink: 0;
   display: flex;
   align-items: center;
   gap: 2px;
@@ -113,7 +115,8 @@
 }
 
 .server-file-place {
-  flex: 1 1 auto;
+  flex: 0 0 auto;
+  width: 100%;
   min-width: 0;
   justify-content: flex-start;
   gap: 6px;
@@ -121,6 +124,11 @@
   border-radius: 3px;
   font-size: var(--text-small);
   text-align: left;
+}
+
+.server-file-place-row > .server-file-place {
+  flex: 1 1 auto;
+  width: auto;
 }
 
 .server-file-place.active {

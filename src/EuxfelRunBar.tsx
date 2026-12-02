@@ -1,5 +1,5 @@
-import { useEffect, useState } from "react";
-import { ChevronLeft, ChevronRight } from "lucide-react";
+import { useEffect, useRef, useState } from "react";
+import { ChevronLeft, ChevronRight, SkipForward } from "lucide-react";
 import { Button, Input, Portal, Select } from "./ui";
 import {
   isEuxfelEnabled,
@@ -19,6 +19,15 @@ export function EuxfelRunBar() {
   const [error, setError] = useState("");
   const [offsetDraft, setOffsetDraft] = useState("0");
   const [windowDraft, setWindowDraft] = useState("0");
+  const [autoLatest, setAutoLatest] = useState(false);
+  const [pendingRun, setPendingRun] = useState<number | null>(null);
+  const pollInFlight = useRef(false);
+  const busyRef = useRef(false);
+  const hasState = state !== null;
+
+  useEffect(() => {
+    busyRef.current = busy;
+  }, [busy]);
 
   useEffect(() => {
     if (!isEuxfelEnabled()) return;
@@ -27,11 +36,48 @@ export function EuxfelRunBar() {
       if (next) {
         setOffsetDraft(String(next.pulsePicker.offset));
         setWindowDraft(String(next.pulsePicker.window));
+        setPendingRun(null);
       } else {
         setError("");
+        setPendingRun(null);
+        setAutoLatest(false);
       }
     });
   }, []);
+
+  useEffect(() => {
+    if (!isEuxfelEnabled() || !autoLatest || !hasState) {
+      setPendingRun(null);
+      return;
+    }
+    let cancelled = false;
+    const poll = async () => {
+      if (cancelled || pollInFlight.current || busyRef.current) return;
+      pollInFlight.current = true;
+      try {
+        const res = await runEuxfelAction("euxfel_poll_latest", {});
+        if (cancelled) return;
+        if (!res.ok && res.error) {
+          setError(res.error);
+        } else {
+          setError(res.pendingError ?? "");
+          setPendingRun(res.pendingRun ?? null);
+        }
+      } catch {
+        // Transient poll errors retry on the next tick.
+      } finally {
+        pollInFlight.current = false;
+      }
+    };
+    void poll();
+    const timer = window.setInterval(() => {
+      void poll();
+    }, 4000);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
+  }, [autoLatest, hasState]);
 
   if (!isEuxfelEnabled() || !state) return null;
 
@@ -82,11 +128,25 @@ export function EuxfelRunBar() {
   };
 
   const stepRun = async (direction: -1 | 1) => {
+    if (direction < 0) setAutoLatest(false);
     setBusy(true);
     setError("");
     try {
       const res = await runEuxfelAction("euxfel_step_run", { direction });
       if (!res.ok) setError(res.error ?? "Could not switch EuXFEL run.");
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const openLatestRun = async () => {
+    setBusy(true);
+    setError("");
+    try {
+      const res = await runEuxfelAction("euxfel_open_latest", {});
+      if (!res.ok) setError(res.error ?? "Could not load latest EuXFEL run.");
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
     } finally {
@@ -116,6 +176,25 @@ export function EuxfelRunBar() {
           onClick={() => void stepRun(1)}
         >
           <ChevronRight size={14} />
+        </Button>
+        <Button
+          type="button"
+          aria-label="Jump to latest EuXFEL run"
+          title="Jump to latest EuXFEL run"
+          disabled={busy}
+          onClick={() => void openLatestRun()}
+        >
+          <SkipForward size={14} />
+        </Button>
+        <Button
+          type="button"
+          variant={autoLatest ? "primary" : undefined}
+          aria-pressed={autoLatest}
+          title="Automatically load new runs as they appear in this proposal"
+          disabled={busy}
+          onClick={() => setAutoLatest((prev) => !prev)}
+        >
+          {autoLatest ? "Auto: On" : "Auto"}
         </Button>
 
       <span className="euxfel-run-meta">
@@ -222,6 +301,12 @@ export function EuxfelRunBar() {
           <option value="mean">Train mean</option>
           <option value="sum">Train sum</option>
         </Select>
+      )}
+
+      {pendingRun !== null && !error && (
+        <span className="euxfel-run-meta">
+          Waiting for r{String(pendingRun).padStart(4, "0")}…
+        </span>
       )}
 
       {error && (

@@ -726,6 +726,36 @@ function ServerFileDialogModal({
             >
               {euxfelLoading ? "Loading…" : "List Runs"}
             </Button>
+            <Button
+              type="button"
+              disabled={euxfelLoading || !proposalInput.trim()}
+              title="Open the newest run in this proposal"
+              onClick={() => {
+                const propNum = Number(
+                  proposalInput.trim().replace(/^p/i, ""),
+                );
+                if (!Number.isInteger(propNum) || propNum <= 0) {
+                  setEuxfelError("Enter a valid numeric proposal (e.g. 3045).");
+                  return;
+                }
+                try {
+                  localStorage.setItem(EUXFEL_PROPOSAL_KEY, String(propNum));
+                } catch {
+                  // ignore
+                }
+                onDone(
+                  {
+                    euxfelRun: {
+                      proposal: propNum,
+                      data: euxfelDataType,
+                    },
+                  },
+                  currentDir,
+                );
+              }}
+            >
+              Open Latest
+            </Button>
             <Input
               className="server-file-path-input"
               aria-label="Filter runs"

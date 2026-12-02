@@ -1270,9 +1270,11 @@ enum EuxfelAction {
     StepRun { direction: i64 },
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_euxfel_step(
     euxfel_bridge: Arc<euxfel::EuxfelSessionBridge>,
     session: Arc<ProcessorSession>,
+    progressive_gen: Arc<std::sync::atomic::AtomicU64>,
     action: EuxfelAction,
     expected_gen: u64,
     defer_integration: bool,
@@ -1331,9 +1333,16 @@ async fn run_euxfel_step(
         Err(error) => return metadata_packet(json!({ "ok": false, "error": error.to_string() })),
     };
 
-    if reply["ok"].as_bool() != Some(true) {
+    if reply["ok"].as_bool() != Some(true) || reply["unchanged"].as_bool() == Some(true) {
         return metadata_packet(reply);
     }
+    // Re-check generation right before mutating dioptas-processor so a slow poll
+    // can never overwrite a local file or project opened while GPFS was busy.
+    if euxfel_bridge.generation() != expected_gen {
+        return metadata_packet(json!({ "ok": true, "cancelled": true }));
+    }
+    // Only cancel in-flight progressive passes once we actually have a new frame to load.
+    progressive_gen.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
 
     let data_path = reply["dataPath"].as_str().unwrap_or("").to_owned();
     let display_path = reply["displayPath"].as_str().unwrap_or("").to_owned();
@@ -1483,7 +1492,8 @@ async fn handle_socket(
                 let defer_integration = payload["defer_integration"].as_bool().unwrap_or(false);
                 let mut euxfel_action: Option<EuxfelAction> = None;
                 match req.action.as_str() {
-                    "euxfel_open_run" | "euxfel_configure" | "euxfel_step_run" => {
+                    "euxfel_open_run" | "euxfel_configure" | "euxfel_step_run"
+                    | "euxfel_open_latest" | "euxfel_poll_latest" => {
                         if !euxfel_bridge.enabled() {
                             let packet = metadata_packet(json!({
                                 "ok": false,
@@ -1494,11 +1504,49 @@ async fn handle_socket(
                             continue;
                         }
                         let mut obj = payload.clone();
-                        obj["op"] = json!(match req.action.as_str() {
-                            "euxfel_open_run" => "open_run",
-                            "euxfel_configure" => "configure",
-                            _ => "step_run",
-                        });
+                        match req.action.as_str() {
+                            "euxfel_open_run" => {
+                                obj["op"] = json!("open_run");
+                            }
+                            "euxfel_configure" => {
+                                obj["op"] = json!("configure");
+                            }
+                            "euxfel_step_run" => {
+                                obj["op"] = json!("step_run");
+                            }
+                            "euxfel_open_latest" => {
+                                if euxfel_bridge.active().is_none() {
+                                    let packet = metadata_packet(json!({
+                                        "ok": false,
+                                        "error": "No EuXFEL run is active."
+                                    }));
+                                    send_reply_frames(
+                                        &out_tx,
+                                        frame_reply(req.id, &packet, false, false),
+                                    )
+                                    .await;
+                                    continue;
+                                }
+                                obj["op"] = json!("open_latest");
+                                obj["onlyIfNewer"] = json!(false);
+                            }
+                            _ => {
+                                if euxfel_bridge.active().is_none() {
+                                    let packet = metadata_packet(json!({
+                                        "ok": true,
+                                        "unchanged": true
+                                    }));
+                                    send_reply_frames(
+                                        &out_tx,
+                                        frame_reply(req.id, &packet, false, false),
+                                    )
+                                    .await;
+                                    continue;
+                                }
+                                obj["op"] = json!("open_latest");
+                                obj["onlyIfNewer"] = json!(true);
+                            }
+                        }
                         euxfel_action = Some(EuxfelAction::Direct(obj));
                     }
                     "select_image_source" if euxfel_bridge.active().is_some() => {
@@ -1543,15 +1591,16 @@ async fn handle_socket(
                 }
 
                 if let Some(action) = euxfel_action {
-                    progressive_gen.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
                     let expected_gen = euxfel_bridge.generation();
                     let euxfel_bridge = euxfel_bridge.clone();
                     let session = session.clone();
+                    let progressive_gen = progressive_gen.clone();
                     let out_tx = out_tx.clone();
                     tokio::spawn(async move {
                         let packet = run_euxfel_step(
                             euxfel_bridge,
                             session,
+                            progressive_gen,
                             action,
                             expected_gen,
                             defer_integration,
