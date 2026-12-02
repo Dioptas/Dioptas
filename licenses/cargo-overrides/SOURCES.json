@@ -187,6 +187,14 @@
       "url": "https://raw.githubusercontent.com/madsmtm/objc2/d7d2fa23ceaa5e6096c923b081040e5d81b3b9df/LICENSE.md"
     }
   ],
+  "peritheos@0.18.0": [
+    {
+      "basis": "Repository-level MIT license at the published crate's exact .cargo_vcs_info.json revision (v0.18.0); omitted from the crate archive.",
+      "file": "CPrescher-peritheos-56ecb754a9e8-LICENSE",
+      "sha256": "26ff8edfe960193c21fbf88576092028956546e9ae57da676186edc54f5c5740",
+      "url": "https://raw.githubusercontent.com/CPrescher/peritheos/56ecb754a9e82f867e198c23a27a1e40bc1bb110/LICENSE"
+    }
+  ],
   "selectors@0.38.0": [
     {
       "basis": "https://github.com/servo/stylo/blob/572ecba2d1600e7c3d490586692a209faf703baa/selectors/lib.rs lines 1-3 identify this license; source is also available from the original crate archive.",
