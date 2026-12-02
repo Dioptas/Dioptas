@@ -16,7 +16,7 @@ dioptrin = []
 [dependencies]
 dioptas-contract = { path = "../contract" }
 dioptrin-io = { git = "https://github.com/CPrescher/dioptrin-io", tag = "v0.4.4", features = ["wrappers", "hdf5", "containers", "bruker", "oxford", "raxis", "fixed", "fit2d", "kcd", "mpa", "esperanto", "mar345", "xsd"] }
-dioptrin = { git = "https://github.com/CPrescher/Dioptrin", tag = "v0.20.3", default-features = false }
+dioptrin = { version = "0.20.3", default-features = false }
 half = "2"
 serde = { version = "1", features = ["derive", "rc"] }
 # Preserve the established ordering of plugin controls in embedded schemas.
@@ -25,13 +25,13 @@ dunce = "1.0.5"
 sha2 = "0.10"
 tempfile = "3"
 time = { version = "0.3", features = ["formatting"] }
-phasesmith-core = { git = "https://github.com/CPrescher/PhaseSmith", rev = "7e5f0731be6dd9ae2005aa2b4b34776071d78408" }
-phasesmith-crystallography = { git = "https://github.com/CPrescher/PhaseSmith", rev = "7e5f0731be6dd9ae2005aa2b4b34776071d78408" }
-phasesmith-io = { git = "https://github.com/CPrescher/PhaseSmith", rev = "7e5f0731be6dd9ae2005aa2b4b34776071d78408" }
-phasesmith-model = { git = "https://github.com/CPrescher/PhaseSmith", rev = "7e5f0731be6dd9ae2005aa2b4b34776071d78408" }
-phasesmith-single-crystal = { git = "https://github.com/CPrescher/PhaseSmith", rev = "7e5f0731be6dd9ae2005aa2b4b34776071d78408", default-features = false, features = ["spots", "solution"] }
-phasesmith-persistence = { git = "https://github.com/CPrescher/PhaseSmith", rev = "7e5f0731be6dd9ae2005aa2b4b34776071d78408" }
-phasesmith-workflows = { git = "https://github.com/CPrescher/PhaseSmith", rev = "7e5f0731be6dd9ae2005aa2b4b34776071d78408", features = ["single-crystal"] }
+phasesmith-core = "0.9.0"
+phasesmith-crystallography = "0.9.0"
+phasesmith-io = "0.9.0"
+phasesmith-model = "0.9.0"
+phasesmith-single-crystal = { version = "0.9.0", default-features = false, features = ["spots", "solution"] }
+phasesmith-persistence = "0.9.0"
+phasesmith-workflows = { version = "0.9.0", features = ["single-crystal"] }
 peritheos = { git = "https://github.com/CPrescher/peritheos", rev = "3c79b1aedf28c348a49cc22d9f24d92895546283" }
 nalgebra = "0.35"
 tiff = "0.8"
@@ -51,10 +51,10 @@ xraydb = { version = "=0.4.1", default-features = false }
 sha2 = { version = "0.10", features = ["asm"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
-dioptrin = { git = "https://github.com/CPrescher/Dioptrin", tag = "v0.20.3", default-features = false, features = ["metal"] }
+dioptrin = { version = "0.20.3", default-features = false, features = ["metal"] }
 
 [target.'cfg(any(target_os = "windows", target_os = "linux"))'.dependencies]
-dioptrin = { git = "https://github.com/CPrescher/Dioptrin", tag = "v0.20.3", default-features = false, features = ["cuda"] }
+dioptrin = { version = "0.20.3", default-features = false, features = ["cuda"] }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
