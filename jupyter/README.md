@@ -14,7 +14,7 @@ pip install dioptas_jupyter-*.whl
 pip install --user dioptas_jupyter-*.whl
 ```
 
-Restart your JupyterLab/JupyterHub server, click **`+`** to open the Launcher, and click **Dioptas** (under **Other**).
+Restart your JupyterLab/JupyterHub server, click **`+`** to open the Launcher, and click **Dioptas** (under **Notebook**).
 
 ## One-command build and install from source
 

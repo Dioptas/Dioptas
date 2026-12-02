@@ -210,47 +210,13 @@ def execute_plan(plan: InstallPlan, *, dry_run: bool, repo_root: Path = REPO_ROO
             _run(cmd, cwd=repo_root)
 
 
-def _install_editable_labextension(
-    *,
-    user: bool,
-    jupyter_dir: Path = JUPYTER_DIR,
-    prefix: Path | None = None,
-) -> None:
-    """Install the prebuilt JupyterLab extension into share/jupyter/labextensions for editable mode."""
-    import site
-
-    src = jupyter_dir / "dioptas_jupyter" / "labextension"
-    if not (src / "package.json").is_file():
-        return
-    if prefix is not None:
-        base = prefix
-    elif user:
-        base = Path(site.getuserbase())
-    else:
-        base = Path(sys.prefix)
-    dst_parent = base / "share" / "jupyter" / "labextensions"
-    dst_parent.mkdir(parents=True, exist_ok=True)
-    dst = dst_parent / "dioptas-jupyter-labextension"
-    if dst.is_symlink() or dst.is_file():
-        dst.unlink()
-    elif dst.is_dir():
-        shutil.rmtree(dst)
-    shutil.copytree(src, dst)
-
-
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
     plan = build_plan(args)
     if not args.dry_run:
         check_prerequisites(args)
     execute_plan(plan, dry_run=args.dry_run)
-    if args.dry_run and args.editable:
-        print(
-            "[dry-run] copy dioptas_jupyter/labextension -> share/jupyter/labextensions/dioptas-jupyter-labextension"
-        )
     if not args.dry_run:
-        if args.editable:
-            _install_editable_labextension(user=args.user)
         if args.wheel:
             print(f"Built wheel in {JUPYTER_DIR / 'dist'}")
         else:

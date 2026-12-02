@@ -11,47 +11,10 @@ import importlib.util
 import os
 import secrets
 import shutil
-import site
 import sys
 from pathlib import Path
 
 _PKG_DIR = Path(__file__).resolve().parent
-_LABEXTENSION_NAME = "dioptas-jupyter-labextension"
-
-
-def _has_prebuilt_labextension() -> bool:
-    """Return True when the prebuilt JupyterLab Launcher/Menu extension is installed."""
-    if os.environ.get("DIOPTAS_SERVER_PROXY_LAUNCHER") == "1":
-        return False
-    try:
-        from jupyter_core.paths import jupyter_path  # type: ignore[import-not-found]
-
-        for labext_dir in jupyter_path("labextensions"):
-            if (Path(labext_dir) / _LABEXTENSION_NAME / "package.json").is_file():
-                return True
-        return False
-    except Exception:
-        pass
-
-    roots = [Path(sys.prefix)]
-    if getattr(site, "ENABLE_USER_SITE", False):
-        try:
-            user_base = site.getuserbase()
-        except Exception:
-            user_base = getattr(site, "USER_BASE", None)
-        if user_base:
-            roots.append(Path(user_base))
-    for entry in os.environ.get("JUPYTER_PATH", "").split(os.pathsep):
-        if entry:
-            roots.append(Path(entry))
-    for root in roots:
-        for candidate in (
-            root / "share" / "jupyter" / "labextensions" / _LABEXTENSION_NAME / "package.json",
-            root / "labextensions" / _LABEXTENSION_NAME / "package.json",
-        ):
-            if candidate.is_file():
-                return True
-    return False
 
 
 def _escape_proxy_template(arg: str) -> str:
@@ -155,9 +118,9 @@ def setup_dioptas() -> dict:
         "timeout": 20,
         "new_browser_tab": True,
         "launcher_entry": {
-            "enabled": not _has_prebuilt_labextension(),
+            "enabled": True,
             "title": "Dioptas",
-            "category": "Other",
+            "category": "Notebook",
             "icon_path": str(icon_path),
         },
     }
