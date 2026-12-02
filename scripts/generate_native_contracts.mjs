@@ -24,7 +24,12 @@ const rustReference = (name) =>
   `${rustName(name)}${borrows(name) ? "<'_>" : ""}`;
 const tsType = (field) => `${field.type}${field.nullable ? " | null" : ""}`;
 const rsType = (field) => {
-  const primitive = { number: "f64", boolean: "bool", string: "&'a str" };
+  const primitive = {
+    number: "f64",
+    "number[]": "Vec<f64>",
+    boolean: "bool",
+    string: "&'a str",
+  };
   return (
     primitive[field.type] ??
     (schema.enums[field.type] ? field.type : rustName(field.type))

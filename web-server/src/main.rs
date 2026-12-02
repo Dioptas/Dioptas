@@ -746,6 +746,8 @@ fn action_supersedes_progressive(action: &str) -> bool {
             | "integration_phase_guides"
             | "integration_correction_preview"
             | "integration_correction_preload"
+            | "integration_glassure_patterns"
+            | "batch_glassure_profiles"
             | "display_products"
     )
 }
@@ -2326,5 +2328,83 @@ mod tests {
         for (idx, chunk) in raw.as_chunks::<4>().0.iter().enumerate() {
             assert_eq!(recon[idx], f32_bits_to_bf16(u32::from_le_bytes(*chunk)));
         }
+    }
+
+    #[test]
+    fn glassure_queries_do_not_supersede_progressive_transfers() {
+        assert!(!action_supersedes_progressive(
+            "integration_glassure_patterns"
+        ));
+        assert!(!action_supersedes_progressive("batch_glassure_profiles"));
+        assert!(action_supersedes_progressive("open_image"));
+    }
+
+    #[test]
+    fn bf16_encoding_preserves_f64le_buffers_at_full_precision() {
+        let f64_values = [0.0f64, -1.2345678901234567e-12, 9876543.210987654, 1e200];
+        let mut f64_bytes = Vec::with_capacity(f64_values.len() * 8 * 2500);
+        for _ in 0..2500 {
+            for val in f64_values {
+                f64_bytes.extend_from_slice(&val.to_le_bytes());
+            }
+        }
+        let header = json!({
+            "result": {
+                "ok": true,
+                "frames": [{
+                    "index": 0,
+                    "intensity": {
+                        "bufferId": "batch-f64",
+                        "dtype": "f64le",
+                        "count": f64_values.len() * 2500,
+                        "offset": 0,
+                        "length": f64_values.len() * 2500
+                    }
+                }]
+            },
+            "buffers": [{ "id": "batch-f64", "length": f64_bytes.len() }]
+        })
+        .to_string()
+        .into_bytes();
+        let mut f64_only_pkt = (header.len() as u32).to_le_bytes().to_vec();
+        f64_only_pkt.extend_from_slice(&header);
+        f64_only_pkt.extend_from_slice(&f64_bytes);
+        assert!(
+            encode_bf16_packet(&f64_only_pkt).is_none(),
+            "f64le-only Glassure packets must bypass bf16 encoding untouched"
+        );
+
+        let f32_count = 20_000usize;
+        let f32_bytes: Vec<u8> = (0..f32_count)
+            .flat_map(|i| ((i as f32) * 0.5).to_le_bytes())
+            .collect();
+        let mixed_hdr = json!({
+            "result": {
+                "ok": true,
+                "image": { "bufferId": "img-f32", "dtype": "f32le", "width": 200, "height": 100 },
+                "intensity": { "bufferId": "batch-f64", "dtype": "f64le", "count": f64_values.len() * 2500, "offset": 0, "length": f64_values.len() * 2500 }
+            },
+            "buffers": [
+                { "id": "img-f32", "length": f32_bytes.len() },
+                { "id": "batch-f64", "length": f64_bytes.len() }
+            ]
+        })
+        .to_string()
+        .into_bytes();
+        let mut mixed_pkt = (mixed_hdr.len() as u32).to_le_bytes().to_vec();
+        mixed_pkt.extend_from_slice(&mixed_hdr);
+        mixed_pkt.extend_from_slice(&f32_bytes);
+        mixed_pkt.extend_from_slice(&f64_bytes);
+
+        let encoded = encode_bf16_packet(&mixed_pkt).expect("f32 raster triggers bf16");
+        let enc_hdr_len = u32::from_le_bytes(encoded[..4].try_into().unwrap()) as usize;
+        let enc_hdr: Value = serde_json::from_slice(&encoded[4..4 + enc_hdr_len]).unwrap();
+        assert_eq!(enc_hdr["buffers"][0]["wireEncoding"], "bf16");
+        assert!(enc_hdr["buffers"][1].get("wireEncoding").is_none());
+        let f32_enc_len = enc_hdr["buffers"][0]["length"].as_u64().unwrap() as usize;
+        let f64_enc_len = enc_hdr["buffers"][1]["length"].as_u64().unwrap() as usize;
+        assert_eq!(f64_enc_len, f64_bytes.len());
+        let body = &encoded[4 + enc_hdr_len..];
+        assert_eq!(&body[f32_enc_len..f32_enc_len + f64_enc_len], f64_bytes);
     }
 }

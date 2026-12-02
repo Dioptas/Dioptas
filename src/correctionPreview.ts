@@ -59,6 +59,8 @@ export function retainsCorrectionPreview(command: string) {
     "save_project",
     "save_combined_pattern",
     "batch_snapshot",
+    "batch_glassure_profiles",
+    "integration_glassure_patterns",
     "map_snapshot",
   ].includes(command);
 }

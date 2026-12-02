@@ -425,6 +425,12 @@ impl Processing {
             .as_ref()
             .map(|p| (p.path.as_str(), p.shape, p.values.as_slice()))
     }
+    #[cfg(feature = "dioptrin")]
+    pub fn has_background(&self, shape: [usize; 2]) -> bool {
+        self.background
+            .as_ref()
+            .is_some_and(|p| p.shape == shape)
+    }
     pub fn project_flat(&self) -> Option<(&str, [usize; 2], &[f64], bool)> {
         self.flat.as_ref().map(|p| {
             (
@@ -869,6 +875,7 @@ impl Processing {
 /// I = (S - b B - o) g; V = (max(S,0) + b² max(B,0)) g².
 /// Only original counting noise is stochastic; correction maps are fixed.
 #[cfg(feature = "dioptrin")]
+#[derive(Clone)]
 pub(crate) struct SeriesProcessing {
     operations: Vec<SeriesOperation>,
     background: Option<Arc<Vec<f64>>>,
@@ -878,12 +885,26 @@ pub(crate) struct SeriesProcessing {
     factor: f64,
 }
 #[cfg(feature = "dioptrin")]
+#[derive(Clone)]
 enum SeriesOperation {
     Divide(Arc<Vec<f64>>),
     Multiply(Arc<Vec<f64>>),
 }
 #[cfg(feature = "dioptrin")]
 impl SeriesProcessing {
+    pub(crate) fn without_background(&self) -> Self {
+        Self {
+            operations: self.operations.clone(),
+            background: None,
+            scale: self.scale,
+            offset: self.offset,
+            background_poisson: self.background_poisson,
+            factor: self.factor,
+        }
+    }
+    pub(crate) fn background_plane(&self) -> Option<&Arc<Vec<f64>>> {
+        self.background.as_ref()
+    }
     pub fn apply(
         &self,
         values: &mut [f64],

@@ -4,6 +4,7 @@ import { scientificValue } from "./ScientificNumberInput";
 import { TabList } from "./TabList";
 import { useEffect, useMemo, useRef, useState } from "react";
 import {
+  ArrowUpRight,
   ChevronDown,
   ChevronLeft,
   ChevronRight,
@@ -16,6 +17,7 @@ import {
   Settings2,
   X,
 } from "lucide-react";
+import type { GlassureBridgeController } from "./useGlassureBridge";
 import { EmptyPlot } from "./EmptyPlot";
 import { DataTable, TableScroll } from "./DataTable";
 import { BatchExport } from "./BatchExport";
@@ -58,6 +60,7 @@ export function BatchView({
   onHide,
   activeImagePath,
   capture: externalCapture,
+  glassure,
 }: {
   batch: BatchData | null;
   /** Optional active renderer capture, e.g. the separate 3D view. */
@@ -81,6 +84,10 @@ export function BatchView({
   onDetach?: () => void;
   onDock?: () => void;
   onHide: () => void;
+  glassure?: Pick<
+    GlassureBridgeController,
+    "available" | "sendingBatch" | "supportsBatch" | "sendBatch"
+  >;
 }) {
   const overviewCapture = useRef<import("./batchCapture").BatchCapture | null>(
     null,
@@ -291,6 +298,29 @@ export function BatchView({
             }
             run={run}
           />
+          {glassure?.available && (
+            <Button
+              aria-label="Send batch to Glassure"
+              title={
+                !batch
+                  ? "Load a batch series first"
+                  : !batch.wavelength && batch.sourceUnit === "2th_deg"
+                    ? "Recorded wavelength required to convert 2θ batch profiles to Q"
+                    : !glassure.supportsBatch
+                      ? "Batch streaming requires Dioptas Web or JupyterLab"
+                      : "Send batch profiles to Glassure"
+              }
+              disabled={
+                !ready ||
+                !batch ||
+                glassure.sendingBatch ||
+                (!batch.wavelength && batch.sourceUnit === "2th_deg")
+              }
+              onClick={() => void glassure.sendBatch(batch?.x?.length)}
+            >
+              <ArrowUpRight size={15} aria-hidden="true" />
+            </Button>
+          )}
         </div>
         <span className="batch-folder-label" title={folder}>
           <span>{folderLabel}</span>

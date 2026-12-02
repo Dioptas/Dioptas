@@ -29,7 +29,7 @@ export type MapWindowMessage =
       batchUpdate?: import("./batchWindowState").BatchWindowUpdate;
     }
   | WindowCommandRequest
-  | { type: "response"; id: string; result: Response };
+  | { type: "response"; id: string; result: Response & { notice?: string } };
 
 /** Native notifications contain no pixels; browser popups share their opener's bridge. */
 export function mapWindowChannel(

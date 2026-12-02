@@ -40,7 +40,7 @@ impl CakeInputs {
 
 #[cfg(feature = "dioptrin")]
 #[derive(Clone, PartialEq)]
-struct DetectorKey {
+pub(super) struct DetectorKey {
     geometry: Geometry,
     shape: [usize; 2],
     mask: Vec<u8>,
@@ -49,7 +49,7 @@ struct DetectorKey {
 }
 #[cfg(feature = "dioptrin")]
 #[derive(Clone, PartialEq)]
-struct Key {
+pub(super) struct Key {
     detectors: Vec<DetectorKey>,
     unit: String,
     bins: usize,
@@ -61,7 +61,7 @@ struct Key {
 }
 #[cfg(feature = "dioptrin")]
 pub(super) struct Plans {
-    key: Key,
+    pub(super) key: Key,
     pattern: dioptrin::multi::MultiIntegrator,
     cake: dioptrin::multi::MultiIntegrator,
     compatible: Option<Vec<CompatibleDetector>>,
@@ -77,10 +77,190 @@ struct CompatibleDetector {
 }
 
 #[cfg(feature = "dioptrin")]
-type DetectorImage = (Arc<Vec<f64>>, [usize; 2], Arc<Vec<f64>>);
+fn radial_unit(unit: &str) -> dioptrin::integration::RadialUnit {
+    match unit {
+        "q_A^-1" => dioptrin::integration::RadialUnit::QAngstrom,
+        "q_nm^-1" => dioptrin::integration::RadialUnit::QNm,
+        _ => dioptrin::integration::RadialUnit::TthDeg,
+    }
+}
+
+#[cfg(feature = "dioptrin")]
+pub(super) struct CombinationDetectorState {
+    pub checkpoint: checkpoint::Checkpoint,
+    pub sub_values: Arc<Vec<f64>>,
+    pub variance: Arc<Vec<f64>>,
+    pub shape: [usize; 2],
+}
+
+#[cfg(feature = "dioptrin")]
+pub(super) type DetectorImage = (Arc<Vec<f64>>, [usize; 2], Arc<Vec<f64>>);
 
 #[cfg(feature = "dioptrin")]
 impl Plans {
+    pub(super) fn build(key: Key) -> Result<Self, String> {
+        use dioptrin::{
+            integration::{IntegrationMethod, Integrator},
+            mask::Mask,
+            multi::MultiIntegrator,
+        };
+        let unit = radial_unit(&key.unit);
+        let radial = key.radial;
+        let make = || -> Result<MultiIntegrator, String> {
+            let integrators = key
+                .detectors
+                .iter()
+                .map(
+                    |DetectorKey {
+                         geometry: g,
+                         shape,
+                         mask,
+                         supersampling: ss,
+                         ..
+                     }| {
+                        let mut integrator = Integrator::new(g.native_geometry(*shape)?)
+                            .with_method(if *ss > 1 {
+                                IntegrationMethod::Supersampled { n_ss: *ss }
+                            } else {
+                                IntegrationMethod::PixelSplit
+                            })
+                            .with_radial_unit(unit)
+                            .with_radial_range(radial[0], radial[1])
+                            .with_polarization_factor(key.polarization);
+                        integrator.set_mask(Mask {
+                            data: mask.clone(),
+                            dim1: shape[0],
+                            dim2: shape[1],
+                        });
+                        Ok(integrator)
+                    },
+                )
+                .collect::<Result<Vec<_>, String>>()?;
+            MultiIntegrator::try_new(integrators)
+        };
+        let compatible = if key.detectors.iter().any(|d| d.pyfai) {
+            Some(
+                key.detectors
+                    .iter()
+                    .map(
+                        |DetectorKey {
+                             geometry: parameters,
+                             shape,
+                             mask,
+                             supersampling: ss,
+                             pyfai,
+                         }| {
+                            let g = parameters.native_geometry(*shape)?;
+                            let tth = g.calc_tth_all();
+                            let azimuth = g.calc_azimuth_all();
+                            let polarization = g.calc_polarization(key.polarization, &tth, &azimuth);
+                            let normalization = g
+                                .calc_solid_angle()
+                                .into_iter()
+                                .zip(polarization)
+                                .map(|(s, p)| s * p)
+                                .collect();
+                            let angles = Some([
+                                key.pattern_azimuth[0].to_degrees(),
+                                key.pattern_azimuth[1].to_degrees(),
+                            ]);
+                            let pattern = if *pyfai {
+                                crate::pyfai_splitting::build1d(
+                                    &g,
+                                    unit,
+                                    key.bins,
+                                    angles,
+                                    Some(radial),
+                                )?
+                            } else {
+                                crate::sector::collapse(crate::sector::build_on_range(
+                                    &g,
+                                    unit,
+                                    key.bins,
+                                    1,
+                                    angles,
+                                    *ss,
+                                    Some(radial),
+                                )?)
+                            };
+                            let absolute =
+                                (g.poni.pixel1 / g.poni.distance) * (g.poni.pixel2 / g.poni.distance);
+                            let mut engine = Integrator::new(g)
+                                .with_method(if *ss > 1 {
+                                    IntegrationMethod::Supersampled { n_ss: *ss }
+                                } else {
+                                    IntegrationMethod::PixelSplit
+                                })
+                                .with_radial_unit(unit)
+                                .with_polarization_factor(key.polarization);
+                            engine.set_mask(Mask {
+                                data: mask.clone(),
+                                dim1: shape[0],
+                                dim2: shape[1],
+                            });
+                            Ok(CompatibleDetector {
+                                engine,
+                                pattern,
+                                normalization,
+                                absolute,
+                                pyfai: *pyfai,
+                            })
+                        },
+                    )
+                    .collect::<Result<Vec<_>, String>>()?,
+            )
+        } else {
+            None
+        };
+        Ok(Self {
+            pattern: make()?,
+            cake: make()?,
+            compatible,
+            key,
+        })
+    }
+
+    pub(super) fn integrate(
+        &self,
+        images: &[DetectorImage],
+        pattern: bool,
+        errors: bool,
+    ) -> Result<dioptrin::multi::Multi2dResult, String> {
+        use dioptrin::multi::{Multi2dOptions, MultiNormalization};
+        if self.compatible.is_some() {
+            return self.compatible_result(images, pattern, errors);
+        }
+        let engine = if pattern { &self.pattern } else { &self.cake };
+        let azimuth_bins = if pattern { 1 } else { self.key.cake_bins };
+        let range = if pattern {
+            self.key.pattern_azimuth
+        } else {
+            self.key.cake_azimuth
+        };
+        let slices: Vec<_> = images
+            .iter()
+            .map(|(values, shape, _)| (values.as_slice(), shape[0], shape[1]))
+            .collect();
+        let options = Multi2dOptions {
+            azimuthal_range: (range[0], range[1]),
+            normalization: MultiNormalization::Absolute,
+            errors,
+            normalization_factors: None,
+        };
+        if errors {
+            let variances: Vec<_> = images.iter().map(|(_, _, v)| v.as_slice()).collect();
+            engine.integrate2d_from_slices_with_variances(
+                &slices,
+                &variances,
+                self.key.bins,
+                azimuth_bins,
+                &options,
+            )
+        } else {
+            engine.integrate2d_from_slices(&slices, self.key.bins, azimuth_bins, &options)
+        }
+    }
+
     fn compatible_result(
         &self,
         images: &[DetectorImage],
@@ -200,7 +380,7 @@ impl Session {
             self.cake_values.as_ref()
         }
     }
-    fn combination_configurations(&self) -> Vec<checkpoint::Checkpoint> {
+    pub(super) fn combination_configurations(&self) -> Vec<checkpoint::Checkpoint> {
         self.project
             .configurations
             .iter()
@@ -402,19 +582,13 @@ impl Session {
     }
 
     #[cfg(feature = "dioptrin")]
-    fn refresh_combination_products(&mut self) -> Result<(), String> {
-        use dioptrin::{
-            integration::{IntegrationMethod, Integrator, RadialUnit},
-            mask::Mask,
-            multi::{Multi2dOptions, MultiIntegrator, MultiNormalization},
-        };
-        let unit = match self.settings.unit.as_str() {
-            "q_A^-1" => RadialUnit::QAngstrom,
-            "q_nm^-1" => RadialUnit::QNm,
-            _ => RadialUnit::TthDeg,
-        };
-        let mut images = vec![];
+    pub(super) fn collect_combination_inputs(
+        &self,
+        unit_name: &str,
+    ) -> Result<(Key, Vec<CombinationDetectorState>), String> {
+        let unit = radial_unit(unit_name);
         let mut detectors = vec![];
+        let mut states = vec![];
         let (mut rmin, mut rmax, mut amin, mut amax) = (
             f64::INFINITY,
             f64::NEG_INFINITY,
@@ -449,13 +623,22 @@ impl Session {
                 .variance()
                 .or_else(|| image.input_variance())
                 .unwrap_or_else(|| Arc::new(image.values.iter().map(|v| v.max(0.0)).collect()));
-            images.push((owner.scientific_values(), image.shape, variance));
+            let frozen_mask = owner.integration_mask(image.shape);
+            let sub_values = owner.scientific_values();
+            let shape = image.shape;
+            let checkpoint = owner.checkpoint();
             detectors.push(DetectorKey {
-                geometry: owner.settings.geometry.clone(),
-                shape: image.shape,
-                mask: owner.integration_mask(image.shape),
-                supersampling: owner.settings.supersampling,
-                pyfai: owner.settings.pyfai_splitting,
+                geometry: checkpoint.settings.geometry.clone(),
+                shape,
+                mask: frozen_mask,
+                supersampling: checkpoint.settings.supersampling,
+                pyfai: checkpoint.settings.pyfai_splitting,
+            });
+            states.push(CombinationDetectorState {
+                checkpoint,
+                sub_values,
+                variance,
+                shape,
             });
         }
         let radial = [rmin.max(0.), rmax * (1. + f32::EPSILON as f64)];
@@ -468,7 +651,7 @@ impl Session {
         ];
         let key = Key {
             detectors,
-            unit: self.settings.unit.clone(),
+            unit: unit_name.to_owned(),
             bins: if self.settings.automatic_binning {
                 self.automatic_bins()
             } else {
@@ -486,156 +669,22 @@ impl Session {
                 .cake_azimuth
                 .map_or(union, |r| crate::sector::angular(Some(r))),
         };
+        Ok((key, states))
+    }
+
+    #[cfg(feature = "dioptrin")]
+    fn refresh_combination_products(&mut self) -> Result<(), String> {
+        let (key, states) = self.collect_combination_inputs(&self.settings.unit)?;
+        let images: Vec<DetectorImage> = states
+            .into_iter()
+            .map(|state| (state.sub_values, state.shape, state.variance))
+            .collect();
         if self.combination_plans.as_ref().is_none_or(|p| p.key != key) {
-            let make = || -> Result<MultiIntegrator, String> {
-                let integrators = key
-                    .detectors
-                    .iter()
-                    .map(
-                        |DetectorKey {
-                             geometry: g,
-                             shape,
-                             mask,
-                             supersampling: ss,
-                             ..
-                         }| {
-                            let mut integrator = Integrator::new(g.native_geometry(*shape)?)
-                                .with_method(if *ss > 1 {
-                                    IntegrationMethod::Supersampled { n_ss: *ss }
-                                } else {
-                                    IntegrationMethod::PixelSplit
-                                })
-                                .with_radial_unit(unit)
-                                .with_radial_range(radial[0], radial[1])
-                                .with_polarization_factor(key.polarization);
-                            integrator.set_mask(Mask {
-                                data: mask.clone(),
-                                dim1: shape[0],
-                                dim2: shape[1],
-                            });
-                            Ok(integrator)
-                        },
-                    )
-                    .collect::<Result<Vec<_>, String>>()?;
-                MultiIntegrator::try_new(integrators)
-            };
-            let compatible = if key.detectors.iter().any(|d| d.pyfai) {
-                Some(
-                    key.detectors
-                        .iter()
-                        .map(
-                            |DetectorKey {
-                                 geometry: parameters,
-                                 shape,
-                                 mask,
-                                 supersampling: ss,
-                                 pyfai,
-                             }| {
-                                let g = parameters.native_geometry(*shape)?;
-                                let tth = g.calc_tth_all();
-                                let azimuth = g.calc_azimuth_all();
-                                let polarization =
-                                    g.calc_polarization(key.polarization, &tth, &azimuth);
-                                let normalization = g
-                                    .calc_solid_angle()
-                                    .into_iter()
-                                    .zip(polarization)
-                                    .map(|(s, p)| s * p)
-                                    .collect();
-                                let angles = Some([
-                                    key.pattern_azimuth[0].to_degrees(),
-                                    key.pattern_azimuth[1].to_degrees(),
-                                ]);
-                                let pattern = if *pyfai {
-                                    crate::pyfai_splitting::build1d(
-                                        &g,
-                                        unit,
-                                        key.bins,
-                                        angles,
-                                        Some(radial),
-                                    )?
-                                } else {
-                                    crate::sector::collapse(crate::sector::build_on_range(
-                                        &g,
-                                        unit,
-                                        key.bins,
-                                        1,
-                                        angles,
-                                        *ss,
-                                        Some(radial),
-                                    )?)
-                                };
-                                let absolute = (g.poni.pixel1 / g.poni.distance)
-                                    * (g.poni.pixel2 / g.poni.distance);
-                                let mut engine = Integrator::new(g)
-                                    .with_method(if *ss > 1 {
-                                        IntegrationMethod::Supersampled { n_ss: *ss }
-                                    } else {
-                                        IntegrationMethod::PixelSplit
-                                    })
-                                    .with_radial_unit(unit)
-                                    .with_polarization_factor(key.polarization);
-                                engine.set_mask(Mask {
-                                    data: mask.clone(),
-                                    dim1: shape[0],
-                                    dim2: shape[1],
-                                });
-                                Ok(CompatibleDetector {
-                                    engine,
-                                    pattern,
-                                    normalization,
-                                    absolute,
-                                    pyfai: *pyfai,
-                                })
-                            },
-                        )
-                        .collect::<Result<Vec<_>, String>>()?,
-                )
-            } else {
-                None
-            };
-            self.combination_plans = Some(Plans {
-                pattern: make()?,
-                cake: make()?,
-                compatible,
-                key,
-            });
+            self.combination_plans = Some(Plans::build(key)?);
         }
         let plans = self.combination_plans.as_ref().unwrap();
-        let slices: Vec<_> = images
-            .iter()
-            .map(|(values, shape, _)| (values.as_slice(), shape[0], shape[1]))
-            .collect();
-        let options = |range: [f64; 2]| Multi2dOptions {
-            azimuthal_range: (range[0], range[1]),
-            normalization: MultiNormalization::Absolute,
-            errors: self.settings.errors,
-            normalization_factors: None,
-        };
-        let variances: Vec<_> = images.iter().map(|(_, _, v)| v.as_slice()).collect();
-        let integrate = |engine: &MultiIntegrator, pattern, azimuth_bins, range| {
-            if plans.compatible.is_some() {
-                return plans.compatible_result(&images, pattern, self.settings.errors);
-            }
-            if self.settings.errors {
-                engine.integrate2d_from_slices_with_variances(
-                    &slices,
-                    &variances,
-                    plans.key.bins,
-                    azimuth_bins,
-                    &options(range),
-                )
-            } else {
-                engine.integrate2d_from_slices(
-                    &slices,
-                    plans.key.bins,
-                    azimuth_bins,
-                    &options(range),
-                )
-            }
-        };
         if self.combination.patterns {
-            let mut p = integrate(&plans.pattern, true, 1, plans.key.pattern_azimuth)?;
+            let mut p = plans.integrate(&images, true, self.settings.errors)?;
             let mut x: Vec<_> = p
                 .radial
                 .iter()
@@ -676,12 +725,7 @@ impl Session {
             {
                 return Ok(());
             }
-            let p = integrate(
-                &plans.cake,
-                false,
-                plans.key.cake_bins,
-                plans.key.cake_azimuth,
-            )?;
+            let p = plans.integrate(&images, false, self.settings.errors)?;
             let mut raster = Raster::image(&p.intensity, [plans.key.cake_bins, plans.key.bins]);
             raster.metadata["radialRange"] = json!([p.radial[0], p.radial[p.radial.len() - 1]]);
             raster.metadata["azimuthRange"] = json!([

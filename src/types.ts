@@ -284,6 +284,14 @@ export interface PackedPoints {
   length: number;
   data: Raster["data"];
 }
+export interface PackedF64 {
+  bufferId: string;
+  dtype: "f64le";
+  count: number;
+  offset: number;
+  length: number;
+  data: Raster["data"];
+}
 export interface Hdf5SourceRequest {
   path: string;
   options: import("./commandPayloads").ImageOpenPayload;
