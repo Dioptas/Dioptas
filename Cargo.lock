@@ -886,8 +886,8 @@ dependencies = [
 
 [[package]]
 name = "dioptrin"
-version = "0.20.2"
-source = "git+https://github.com/CPrescher/Dioptrin?tag=v0.20.2#b14aff34593ae0fac30b4c3a2365c325d31ebe33"
+version = "0.20.3"
+source = "git+https://github.com/CPrescher/Dioptrin?tag=v0.20.3#5ce75ce4737c627d90dcee3315892300483628f3"
 dependencies = [
  "cudarc",
  "flate2",
