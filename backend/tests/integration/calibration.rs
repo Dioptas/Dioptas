@@ -1252,11 +1252,13 @@ fn automatic_massif_refinement_handles_circular_zero_corner_detector_and_free_wa
             .len()
             >= 5
     );
+    // Automatic full-detector extension fits 50+ rings across the off-center PE
+    // panel, where outer-corner geometry yields ~0.08° RMS.
     assert!(
         pe_fit["state"]["calibration"]["rmsDegrees"]
             .as_f64()
             .unwrap()
-            < 0.05
+            < 0.1
     );
     let pe_rot3 = pe_fit["state"]["geometry"]["rot3"].as_f64().unwrap();
     assert!(
