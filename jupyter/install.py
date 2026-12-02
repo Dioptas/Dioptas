@@ -73,6 +73,14 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Pass --force-reinstall to `pip install`.",
     )
     parser.add_argument(
+        "--no-build-isolation",
+        action="store_true",
+        help=(
+            "Pass --no-build-isolation to `pip install` or --no-isolation to "
+            "`python -m build` (for offline / air-gapped environments)."
+        ),
+    )
+    parser.add_argument(
         "--skip-build",
         action="store_true",
         help="Skip npm and cargo build steps and reuse existing artifacts.",
@@ -121,12 +129,18 @@ def check_prerequisites(args: argparse.Namespace) -> None:
         raise SystemExit(f"Missing required build/install tool(s): {joined}")
 
 
+def _resolve_tool(name: str) -> str:
+    return shutil.which(name) or name
+
+
 def build_plan(
     args: argparse.Namespace,
     *,
     python_executable: str = sys.executable,
     repo_root: Path = REPO_ROOT,
     has_node_modules: bool | None = None,
+    npm_executable: str | None = None,
+    cargo_executable: str | None = None,
 ) -> InstallPlan:
     jupyter_dir = repo_root / "jupyter"
     stage_script = jupyter_dir / "stage_wheel_assets.py"
@@ -135,11 +149,13 @@ def build_plan(
 
     build_cmds: list[list[str]] = []
     if not args.skip_build:
+        npm_bin = npm_executable or _resolve_tool("npm")
+        cargo_bin = cargo_executable or _resolve_tool("cargo")
         if not has_node_modules:
-            build_cmds.append(["npm", "ci"])
-        build_cmds.append(["npm", "run", "build"])
-        build_cmds.append(["npm", "run", "backend:prepare", "--", f"--{args.profile}"])
-        cargo_cmd = ["cargo", "build", "--locked"]
+            build_cmds.append([npm_bin, "ci"])
+        build_cmds.append([npm_bin, "run", "build"])
+        build_cmds.append([npm_bin, "run", "backend:prepare", "--", f"--{args.profile}"])
+        cargo_cmd = [cargo_bin, "build", "--locked"]
         if args.profile == "release":
             cargo_cmd.append("--release")
         cargo_cmd.extend(["-p", "dioptas-web"])
@@ -155,11 +171,15 @@ def build_plan(
 
     package_cmds: list[list[str]] = []
     if args.wheel:
-        package_cmds.append(
-            [python_executable, "-m", "build", "--wheel", str(jupyter_dir)]
-        )
+        wheel_cmd = [python_executable, "-m", "build", "--wheel"]
+        if args.no_build_isolation:
+            wheel_cmd.append("--no-isolation")
+        wheel_cmd.append(str(jupyter_dir))
+        package_cmds.append(wheel_cmd)
     else:
         pip_cmd = [python_executable, "-m", "pip", "install"]
+        if args.no_build_isolation:
+            pip_cmd.append("--no-build-isolation")
         if args.user:
             pip_cmd.append("--user")
         if args.force_reinstall:

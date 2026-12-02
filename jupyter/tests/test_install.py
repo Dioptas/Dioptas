@@ -24,6 +24,7 @@ class TestInstallCli(unittest.TestCase):
         self.assertFalse(args.wheel)
         self.assertFalse(args.user)
         self.assertFalse(args.force_reinstall)
+        self.assertFalse(args.no_build_isolation)
         self.assertFalse(args.skip_build)
         self.assertFalse(args.dry_run)
 
@@ -35,13 +36,15 @@ class TestInstallCli(unittest.TestCase):
             python_executable="/usr/bin/python3",
             repo_root=Path("/repo"),
             has_node_modules=True,
+            npm_executable="/usr/local/bin/npm",
+            cargo_executable="/usr/local/bin/cargo",
         )
         self.assertEqual(
             plan.build_cmds,
             [
-                ["npm", "run", "build"],
-                ["npm", "run", "backend:prepare", "--", "--debug"],
-                ["cargo", "build", "--locked", "-p", "dioptas-web"],
+                ["/usr/local/bin/npm", "run", "build"],
+                ["/usr/local/bin/npm", "run", "backend:prepare", "--", "--debug"],
+                ["/usr/local/bin/cargo", "build", "--locked", "-p", "dioptas-web"],
             ],
         )
         self.assertEqual(plan.stage_cmds, [])
@@ -58,14 +61,23 @@ class TestInstallCli(unittest.TestCase):
             python_executable="/env/bin/python",
             repo_root=Path("/repo"),
             has_node_modules=False,
+            npm_executable="/opt/node/bin/npm",
+            cargo_executable="/opt/rust/bin/cargo",
         )
         self.assertEqual(
             plan.build_cmds,
             [
-                ["npm", "ci"],
-                ["npm", "run", "build"],
-                ["npm", "run", "backend:prepare", "--", "--release"],
-                ["cargo", "build", "--locked", "--release", "-p", "dioptas-web"],
+                ["/opt/node/bin/npm", "ci"],
+                ["/opt/node/bin/npm", "run", "build"],
+                ["/opt/node/bin/npm", "run", "backend:prepare", "--", "--release"],
+                [
+                    "/opt/rust/bin/cargo",
+                    "build",
+                    "--locked",
+                    "--release",
+                    "-p",
+                    "dioptas-web",
+                ],
             ],
         )
         self.assertEqual(
@@ -137,17 +149,101 @@ class TestInstallCli(unittest.TestCase):
             with self.assertRaises(SystemExit):
                 jupyter_install.parse_args(["--wheel", "--user"])
 
+    def test_resolves_npm_and_cargo_via_shutil_which_for_windows_npm_cmd(self) -> None:
+        args = jupyter_install.parse_args([])
+        fake_which = {
+            "npm": r"C:\Program Files\nodejs\npm.cmd",
+            "cargo": r"C:\Users\dev\.cargo\bin\cargo.exe",
+        }
+        with mock.patch("shutil.which", side_effect=lambda name: fake_which.get(name)):
+            plan = jupyter_install.build_plan(
+                args,
+                python_executable=r"C:\Python312\python.exe",
+                repo_root=Path("/repo"),
+                has_node_modules=False,
+            )
+        self.assertEqual(plan.build_cmds[0], [r"C:\Program Files\nodejs\npm.cmd", "ci"])
+        self.assertEqual(
+            plan.build_cmds[1], [r"C:\Program Files\nodejs\npm.cmd", "run", "build"]
+        )
+        self.assertEqual(
+            plan.build_cmds[2],
+            [r"C:\Program Files\nodejs\npm.cmd", "run", "backend:prepare", "--", "--release"],
+        )
+        self.assertEqual(
+            plan.build_cmds[3],
+            [
+                r"C:\Users\dev\.cargo\bin\cargo.exe",
+                "build",
+                "--locked",
+                "--release",
+                "-p",
+                "dioptas-web",
+            ],
+        )
+
+    def test_no_build_isolation_flag_passed_to_pip_and_wheel_build(self) -> None:
+        pip_args = jupyter_install.parse_args(["--skip-build", "--no-build-isolation"])
+        pip_plan = jupyter_install.build_plan(
+            pip_args,
+            python_executable="/env/bin/python",
+            repo_root=Path("/repo"),
+            has_node_modules=True,
+        )
+        self.assertEqual(
+            pip_plan.package_cmds,
+            [
+                [
+                    "/env/bin/python",
+                    "-m",
+                    "pip",
+                    "install",
+                    "--no-build-isolation",
+                    "/repo/jupyter",
+                ]
+            ],
+        )
+
+        wheel_args = jupyter_install.parse_args(
+            ["--wheel", "--skip-build", "--no-build-isolation"]
+        )
+        wheel_plan = jupyter_install.build_plan(
+            wheel_args,
+            python_executable="/env/bin/python",
+            repo_root=Path("/repo"),
+            has_node_modules=True,
+        )
+        self.assertEqual(
+            wheel_plan.package_cmds,
+            [
+                [
+                    "/env/bin/python",
+                    "-m",
+                    "build",
+                    "--wheel",
+                    "--no-isolation",
+                    "/repo/jupyter",
+                ]
+            ],
+        )
+
     def test_dry_run_prints_commands_without_running_subprocess(self) -> None:
         buf = io.StringIO()
-        with mock.patch("subprocess.run") as run_mock:
+        fake_which = {"npm": "/usr/local/bin/npm", "cargo": "/usr/local/bin/cargo"}
+        with (
+            mock.patch("shutil.which", side_effect=lambda name: fake_which.get(name)),
+            mock.patch("subprocess.run") as run_mock,
+        ):
             with contextlib.redirect_stdout(buf):
                 rc = jupyter_install.main(["--dry-run"])
         self.assertEqual(rc, 0)
         run_mock.assert_not_called()
         out = buf.getvalue()
-        self.assertIn("[dry-run] npm run build", out)
-        self.assertIn("[dry-run] npm run backend:prepare -- --release", out)
-        self.assertIn("[dry-run] cargo build --locked --release -p dioptas-web", out)
+        self.assertIn("[dry-run] /usr/local/bin/npm run build", out)
+        self.assertIn("[dry-run] /usr/local/bin/npm run backend:prepare -- --release", out)
+        self.assertIn(
+            "[dry-run] /usr/local/bin/cargo build --locked --release -p dioptas-web", out
+        )
         self.assertIn("stage_wheel_assets.py --profile release", out)
         self.assertIn("-m pip install", out)
         self.assertIn("stage_wheel_assets.py --clean", out)

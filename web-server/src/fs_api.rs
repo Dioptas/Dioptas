@@ -160,6 +160,14 @@ fn canonical_within_root(
 /// Validate that a path (which may not exist yet, e.g. a save destination) resolves
 /// within `root`, rejecting symlink escapes and `..` traversal in non-existent suffixes.
 pub fn validate_path_within_root(raw: &str, root: &Path) -> Result<PathBuf, (StatusCode, String)> {
+    validate_path_within_root_with_base(raw, None, root)
+}
+
+fn validate_path_within_root_with_base(
+    raw: &str,
+    base: Option<&Path>,
+    root: &Path,
+) -> Result<PathBuf, (StatusCode, String)> {
     if raw.contains('\0') {
         return Err((StatusCode::BAD_REQUEST, "Path contains NUL byte.".into()));
     }
@@ -167,6 +175,8 @@ pub fn validate_path_within_root(raw: &str, root: &Path) -> Result<PathBuf, (Sta
     let target = Path::new(raw);
     let abs_target = if target.is_absolute() {
         target.to_path_buf()
+    } else if let Some(base_dir) = base {
+        base_dir.join(target)
     } else {
         std::env::current_dir()
             .unwrap_or_else(|_| canonical_root.clone())
@@ -248,29 +258,48 @@ const WS_PATH_KEYS: &[&str] = &[
     "file_path",
     "file_paths",
     "mask_path",
+    "mask",
     "poni_path",
     "calibration_path",
     "source_path",
     "target_path",
     "background_path",
+    "actual_file",
+    "owner",
+    "display_path",
 ];
 
 /// Validate all path-bearing fields in a WebSocket command payload against `root`.
 pub fn validate_ws_payload_paths(payload: &serde_json::Value, root: &Path) -> Result<(), String> {
     match payload {
         serde_json::Value::Object(map) => {
+            let base_dir = match map
+                .get("directory")
+                .and_then(serde_json::Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                Some(dir) => Some(validate_path_within_root(dir, root).map_err(|(_, msg)| msg)?),
+                None => None,
+            };
             for (key, value) in map {
                 if WS_PATH_KEYS.contains(&key.as_str()) {
+                    let base = if matches!(key.as_str(), "path" | "paths") {
+                        base_dir.as_deref()
+                    } else {
+                        None
+                    };
                     match value {
                         serde_json::Value::String(s) if !s.trim().is_empty() => {
-                            validate_path_within_root(s.trim(), root).map_err(|(_, msg)| msg)?;
+                            validate_path_within_root_with_base(s.trim(), base, root)
+                                .map_err(|(_, msg)| msg)?;
                         }
                         serde_json::Value::Array(arr) => {
                             for item in arr {
                                 if let Some(s) = item.as_str()
                                     && !s.trim().is_empty()
                                 {
-                                    validate_path_within_root(s.trim(), root)
+                                    validate_path_within_root_with_base(s.trim(), base, root)
                                         .map_err(|(_, msg)| msg)?;
                                 }
                             }
@@ -735,6 +764,37 @@ mod tests {
             "paths": [inside_file.to_str().unwrap(), outside_file.to_str().unwrap()],
         });
         assert!(validate_ws_payload_paths(&bad_payload, &root).is_err());
+
+        // Additional WS path keys (actual_file, owner, display_path, mask) enforce root jail.
+        for key in ["actual_file", "owner", "display_path", "mask"] {
+            let ok_extra = serde_json::json!({ key: inside_file.to_str().unwrap() });
+            assert!(
+                validate_ws_payload_paths(&ok_extra, &root).is_ok(),
+                "{key} inside root should pass"
+            );
+            let bad_extra = serde_json::json!({ key: outside_file.to_str().unwrap() });
+            assert!(
+                validate_ws_payload_paths(&bad_extra, &root).is_err(),
+                "{key} outside root should fail"
+            );
+        }
+
+        // Relative `path` paired with `directory` resolves against `directory` before checking root.
+        let sub_dir = root.join("sub");
+        fs::create_dir_all(&sub_dir).unwrap();
+        let sub_file = sub_dir.join("frame.tif");
+        fs::write(&sub_file, b"ok").unwrap();
+        let rel_ok = serde_json::json!({
+            "directory": sub_dir.to_str().unwrap(),
+            "path": "frame.tif",
+        });
+        assert!(validate_ws_payload_paths(&rel_ok, &root).is_ok());
+
+        let rel_escape = serde_json::json!({
+            "directory": sub_dir.to_str().unwrap(),
+            "path": "../../outside/secret.txt",
+        });
+        assert!(validate_ws_payload_paths(&rel_escape, &root).is_err());
 
         // stat_path_blocking respects root jail and reports existence accurately.
         let cfg = FsConfig {

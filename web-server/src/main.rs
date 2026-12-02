@@ -215,12 +215,14 @@ impl SessionPool {
         });
 
         let mut evicted_on_insert = Vec::new();
+        let mut discarded_uninserted = Vec::new();
         let result = {
             let mut map = self.sessions.lock().unwrap();
             if let Some(existing) = map.get(key).cloned() {
                 if existing.processor.is_alive() {
-                    // Another concurrent connect won the race; drop our newly spawned duplicate.
-                    evicted_on_insert.push(live);
+                    // Another concurrent connect won the race; drop our newly spawned duplicate
+                    // without checkpointing so it cannot overwrite `session_<key>.dio`.
+                    discarded_uninserted.push(live);
                     Ok(SessionLease::acquire(existing))
                 } else {
                     if let Some(dead) = map.remove(key) {
@@ -240,7 +242,7 @@ impl SessionPool {
                     }
                 }
                 if map.len() >= MAX_SESSIONS {
-                    evicted_on_insert.push(live);
+                    discarded_uninserted.push(live);
                     Err(format!(
                         "Maximum concurrent sessions ({MAX_SESSIONS}) reached."
                     ))
@@ -252,6 +254,7 @@ impl SessionPool {
             }
         };
         Self::close_evicted_async(evicted_on_insert, true);
+        Self::close_evicted_async(discarded_uninserted, false);
         result
     }
 
@@ -764,7 +767,8 @@ fn safe_inline_json(value: &Value) -> String {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum AuthSource {
     Exempt,
-    HeaderOrQuery,
+    Header,
+    Query,
     Cookie,
 }
 
@@ -861,6 +865,56 @@ fn extract_hostname(raw: &str) -> Option<String> {
     Some(host.to_ascii_lowercase())
 }
 
+fn is_loopback_host(raw_host: &str) -> bool {
+    extract_hostname(raw_host)
+        .is_some_and(|hostname| matches!(hostname.as_str(), "127.0.0.1" | "localhost" | "[::1]"))
+}
+
+/// Normalize a `host[:port]` authority for comparison, stripping `:80` / `:443`
+/// when it matches `default_port`.
+fn normalize_authority(raw: &str, default_port: u16) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed
+            .bytes()
+            .any(|b| b.is_ascii_whitespace() || matches!(b, b'/' | b'\\' | b'@' | b'?' | b'#'))
+    {
+        return None;
+    }
+    if let Some(rest) = trimmed.strip_prefix('[') {
+        let (addr, after) = rest.split_once(']')?;
+        if addr.is_empty() {
+            return None;
+        }
+        let host = format!("[{}]", addr.to_ascii_lowercase());
+        if after.is_empty() {
+            return Some(host);
+        }
+        let port_str = after.strip_prefix(':')?;
+        let port: u16 = port_str.parse().ok()?;
+        return if port == default_port {
+            Some(host)
+        } else {
+            Some(format!("{host}:{port}"))
+        };
+    }
+    if let Some((h, port_str)) = trimmed.rsplit_once(':')
+        && !h.contains(':')
+    {
+        if h.is_empty() {
+            return None;
+        }
+        let port: u16 = port_str.parse().ok()?;
+        let host = h.to_ascii_lowercase();
+        return if port == default_port {
+            Some(host)
+        } else {
+            Some(format!("{host}:{port}"))
+        };
+    }
+    Some(trimmed.to_ascii_lowercase())
+}
+
 fn is_host_allowed(raw_host: &str, allowed_hosts: &[String]) -> bool {
     let Some(hostname) = extract_hostname(raw_host) else {
         return false;
@@ -944,17 +998,17 @@ fn check_auth(
             .or_else(|| auth_hdr.strip_prefix("bearer "))
         && ct_eq(bearer.trim().as_bytes(), expected_bytes)
     {
-        return Ok(AuthSource::HeaderOrQuery);
+        return Ok(AuthSource::Header);
     }
     if let Some(hdr_token) = headers.get("x-dioptas-token").and_then(|v| v.to_str().ok())
         && ct_eq(hdr_token.trim().as_bytes(), expected_bytes)
     {
-        return Ok(AuthSource::HeaderOrQuery);
+        return Ok(AuthSource::Header);
     }
     if let Some(q_tok) = query_token(query)
         && ct_eq(q_tok.as_bytes(), expected_bytes)
     {
-        return Ok(AuthSource::HeaderOrQuery);
+        return Ok(AuthSource::Query);
     }
     if let Some(c_tok) = cookie_token(headers)
         && ct_eq(c_tok.as_bytes(), expected_bytes)
@@ -987,7 +1041,7 @@ async fn tcp_security_middleware(
         Err(err) => return err.into_response(),
     };
     let set_cookie = matches!(path.as_str(), "/" | "/index.html")
-        && auth_source == AuthSource::HeaderOrQuery
+        && matches!(auth_source, AuthSource::Header | AuthSource::Query)
         && state.auth.token.is_some();
     let mut response = next.run(req).await;
     if set_cookie && let Some(token) = &state.auth.token {
@@ -1006,10 +1060,10 @@ async fn tcp_security_middleware(
 fn check_ws_origin(
     headers: &HeaderMap,
     auth: &AuthConfig,
-    authed_via_cookie: bool,
+    auth_source: AuthSource,
 ) -> Result<(), (StatusCode, String)> {
     let Some(origin) = headers.get(header::ORIGIN).and_then(|v| v.to_str().ok()) else {
-        if auth.tcp_mode && authed_via_cookie {
+        if auth.tcp_mode && auth_source == AuthSource::Cookie {
             return Err((
                 StatusCode::FORBIDDEN,
                 "Rejected WebSocket without Origin header.".into(),
@@ -1023,19 +1077,23 @@ fn check_ws_origin(
             format!("Rejected malformed Origin header: {origin}"),
         ));
     };
-    if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") {
+    let default_port = if scheme.eq_ignore_ascii_case("http") {
+        80
+    } else if scheme.eq_ignore_ascii_case("https") {
+        443
+    } else {
         return Err((
             StatusCode::FORBIDDEN,
             format!("Rejected cross-origin WebSocket from {origin}"),
         ));
-    }
-    let origin_host = rest.split('/').next().unwrap_or("").to_ascii_lowercase();
-    if origin_host.is_empty() {
+    };
+    let raw_origin_host = rest.split('/').next().unwrap_or("");
+    let Some(origin_host) = normalize_authority(raw_origin_host, default_port) else {
         return Err((
             StatusCode::FORBIDDEN,
             format!("Rejected cross-origin WebSocket from {origin}"),
         ));
-    }
+    };
 
     if auth.tcp_mode {
         if !is_host_allowed(&origin_host, &auth.allowed_hosts) {
@@ -1047,19 +1105,25 @@ fn check_ws_origin(
         let host_matches = headers
             .get(header::HOST)
             .and_then(|v| v.to_str().ok())
-            .is_some_and(|raw| raw.trim().eq_ignore_ascii_case(&origin_host));
-        let forwarded_matches = !auth.allowed_hosts.is_empty()
-            && headers
-                .get("x-forwarded-host")
-                .and_then(|v| v.to_str().ok())
-                .is_some_and(|raw| {
-                    raw.split(',').any(|h| {
-                        let h = h.trim();
-                        h.eq_ignore_ascii_case(&origin_host)
-                            && is_host_allowed(h, &auth.allowed_hosts)
+            .and_then(|raw| normalize_authority(raw, default_port))
+            .is_some_and(|h| h == origin_host);
+        let forwarded_matches = headers
+            .get("x-forwarded-host")
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|raw| {
+                raw.split(',').any(|h| {
+                    normalize_authority(h, default_port).is_some_and(|norm| {
+                        norm == origin_host && is_host_allowed(&norm, &auth.allowed_hosts)
                     })
-                });
-        if host_matches || forwarded_matches {
+                })
+            });
+        // Server-to-server proxies (such as `jupyter-server-proxy` over TCP) authenticate
+        // with an explicit header token (`X-Dioptas-Token` / `Authorization: Bearer`) and
+        // rewrite `Host` to `127.0.0.1:<ephemeral>`, while forwarding the browser's
+        // loopback `Origin` (e.g. `http://localhost:8888`).
+        let header_proxy_loopback =
+            auth_source == AuthSource::Header && is_loopback_host(&origin_host);
+        if host_matches || forwarded_matches || header_proxy_loopback {
             return Ok(());
         }
         return Err((
@@ -1074,7 +1138,7 @@ fn check_ws_origin(
             .and_then(|v| v.to_str().ok())
             .is_some_and(|raw| {
                 raw.split(',')
-                    .any(|h| h.trim().eq_ignore_ascii_case(&origin_host))
+                    .any(|h| normalize_authority(h, default_port).is_some_and(|n| n == origin_host))
             })
     };
 
@@ -1091,7 +1155,14 @@ fn is_blocked_custom_command(action: &str, payload: &Value, allow_custom_command
     if allow_custom_commands || action != "custom_command" {
         return false;
     }
-    matches!(payload["operation"].as_str(), Some("save" | "run"))
+    matches!(
+        payload["operation"].as_str(),
+        Some("save" | "run" | "delete")
+    )
+}
+
+fn is_blocked_ws_action(action: &str) -> bool {
+    action.starts_with("recovery_") || action.starts_with("development_")
 }
 
 async fn index_html(State(state): State<AppState>) -> Result<Html<String>, (StatusCode, String)> {
@@ -1160,7 +1231,7 @@ async fn ws_upgrade(
     Query(query): Query<WsQuery>,
 ) -> Result<impl IntoResponse, (StatusCode, String)> {
     let auth_source = check_auth(&headers, uri.query(), &state.auth)?;
-    check_ws_origin(&headers, &state.auth, auth_source == AuthSource::Cookie)?;
+    check_ws_origin(&headers, &state.auth, auth_source)?;
     let allow_deflate = query.compress.as_deref() == Some("deflate-raw");
     let allow_bf16 = query.bf16.as_deref() == Some("1");
     let allow_progressive = allow_bf16 && query.progressive.as_deref() == Some("1");
@@ -1376,7 +1447,17 @@ async fn handle_socket(
                 };
                 live.touch();
 
-                // 0a. Block custom_command save/run unless explicitly enabled.
+                // 0a. Block host-internal recovery/development actions over WebSocket.
+                if is_blocked_ws_action(&req.action) {
+                    let packet = metadata_packet(json!({
+                        "ok": false,
+                        "error": format!("Action '{}' is not permitted over WebSocket.", req.action)
+                    }));
+                    send_reply_frames(&out_tx, frame_reply(req.id, &packet, false, false)).await;
+                    continue;
+                }
+
+                // 0b. Block custom_command save/run/delete unless explicitly enabled.
                 if is_blocked_custom_command(&req.action, &payload, state.allow_custom_commands) {
                     let packet = metadata_packet(json!({
                         "ok": false,
@@ -1386,7 +1467,7 @@ async fn handle_socket(
                     continue;
                 }
 
-                // 0b. Enforce --root jail on all path-bearing fields in WS command payloads.
+                // 0c. Enforce --root jail on all path-bearing fields in WS command payloads.
                 if let Some(root) = state.fs.root.as_deref()
                     && let Err(error) = fs_api::validate_ws_payload_paths(&payload, root)
                 {
@@ -1794,13 +1875,13 @@ fn parse_args() -> Result<CliArgs, String> {
                      \x20 --unix-socket <PATH>           Bind a private Unix domain socket (Unix only)\n\
                      \x20 --dist <DIR>                   Directory containing built dist/index.html\n\
                      \x20 --processor <PATH>             Path to dioptas-processor binary\n\
-                     \x20 --resource-dir <DIR>           Packaged resource directory for dioptas-processor\n\
-                     \x20 --root <DIR>                   Optional root jail for /api/fs and WS command paths\n\
+                     \x20 --resource-dir <DIR>           Packaged resource directory for dioptas-processor (or DIOPTAS_RESOURCE_DIR)\n\
+                     \x20 --root <DIR>                   Optional root jail for /api/fs and WS command paths (or DIOPTAS_WEB_ROOT)\n\
                      \x20 --start-dir <DIR>              Initial directory for the server file browser\n\
                      \x20 --token <SECRET>               Explicit access token for TCP mode (or DIOPTAS_WEB_TOKEN)\n\
                      \x20 --allow-unauthenticated-local  Disable token auth in TCP mode (local dev only)\n\
                      \x20 --allowed-host <HOST>          Additional allowed Host/Origin hostname in TCP mode\n\
-                     \x20 --allow-custom-commands        Allow custom_command save/run over WebSocket\n\
+                     \x20 --allow-custom-commands        Allow custom_command save/run/delete over WebSocket\n\
                      \x20 --euxfel                       Enable EuXFEL EXtra-data integration\n\
                      \x20 --euxfel-python <PATH>         Python interpreter with extra_data installed\n\
                      \x20 --euxfel-worker <PATH>         Path to euxfel_worker.py"
@@ -1822,6 +1903,18 @@ fn source_root() -> PathBuf {
                 .unwrap()
                 .to_path_buf()
         })
+}
+
+fn resolve_env_path(
+    explicit: Option<PathBuf>,
+    env_key: &str,
+    env_get: impl Fn(&str) -> Option<std::ffi::OsString>,
+) -> Option<PathBuf> {
+    explicit.or_else(|| {
+        env_get(env_key)
+            .filter(|v| !v.to_string_lossy().trim().is_empty())
+            .map(PathBuf::from)
+    })
 }
 
 fn resolve_dist(explicit: Option<PathBuf>, source_root: &Path) -> PathBuf {
@@ -1882,8 +1975,12 @@ async fn main() {
     let processor_binary = cli
         .processor
         .unwrap_or_else(|| resolve_default_processor(&root_dir));
+    let web_root = resolve_env_path(cli.root, "DIOPTAS_WEB_ROOT", |k| std::env::var_os(k));
+    let resource_dir = resolve_env_path(cli.resource_dir, "DIOPTAS_RESOURCE_DIR", |k| {
+        std::env::var_os(k)
+    });
     let cwd = std::env::current_dir().unwrap_or_else(|_| root_dir.clone());
-    let start_dir = cli.start_dir.or_else(|| cli.root.clone()).unwrap_or(cwd);
+    let start_dir = cli.start_dir.or_else(|| web_root.clone()).unwrap_or(cwd);
     let home_dir = std::env::var_os("HOME")
         .or_else(|| std::env::var_os("USERPROFILE"))
         .map(PathBuf::from);
@@ -1936,11 +2033,11 @@ async fn main() {
         dist_dir,
         processor: ProcessorConfig {
             binary: processor_binary,
-            resource_dir: cli.resource_dir,
+            resource_dir,
             source_root: Some(root_dir),
         },
         fs: fs_api::FsConfig {
-            root: cli.root,
+            root: web_root,
             start_dir,
             home_dir,
         },
@@ -2037,7 +2134,7 @@ mod tests {
             header::ORIGIN,
             HeaderValue::from_static("http://127.0.0.1:8080"),
         );
-        assert!(check_ws_origin(&ok_headers, &tcp_auth, true).is_ok());
+        assert!(check_ws_origin(&ok_headers, &tcp_auth, AuthSource::Cookie).is_ok());
 
         // Foreign Origin rejected.
         let mut bad_headers = HeaderMap::new();
@@ -2046,7 +2143,8 @@ mod tests {
             header::ORIGIN,
             HeaderValue::from_static("https://evil.example"),
         );
-        assert!(check_ws_origin(&bad_headers, &tcp_auth, true).is_err());
+        assert!(check_ws_origin(&bad_headers, &tcp_auth, AuthSource::Cookie).is_err());
+        assert!(check_ws_origin(&bad_headers, &tcp_auth, AuthSource::Header).is_err());
 
         // DNS rebinding: Origin matches attacker Host, but Host is not loopback/allowed.
         let mut rebind_headers = HeaderMap::new();
@@ -2055,17 +2153,54 @@ mod tests {
             header::ORIGIN,
             HeaderValue::from_static("http://evil.example:8080"),
         );
-        assert!(check_ws_origin(&rebind_headers, &tcp_auth, true).is_err());
+        assert!(check_ws_origin(&rebind_headers, &tcp_auth, AuthSource::Cookie).is_err());
         assert!(validate_tcp_host(&rebind_headers, &tcp_auth).is_err());
 
         // Missing Origin rejected in TCP mode when authenticated via cookie.
         let mut no_origin = HeaderMap::new();
         no_origin.insert(header::HOST, HeaderValue::from_static("127.0.0.1:8080"));
-        assert!(check_ws_origin(&no_origin, &tcp_auth, true).is_err());
+        assert!(check_ws_origin(&no_origin, &tcp_auth, AuthSource::Cookie).is_err());
         // Allowed for non-cookie (e.g. Bearer header) WS clients.
-        assert!(check_ws_origin(&no_origin, &tcp_auth, false).is_ok());
+        assert!(check_ws_origin(&no_origin, &tcp_auth, AuthSource::Header).is_ok());
 
-        // Explicitly allowed proxy host passes in TCP mode.
+        // jupyter-server-proxy TCP mode: browser Origin is `localhost:8888`, upstream Host
+        // is `127.0.0.1:<ephemeral>`, and proxy authenticates via `X-Dioptas-Token` header.
+        let mut jsp_headers = HeaderMap::new();
+        jsp_headers.insert(header::HOST, HeaderValue::from_static("127.0.0.1:54321"));
+        jsp_headers.insert(
+            header::ORIGIN,
+            HeaderValue::from_static("http://localhost:8888"),
+        );
+        jsp_headers.insert("x-dioptas-token", HeaderValue::from_static("secret"));
+        let jsp_auth_src = check_auth(&jsp_headers, None, &tcp_auth).unwrap();
+        assert_eq!(jsp_auth_src, AuthSource::Header);
+        assert!(check_ws_origin(&jsp_headers, &tcp_auth, jsp_auth_src).is_ok());
+        // Same cross-port loopback Origin without X-Forwarded-Host is still rejected for cookies.
+        assert!(check_ws_origin(&jsp_headers, &tcp_auth, AuthSource::Cookie).is_err());
+
+        // Loopback X-Forwarded-Host passes in TCP mode even when allowed_hosts is empty.
+        let mut loopback_fwd = HeaderMap::new();
+        loopback_fwd.insert(header::HOST, HeaderValue::from_static("127.0.0.1:54321"));
+        loopback_fwd.insert(
+            "x-forwarded-host",
+            HeaderValue::from_static("localhost:8888"),
+        );
+        loopback_fwd.insert(
+            header::ORIGIN,
+            HeaderValue::from_static("http://localhost:8888"),
+        );
+        assert!(check_ws_origin(&loopback_fwd, &tcp_auth, AuthSource::Cookie).is_ok());
+
+        // Default :80 / :443 port normalization works for Host and X-Forwarded-Host.
+        let mut http_default_port = HeaderMap::new();
+        http_default_port.insert(header::HOST, HeaderValue::from_static("localhost"));
+        http_default_port.insert(
+            header::ORIGIN,
+            HeaderValue::from_static("http://localhost:80"),
+        );
+        assert!(check_ws_origin(&http_default_port, &tcp_auth, AuthSource::Cookie).is_ok());
+
+        // Explicitly allowed proxy host passes in TCP mode (including :443 normalization).
         let proxy_auth = AuthConfig {
             tcp_mode: true,
             token: Some("secret".into()),
@@ -2075,13 +2210,26 @@ mod tests {
         proxy_headers.insert(header::HOST, HeaderValue::from_static("127.0.0.1:8080"));
         proxy_headers.insert(
             "x-forwarded-host",
-            HeaderValue::from_static("hub.example.org"),
+            HeaderValue::from_static("hub.example.org:443"),
         );
         proxy_headers.insert(
             header::ORIGIN,
             HeaderValue::from_static("https://hub.example.org"),
         );
-        assert!(check_ws_origin(&proxy_headers, &proxy_auth, true).is_ok());
+        assert!(check_ws_origin(&proxy_headers, &proxy_auth, AuthSource::Cookie).is_ok());
+
+        // Non-matching scheme default port (http:// with :443 vs bare host) is rejected.
+        let mut bad_port = HeaderMap::new();
+        bad_port.insert(header::HOST, HeaderValue::from_static("127.0.0.1:8080"));
+        bad_port.insert(
+            "x-forwarded-host",
+            HeaderValue::from_static("hub.example.org"),
+        );
+        bad_port.insert(
+            header::ORIGIN,
+            HeaderValue::from_static("http://hub.example.org:443"),
+        );
+        assert!(check_ws_origin(&bad_port, &proxy_auth, AuthSource::Cookie).is_err());
 
         // Unix-socket mode allows JupyterHub X-Forwarded-Host seamlessly.
         let unix_auth = AuthConfig {
@@ -2089,7 +2237,7 @@ mod tests {
             token: None,
             allowed_hosts: vec![],
         };
-        assert!(check_ws_origin(&proxy_headers, &unix_auth, false).is_ok());
+        assert!(check_ws_origin(&proxy_headers, &unix_auth, AuthSource::Exempt).is_ok());
     }
 
     #[test]
@@ -2115,13 +2263,13 @@ mod tests {
             StatusCode::UNAUTHORIZED
         );
 
-        // Query token accepted.
+        // Query token accepted and tagged as AuthSource::Query.
         assert_eq!(
             check_auth(&empty, Some("session=a&token=top-secret-token"), &tcp_auth).unwrap(),
-            AuthSource::HeaderOrQuery
+            AuthSource::Query
         );
 
-        // Bearer and X-Dioptas-Token headers accepted.
+        // Bearer and X-Dioptas-Token headers accepted and tagged as AuthSource::Header.
         let mut bearer = HeaderMap::new();
         bearer.insert(
             header::AUTHORIZATION,
@@ -2129,7 +2277,7 @@ mod tests {
         );
         assert_eq!(
             check_auth(&bearer, None, &tcp_auth).unwrap(),
-            AuthSource::HeaderOrQuery
+            AuthSource::Header
         );
 
         let mut x_hdr = HeaderMap::new();
@@ -2139,7 +2287,7 @@ mod tests {
         );
         assert_eq!(
             check_auth(&x_hdr, None, &tcp_auth).unwrap(),
-            AuthSource::HeaderOrQuery
+            AuthSource::Header
         );
 
         // Cookie accepted and tagged as AuthSource::Cookie.
@@ -2161,7 +2309,7 @@ mod tests {
     }
 
     #[test]
-    fn custom_command_blocks_save_and_run_by_default() {
+    fn custom_command_blocks_save_run_and_delete_by_default() {
         assert!(is_blocked_custom_command(
             "custom_command",
             &json!({"operation": "save"}),
@@ -2170,6 +2318,11 @@ mod tests {
         assert!(is_blocked_custom_command(
             "custom_command",
             &json!({"operation": "run"}),
+            false
+        ));
+        assert!(is_blocked_custom_command(
+            "custom_command",
+            &json!({"operation": "delete"}),
             false
         ));
         assert!(!is_blocked_custom_command(
@@ -2183,10 +2336,55 @@ mod tests {
             true
         ));
         assert!(!is_blocked_custom_command(
+            "custom_command",
+            &json!({"operation": "delete"}),
+            true
+        ));
+        assert!(!is_blocked_custom_command(
             "open_image",
             &json!({"operation": "run"}),
             false
         ));
+    }
+
+    #[test]
+    fn host_internal_recovery_and_development_ws_actions_are_blocked() {
+        assert!(is_blocked_ws_action("recovery_checkpoint"));
+        assert!(is_blocked_ws_action("recovery_restore"));
+        assert!(is_blocked_ws_action("development_dump"));
+        assert!(!is_blocked_ws_action("open_image"));
+        assert!(!is_blocked_ws_action("state"));
+    }
+
+    #[test]
+    fn resolve_env_path_reads_web_root_and_resource_dir_with_cli_precedence() {
+        let env = |key: &str| -> Option<std::ffi::OsString> {
+            match key {
+                "DIOPTAS_WEB_ROOT" => Some("/srv/data".into()),
+                "DIOPTAS_RESOURCE_DIR" => Some("/opt/dioptas/resources".into()),
+                "EMPTY_VAR" => Some("   ".into()),
+                _ => None,
+            }
+        };
+
+        assert_eq!(
+            resolve_env_path(None, "DIOPTAS_WEB_ROOT", env),
+            Some(PathBuf::from("/srv/data"))
+        );
+        assert_eq!(
+            resolve_env_path(Some(PathBuf::from("/cli/root")), "DIOPTAS_WEB_ROOT", env),
+            Some(PathBuf::from("/cli/root"))
+        );
+        assert_eq!(
+            resolve_env_path(None, "DIOPTAS_RESOURCE_DIR", env),
+            Some(PathBuf::from("/opt/dioptas/resources"))
+        );
+        assert_eq!(
+            resolve_env_path(Some(PathBuf::from("/cli/res")), "DIOPTAS_RESOURCE_DIR", env),
+            Some(PathBuf::from("/cli/res"))
+        );
+        assert_eq!(resolve_env_path(None, "EMPTY_VAR", env), None);
+        assert_eq!(resolve_env_path(None, "UNSET_VAR", env), None);
     }
 
     #[test]

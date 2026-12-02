@@ -56,6 +56,7 @@ Useful options:
 | `--editable` (`-e`) | Development install (`pip install -e jupyter/`): defaults to `--debug` and skips staging copies. |
 | `--debug` / `--release` | Choose the Cargo build profile explicitly. |
 | `--wheel` | Build a portable wheel into `jupyter/dist/` via `python -m build --wheel jupyter/` instead of installing. |
+| `--no-build-isolation` | Pass `--no-build-isolation` to `pip install` or `--no-isolation` to `python -m build` (for offline / air-gapped HPC environments). |
 | `--skip-build` | Reuse already-built frontend and Cargo artifacts. |
 | `--dry-run` | Print the planned commands without executing them. |
 
@@ -85,20 +86,20 @@ When running on EuXFEL Maxwell (with `/gpfs/exfel/exp` mounted) and `extra-data`
 - **Python auto-detection**: `dioptas-jupyter` looks for `DIOPTAS_EUXFEL_PYTHON`, then checks whether `extra_data` is importable in the current Python environment, and otherwise falls back to the newest `/gpfs/exfel/sw/software/xfel_anaconda3/*/bin/python`. You can also install the optional extra (`pip install "dioptas-jupyter[euxfel]"`).
 - **Testing outside Maxwell**: set `DIOPTAS_EUXFEL_ENABLE=1` (or pass `--euxfel` to `dioptas-web`) to enable the EuXFEL UI when `/gpfs/exfel/exp` is not present.
 - **Opening runs**: in the Server File Dialog, switch to the EuXFEL run picker to list runs for a proposal (`proc` or `raw`), open a run directory directly, or click **Open Latest**.
-- **`EuxfelRunBar`**: once a run is open, a compact floating bar lets you step runs, jump to or poll for the latest settled run (**Auto-latest**, waiting for HDF5 writes to settle before loading), switch multi-pulse handling (`step`, `mean`, or `sum`), and filter trains using HED pulse-picker transitions (channel, train offset, and neighbor window).
+- **`EuxfelRunBar`**: once a run is open, a compact in-flow top bar lets you step runs, jump to or poll for the latest settled run (**Auto-latest**, waiting for HDF5 writes to settle before loading), switch multi-pulse handling (`step`, `mean`, or `sum`), and filter trains using HED pulse-picker transitions (channel, train offset, and neighbor window).
 
 ## Standalone web mode
 
-You can run `dioptas-web` directly without JupyterLab:
-
-```sh
-dioptas-web --port 8080
-```
-
-Or from a source checkout:
+You can run `dioptas-web` directly without JupyterLab from a source checkout:
 
 ```sh
 cargo run --release -p dioptas-web -- --port 8080
+```
+
+`dioptas-web` is not installed onto `$PATH` by the Python wheel; if you installed a prebuilt wheel, invoke its bundled binary directly:
+
+```sh
+"$(python3 -c 'import pathlib, dioptas_jupyter; print(pathlib.Path(dioptas_jupyter.__file__).parent / "_bin" / "dioptas-web")')" --port 8080
 ```
 
 `dioptas-web` prints a tokenized URL such as `http://127.0.0.1:8080/?token=...`. Open that URL in your browser.
@@ -113,7 +114,7 @@ cargo run --release -p dioptas-web -- --port 8080
 ### Filesystem jail and custom commands
 
 - **Restricting server paths (`--root` / `DIOPTAS_WEB_ROOT`)**: set `DIOPTAS_WEB_ROOT=/path/to/data` (or pass `--root`) to jail both the Server File Dialog (`/api/fs/*`) and all path-bearing WebSocket processor commands to a single directory tree. Unset by default.
-- **Custom commands disabled by default**: `custom_command` `save` and `run` operations are blocked over WebSockets unless `dioptas-web` is explicitly started with `--allow-custom-commands`.
+- **Custom commands disabled by default**: `custom_command` `save`, `run`, and `delete` operations are blocked over WebSockets unless `dioptas-web` is explicitly started with `--allow-custom-commands`.
 
 ### Environment variables and CLI flags
 
@@ -129,7 +130,7 @@ cargo run --release -p dioptas-web -- --port 8080
 | `DIOPTAS_WEB_TOKEN` | `--token <SECRET>` | Explicit access token for TCP mode (random per launch if unset). |
 | `DIOPTAS_WEB_ALLOWED_HOSTS` | `--allowed-host <HOST>` | Comma-separated extra allowed `Host`/`Origin` hostnames in TCP mode. |
 | — | `--allow-unauthenticated-local` | Disable token auth in TCP mode (local development only). |
-| — | `--allow-custom-commands` | Allow `custom_command` `save`/`run` over WebSocket. |
+| — | `--allow-custom-commands` | Allow `custom_command` `save`/`run`/`delete` over WebSocket. |
 | `DIOPTAS_EUXFEL_ENABLE` | `--euxfel` | Force-enable EuXFEL EXtra-data integration outside `/gpfs/exfel/exp`. |
 | `DIOPTAS_EUXFEL_PYTHON` | `--euxfel-python <PATH>` | Python interpreter with `extra_data` installed. |
 | `DIOPTAS_EUXFEL_WORKER` | `--euxfel-worker <PATH>` | Explicit path to `euxfel_worker.py`. |
