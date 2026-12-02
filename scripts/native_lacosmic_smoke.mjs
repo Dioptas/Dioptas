@@ -23,6 +23,9 @@ for (const [name, type] of [["chromium", chromium], ...withWebkit(webkit)]) {
     await call("open_image", {
       path: path.join(root, "tests/data/CeO2_Pilatus1M.tif"),
     });
+    // open_image auto-masks Pilatus1M detector gaps; clear so Cosmic Removal is
+    // measured on an empty mask (81991 pixels, Undo back to 0).
+    await call("mask_edit", { operation: "clear" });
     const page = await browser.newPage({
       viewport: { width: 1440, height: 1000 },
     });

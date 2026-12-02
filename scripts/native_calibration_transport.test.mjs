@@ -22,6 +22,7 @@ test(
       await call("calibration_setup", {
         calibrant: "CeO2",
         wavelength: 0.406626,
+        distance: 200,
         pixel_x: 172,
         pixel_y: 172,
       });
