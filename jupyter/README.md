@@ -2,59 +2,75 @@
 
 Launch Dioptas from JupyterLab's **`+` Launcher** into its own full browser tab, backed by the native Rust/Dioptrin `dioptas-processor` running on the Jupyter server.
 
-## Quick start (from a Dioptas checkout)
+For the full user and administrator guide (Server File Dialog, session persistence, EuXFEL/Maxwell integration, security model, and troubleshooting), see the [JupyterLab and Web manual](../manual/src/content/docs/guides/jupyterlab.md).
 
-1. Build the frontend, native processor, and `dioptas-web` server:
+## Install from a prebuilt wheel
 
-   ```sh
-   npm run build
-   npm run backend:prepare
-   cargo build -p dioptas-web
-   ```
+On 64-bit Linux (`manylinux_2_28`), install the self-contained wheel into the Python environment that runs JupyterLab/JupyterHub:
 
-2. Install the JupyterLab proxy entry point into your Jupyter environment:
+```sh
+pip install dioptas_jupyter-*.whl
+# or on a shared JupyterHub:
+pip install --user dioptas_jupyter-*.whl
+```
 
-   ```sh
-   pip install -e jupyter/
-   ```
+Restart your JupyterLab/JupyterHub server, click **`+`** to open the Launcher, and click **Dioptas** (under **Other**).
 
-3. Start JupyterLab:
+## One-command build and install from source
 
-   ```sh
-   jupyter lab
-   ```
+From a Dioptas checkout (requires Node.js/npm, Rust/cargo, and Python with `pip` in the active Jupyter environment):
 
-   Click **`+`** to open the Launcher and click **Dioptas** — it opens in a full browser tab with server-side file browsing, Next/Previous file stepping, HDF5 frames, Calibration, Mask, Integration, Batch, Map, and SCXRD.
+```sh
+python3 jupyter/install.py
+# or:
+npm run jupyter:install
+```
+
+Common options:
+
+```sh
+python3 jupyter/install.py --user             # shared JupyterHub user install
+python3 jupyter/install.py --editable         # dev mode (debug build, pip install -e jupyter/)
+python3 jupyter/install.py --wheel            # build a portable wheel in jupyter/dist/
+python3 jupyter/install.py --skip-build       # reuse existing frontend and Cargo artifacts
+python3 jupyter/install.py --force-reinstall  # reinstall even if the version is unchanged
+python3 jupyter/install.py --dry-run          # print planned commands without executing
+```
+
+By default `jupyter/install.py` builds the frontend (`npm run build`), `dioptas-processor`, and `dioptas-web` in release mode, stages the self-contained wheel assets, installs `jupyter/` into the active Python environment, and always cleans the staged `_bin/`, `_dist/`, and `_resources/` directories afterward.
 
 ## Standalone web mode (without JupyterLab)
 
 ```sh
-cargo run -p dioptas-web -- --port 8080
+dioptas-web --port 8080
+# or from a source checkout:
+cargo run --release -p dioptas-web -- --port 8080
 ```
 
-Then open the tokenized URL printed by `dioptas-web` (for example `http://127.0.0.1:8080/?token=...`) in your browser.
+Open the tokenized URL printed by `dioptas-web` (for example `http://127.0.0.1:8080/?token=...`) in your browser.
 
-## Building a self-contained wheel
+## Sessions, transport, and security
 
-To bundle `dioptas-web`, `dioptas-processor`, `dist/`, and resources into a single installable wheel:
+- **Sessions**: `?session=<id>` (defaults to `default`) reconnects tab reloads to the live `dioptas-processor` in an 8-session pool (30-minute idle TTL) and writes automatic `.dio` recovery checkpoints to `$XDG_CACHE_HOME/dioptas-web/` (or `~/.cache/dioptas-web/`) on disconnect, eviction, and `SIGTERM`/`SIGINT`.
+- **Wire transport**: Binary WebSocket frames use `bf16` display raster encoding, 3-pass progressive streaming for primary detector images, automatic `deflate-raw` compression above 64 KiB, and 2 MiB chunking.
+- **Security**: Under `jupyter-server-proxy` on Linux/macOS, `dioptas-web` listens on a private `0600` Unix domain socket by default (set `DIOPTAS_WEB_TCP=1` to force TCP). In TCP mode (standalone or Windows), `dioptas-web` requires a per-launch random token and enforces a `Host` and WebSocket `Origin` allowlist (`127.0.0.1`, `localhost`, `[::1]`, plus `DIOPTAS_WEB_ALLOWED_HOSTS`). `custom_command` `save`/`run` operations are disabled unless `--allow-custom-commands` is passed.
 
-```sh
-npm run build
-npm run backend:prepare -- --release
-cargo build --release -p dioptas-web
-python jupyter/stage_wheel_assets.py --profile release
-python -m build --wheel jupyter/
-python jupyter/stage_wheel_assets.py --clean
-```
+## Environment variables and CLI flags
 
-## Environment variables (optional)
-
-- `DIOPTAS_WEB_BIN`: explicit path to `dioptas-web`
-- `DIOPTAS_WEB_DIST`: explicit path to the built `dist/` directory
-- `DIOPTAS_NATIVE_PROCESSOR`: explicit path to `dioptas-processor`
-- `DIOPTAS_RESOURCE_DIR`: explicit path to packaged processor resources
-- `DIOPTAS_WEB_ROOT`: restrict the server file browser and processor paths to a root directory (unrestricted by default)
-- `DIOPTAS_WEB_TOKEN`: explicit access token for TCP mode (auto-generated per launch if unset)
-- `DIOPTAS_WEB_ALLOWED_HOSTS`: comma-separated extra allowed proxy hostnames for TCP mode
-
-Binary WebSocket frames larger than 64 KiB are automatically compressed with raw DEFLATE when the browser supports `DecompressionStream("deflate-raw")`.
+| Environment variable | CLI flag | Description |
+| --- | --- | --- |
+| `DIOPTAS_WEB_BIN` | — | Explicit path to `dioptas-web` |
+| `DIOPTAS_WEB_DIST` | `--dist <DIR>` | Explicit path to the built `dist/` directory |
+| `DIOPTAS_NATIVE_PROCESSOR` | `--processor <PATH>` | Explicit path to `dioptas-processor` |
+| `DIOPTAS_RESOURCE_DIR` | `--resource-dir <DIR>` | Explicit path to packaged processor resources |
+| `DIOPTAS_WEB_ROOT` | `--root <DIR>` | Restrict the server file browser and WS processor paths to a root directory (unrestricted by default) |
+| — | `--start-dir <DIR>` | Initial directory for the server file browser |
+| `DIOPTAS_WEB_TCP` | — | Set to `1` to force TCP instead of a Unix domain socket under `jupyter-server-proxy` |
+| `DIOPTAS_WEB_TOKEN` | `--token <SECRET>` | Explicit access token for TCP mode (auto-generated per launch if unset) |
+| `DIOPTAS_WEB_ALLOWED_HOSTS` | `--allowed-host <HOST>` | Comma-separated extra allowed `Host`/`Origin` hostnames for TCP mode |
+| — | `--allow-unauthenticated-local` | Disable token auth in TCP mode (local development only) |
+| — | `--allow-custom-commands` | Allow `custom_command` `save`/`run` over WebSocket |
+| `DIOPTAS_EUXFEL_ENABLE` | `--euxfel` | Force-enable EuXFEL EXtra-data integration outside `/gpfs/exfel/exp` |
+| `DIOPTAS_EUXFEL_PYTHON` | `--euxfel-python <PATH>` | Python interpreter with `extra_data` installed (auto-detects current env or `xfel_anaconda3`) |
+| `DIOPTAS_EUXFEL_WORKER` | `--euxfel-worker <PATH>` | Explicit path to `euxfel_worker.py` |
+| `DIOPTAS_WEB_TRACE` | — | Log per-action processing and transfer timings to stderr |

@@ -42,6 +42,10 @@ The AppImage needs FUSE 2. Where FUSE is unavailable, add `--appimage-extract-an
 
 `pip install dioptas` installs the legacy Qt/Python application. It does not install the desktop edition described here, and updating it does not update an installed desktop application. The two editions keep separate settings.
 
+## JupyterLab and Web
+
+To run Dioptas in a browser tab on a remote server or JupyterHub (launched from JupyterLab's **`+` Launcher** via `jupyter-server-proxy`), install `dioptas-jupyter` instead. See [JupyterLab and Web](/Dioptas/manual/guides/jupyterlab/) for prebuilt wheels, one-command source builds, server file browsing, and security options.
+
 ## First start
 
 Dioptas opens in **Calibration** mode with no image loaded.

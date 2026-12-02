@@ -27,6 +27,15 @@ install the Rust desktop. Existing Python package versions remain available for
 legacy workflows and reproducibility; pip distribution of the Rust desktop is
 deferred.
 
+### JupyterLab & Web
+
+Dioptas can also run in a browser tab from JupyterLab/JupyterHub (via
+`jupyter-server-proxy`) or standalone with `dioptas-web`, backed by the native
+Rust/Dioptrin processor on the server. Install a prebuilt `dioptas_jupyter`
+wheel or build from source in one command with `python3 jupyter/install.py` —
+see [`jupyter/README.md`](jupyter/README.md) and the
+[JupyterLab and Web guide](manual/src/content/docs/guides/jupyterlab.md).
+
 ## Run the development application
 
 Install Node/npm, Rust, a C/C++ compiler, CMake, Git and the platform prerequisites

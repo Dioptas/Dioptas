@@ -21,6 +21,7 @@
     "dev": "vite --host 127.0.0.1",
     "dev:manual": "npm --prefix manual run dev",
     "build:manual": "npm --prefix manual run build",
+    "jupyter:install": "python3 jupyter/install.py",
     "capture:manual": "node scripts/capture-manual-screenshots.mjs",
     "build": "node scripts/check_glib_backport.mjs && node scripts/generate_native_contracts.mjs --check && node scripts/check_command_contracts.mjs && node scripts/generate_phase_equations.mjs --check && tsc --noEmit && vite build",
     "smoke": "node scripts/native_backend_smoke.mjs",

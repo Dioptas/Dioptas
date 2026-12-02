@@ -1,0 +1,143 @@
+---
+title: JupyterLab and Web
+description: Run Dioptas in a browser tab from JupyterLab, JupyterHub, or standalone web mode backed by the native Rust/Dioptrin processor.
+---
+
+Dioptas can run in a browser tab backed by the native Rust/Dioptrin `dioptas-processor` on a remote Linux or macOS server. In JupyterLab or JupyterHub, it appears as a **Dioptas** tile in the **`+` Launcher** via `jupyter-server-proxy` and opens into its own full browser tab with Calibration, Mask, Integration, Batch, Map, and Single Crystal XRD.
+
+Because scientific processing and file I/O stay on the server, you can explore large detector datasets on a beamline or HPC cluster without copying files to your laptop. Large detector frames are streamed over binary WebSockets using `bf16` display encoding, 3-pass progressive refinement, `deflate-raw` compression (for frames above 64 KiB), and 2 MiB chunking so multi-megapixel images pass reliably through JupyterHub proxies.
+
+## Installing in JupyterLab or JupyterHub
+
+### Option 1: Prebuilt wheel (recommended for end users)
+
+On 64-bit Linux (`manylinux_2_28`), install the self-contained wheel into the Python environment that runs your Jupyter server:
+
+```sh
+pip install dioptas_jupyter-*.whl
+```
+
+On a shared JupyterHub where the global Python environment is read-only, install into your user site-packages:
+
+```sh
+pip install --user dioptas_jupyter-*.whl
+```
+
+The wheel bundles `dioptas-web`, `dioptas-processor`, the built frontend, and scientific resources, and declares `jupyter-server-proxy>=4.1` as a dependency. You do not need Node.js or Rust to install a prebuilt wheel.
+
+### Option 2: Build and install from source in one command
+
+From a Dioptas checkout (requires Node.js/npm, Rust/cargo, and Python with `pip` in the active Jupyter environment):
+
+```sh
+python3 jupyter/install.py
+```
+
+Or using the npm shortcut from the repository root:
+
+```sh
+npm run jupyter:install
+```
+
+On a shared JupyterHub without write access to the system environment, pass `--user`:
+
+```sh
+python3 jupyter/install.py --user
+```
+
+By default `jupyter/install.py` checks prerequisites, runs `npm ci` if `node_modules` is missing, builds the frontend (`npm run build`), builds `dioptas-processor` and `dioptas-web` in `--release` mode, stages the self-contained assets, installs `jupyter/` with `pip`, and removes the temporary staged directories in a `finally:` block so the repository stays clean.
+
+Useful options:
+
+| Flag | Purpose |
+| --- | --- |
+| `--user` | Pass `--user` to `pip install` (shared JupyterHubs). |
+| `--force-reinstall` | Reinstall even if the package version has not changed. |
+| `--editable` (`-e`) | Development install (`pip install -e jupyter/`): defaults to `--debug` and skips staging copies. |
+| `--debug` / `--release` | Choose the Cargo build profile explicitly. |
+| `--wheel` | Build a portable wheel into `jupyter/dist/` via `python -m build --wheel jupyter/` instead of installing. |
+| `--skip-build` | Reuse already-built frontend and Cargo artifacts. |
+| `--dry-run` | Print the planned commands without executing them. |
+
+After installing or upgrading, **restart your JupyterLab or JupyterHub server**, open the **`+` Launcher**, and click **Dioptas** (under **Other**).
+
+## Server File Dialog
+
+In browser mode, native OS file pickers are replaced by the **Server File Dialog**, which browses the filesystem where `dioptas-web` is running:
+
+- **Navigation and filtering**: enter any server path directly, step up to the parent folder, jump to your home folder, create a new folder, sort by name/date/size, or filter by file extension.
+- **Bookmarks (favorites)**: click the star icon in the toolbar to bookmark the current folder for quick access across sessions (stored in your browser).
+- **Upload and download**: upload files from your local computer directly into the current server folder (up to 512 MiB per upload), or download files from the server to your computer.
+- **Overwrite confirmation**: saving over an existing file on the server prompts for confirmation before replacing it.
+
+## Session persistence across reloads
+
+Each browser tab connects to a pooled `dioptas-processor` session identified by the `?session=<id>` URL query parameter (alphanumeric, `-`, and `_`, up to 64 characters; defaults to `default`):
+
+- **Instant tab reloads**: reloading a tab reconnects to its live `dioptas-processor` in memory without losing calibration, mask, overlays, or loaded images. Use different `?session=...` values in separate tabs to keep independent workspaces.
+- **Automatic recovery checkpoints**: when a tab disconnects, when an idle session is evicted, or when `dioptas-web` receives `SIGTERM`/`SIGINT` (for example during a JupyterHub server restart), `dioptas-web` writes a `.dio` recovery checkpoint to `$XDG_CACHE_HOME/dioptas-web/session_<id>.dio` (defaulting to `~/.cache/dioptas-web/`, with owner-only `0700`/`0600` permissions) and restores it automatically on the next connect.
+- **Session pool limits**: up to **8** concurrent sessions are kept in memory. Disconnected sessions are evicted after **30 minutes** of inactivity, or least-recently-used when the pool is full.
+
+## EuXFEL / Maxwell integration
+
+When running on EuXFEL Maxwell (with `/gpfs/exfel/exp` mounted) and `extra-data` available, Dioptas exposes an **EXtra-data** workflow for browsing beamline runs directly without exporting intermediate files:
+
+- **Python auto-detection**: `dioptas-jupyter` looks for `DIOPTAS_EUXFEL_PYTHON`, then checks whether `extra_data` is importable in the current Python environment, and otherwise falls back to the newest `/gpfs/exfel/sw/software/xfel_anaconda3/*/bin/python`. You can also install the optional extra (`pip install "dioptas-jupyter[euxfel]"`).
+- **Testing outside Maxwell**: set `DIOPTAS_EUXFEL_ENABLE=1` (or pass `--euxfel` to `dioptas-web`) to enable the EuXFEL UI when `/gpfs/exfel/exp` is not present.
+- **Opening runs**: in the Server File Dialog, switch to the EuXFEL run picker to list runs for a proposal (`proc` or `raw`), open a run directory directly, or click **Open Latest**.
+- **`EuxfelRunBar`**: once a run is open, a compact floating bar lets you step runs, jump to or poll for the latest settled run (**Auto-latest**, waiting for HDF5 writes to settle before loading), switch multi-pulse handling (`step`, `mean`, or `sum`), and filter trains using HED pulse-picker transitions (channel, train offset, and neighbor window).
+
+## Standalone web mode
+
+You can run `dioptas-web` directly without JupyterLab:
+
+```sh
+dioptas-web --port 8080
+```
+
+Or from a source checkout:
+
+```sh
+cargo run --release -p dioptas-web -- --port 8080
+```
+
+`dioptas-web` prints a tokenized URL such as `http://127.0.0.1:8080/?token=...`. Open that URL in your browser.
+
+## Security model and administrator configuration
+
+### Transport and authentication
+
+- **Unix domain socket (default on Linux/macOS under `jupyter-server-proxy`)**: `jupyter-server-proxy` starts `dioptas-web --unix-socket <path>`. `dioptas-web` sets socket permissions to `0600` (owner-only), relies on JupyterHub/JupyterLab for user authentication, and verifies WebSocket `Origin` against `Host` or `X-Forwarded-Host`. Set `DIOPTAS_WEB_TCP=1` if your deployment requires TCP proxying instead of Unix sockets.
+- **TCP mode (standalone, Windows, or `DIOPTAS_WEB_TCP=1`)**: `dioptas-web` binds `127.0.0.1` by default and generates a per-launch 64-character random hex token (overridable with `--token` or `DIOPTAS_WEB_TOKEN`). Requests must present the token via `?token=...`, `Authorization: Bearer ...`, `X-Dioptas-Token`, or the `HttpOnly; SameSite=Strict` `dioptas_web_token` cookie set when loading `/`. Every request is checked against a `Host` and WebSocket `Origin` allowlist (`127.0.0.1`, `localhost`, `[::1]`, plus any hostnames added via `--allowed-host` or `DIOPTAS_WEB_ALLOWED_HOSTS`) to prevent CSRF, Cross-Site WebSocket Hijacking, and DNS rebinding. For local development only, `--allow-unauthenticated-local` disables token auth.
+
+### Filesystem jail and custom commands
+
+- **Restricting server paths (`--root` / `DIOPTAS_WEB_ROOT`)**: set `DIOPTAS_WEB_ROOT=/path/to/data` (or pass `--root`) to jail both the Server File Dialog (`/api/fs/*`) and all path-bearing WebSocket processor commands to a single directory tree. Unset by default.
+- **Custom commands disabled by default**: `custom_command` `save` and `run` operations are blocked over WebSockets unless `dioptas-web` is explicitly started with `--allow-custom-commands`.
+
+### Environment variables and CLI flags
+
+| Environment variable | CLI flag | Description |
+| --- | --- | --- |
+| `DIOPTAS_WEB_BIN` | — | Explicit path to `dioptas-web` (overrides bundled binary). |
+| `DIOPTAS_WEB_DIST` | `--dist <DIR>` | Directory containing built `dist/index.html`. |
+| `DIOPTAS_NATIVE_PROCESSOR` | `--processor <PATH>` | Path to `dioptas-processor`. |
+| `DIOPTAS_RESOURCE_DIR` | `--resource-dir <DIR>` | Packaged resource directory for `dioptas-processor`. |
+| `DIOPTAS_WEB_ROOT` | `--root <DIR>` | Optional root jail for file browsing and processor paths. |
+| — | `--start-dir <DIR>` | Initial directory opened by the Server File Dialog. |
+| `DIOPTAS_WEB_TCP` | — | Set to `1` to force TCP instead of a Unix domain socket under `jupyter-server-proxy`. |
+| `DIOPTAS_WEB_TOKEN` | `--token <SECRET>` | Explicit access token for TCP mode (random per launch if unset). |
+| `DIOPTAS_WEB_ALLOWED_HOSTS` | `--allowed-host <HOST>` | Comma-separated extra allowed `Host`/`Origin` hostnames in TCP mode. |
+| — | `--allow-unauthenticated-local` | Disable token auth in TCP mode (local development only). |
+| — | `--allow-custom-commands` | Allow `custom_command` `save`/`run` over WebSocket. |
+| `DIOPTAS_EUXFEL_ENABLE` | `--euxfel` | Force-enable EuXFEL EXtra-data integration outside `/gpfs/exfel/exp`. |
+| `DIOPTAS_EUXFEL_PYTHON` | `--euxfel-python <PATH>` | Python interpreter with `extra_data` installed. |
+| `DIOPTAS_EUXFEL_WORKER` | `--euxfel-worker <PATH>` | Explicit path to `euxfel_worker.py`. |
+| `DIOPTAS_WEB_TRACE` | — | When set, logs per-action processing, encoding, and transfer timings to stderr. |
+
+## Troubleshooting
+
+- **Dioptas tile does not appear in the Launcher**: restart the JupyterLab or JupyterHub server after installing or upgrading `dioptas-jupyter`. Entry points in `jupyter_serverproxy_servers` are only read when the Jupyter server starts.
+- **Verify `jupyter-server-proxy` is installed and enabled**: run `jupyter server extension list` in the same Python environment and confirm `jupyter_server_proxy` is listed and enabled, and check `pip show dioptas-jupyter jupyter-server-proxy`.
+- **403 Forbidden behind a reverse proxy in TCP mode**: prefer the default Unix socket mode on Linux/macOS. If TCP mode is required behind a proxy, add the external proxy hostname to `DIOPTAS_WEB_ALLOWED_HOSTS`.
+- **Diagnosing slow transfers or processor issues**: set `DIOPTAS_WEB_TRACE=1` in the Jupyter server environment to log per-request timings to the server logs.
