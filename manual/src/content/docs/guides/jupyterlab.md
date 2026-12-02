@@ -59,7 +59,7 @@ Useful options:
 | `--skip-build` | Reuse already-built frontend and Cargo artifacts. |
 | `--dry-run` | Print the planned commands without executing them. |
 
-After installing or upgrading, **restart your JupyterLab or JupyterHub server**, open the **`+` Launcher**, and click **Dioptas** (under **Notebook**).
+After installing or upgrading, **restart your JupyterLab or JupyterHub server**, open the **`+` Launcher**, and click **Dioptas** (under **Other**).
 
 ## Server File Dialog
 

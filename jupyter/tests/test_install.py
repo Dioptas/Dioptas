@@ -177,16 +177,51 @@ class TestInstallCli(unittest.TestCase):
         self.assertIn("pip", seen[1])
         self.assertIn("--clean", seen[2])
 
-    def test_launcher_entry_uses_notebook_category_for_icon_rendering(self) -> None:
+    def test_editable_labextension_install_and_icon_packaging(self) -> None:
+        import os
+        import tempfile
         import dioptas_jupyter
 
-        cfg = dioptas_jupyter.setup_dioptas()
-        self.assertTrue(cfg["launcher_entry"]["enabled"])
-        self.assertEqual(cfg["launcher_entry"]["category"], "Notebook")
-        icon_path = Path(cfg["launcher_entry"]["icon_path"])
-        self.assertTrue(icon_path.is_file())
-        svg_text = icon_path.read_text(encoding="utf-8")
-        self.assertIn("<svg", svg_text)
+        svg_text = (JUPYTER_DIR / "dioptas_jupyter" / "dioptas.svg").read_text(encoding="utf-8")
+        self.assertNotIn("%", svg_text, "LabIcon svgstrShim rejects '%' characters in SVG")
+
+        pyproject_text = (JUPYTER_DIR / "pyproject.toml").read_text(encoding="utf-8")
+        static_dir = JUPYTER_DIR / "dioptas_jupyter" / "labextension" / "static"
+        self.assertTrue((static_dir.parent / "package.json").is_file())
+        for asset in static_dir.iterdir():
+            if asset.is_file():
+                self.assertIn(
+                    f"dioptas_jupyter/labextension/static/{asset.name}",
+                    pyproject_text,
+                )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            prefix = Path(tmp)
+            jupyter_install._install_editable_labextension(user=False, prefix=prefix)
+            installed_pkg = (
+                prefix
+                / "share"
+                / "jupyter"
+                / "labextensions"
+                / "dioptas-jupyter-labextension"
+                / "package.json"
+            )
+            self.assertTrue(installed_pkg.is_file())
+
+            env_with_ext = dict(os.environ)
+            env_with_ext["JUPYTER_PATH"] = str(prefix / "share" / "jupyter")
+            env_with_ext.pop("DIOPTAS_SERVER_PROXY_LAUNCHER", None)
+            with mock.patch.dict(os.environ, env_with_ext, clear=True):
+                self.assertTrue(dioptas_jupyter._has_prebuilt_labextension())
+                self.assertFalse(dioptas_jupyter.setup_dioptas()["launcher_entry"]["enabled"])
+
+            with mock.patch.dict(
+                os.environ,
+                {"DIOPTAS_SERVER_PROXY_LAUNCHER": "1"},
+                clear=False,
+            ):
+                self.assertFalse(dioptas_jupyter._has_prebuilt_labextension())
+                self.assertTrue(dioptas_jupyter.setup_dioptas()["launcher_entry"]["enabled"])
 
 
 if __name__ == "__main__":

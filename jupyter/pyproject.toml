@@ -27,9 +27,22 @@ include = ["dioptas_jupyter*"]
 [tool.setuptools.package-data]
 dioptas_jupyter = [
     "dioptas.svg",
+    "labextension/*",
+    "labextension/**/*",
     "_bin/*",
     "_dist/*",
     "_dist/**/*",
     "_resources/*",
     "_resources/**/*",
+]
+
+[tool.setuptools.data-files]
+"share/jupyter/labextensions/dioptas-jupyter-labextension" = [
+    "dioptas_jupyter/labextension/package.json",
+]
+"share/jupyter/labextensions/dioptas-jupyter-labextension/static" = [
+    "dioptas_jupyter/labextension/static/509.4d877159458d0bf9960f.js",
+    "dioptas_jupyter/labextension/static/remoteEntry.9394d12ff8ae8425050c.js",
+    "dioptas_jupyter/labextension/static/style.js",
+    "dioptas_jupyter/labextension/static/third-party-licenses.json",
 ]
