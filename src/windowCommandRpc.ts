@@ -26,18 +26,26 @@ export type WindowCommandRequest =
   | {
       type: "request";
       id: string;
-      command: "batch_hide";
+      command: "batch_hide" | "batch_glassure_send";
       args: Record<string, never>;
       read: false;
     };
 type WindowInvocation =
-  CommandInvocation | [command: "batch_hide", payload?: Record<string, never>];
+  | CommandInvocation
+  | [
+      command: "batch_hide" | "batch_glassure_send",
+      payload?: Record<string, never>,
+    ];
 export type WindowRunInvocation =
   | RunnerInvocation
-  | [command: "batch_hide", payload?: Record<string, never>, message?: string];
+  | [
+      command: "batch_hide" | "batch_glassure_send",
+      payload?: Record<string, never>,
+      message?: string,
+    ];
 export interface WindowRunner<Result = void> extends CommandRunner<Result> {
   (
-    command: "batch_hide",
+    command: "batch_hide" | "batch_glassure_send",
     payload?: Record<string, never>,
     message?: string,
   ): Promise<Result>;
@@ -46,7 +54,7 @@ export type WindowRun = WindowRunner;
 export type WindowCommandAcknowledgement = Pick<
   Response,
   "ok" | "error" | "cancelled"
->;
+> & { notice?: string };
 
 /** A detached edit returns only an acknowledgement. Its updated scientific data
  * arrives through the existing refresh/snapshot path, never through this reply. */
@@ -56,7 +64,7 @@ export class WindowCommandRpc {
   private readonly pending = new Map<
     string,
     {
-      resolve(result: Response): void;
+      resolve(result: WindowCommandAcknowledgement): void;
       timer: ReturnType<typeof setTimeout>;
     }
   >();
@@ -127,6 +135,15 @@ export class WindowCommandRpc {
     }
     this.pending.clear();
   }
+}
+
+export function isScientificWindowRequest(
+  request: WindowCommandRequest,
+): request is ScientificWindowRequest {
+  return (
+    request.command !== "batch_hide" &&
+    request.command !== "batch_glassure_send"
+  );
 }
 
 /** These adapters unpack the correlated envelope at the window IPC boundary.

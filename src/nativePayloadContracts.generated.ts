@@ -118,6 +118,17 @@ export interface Hdf5CompanionPayload {
   directory?: string | null;
 }
 
+export interface IntegrationGlassurePatternsPayload {
+  include_background?: boolean;
+}
+
+export interface BatchGlassureProfilesPayload {
+  start_index?: number;
+  count?: number;
+  indices?: number[];
+  apply_batch_background?: boolean;
+}
+
 export interface NativePayloadContracts {
   pixel: PixelPayload;
   pick_peak: PickPeakPayload;
@@ -133,6 +144,8 @@ export interface NativePayloadContracts {
   cake_profile: CakeProfilePayload;
   save_cake_profile: CakeProfilePayload;
   choose_hdf5_companion: Hdf5CompanionPayload;
+  integration_glassure_patterns: IntegrationGlassurePatternsPayload;
+  batch_glassure_profiles: BatchGlassureProfilesPayload;
   configuration: (ConfigurationSelectPayload & { operation?: "select" }) | (EmptyPayload & { operation: "add" }) | (EmptyPayload & { operation: "duplicate" }) | (ConfigurationRenamePayload & { operation: "rename" }) | (ConfigurationRemovePayload & { operation: "remove" });
 }
 

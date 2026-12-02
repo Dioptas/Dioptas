@@ -124,6 +124,7 @@ import { useAppUpdate } from "./useAppUpdate";
 import { useProcessingWorkerPreference } from "./ProcessingWorkerSettings";
 import { useCustomCommands } from "./customCommands";
 import { CustomCommandButtons } from "./CustomCommandButtons";
+import { useGlassureBridge } from "./useGlassureBridge";
 import "./sharedFooter.css";
 import {
   usePlotReadout,
@@ -794,7 +795,9 @@ export default function App() {
       );
       const batchAction =
         command.startsWith("batch_") &&
-        !["batch_levels", "batch_snapshot"].includes(command);
+        !["batch_levels", "batch_snapshot", "batch_glassure_profiles"].includes(
+          command,
+        );
       const commandMode = batchAction ? "integration" : activeMode.current;
       const policy = commandPolicy({
         action: command,
@@ -1483,7 +1486,10 @@ export default function App() {
         ) {
           const projectPath = s?.projectPath ?? null;
           const sep = projectPath
-            ? Math.max(projectPath.lastIndexOf("/"), projectPath.lastIndexOf("\\"))
+            ? Math.max(
+                projectPath.lastIndexOf("/"),
+                projectPath.lastIndexOf("\\"),
+              )
             : -1;
           const directory =
             projectPath && sep > 0 ? projectPath.slice(0, sep) : undefined;
@@ -1692,7 +1698,24 @@ export default function App() {
           }
         : null;
 
+  const requestGlassure = useCallback<CommandRequestReader>(
+    <const A extends CommandInvocation>(...call: CheckedInvocation<A>) => {
+      if (!bridge.current) return Promise.resolve(undefined);
+      return forwardInvoke(bridge.current, call);
+    },
+    [],
+  );
+
   const ready = !!state && !busy;
+  const glassure = useGlassureBridge({
+    state,
+    pattern,
+    ready,
+    hasPattern: Boolean(pattern),
+    request: requestGlassure,
+    onNotice: setNotice,
+    onError: setError,
+  });
   useIntegrationSettingsAutoApply(
     integrationDraft,
     ready,
@@ -2250,7 +2273,8 @@ export default function App() {
   const batchWindow = useBatchWindow({
     batch,
     run,
-    request: requestMap,
+    request: requestGlassure,
+    sendBatchToGlassure: glassure.sendBatch,
     status: {
       clicked: clickPositionReading,
       position: linked
@@ -2261,6 +2285,10 @@ export default function App() {
       largeText,
       error,
       revision: state?.revision,
+      glassure: {
+        available: glassure.available,
+        supportsBatch: glassure.supportsBatch,
+      },
       progress: progress
         ? {
             running: progress.running,
@@ -2510,126 +2538,126 @@ export default function App() {
                 </div>
               )}
               <div className="navigation-project-grid">
-              {mode !== "scxrd" && (
+                {mode !== "scxrd" && (
+                  <Button
+                    className="workspace-nav project-action"
+                    aria-label="New project"
+                    title="New project (clear workspace)"
+                    disabled={
+                      !ready ||
+                      (!state?.configurationLabels &&
+                        !state?.hasImage &&
+                        !state?.projectPath &&
+                        !map &&
+                        !batch)
+                    }
+                    onClick={() =>
+                      run("new_project", {}, "Starting new workspace…")
+                    }
+                  >
+                    <FilePlus2 size={18} />
+                  </Button>
+                )}
                 <Button
                   className="workspace-nav project-action"
-                  aria-label="New project"
-                  title="New project (clear workspace)"
+                  aria-label={
+                    mode === "scxrd"
+                      ? "Open single-crystal recipe"
+                      : "Open project"
+                  }
+                  title={
+                    mode === "scxrd"
+                      ? `Open single-crystal recipe · ${shortcutKeyLabel("Mod+O", isMacPlatform())}`
+                      : "Open project"
+                  }
+                  disabled={!ready}
+                  onClick={() =>
+                    mode === "scxrd"
+                      ? run(
+                          "scxrd_file",
+                          { operation: "open" },
+                          "Opening single-crystal recipe…",
+                        )
+                      : run("open_project", {}, "Opening project…")
+                  }
+                >
+                  <FolderOpen size={18} />
+                </Button>
+                <Button
+                  className="workspace-nav project-action"
+                  aria-label={
+                    mode === "scxrd"
+                      ? "Save single-crystal recipe"
+                      : "Save project"
+                  }
                   disabled={
                     !ready ||
-                    (!state?.configurationLabels &&
-                      !state?.hasImage &&
-                      !state?.projectPath &&
-                      !map &&
-                      !batch)
+                    (mode === "scxrd"
+                      ? !scxrd?.frames
+                      : !state?.configurationLabels &&
+                        !state?.hasImage &&
+                        !map &&
+                        !batch)
                   }
-                  onClick={() =>
-                    run("new_project", {}, "Starting new workspace…")
-                  }
-                >
-                  <FilePlus2 size={18} />
-                </Button>
-              )}
-              <Button
-                className="workspace-nav project-action"
-                aria-label={
-                  mode === "scxrd"
-                    ? "Open single-crystal recipe"
-                    : "Open project"
-                }
-                title={
-                  mode === "scxrd"
-                    ? `Open single-crystal recipe · ${shortcutKeyLabel("Mod+O", isMacPlatform())}`
-                    : "Open project"
-                }
-                disabled={!ready}
-                onClick={() =>
-                  mode === "scxrd"
-                    ? run(
-                        "scxrd_file",
-                        { operation: "open" },
-                        "Opening single-crystal recipe…",
-                      )
-                    : run("open_project", {}, "Opening project…")
-                }
-              >
-                <FolderOpen size={18} />
-              </Button>
-              <Button
-                className="workspace-nav project-action"
-                aria-label={
-                  mode === "scxrd"
-                    ? "Save single-crystal recipe"
-                    : "Save project"
-                }
-                disabled={
-                  !ready ||
-                  (mode === "scxrd"
-                    ? !scxrd?.frames
-                    : !state?.configurationLabels &&
-                      !state?.hasImage &&
-                      !map &&
-                      !batch)
-                }
-                onClick={() => {
-                  if (mode === "scxrd") {
-                    void run(
-                      "scxrd_file",
-                      { operation: "save" },
-                      "Saving single-crystal recipe…",
-                    );
-                  } else if (state?.projectPath) {
-                    void run(
-                      "save_project",
-                      { path: state.projectPath },
-                      "Saving project…",
-                    );
-                  } else {
-                    void run("save_project", {}, "Saving project…");
-                  }
-                }}
-                aria-description={
-                  geometryDirty || fitEditor.dirty || integrationDraft.dirty
-                    ? "Projects save applied options. Unapplied option drafts remain in this session."
-                    : undefined
-                }
-                title={
-                  mode === "scxrd"
-                    ? `Save single-crystal recipe · ${shortcutKeyLabel("Mod+S", isMacPlatform())}`
-                    : `${state?.projectName ? `Save ${state.projectName}` : "Save project"}${mode === "mask" ? "" : ` · ${shortcutKeyLabel("Mod+S", isMacPlatform())}`}${geometryDirty || fitEditor.dirty || integrationDraft.dirty ? " · Saves applied options; unapplied drafts stay in this session" : ""}`
-                }
-              >
-                <Save size={18} />
-              </Button>
-              {mode !== "scxrd" && state?.projectPath && (
-                <Button
-                  className="workspace-nav project-action"
-                  aria-label="Save project as"
-                  disabled={!ready}
                   onClick={() => {
-                    const projectPath = state.projectPath!;
-                    const sep = Math.max(
-                      projectPath.lastIndexOf("/"),
-                      projectPath.lastIndexOf("\\"),
-                    );
-                    const directory =
-                      sep > 0 ? projectPath.slice(0, sep) : undefined;
-                    void run(
-                      "save_project",
-                      {
-                        ...(state.projectName
-                          ? { suggested_name: state.projectName }
-                          : {}),
-                        ...(directory ? { directory } : {}),
-                      },
-                      "Saving project…",
-                    );
+                    if (mode === "scxrd") {
+                      void run(
+                        "scxrd_file",
+                        { operation: "save" },
+                        "Saving single-crystal recipe…",
+                      );
+                    } else if (state?.projectPath) {
+                      void run(
+                        "save_project",
+                        { path: state.projectPath },
+                        "Saving project…",
+                      );
+                    } else {
+                      void run("save_project", {}, "Saving project…");
+                    }
                   }}
-                  title={`Save project as… · ${shortcutKeyLabel("Shift+Mod+S", isMacPlatform())}`}
+                  aria-description={
+                    geometryDirty || fitEditor.dirty || integrationDraft.dirty
+                      ? "Projects save applied options. Unapplied option drafts remain in this session."
+                      : undefined
+                  }
+                  title={
+                    mode === "scxrd"
+                      ? `Save single-crystal recipe · ${shortcutKeyLabel("Mod+S", isMacPlatform())}`
+                      : `${state?.projectName ? `Save ${state.projectName}` : "Save project"}${mode === "mask" ? "" : ` · ${shortcutKeyLabel("Mod+S", isMacPlatform())}`}${geometryDirty || fitEditor.dirty || integrationDraft.dirty ? " · Saves applied options; unapplied drafts stay in this session" : ""}`
+                  }
                 >
-                  <SaveAll size={18} />
+                  <Save size={18} />
                 </Button>
-              )}
+                {mode !== "scxrd" && state?.projectPath && (
+                  <Button
+                    className="workspace-nav project-action"
+                    aria-label="Save project as"
+                    disabled={!ready}
+                    onClick={() => {
+                      const projectPath = state.projectPath!;
+                      const sep = Math.max(
+                        projectPath.lastIndexOf("/"),
+                        projectPath.lastIndexOf("\\"),
+                      );
+                      const directory =
+                        sep > 0 ? projectPath.slice(0, sep) : undefined;
+                      void run(
+                        "save_project",
+                        {
+                          ...(state.projectName
+                            ? { suggested_name: state.projectName }
+                            : {}),
+                          ...(directory ? { directory } : {}),
+                        },
+                        "Saving project…",
+                      );
+                    }}
+                    title={`Save project as… · ${shortcutKeyLabel("Shift+Mod+S", isMacPlatform())}`}
+                  >
+                    <SaveAll size={18} />
+                  </Button>
+                )}
               </div>
             </div>
             <AppUpdateNotice controller={guardedAppUpdate} ready={ready} />
@@ -2836,6 +2864,7 @@ export default function App() {
                               setBatchDockVisible(false);
                               saveLayoutValue(layoutKeys.batchOpen, false);
                             }}
+                            glassure={glassure}
                           />
                         ) : null
                       }
@@ -3236,8 +3265,10 @@ export default function App() {
                           <>
                             <IntegrationPatternActions
                               state={state}
+                              patternUnit={pattern?.unit}
                               ready={ready}
                               run={run}
+                              glassure={glassure}
                               onSaveFigure={() => {
                                 try {
                                   const source =
@@ -4345,6 +4376,7 @@ export default function App() {
               onCustomActionsActiveChange={setCustomActionsOpen}
               appUpdate={guardedAppUpdate}
               customCommands={customCommands}
+              glassure={glassure}
               state={state}
               ready={ready}
               run={run}
@@ -4398,9 +4430,7 @@ export default function App() {
           }
           onDismissError={() => setError(null)}
           onCancelMaskSelection={maskSelection?.cancel}
-          canUndoAutoMask={
-            autoMaskUndoAvailable && Boolean(state?.canUndoMask)
-          }
+          canUndoAutoMask={autoMaskUndoAvailable && Boolean(state?.canUndoMask)}
           onUndoAutoMask={() => {
             setAutoMaskUndoAvailable(false);
             void run("undo_mask", {});

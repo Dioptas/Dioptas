@@ -24,7 +24,12 @@ const rustReference = (name) =>
   `${rustName(name)}${borrows(name) ? "<'_>" : ""}`;
 const tsType = (field) => `${field.type}${field.nullable ? " | null" : ""}`;
 const rsType = (field) => {
-  const primitive = { number: "f64", boolean: "bool", string: "&'a str" };
+  const primitive = {
+    number: "f64",
+    "number[]": "Vec<f64>",
+    boolean: "bool",
+    string: "&'a str",
+  };
   return (
     primitive[field.type] ??
     (schema.enums[field.type] ? field.type : rustName(field.type))
@@ -74,9 +79,13 @@ rs += `fn fields<'a, T: Deserialize<'a>>(payload: &'a Value) -> Result<(), Strin
 rs +=
   "pub fn validate_fields(action: &str, payload: &Value) -> Result<PayloadCoverage, String> {\n    match action {\n";
 for (const [command, spec] of Object.entries(schema.commands)) {
-  if (spec.record)
-    rs += `        ${JSON.stringify(command)} => fields::<${rustReference(spec.record)}>(payload)?,\n`;
-  else {
+  if (spec.record) {
+    const arm = `        ${JSON.stringify(command)} => fields::<${rustReference(spec.record)}>(payload)?,`;
+    rs +=
+      arm.length > 100
+        ? `        ${JSON.stringify(command)} => {\n            fields::<${rustReference(spec.record)}>(payload)?\n        }\n`
+        : `${arm}\n`;
+  } else {
     rs += `        ${JSON.stringify(command)} => {\n            match payload[${JSON.stringify(spec.selector)}].as_str().unwrap_or(${JSON.stringify(spec.default)}) {\n`;
     for (const [operation, record] of Object.entries(spec.variants))
       rs += `                ${JSON.stringify(operation)} => fields::<${rustReference(record)}>(payload)?,\n`;

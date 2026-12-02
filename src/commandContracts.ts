@@ -1,4 +1,4 @@
-import type { Response, State, AutoLevels } from "./types";
+import type { Response, State, AutoLevels, PackedF64 } from "./types";
 import type * as P from "./commandPayloads";
 import type {
   NativePayloadContracts,
@@ -61,6 +61,43 @@ export type BatchSaved =
   | { savedPath: string; savedPaths?: never; exportedFrames?: number }
   | { savedPaths: string[]; exportedFrames: number; savedPath?: never };
 type Saved = { savedPath: string; savedPaths?: string[] };
+export interface GlassureCurve {
+  q: number[];
+  intensity: number[];
+}
+export type GlassureBackgroundKind =
+  "none" | "image2d" | "overlay1d" | "pattern1d";
+export interface GlassurePatternsResult {
+  sample: GlassureCurve;
+  unsubtractedSample: GlassureCurve;
+  background?: GlassureCurve | null;
+  backgroundKind: GlassureBackgroundKind;
+  backgroundName?: string | null;
+  backgroundScale?: number | null;
+  hasMultipleBackgrounds: boolean;
+  name: string;
+  sourcePath?: string | null;
+  frameIndex?: number | null;
+  wavelengthAngstrom?: number | null;
+}
+export interface BatchGlassureFrame {
+  index: number;
+  name: string;
+  sourcePath?: string | null;
+  frameIndex?: number | null;
+  intensity: PackedF64;
+}
+export interface BatchGlassureProfilesResult {
+  q: number[];
+  frames: BatchGlassureFrame[];
+  startIndex?: number | null;
+  totalFrames: number;
+  hasMore: boolean;
+  wavelengthAngstrom?: number | null;
+  batchBackgroundApplied: boolean;
+  normalized: boolean;
+  exportName?: string | null;
+}
 type Spec<Payload, Success> = { payload: Payload; success: Success };
 
 /** The complete frontend scientific command surface. Host window-management
@@ -347,6 +384,10 @@ export interface CommandContracts {
     P.EmptyPayload,
     { integrationDiagnostics: P.IntegrationDiagnostics }
   >;
+  integration_glassure_patterns: Spec<
+    NativePayloadContracts["integration_glassure_patterns"],
+    GlassurePatternsResult
+  >;
   processing_workers: Spec<
     NativePayloadContracts["processing_workers"],
     WorkspaceDelta
@@ -468,6 +509,10 @@ export interface CommandContracts {
   >;
   batch_levels: Spec<P.LevelsPayload, { batchLevels: [number, number] | null }>;
   batch_folder_step: Spec<{ direction: P.Direction }, BatchDelta>;
+  batch_glassure_profiles: Spec<
+    NativePayloadContracts["batch_glassure_profiles"],
+    BatchGlassureProfilesResult
+  >;
   integration_save_batch: Spec<P.BatchExportPayload, BatchSaved>;
   map_load: Spec<P.BatchLoadPayload, MapDelta>;
   map_folder: Spec<P.BatchLoadPayload, MapDelta>;

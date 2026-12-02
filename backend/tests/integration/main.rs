@@ -23,6 +23,7 @@ mod esperanto;
 mod frozen_references;
 mod functional_flows;
 mod geometry_masks;
+mod glassure_bridge;
 mod hdf5_external_offsets;
 mod hdf5_master_vds;
 mod hdf5_sources;

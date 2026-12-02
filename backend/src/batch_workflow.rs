@@ -898,6 +898,9 @@ impl Session {
                 self.attach_batch(&mut reply);
                 return Ok(Some(reply));
             }
+            "batch_glassure_profiles" => {
+                return self.batch_glassure_profiles(args).map(Some);
+            }
             "integration_save_batch" => {
                 return self.save_batch_export(args).map(Some);
             }

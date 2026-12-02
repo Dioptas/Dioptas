@@ -26,6 +26,8 @@ mod combination;
 pub(crate) mod file_workflow;
 #[path = "geometric_mask.rs"]
 mod geometric_mask;
+#[path = "glassure_bridge.rs"]
+mod glassure_bridge;
 #[path = "image_batch.rs"]
 mod image_batch;
 #[path = "image_change.rs"]
@@ -209,6 +211,8 @@ pub struct Session {
     #[cfg(feature = "dioptrin")]
     engine: crate::integration::Engine,
     #[cfg(feature = "dioptrin")]
+    glassure_engine: std::sync::Mutex<crate::integration::Engine>,
+    #[cfg(feature = "dioptrin")]
     prepared: Option<crate::integration::Prepared>,
 }
 #[derive(Clone, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -285,6 +289,8 @@ impl Session {
             #[cfg(feature = "dioptrin")]
             engine: Default::default(),
             #[cfg(feature = "dioptrin")]
+            glassure_engine: Default::default(),
+            #[cfg(feature = "dioptrin")]
             prepared: None,
         }
     }
@@ -344,6 +350,8 @@ impl Session {
                 | "__host__"
                 | "integration_diagnostics"
                 | "integration_phase_guides"
+                | "integration_glassure_patterns"
+                | "batch_glassure_profiles"
         );
         let project_checkpoint = (!read_only).then(|| self.project.clone());
         let shared_before = (!read_only).then(|| {
@@ -526,6 +534,7 @@ impl Session {
                         || request.action == "mask_edit"
                         || request.action == "image_transform"
                         || request.action == "integration_batch"
+                        || request.action == "integration_glassure_patterns"
                         || (request.action == "open_image"
                             && request.payload["paths"]
                                 .as_array()
@@ -1669,6 +1678,9 @@ impl Session {
             }
             "integration_phase_guides" => {
                 return self.phase_guides(args);
+            }
+            "integration_glassure_patterns" => {
+                return self.integration_glassure_patterns(args);
             }
             #[cfg(feature = "dioptrin")]
             "integration_diagnostics" => {

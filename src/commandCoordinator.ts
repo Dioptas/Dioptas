@@ -87,6 +87,8 @@ export function commandPolicy({
       "validation_position",
       "image_levels",
       "image_batch_mode",
+      "integration_glassure_patterns",
+      "batch_glassure_profiles",
     ].includes(action);
   return {
     action,
@@ -106,6 +108,8 @@ export function commandPolicy({
         "integration_phase_guides",
         "image_levels",
         "image_batch_mode",
+        "integration_glassure_patterns",
+        "batch_glassure_profiles",
       ].includes(action),
     interactive: mask
       ? "mask"

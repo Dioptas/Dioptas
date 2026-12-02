@@ -28,6 +28,9 @@ import { DacThermalPressureControls } from "./DacThermalPressureControls";
 import type { CustomCommandController } from "./customCommands";
 import { AppUpdateSettings } from "./AppUpdateSettings";
 import type { AppUpdateController } from "./useAppUpdate";
+import { isTauri } from "@tauri-apps/api/core";
+import { GlassureSettings } from "./GlassureSettings";
+import type { GlassureBridgeController } from "./useGlassureBridge";
 
 const categories = [
   {
@@ -84,6 +87,7 @@ export function SettingsWorkspace({
   customCommands,
   onCustomActionsActiveChange,
   appUpdate,
+  glassure,
 }: {
   integrationDraft: IntegrationSettingsDraft;
   open?: boolean;
@@ -103,6 +107,7 @@ export function SettingsWorkspace({
   customCommands: CustomCommandController;
   onCustomActionsActiveChange: (active: boolean) => void;
   appUpdate: AppUpdateController;
+  glassure?: GlassureBridgeController;
 }) {
   useLayoutEffect(() => {
     onCustomActionsActiveChange(open && section === 4);
@@ -252,6 +257,7 @@ export function SettingsWorkspace({
               </label>
             </section>
             <ProcessingWorkerSettings state={state} ready={ready} run={run} />
+            {!isTauri() && <GlassureSettings controller={glassure} />}
             <AppUpdateSettings controller={appUpdate} />
             <p className="settings-save-note">
               <Check size={14} /> General preferences take effect immediately.

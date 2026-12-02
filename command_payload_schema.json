@@ -314,6 +314,34 @@
           "validate": false
         }
       }
+    },
+    "IntegrationGlassurePatternsPayload": {
+      "fields": {
+        "include_background": {
+          "type": "boolean",
+          "optional": true
+        }
+      }
+    },
+    "BatchGlassureProfilesPayload": {
+      "fields": {
+        "start_index": {
+          "type": "number",
+          "optional": true
+        },
+        "count": {
+          "type": "number",
+          "optional": true
+        },
+        "indices": {
+          "type": "number[]",
+          "optional": true
+        },
+        "apply_batch_background": {
+          "type": "boolean",
+          "optional": true
+        }
+      }
     }
   },
   "commands": {
@@ -358,6 +386,12 @@
     },
     "choose_hdf5_companion": {
       "record": "Hdf5CompanionPayload"
+    },
+    "integration_glassure_patterns": {
+      "record": "IntegrationGlassurePatternsPayload"
+    },
+    "batch_glassure_profiles": {
+      "record": "BatchGlassureProfilesPayload"
     },
     "configuration": {
       "selector": "operation",

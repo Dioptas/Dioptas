@@ -1,12 +1,25 @@
 import { DockWindowIcon } from "./WindowIcons";
-import { PatternBackgroundIcon } from "./DiffractionActionIcons";
-import { Button, Input } from "./ui";
+import {
+  GlassureActionIcon,
+  PatternBackgroundIcon,
+} from "./DiffractionActionIcons";
+import { Button, Input, Popover, Portal } from "./ui";
 import { scientificValue } from "./ScientificNumberInput";
 import { geometrySourceLabel } from "./GeometryProvenance";
 import { PatternFreshness } from "./PatternFreshness";
-import { useMemo, type ReactNode } from "react";
+import {
+  useEffect,
+  useId,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  type ReactNode,
+} from "react";
 import { decodeRaster } from "./rasterTransfer";
 import {
+  Check,
+  ChevronDown,
   ExternalLink,
   FolderOpen,
   Image as ImageIcon,
@@ -16,6 +29,11 @@ import {
 import type { Cake, State, Unit } from "./types";
 import type { IntegrationRun } from "./integration";
 import type { BackgroundSettings } from "./useLiveBackground";
+import { hasActiveGlassureBackground } from "./glassureBridge";
+import {
+  canSendPatternToGlassure,
+  type GlassureBridgeController,
+} from "./useGlassureBridge";
 
 export function PlotToggle({
   label,
@@ -248,19 +266,123 @@ export function IntegrationImageControls({
 
 export function IntegrationPatternActions({
   state,
+  patternUnit,
   ready,
   run,
   onSaveFigure,
+  glassure,
 }: {
   state: State | null;
+  patternUnit?: Unit | null;
   ready: boolean;
   run: IntegrationRun;
   onSaveFigure: () => void;
+  glassure?: GlassureBridgeController;
 }) {
   const hasPattern = !!state?.integration.patternName;
   const hasPlottableCurve =
     hasPattern ||
     !!state?.integration.overlays.some((overlay) => overlay.visible);
+  const canSendGlassure = canSendPatternToGlassure(
+    state,
+    hasPattern,
+    patternUnit,
+  );
+  const hasActiveBackground = hasActiveGlassureBackground(state);
+
+  const [glassureMenuOpen, setGlassureMenuOpen] = useState(false);
+  const glassureMenuId = useId();
+  const glassureTriggerRef = useRef<HTMLButtonElement>(null);
+  const glassureMenuRef = useRef<HTMLDivElement>(null);
+  const [menuPosition, setMenuPosition] = useState<{
+    left: number;
+    top: number;
+  }>({
+    left: 8,
+    top: 8,
+  });
+
+  const closeGlassureMenu = () => {
+    setGlassureMenuOpen(false);
+  };
+
+  useLayoutEffect(() => {
+    if (!glassureMenuOpen) return;
+    const anchor = glassureTriggerRef.current;
+    if (!anchor) return;
+    const rect = anchor.getBoundingClientRect();
+    const width = glassureMenuRef.current?.offsetWidth || 280;
+    const height = glassureMenuRef.current?.offsetHeight || 200;
+    const left = Math.max(
+      8,
+      Math.min(rect.right - width, window.innerWidth - width - 8),
+    );
+    const top = Math.max(
+      8,
+      rect.bottom + 4 + height <= window.innerHeight - 8
+        ? rect.bottom + 4
+        : rect.top - height - 4,
+    );
+    setMenuPosition({ left, top });
+  }, [glassureMenuOpen]);
+
+  useEffect(() => {
+    if ((!ready || !glassure?.available) && glassureMenuOpen) {
+      setGlassureMenuOpen(false);
+    }
+  }, [ready, glassure?.available, glassureMenuOpen]);
+
+  useEffect(() => {
+    if (!glassureMenuOpen) return;
+    const first = glassureMenuRef.current?.querySelector<HTMLButtonElement>(
+      "button:not(:disabled)",
+    );
+    first?.focus();
+    const onPointerDown = (event: PointerEvent) => {
+      const target = event.target as Node | null;
+      if (
+        target &&
+        !glassureMenuRef.current?.contains(target) &&
+        !glassureTriggerRef.current?.contains(target)
+      ) {
+        setGlassureMenuOpen(false);
+      }
+    };
+    const onFocusOut = () => {
+      requestAnimationFrame(() => {
+        const active = document.activeElement;
+        if (
+          !active ||
+          (!glassureMenuRef.current?.contains(active) &&
+            !glassureTriggerRef.current?.contains(active))
+        ) {
+          setGlassureMenuOpen(false);
+        }
+      });
+    };
+    const onResize = () => {
+      setGlassureMenuOpen(false);
+    };
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") {
+        event.preventDefault();
+        event.stopPropagation();
+        setGlassureMenuOpen(false);
+        glassureTriggerRef.current?.focus();
+      }
+    };
+    window.addEventListener("pointerdown", onPointerDown);
+    window.addEventListener("focusin", onFocusOut);
+    window.addEventListener("resize", onResize);
+    window.addEventListener("keydown", onKeyDown, true);
+    return () => {
+      window.removeEventListener("pointerdown", onPointerDown);
+      window.removeEventListener("focusin", onFocusOut);
+      window.removeEventListener("resize", onResize);
+      window.removeEventListener("keydown", onKeyDown, true);
+    };
+  }, [glassureMenuOpen]);
+
   const source = state?.calibrated
     ? geometrySourceLabel(state.calibration.geometrySource)
     : "No calibration";
@@ -314,6 +436,156 @@ export function IntegrationPatternActions({
       >
         <PatternBackgroundIcon size={15} aria-hidden="true" />
       </Button>
+      {glassure?.available && (
+        <div
+          className="glassure-actions-group"
+          role="group"
+          aria-label="Glassure export"
+        >
+          <Button
+            type="button"
+            className={`plot-tool-button glassure-send-button ${glassure.autoSync ? "glassure-live-active" : ""}`}
+            aria-label="Send to Glassure"
+            title={
+              canSendGlassure
+                ? glassure.autoSync
+                  ? "Send active sample pattern to Glassure (Auto-sync active)"
+                  : "Send active sample pattern to Glassure"
+                : "Integrate a calibrated image or load a pattern to send to Glassure"
+            }
+            disabled={!ready || !canSendGlassure || glassure.sending}
+            onClick={() => {
+              closeGlassureMenu();
+              glassure.sendSample();
+            }}
+          >
+            <GlassureActionIcon size={15} aria-hidden="true" />
+            <span className="plot-toolbar-label">
+              {glassure.autoSync ? "Glassure · Live" : "Glassure"}
+            </span>
+          </Button>
+          <Button
+            ref={glassureTriggerRef}
+            type="button"
+            className={`plot-tool-button glassure-menu-trigger ${glassure.autoSync ? "glassure-live-active" : ""}`}
+            aria-label="Glassure options"
+            title="Glassure export and auto-sync options"
+            aria-haspopup="dialog"
+            aria-expanded={glassureMenuOpen}
+            aria-controls={glassureMenuOpen ? glassureMenuId : undefined}
+            disabled={
+              !ready || (!canSendGlassure && !glassure.supportsAutoSync)
+            }
+            onClick={() => setGlassureMenuOpen((open) => !open)}
+          >
+            <ChevronDown size={13} aria-hidden="true" />
+          </Button>
+        </div>
+      )}
+      {glassureMenuOpen && glassure?.available && (
+        <Portal>
+          <Popover
+            id={glassureMenuId}
+            ref={glassureMenuRef}
+            role="dialog"
+            aria-label="Glassure actions"
+            className="glassure-bridge-menu"
+            style={menuPosition}
+            onKeyDown={(event) => {
+              const buttons = [
+                ...event.currentTarget.querySelectorAll<HTMLButtonElement>(
+                  "button:not(:disabled)",
+                ),
+              ];
+              const index = buttons.indexOf(event.target as HTMLButtonElement);
+              if (index < 0) return;
+              const next =
+                event.key === "ArrowDown"
+                  ? (index + 1) % buttons.length
+                  : event.key === "ArrowUp"
+                    ? (index + buttons.length - 1) % buttons.length
+                    : event.key === "Home"
+                      ? 0
+                      : event.key === "End"
+                        ? buttons.length - 1
+                        : null;
+              if (next !== null) {
+                event.preventDefault();
+                buttons[next]?.focus();
+              }
+            }}
+          >
+            <Button
+              type="button"
+              disabled={!ready || !canSendGlassure || glassure.sending}
+              onClick={() => {
+                closeGlassureMenu();
+                glassureTriggerRef.current?.focus();
+                glassure.sendSample();
+              }}
+            >
+              Send to Glassure (Sample)
+            </Button>
+            <Button
+              type="button"
+              disabled={!ready || !canSendGlassure || glassure.sending}
+              onClick={() => {
+                closeGlassureMenu();
+                glassureTriggerRef.current?.focus();
+                glassure.sendBackground();
+              }}
+            >
+              Send as Background
+            </Button>
+            <Button
+              type="button"
+              disabled={
+                !ready ||
+                !canSendGlassure ||
+                !hasActiveBackground ||
+                glassure.sending
+              }
+              onClick={() => {
+                closeGlassureMenu();
+                glassureTriggerRef.current?.focus();
+                glassure.sendSampleAndBackground();
+              }}
+            >
+              Send Sample + Background (Unsubtracted)
+            </Button>
+            {glassure.supportsAutoSync && (
+              <>
+                <Button
+                  type="button"
+                  aria-pressed={glassure.autoSync}
+                  disabled={!ready}
+                  onClick={() => {
+                    glassure.toggleAutoSync();
+                  }}
+                >
+                  <span>Auto-sync to Glassure</span>
+                  {glassure.autoSync && <Check size={14} aria-hidden="true" />}
+                </Button>
+                <Button
+                  type="button"
+                  aria-pressed={glassure.settings.includeBackgroundInSync}
+                  onClick={() => {
+                    glassure.updateSettings({
+                      includeBackgroundInSync:
+                        !glassure.settings.includeBackgroundInSync,
+                    });
+                  }}
+                >
+                  <span>Include background in Auto-sync</span>
+                  {glassure.settings.includeBackgroundInSync && (
+                    <Check size={14} aria-hidden="true" />
+                  )}
+                </Button>
+              </>
+            )}
+          </Popover>
+        </Portal>
+      )}
       <PatternFreshness
         state={state}
         ready={ready}

@@ -45,6 +45,7 @@ pub fn execution(action: &str) -> CommandExecution {
         | "next_image"
         | "select_image_source"
         | "integrate"
+        | "integration_glassure_patterns"
         | "open_calibration"
         | "reset_calibration"
         | "manual_geometry"
@@ -80,6 +81,7 @@ pub fn execution(action: &str) -> CommandExecution {
         | "batch_folder"
         | "integration_batch"
         | "batch_folder_step"
+        | "batch_glassure_profiles"
         | "map_load"
         | "map_folder"
         | "map_batch"
@@ -123,6 +125,8 @@ mod tests {
             "map_select",
             "map_refresh",
             "batch_select",
+            "batch_glassure_profiles",
+            "integration_glassure_patterns",
         ] {
             assert_eq!(execution(action), CommandExecution::Cancellable, "{action}");
         }

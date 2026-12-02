@@ -23,6 +23,12 @@ import {
 } from "./windowCommandRpc";
 import { BatchWindowSync, batchWindowError } from "./batchWindowState";
 import { ReadingFields } from "./PlotStatus";
+import { useWorkflowNotice } from "./useWorkflowNotice";
+import {
+  DEFAULT_GLASSURE_SETTINGS,
+  type GlassureBatchSendResult,
+} from "./glassureBridge";
+import type { GlassureBridgeController } from "./useGlassureBridge";
 
 export function DetachedBatchWindow() {
   const [batch, setBatch] = useState<BatchData | null>(null);
@@ -33,6 +39,7 @@ export function DetachedBatchWindow() {
     error: null,
   });
   const [error, setError] = useState<string | null>(null);
+  const [notice, setNotice] = useWorkflowNotice();
   const readout = usePlotReadout();
   const bridge = useRef<Invoke | null>(null);
   const channel = useRef<ReturnType<typeof mapWindowChannel> | null>(null);
@@ -104,6 +111,63 @@ export function DetachedBatchWindow() {
     },
     [rpc],
   );
+  const [sendingGlassureBatch, setSendingGlassureBatch] = useState(false);
+  const sendingGlassureRef = useRef(false);
+  const sendBatchToGlassure =
+    useCallback(async (): Promise<GlassureBatchSendResult> => {
+      if (
+        isTauri() ||
+        !status.glassure?.available ||
+        sendingGlassureRef.current
+      ) {
+        return { ok: false };
+      }
+      sendingGlassureRef.current = true;
+      setSendingGlassureBatch(true);
+      setError(null);
+      try {
+        const r = await rpc.editInvocation(["batch_glassure_send", {}]);
+        if (r.ok) {
+          if (r.notice) setNotice(r.notice);
+          return { ok: true, notice: r.notice };
+        }
+        const err = r.error ?? "Failed to send batch to Glassure.";
+        setError(err);
+        return { ok: false, error: err };
+      } catch (e) {
+        const err = e instanceof Error ? e.message : String(e);
+        setError(err);
+        return { ok: false, error: err };
+      } finally {
+        sendingGlassureRef.current = false;
+        setSendingGlassureBatch(false);
+      }
+    }, [rpc, setNotice, status.glassure?.available]);
+
+  const glassure: GlassureBridgeController | undefined =
+    !isTauri() && status.glassure?.available
+      ? {
+          available: true,
+          transport: null,
+          targetUrl: null,
+          liveCount: 0,
+          crossOriginReady: false,
+          discoveredUrl: null,
+          settings: DEFAULT_GLASSURE_SETTINGS,
+          updateSettings: () => {},
+          retryDiscovery: async () => false,
+          sending: false,
+          sendingBatch: sendingGlassureBatch,
+          autoSync: false,
+          supportsAutoSync: false,
+          supportsBatch: status.glassure.supportsBatch,
+          toggleAutoSync: () => {},
+          sendSample: () => {},
+          sendBackground: () => {},
+          sendSampleAndBackground: () => {},
+          sendBatch: sendBatchToGlassure,
+        }
+      : undefined;
   return (
     <div
       className="app detached-batch-app"
@@ -119,6 +183,7 @@ export function DetachedBatchWindow() {
         reportPlot={readout.report}
         onDock={() => channel.current?.send({ type: "dock" })}
         onHide={() => void run("batch_hide")}
+        glassure={glassure}
       />
       <footer className="detached-batch-footer">
         <span className="batch-reading" data-testid="batch-readout">
@@ -143,9 +208,7 @@ export function DetachedBatchWindow() {
           message={
             status.progress?.running
               ? processingProgressText(status.progress)
-              : !status.ready
-                ? "Processing…"
-                : ""
+              : notice || (!status.ready ? "Processing…" : "")
           }
         />
         {status.progress?.running && (

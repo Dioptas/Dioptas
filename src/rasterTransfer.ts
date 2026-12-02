@@ -226,6 +226,8 @@ export class RasterTransfer {
         .map((r: { bufferId?: string }) => r.bufferId)
         .filter((id: unknown): id is string => typeof id === "string"),
     );
+    const cacheBuffers = action !== "batch_glassure_profiles";
+    const f64Buffers = new Map<string, RasterBytes>();
     for (const { id, length: size } of header.buffers) {
       if (typeof id !== "string" || incoming.has(id))
         throw Error("Invalid binary buffer id.");
@@ -250,13 +252,23 @@ export class RasterTransfer {
       incoming.set(id, data);
       // Do not cache or advertise an incomplete progressive pass under the
       // full-resolution content hash; once Pass 3 finishes it is promoted.
-      if (!isProgressiveIncomplete(id)) {
+      if (!isProgressiveIncomplete(id) && cacheBuffers) {
         this.remember(id, data);
       }
       offset += size;
     }
     if (offset !== frame.byteLength)
       throw Error("Unexpected binary image data.");
+    const alignedF64 = (data: RasterBytes): RasterBytes => {
+      if (data instanceof ArrayBuffer || (data.byteOffset & 7) === 0) {
+        return data;
+      }
+      return new Uint8Array(
+        data.buffer,
+        data.byteOffset,
+        data.byteLength,
+      ).slice().buffer;
+    };
     const hydrate = (value: unknown): unknown => {
       if (Array.isArray(value)) {
         let result: unknown[] | undefined;
@@ -277,6 +289,23 @@ export class RasterTransfer {
         if (!data || data.byteLength !== pointBufferSize(obj))
           throw Error("Missing or invalid cached phase-line buffer.");
         this.remember(obj.bufferId, data);
+        return { ...obj, data };
+      }
+      if (typeof obj.bufferId === "string" && obj.dtype === "f64le") {
+        const expectedBytes = f64BufferSize(obj);
+        let data = f64Buffers.get(obj.bufferId);
+        if (!data) {
+          const raw =
+            incoming.get(obj.bufferId) ??
+            known.get(obj.bufferId) ??
+            this.buffers.get(obj.bufferId);
+          if (!raw) throw Error("Missing or invalid cached f64 buffer.");
+          data = alignedF64(raw);
+          f64Buffers.set(obj.bufferId, data);
+          if (cacheBuffers) this.remember(obj.bufferId, data);
+        }
+        if (data.byteLength !== expectedBytes)
+          throw Error("Missing or invalid cached f64 buffer.");
         return { ...obj, data };
       }
       if (
@@ -344,6 +373,60 @@ export class RasterTransfer {
 }
 
 const littleEndian = new Uint8Array(new Uint32Array([1]).buffer)[0] === 1;
+function f64BufferSize(value: Record<string, unknown>) {
+  const { count, offset = 0, length } = value;
+  if (
+    !Number.isSafeInteger(count) ||
+    Number(count) < 0 ||
+    Number(count) > (256 * 1024 * 1024) / 8 ||
+    !Number.isSafeInteger(offset) ||
+    Number(offset) < 0 ||
+    Number(offset) > Number(count)
+  )
+    throw Error("Invalid binary f64 buffer dimensions.");
+  const resolvedLength =
+    length === undefined ? Number(count) - Number(offset) : length;
+  if (
+    !Number.isSafeInteger(resolvedLength) ||
+    Number(resolvedLength) < 0 ||
+    Number(offset) + Number(resolvedLength) > Number(count)
+  )
+    throw Error("Invalid binary f64 buffer dimensions.");
+  return Number(count) * 8;
+}
+export function decodeF64Slice(
+  packed: import("./types").PackedF64,
+): Float64Array<ArrayBuffer> {
+  const expected = f64BufferSize(packed as unknown as Record<string, unknown>);
+  let data: RasterBytes;
+  if (typeof packed.data === "string") {
+    const raw = atob(packed.data);
+    const bytes = new Uint8Array(raw.length);
+    for (let i = 0; i < raw.length; i++) bytes[i] = raw.charCodeAt(i);
+    data = bytes.buffer;
+  } else {
+    data = packed.data;
+  }
+  if (!data || data.byteLength !== expected)
+    throw Error("Missing or invalid f64 buffer.");
+  const offset = packed.offset ?? 0;
+  const length = packed.length ?? packed.count - offset;
+  const byteOffset =
+    (data instanceof ArrayBuffer ? 0 : data.byteOffset) + offset * 8;
+  const byteLength = length * 8;
+  const buffer = data instanceof ArrayBuffer ? data : data.buffer;
+  if (littleEndian) {
+    if (byteOffset % 8 === 0) {
+      return new Float64Array(buffer, byteOffset, length);
+    }
+    const aligned = new Uint8Array(buffer, byteOffset, byteLength).slice();
+    return new Float64Array(aligned.buffer);
+  }
+  const view = new DataView(buffer, byteOffset, byteLength);
+  const values = new Float64Array(length);
+  for (let i = 0; i < length; i++) values[i] = view.getFloat64(i * 8, true);
+  return values;
+}
 const decoded = new WeakMap<
   RasterBytes,
   Partial<Record<Raster["dtype"], Float32Array | Uint8Array>>

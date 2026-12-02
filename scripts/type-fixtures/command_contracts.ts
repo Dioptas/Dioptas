@@ -155,3 +155,20 @@ wrapped("pixel", { x: 1, y: 2 }).then((result) => {
 forwardInvoke(invoke, ["pixel", { x: 1, y: 2, typo: true }]);
 const payload: CommandPayload<"processing_workers"> = { workers: null };
 void payload;
+
+invoke("integration_glassure_patterns");
+invoke("integration_glassure_patterns", { include_background: false });
+// @ts-expect-error Glassure pattern queries reject unknown arguments.
+invoke("integration_glassure_patterns", { includeBackground: false });
+
+invoke("batch_glassure_profiles");
+invoke("batch_glassure_profiles", {
+  start_index: 0,
+  count: 50,
+  apply_batch_background: false,
+});
+invoke("batch_glassure_profiles", { indices: [0, 2, 4] });
+// @ts-expect-error Batch Glassure frame indices must be numeric.
+invoke("batch_glassure_profiles", { indices: ["0"] });
+// @ts-expect-error Batch Glassure payload rejects unknown fields.
+invoke("batch_glassure_profiles", { applyBatchBackground: true });
