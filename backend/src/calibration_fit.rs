@@ -627,12 +627,10 @@ impl Session {
                         start_poni.wavelength = candidate.data.start[6];
                     }
                 }
-                let ring_cap = (!apply_fixed_starts).then(|| self.workflow.number_of_rings.max(1));
-                let max_rings_val = ring_cap.unwrap_or(16);
                 let opts = RefineImageOptions {
                     refine_mask,
-                    max_rings: ring_cap,
-                    max_ring_index: ring_cap.unwrap_or(100).max(100),
+                    max_rings: None,
+                    max_ring_index: reference.n_rings().max(100),
                     polarization_factor: (fit_rot3 && candidate.polarization.abs() >= 0.05)
                         .then_some(candidate.polarization),
                     detector: candidate.geometry.detector.clone(),
@@ -656,7 +654,7 @@ impl Session {
                     wide_opts.refine_mask.wavelength = false;
                     wide_opts.search_half_width_px = Some(36);
                     wide_opts.n_passes = 5;
-                    wide_opts.max_rings = Some(max_rings_val.clamp(3, 6));
+                    wide_opts.max_rings = Some(6);
                     if let Ok(mid) = refine_image(
                         &data,
                         shape[0],
@@ -685,7 +683,7 @@ impl Session {
                     }
                     let mut extract_opts = opts.clone();
                     extract_opts.search_half_width_px = Some(36);
-                    extract_opts.max_rings = Some(max_rings_val.clamp(4, 8));
+                    extract_opts.max_rings = Some(8);
                     let pts = extract_ring_peaks(
                         &data,
                         shape[0],
@@ -1031,6 +1029,7 @@ impl Session {
             let opts = AutoCalibrateImageOptions {
                 starting_distance,
                 refine_mask,
+                max_ring_index: reference.n_rings().max(100),
                 polarization_factor: (fit_rot3 && candidate.polarization.abs() >= 0.05)
                     .then_some(candidate.polarization),
                 detector: detector.clone(),
