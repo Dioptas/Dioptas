@@ -1,4 +1,6 @@
+import os
 import sys
+import tempfile
 import types
 import unittest
 from pathlib import Path
@@ -164,6 +166,146 @@ class TestEuxfelWorker(unittest.TestCase):
         finally:
             session.cleanup()
             ew.extra_data = orig_ed
+
+    def test_euxfel_environment_gate_and_run_dir_ready(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            orig_root = ew._EUXFEL_EXP_ROOT
+            orig_env = os.environ.get("DIOPTAS_EUXFEL_ENABLE")
+            try:
+                ew._EUXFEL_EXP_ROOT = root / "missing_gpfs"
+                os.environ.pop("DIOPTAS_EUXFEL_ENABLE", None)
+                self.assertFalse(ew._is_euxfel_environment())
+
+                os.environ["DIOPTAS_EUXFEL_ENABLE"] = "1"
+                self.assertTrue(ew._is_euxfel_environment())
+
+                os.environ.pop("DIOPTAS_EUXFEL_ENABLE", None)
+                ew._EUXFEL_EXP_ROOT.mkdir()
+                self.assertTrue(ew._is_euxfel_environment())
+            finally:
+                ew._EUXFEL_EXP_ROOT = orig_root
+                if orig_env is None:
+                    os.environ.pop("DIOPTAS_EUXFEL_ENABLE", None)
+                else:
+                    os.environ["DIOPTAS_EUXFEL_ENABLE"] = orig_env
+
+            run_dir = root / "r0005"
+            run_dir.mkdir()
+            self.assertFalse(ew._run_dir_ready(run_dir, settle_seconds=0))
+            empty_h5 = run_dir / "RAW-R0005-DET01-S00000.h5"
+            empty_h5.write_bytes(b"")
+            self.assertFalse(ew._run_dir_ready(run_dir, settle_seconds=0))
+            empty_h5.write_bytes(b"HDF5-data")
+            self.assertTrue(ew._run_dir_ready(run_dir, settle_seconds=0))
+            # Just-written file should not satisfy a long settle window.
+            self.assertFalse(ew._run_dir_ready(run_dir, settle_seconds=60.0))
+
+    def test_open_latest_poll_unchanged_pending_and_ready(self) -> None:
+        orig_ed = ew.extra_data
+        with tempfile.TemporaryDirectory() as tmp:
+            proc_dir = Path(tmp) / "proc"
+            r1 = proc_dir / "r0001"
+            r1.mkdir(parents=True)
+            (r1 / "CORR-R0001-DET01-S00000.h5").write_bytes(b"data1")
+
+            tids = [1000, 1001]
+            varex = np.ones((2, 16, 16), dtype=np.float32)
+            fake_run = _FakeRun(
+                instrument={
+                    "HED_XTD6_VAREX/DET/1:daqOutput": {
+                        "image.data": _FakeKeyData(tids, varex, (16, 16))
+                    }
+                },
+                control={},
+            )
+            fake_ed = types.SimpleNamespace(
+                __version__="1.0.0-test",
+                by_id=type("_ById", (), {"__getitem__": staticmethod(lambda ids: ids)})(),
+                RunDirectory=lambda path: fake_run,
+                open_run=lambda proposal, run, data="proc": fake_run,
+            )
+            ew.extra_data = fake_ed
+            session = ew.EuxfelSession()
+            try:
+                res = session.handle({"op": "open_run", "path": str(r1)})
+                self.assertTrue(res["ok"])
+                self.assertEqual(session.run_number, 1)
+
+                # Poll with no newer run -> unchanged.
+                p1 = session.handle({"op": "open_latest", "onlyIfNewer": True})
+                self.assertTrue(p1["ok"])
+                self.assertTrue(p1.get("unchanged"))
+                self.assertEqual(p1.get("latestRun"), 1)
+
+                # Create r0002 with no .h5 yet -> pending, stays on r0001.
+                r2 = proc_dir / "r0002"
+                r2.mkdir()
+                p2 = session.handle(
+                    {"op": "open_latest", "onlyIfNewer": True, "settleSeconds": 0}
+                )
+                self.assertTrue(p2["ok"])
+                self.assertTrue(p2.get("unchanged"))
+                self.assertEqual(p2.get("pendingRun"), 2)
+                self.assertEqual(session.run_number, 1)
+
+                # Write .h5 file -> ready, switches to r0002.
+                (r2 / "CORR-R0002-DET01-S00000.h5").write_bytes(b"data2")
+                p3 = session.handle(
+                    {"op": "open_latest", "onlyIfNewer": True, "settleSeconds": 0}
+                )
+                self.assertTrue(p3["ok"])
+                self.assertFalse(p3.get("unchanged", False))
+                self.assertEqual(session.run_number, 2)
+
+                # Explicit jump-to-latest while already on r0002 -> unchanged.
+                p_same = session.handle({"op": "open_latest", "onlyIfNewer": False})
+                self.assertTrue(p_same["ok"])
+                self.assertTrue(p_same.get("unchanged"))
+
+                # Step back to r0001: auto-poll respects watermark (2) and does not yank back.
+                step_back = session.handle({"op": "step_run", "direction": -1})
+                self.assertTrue(step_back["ok"])
+                self.assertEqual(session.run_number, 1)
+                p_stay = session.handle(
+                    {"op": "open_latest", "onlyIfNewer": True, "settleSeconds": 0}
+                )
+                self.assertTrue(p_stay["ok"])
+                self.assertTrue(p_stay.get("unchanged"))
+                self.assertEqual(session.run_number, 1)
+
+                # Explicit jump-to-latest DOES jump forward from r0001 to r0002.
+                p_jump = session.handle({"op": "open_latest", "onlyIfNewer": False})
+                self.assertTrue(p_jump["ok"])
+                self.assertFalse(p_jump.get("unchanged", False))
+                self.assertEqual(session.run_number, 2)
+
+                # Failing r0003 rolls back cleanly to r0002 and backs off after 3 tries.
+                r3 = proc_dir / "r0003"
+                r3.mkdir()
+                (r3 / "CORR-R0003-DET01-S00000.h5").write_bytes(b"bad")
+                calls = {"r3": 0}
+
+                def flaky_open(path: str):
+                    if "r0003" in path:
+                        calls["r3"] += 1
+                        raise RuntimeError("corrupt h5")
+                    return fake_run
+
+                fake_ed.RunDirectory = flaky_open
+                for _ in range(5):
+                    p_fail = session.handle(
+                        {"op": "open_latest", "onlyIfNewer": True, "settleSeconds": 0}
+                    )
+                    self.assertTrue(p_fail["ok"])
+                    self.assertTrue(p_fail.get("unchanged"))
+                    self.assertEqual(p_fail.get("pendingRun"), 3)
+                    self.assertIn("corrupt h5", p_fail.get("pendingError", ""))
+                    self.assertEqual(session.run_number, 2)
+                self.assertEqual(calls["r3"], 3)
+            finally:
+                session.cleanup()
+                ew.extra_data = orig_ed
 
 
 if __name__ == "__main__":

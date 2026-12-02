@@ -15,6 +15,7 @@ import re
 import shutil
 import sys
 import tempfile
+import time
 from pathlib import Path
 from typing import Any
 
@@ -34,6 +35,67 @@ _IMAGE_KEY_HINTS = ("image.data", "data.image.pixels", "data.adc", "image.pixels
 _ALLOWED_DATA_TYPES = ("proc", "raw")
 _MAX_PP_WINDOW = 50
 _MAX_PP_OFFSET = 1000
+_EUXFEL_EXP_ROOT = Path("/gpfs/exfel/exp")
+
+
+def _is_euxfel_environment() -> bool:
+    """Only expose EuXFEL EXtra-data UI when running on EuXFEL Maxwell (GPFS
+    mounted at /gpfs/exfel/exp) or explicitly enabled via DIOPTAS_EUXFEL_ENABLE=1."""
+    if os.environ.get("DIOPTAS_EUXFEL_ENABLE") == "1":
+        return True
+    return _EUXFEL_EXP_ROOT.is_dir()
+
+
+def _run_dir_snapshot(run_dir: Path) -> tuple[int, int, float] | None:
+    """Return `(h5_count, total_bytes, newest_mtime)` for non-empty `.h5` files
+    in `run_dir`, or None if no non-empty `.h5` files exist yet."""
+    if not run_dir.is_dir():
+        return None
+    count = 0
+    total_bytes = 0
+    newest_mtime: float | None = None
+    try:
+        with os.scandir(run_dir) as it:
+            for entry in it:
+                if not entry.name.endswith(".h5"):
+                    continue
+                try:
+                    st = entry.stat()
+                except OSError:
+                    continue
+                if st.st_size <= 0:
+                    continue
+                count += 1
+                total_bytes += st.st_size
+                if newest_mtime is None or st.st_mtime > newest_mtime:
+                    newest_mtime = st.st_mtime
+    except OSError:
+        return None
+    if count == 0 or newest_mtime is None:
+        return None
+    return (count, total_bytes, newest_mtime)
+
+
+def _run_dir_ready(run_dir: Path, settle_seconds: float = 2.0) -> bool:
+    """Return True once `run_dir` contains at least one non-empty HDF5 file whose
+    mtime has settled for `settle_seconds`, avoiding half-written DAQ runs."""
+    snap = _run_dir_snapshot(run_dir)
+    if snap is None:
+        return False
+    _, _, newest_mtime = snap
+    if settle_seconds > 0 and (time.time() - newest_mtime) < settle_seconds:
+        return False
+    return True
+
+
+def _clamp_settle(value: Any, default: float = 2.0) -> float:
+    try:
+        v = float(value)
+    except (TypeError, ValueError):
+        return default
+    if not np.isfinite(v):
+        return default
+    return max(0.0, min(v, 60.0))
 
 
 def _validate_data_type(value: Any) -> str:
@@ -118,7 +180,7 @@ def _find_proposal_dir(proposal: int) -> Path | None:
                 return Path(found)
         except Exception:
             pass
-    gpfs = Path("/gpfs/exfel/exp")
+    gpfs = _EUXFEL_EXP_ROOT
     if gpfs.is_dir():
         for match in gpfs.glob(f"*/*/{prop_str}"):
             if match.is_dir():
@@ -156,6 +218,9 @@ class EuxfelSession:
         self.run_dir: Path | None = None
         self.proposal: int | None = None
         self.run_number: int | None = None
+        self.latest_seen_run: int | None = None
+        self._pending_snapshots: dict[int, tuple[int, int]] = {}
+        self._failed_runs: dict[int, tuple[tuple[int, int], int, str]] = {}
         self.data_type: str = "proc"
         self.display_label: str = ""
 
@@ -509,14 +574,34 @@ class EuxfelSession:
             self.proposal = int(proposal) if proposal is not None else None
             self.sibling_runs = _list_runs_in_dir(run_path.parent)
             self.display_label = f"{run_path.parent.parent.name}/{run_path.name} ({self.data_type})"
-        elif proposal is not None and run_num is not None:
+        elif proposal is not None:
             prop_int = int(proposal)
-            run_int = int(run_num)
+            prop_dir = _find_proposal_dir(prop_int)
+            if run_num is None:
+                if not prop_dir:
+                    return {
+                        "ok": False,
+                        "error": f"Cannot locate proposal p{prop_int:06d} on GPFS.",
+                    }
+                runs = _list_runs_in_dir(prop_dir / data_type)
+                if not runs:
+                    return {
+                        "ok": False,
+                        "error": f"No {data_type} runs found in proposal p{prop_int:06d}.",
+                    }
+                # Prefer the newest run that already has settled HDF5 files so
+                # "Open Latest" during beamtime doesn't land on an empty dir.
+                ready_target = next(
+                    (r for r in reversed(runs) if _run_dir_ready(Path(r["path"]), settle_seconds=2.0)),
+                    runs[-1],
+                )
+                run_int = int(ready_target["run"])
+            else:
+                run_int = int(run_num)
             run_obj = extra_data.open_run(proposal=prop_int, run=run_int, data=data_type)
             self.proposal = prop_int
             self.run_number = run_int
             self.data_type = data_type
-            prop_dir = _find_proposal_dir(prop_int)
             if prop_dir:
                 self.run_dir = prop_dir / data_type / f"r{run_int:04d}"
                 self.sibling_runs = _list_runs_in_dir(prop_dir / data_type)
@@ -527,7 +612,7 @@ class EuxfelSession:
         else:
             return {
                 "ok": False,
-                "error": "Provide either (proposal, run) or a run directory path.",
+                "error": "Provide either a proposal (with optional run) or a run directory path.",
             }
 
         self.run_obj = run_obj
@@ -554,6 +639,11 @@ class EuxfelSession:
             self.selected_source = self.sources[0]["dataset"]
 
         self._rebuild_frame_index()
+        if self.run_number is not None:
+            if self.latest_seen_run is None or self.run_number > self.latest_seen_run:
+                self.latest_seen_run = self.run_number
+            self._failed_runs.pop(self.run_number, None)
+            self._pending_snapshots.pop(self.run_number, None)
         return self._read_frame(int(req.get("frame", 0)))
 
     def handle(self, req: dict[str, Any]) -> dict[str, Any]:
@@ -561,7 +651,7 @@ class EuxfelSession:
         if op == "probe":
             return {
                 "ok": True,
-                "available": extra_data is not None,
+                "available": extra_data is not None and _is_euxfel_environment(),
                 "extraDataVersion": getattr(extra_data, "__version__", None),
             }
         if op == "list_runs":
@@ -628,7 +718,126 @@ class EuxfelSession:
                     "frame": 0,
                 }
             )
+        if op == "open_latest":
+            return self._open_latest_run(req)
         return {"ok": False, "error": f"Unknown op: {op}"}
+
+    def _open_latest_run(self, req: dict[str, Any]) -> dict[str, Any]:
+        if not self.run_obj:
+            return {"ok": False, "error": "No EuXFEL run is open."}
+        # Prefer the already-resolved run parent directory to avoid repeated
+        # GPFS proposal globs on every poll.
+        parent_dir: Path | None = None
+        if self.run_dir is not None and self.run_dir.parent.is_dir():
+            parent_dir = self.run_dir.parent
+        if parent_dir is None and self.proposal is not None:
+            prop_dir = _find_proposal_dir(self.proposal)
+            if prop_dir is not None:
+                parent_dir = prop_dir / self.data_type
+        if parent_dir is None or not parent_dir.is_dir():
+            return {"ok": False, "error": "Cannot locate run directory for latest run."}
+
+        runs = _list_runs_in_dir(parent_dir)
+        if not runs:
+            return {"ok": False, "error": "No runs found in proposal directory."}
+        self.sibling_runs = runs
+        target = runs[-1]
+        target_run = int(target["run"])
+        only_if_newer = bool(req.get("onlyIfNewer", False))
+
+        if only_if_newer:
+            # Compare against the highest run seen (not just current run_number)
+            # so stepping back via any route doesn't immediately yank the user forward.
+            watermark = max(self.latest_seen_run or 0, self.run_number or 0)
+            if target_run <= watermark:
+                return {"ok": True, "unchanged": True, "latestRun": watermark}
+        elif self.run_number is not None and target_run <= self.run_number:
+            return {"ok": True, "unchanged": True, "latestRun": self.run_number}
+
+        target_path = Path(target["path"])
+        sig: tuple[int, int] | None = None
+        if only_if_newer:
+            settle = _clamp_settle(req.get("settleSeconds", 2.0))
+            snap = _run_dir_snapshot(target_path)
+            if snap is None:
+                return {"ok": True, "unchanged": True, "pendingRun": target_run}
+            count, total_bytes, newest_mtime = snap
+            sig = (count, total_bytes)
+            if settle > 0:
+                prev_sig = self._pending_snapshots.get(target_run)
+                self._pending_snapshots[target_run] = sig
+                # Require both mtime settle and stable (file_count, total_bytes)
+                # across two consecutive polls so bursty GPFS writes finish.
+                if (time.time() - newest_mtime) < settle or prev_sig != sig:
+                    return {"ok": True, "unchanged": True, "pendingRun": target_run}
+            # Back off permanently failing runs until their files change on disk.
+            failed = self._failed_runs.get(target_run)
+            if failed is not None and failed[0] == sig and failed[1] >= 3:
+                return {
+                    "ok": True,
+                    "unchanged": True,
+                    "pendingRun": target_run,
+                    "pendingError": failed[2],
+                }
+
+        # Snapshot active session state so a failed or half-written run restores
+        # cleanly without corrupting the currently displayed run.
+        prev = (
+            self.run_obj,
+            self.run_dir,
+            self.proposal,
+            self.run_number,
+            self.data_type,
+            self.display_label,
+            list(self.sources),
+            self.selected_source,
+            list(self.pp_channels),
+            list(self.frame_entries),
+            self.current_frame,
+        )
+        try:
+            reply = self.open_run(
+                {
+                    "proposal": self.proposal,
+                    "run": target_run,
+                    "data": self.data_type,
+                    "path": target["path"] if self.proposal is None else None,
+                    "source": self.selected_source,
+                    "pulsePicker": self.pp_config,
+                    "pulseMode": self.pulse_mode,
+                    "frame": 0,
+                }
+            )
+        except Exception as exc:
+            reply = {"ok": False, "error": str(exc)}
+
+        if not reply.get("ok"):
+            (
+                self.run_obj,
+                self.run_dir,
+                self.proposal,
+                self.run_number,
+                self.data_type,
+                self.display_label,
+                self.sources,
+                self.selected_source,
+                self.pp_channels,
+                self.frame_entries,
+                self.current_frame,
+            ) = prev
+            if only_if_newer:
+                err_msg = str(reply.get("error") or "Run not readable yet.")
+                if sig is not None:
+                    prev_fail = self._failed_runs.get(target_run)
+                    attempts = (prev_fail[1] + 1) if (prev_fail and prev_fail[0] == sig) else 1
+                    self._failed_runs[target_run] = (sig, attempts, err_msg)
+                return {
+                    "ok": True,
+                    "unchanged": True,
+                    "pendingRun": target_run,
+                    "pendingError": err_msg,
+                }
+        return reply
 
 
 def main() -> None:

@@ -117,9 +117,19 @@ export function registerEuxfelRefresh(refresh: (() => Promise<void>) | null) {
 }
 
 export async function runEuxfelAction(
-  action: "euxfel_configure" | "euxfel_step_run",
+  action:
+    | "euxfel_configure"
+    | "euxfel_step_run"
+    | "euxfel_open_latest"
+    | "euxfel_poll_latest",
   payload: Record<string, unknown>,
-): Promise<{ ok: boolean; error?: string }> {
+): Promise<{
+  ok: boolean;
+  unchanged?: boolean;
+  pendingRun?: number;
+  pendingError?: string;
+  error?: string;
+}> {
   if (!activeWebTransport) {
     return { ok: false, error: "Web transport is not connected." };
   }
@@ -132,6 +142,18 @@ export async function runEuxfelAction(
         typeof result.error === "string"
           ? result.error
           : "EuXFEL command failed.",
+    };
+  }
+  if (result && result.unchanged === true) {
+    return {
+      ok: true,
+      unchanged: true,
+      pendingRun:
+        typeof result.pendingRun === "number" ? result.pendingRun : undefined,
+      pendingError:
+        typeof result.pendingError === "string"
+          ? result.pendingError
+          : undefined,
     };
   }
   if (euxfelWorkspaceRefresh) {
