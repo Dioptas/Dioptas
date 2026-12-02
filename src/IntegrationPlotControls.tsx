@@ -1,5 +1,8 @@
 import { DockWindowIcon } from "./WindowIcons";
-import { PatternBackgroundIcon } from "./DiffractionActionIcons";
+import {
+  GlassureActionIcon,
+  PatternBackgroundIcon,
+} from "./DiffractionActionIcons";
 import { Button, Input, Popover, Portal } from "./ui";
 import { scientificValue } from "./ScientificNumberInput";
 import { geometrySourceLabel } from "./GeometryProvenance";
@@ -15,7 +18,6 @@ import {
 } from "react";
 import { decodeRaster } from "./rasterTransfer";
 import {
-  ArrowUpRight,
   Check,
   ChevronDown,
   ExternalLink,
@@ -457,7 +459,7 @@ export function IntegrationPatternActions({
               glassure.sendSample();
             }}
           >
-            <ArrowUpRight size={15} aria-hidden="true" />
+            <GlassureActionIcon size={15} aria-hidden="true" />
             <span className="plot-toolbar-label">
               {glassure.autoSync ? "Glassure · Live" : "Glassure"}
             </span>

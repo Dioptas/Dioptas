@@ -1,0 +1,26 @@
+{
+  "name": "dioptas-jupyter-labextension",
+  "version": "0.14.0",
+  "description": "JupyterLab Launcher and Menu integration for Dioptas",
+  "license": "MIT",
+  "main": "lib/index.js",
+  "jupyterlab": {
+    "extension": true,
+    "outputDir": "../built",
+    "_build": {
+      "load": "static/remoteEntry.9394d12ff8ae8425050c.js",
+      "extension": "./extension"
+    }
+  },
+  "dependencies": {
+    "@jupyterlab/application": "^4.0.0",
+    "@jupyterlab/apputils": "^4.0.0",
+    "@jupyterlab/coreutils": "^6.0.0",
+    "@jupyterlab/launcher": "^4.0.0",
+    "@jupyterlab/mainmenu": "^4.0.0",
+    "@jupyterlab/ui-components": "^4.0.0"
+  },
+  "devDependencies": {
+    "@jupyterlab/builder": "^4.0.0"
+  }
+}

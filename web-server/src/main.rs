@@ -981,7 +981,7 @@ async fn tcp_security_middleware(
         return err.into_response();
     }
     let path = req.uri().path().to_owned();
-    if path == "/api/health" {
+    if matches!(path.as_str(), "/api/health" | "/favicon.ico" | "/favicon.svg") {
         return next.run(req).await;
     }
     let auth_source = match check_auth(req.headers(), req.uri().query(), &state.auth) {
@@ -1148,6 +1148,19 @@ async fn license_asset(
         .headers_mut()
         .insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
     Ok(response.into_response())
+}
+
+async fn favicon_svg() -> Response {
+    let mut response = Response::new(Body::from(include_str!("../../src-tauri/icons/icon.svg")));
+    response.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("image/svg+xml; charset=utf-8"),
+    );
+    response.headers_mut().insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("public, max-age=86400"),
+    );
+    response
 }
 
 async fn health() -> Json<Value> {
@@ -1955,6 +1968,8 @@ async fn main() {
     let app = Router::new()
         .route("/", get(index_html))
         .route("/index.html", get(index_html))
+        .route("/favicon.svg", get(favicon_svg))
+        .route("/favicon.ico", get(favicon_svg))
         .route("/licenses/{*path}", get(license_asset))
         .route("/api/health", get(health))
         .route("/api/fs", get(fs_api::list_directory))

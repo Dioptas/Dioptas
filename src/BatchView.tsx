@@ -1,10 +1,10 @@
 import { DockWindowIcon } from "./WindowIcons";
+import { GlassureActionIcon } from "./DiffractionActionIcons";
 import { Button } from "./ui";
 import { scientificValue } from "./ScientificNumberInput";
 import { TabList } from "./TabList";
 import { useEffect, useMemo, useRef, useState } from "react";
 import {
-  ArrowUpRight,
   ChevronDown,
   ChevronLeft,
   ChevronRight,
@@ -318,7 +318,7 @@ export function BatchView({
               }
               onClick={() => void glassure.sendBatch(batch?.x?.length)}
             >
-              <ArrowUpRight size={15} aria-hidden="true" />
+              <GlassureActionIcon size={15} aria-hidden="true" />
             </Button>
           )}
         </div>
