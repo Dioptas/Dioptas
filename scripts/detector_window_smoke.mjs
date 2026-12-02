@@ -55,12 +55,12 @@ for (const [name, browserType] of [
         }
         try {
           commands.push(command);
-          if (command === "validation_position")
-            positions.push(structuredClone(args));
 
           if (command === "integration_save_image")
             args = { ...args, path: pngPath };
           const reply = await native.invoke(command, args);
+          if (command === "validation_position")
+            positions.push(structuredClone(args));
           if (command === "integration_save_image") finishExport(reply);
           if (!reply.ok && !reply.cancelled)
             failures.push(`${command}: ${reply.error}`);
@@ -100,6 +100,14 @@ for (const [name, browserType] of [
             requestAnimationFrame(() => requestAnimationFrame(resolve)),
           ),
       );
+    };
+    const waitForPosition = async (previousCount) => {
+      for (const deadline = Date.now() + 10000; positions.length <= previousCount; ) {
+        if (Date.now() > deadline)
+          throw new Error("Timed out waiting for validation_position to complete");
+        await new Promise((resolve) => setTimeout(resolve, 25));
+      }
+      await ready();
     };
     await page
       .getByRole("button", { name: "Integration", exact: true })
@@ -441,8 +449,9 @@ for (const [name, browserType] of [
       x: Number(el.dataset.plotLeft) + Number(el.dataset.plotWidth) * 0.32,
       y: Number(el.dataset.plotTop) + Number(el.dataset.plotHeight) * 0.5,
     }));
+    const beforePatternClick = positions.length;
     await patternCanvas.click({ position: patternPoint });
-    await ready();
+    await waitForPosition(beforePatternClick);
     const patternSelection = (await native.invoke("state")).linked;
     assert.equal(positions.at(-1).source, "pattern");
     assert.ok(Math.abs(patternSelection.radial - positions.at(-1).x) < 1e-8);
@@ -483,8 +492,9 @@ for (const [name, browserType] of [
         ) === JSON.stringify(fields),
       patternFields,
     );
+    const beforeSecondImageClick = positions.length;
     await child.mouse.click(x + 18, y - 14);
-    await ready();
+    await waitForPosition(beforeSecondImageClick);
     const secondImageSelection = (await native.invoke("state")).linked;
     assert.equal(positions.at(-1).source, "image");
     assert.ok(
@@ -569,8 +579,9 @@ for (const [name, browserType] of [
         x: Number(el.dataset.plotLeft) + Number(el.dataset.plotWidth) * 0.38,
         y: Number(el.dataset.plotTop) + Number(el.dataset.plotHeight) * 0.35,
       }));
+      const beforeCakeClick = positions.length;
       await cakeCanvas.click({ position: cakePoint });
-      await ready();
+      await waitForPosition(beforeCakeClick);
       const cakeState = await native.invoke("state"),
         cakeSelection = cakeState.linked;
       assert.equal(cakeState.state.unit, unit);
@@ -599,8 +610,9 @@ for (const [name, browserType] of [
         x: Number(el.dataset.plotLeft) + Number(el.dataset.plotWidth) * 0.57,
         y: Number(el.dataset.plotTop) + Number(el.dataset.plotHeight) * 0.5,
       }));
+      const beforeNextPatternClick = positions.length;
       await patternCanvas.click({ position: nextPatternPoint });
-      await ready();
+      await waitForPosition(beforeNextPatternClick);
       const fromPattern = await native.invoke("state"),
         selectedCake = fromPattern.cake,
         linkedCake = fromPattern.linked;
