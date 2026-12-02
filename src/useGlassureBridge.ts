@@ -73,7 +73,7 @@ function createBrowserEnvironment(): GlassureBridgeEnvironment {
       const controller =
         typeof AbortController !== "undefined" ? new AbortController() : null;
       const timer = controller
-        ? setTimeout(() => controller.abort(), 2500)
+        ? setTimeout(() => controller.abort(), 10000)
         : null;
       try {
         return await fetch(

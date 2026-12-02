@@ -981,7 +981,10 @@ async fn tcp_security_middleware(
         return err.into_response();
     }
     let path = req.uri().path().to_owned();
-    if matches!(path.as_str(), "/api/health" | "/favicon.ico" | "/favicon.svg") {
+    if matches!(
+        path.as_str(),
+        "/api/health" | "/favicon.ico" | "/favicon.svg"
+    ) {
         return next.run(req).await;
     }
     let auth_source = match check_auth(req.headers(), req.uri().query(), &state.auth) {

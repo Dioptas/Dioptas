@@ -57,13 +57,7 @@ fn decode_f64_buffer(reply: &Reply, descriptor: &Value) -> Vec<f64> {
     assert_eq!(buffer.bytes.len(), count * 8);
     assert!(offset + length <= count);
     (offset..offset + length)
-        .map(|idx| {
-            f64::from_le_bytes(
-                buffer.bytes[idx * 8..(idx + 1) * 8]
-                    .try_into()
-                    .unwrap(),
-            )
-        })
+        .map(|idx| f64::from_le_bytes(buffer.bytes[idx * 8..(idx + 1) * 8].try_into().unwrap()))
         .collect()
 }
 
@@ -209,10 +203,7 @@ fn integration_glassure_patterns_extracts_exact_2d_background_without_mutating_s
     );
     assert!(no_bg_reply.result["background"].is_null());
     assert_eq!(no_bg_reply.result["backgroundKind"], "image2d");
-    assert_eq!(
-        no_bg_reply.result["sample"],
-        glassure.result["sample"]
-    );
+    assert_eq!(no_bg_reply.result["sample"], glassure.result["sample"]);
     assert_eq!(
         no_bg_reply.result["unsubtractedSample"],
         glassure.result["unsubtractedSample"]
@@ -225,18 +216,28 @@ fn integration_glassure_patterns_extracts_exact_2d_background_without_mutating_s
         diag_after.result["integrationDiagnostics"],
         diag_before.result["integrationDiagnostics"]
     );
-    assert_eq!(state_after.result["state"]["revision"].as_u64().unwrap(), rev_before);
+    assert_eq!(
+        state_after.result["state"]["revision"].as_u64().unwrap(),
+        rev_before
+    );
     assert_eq!(state_after.result["state"]["unit"], "2th_deg");
     assert_eq!(
         state_after.result["state"]["integration"]["imageBackground"]["scale"],
         1.35
     );
-    assert_eq!(state_after.result["pattern"], state_before.result["pattern"]);
+    assert_eq!(
+        state_after.result["pattern"],
+        state_before.result["pattern"]
+    );
 
     // Verify independent reference: opening empty_capillary.npy without 2D
     // background gives identical q/intensity to Glassure's extracted `background`.
     let mut ref_session = Session::new(root());
-    call(&mut ref_session, "open_calibration", json!({"path": poni_path}));
+    call(
+        &mut ref_session,
+        "open_calibration",
+        json!({"path": poni_path}),
+    );
     call(&mut ref_session, "open_image", json!({"path": bkg_path}));
     call(
         &mut ref_session,
@@ -276,7 +277,9 @@ fn integration_glassure_patterns_supports_1d_overlay_and_chebyshev_backgrounds()
     let temp = tempfile::tempdir().unwrap();
     let shape = [32, 48];
     let n = shape[0] * shape[1];
-    let pixels: Vec<f64> = (0..n).map(|i| 1000.0 + ((i * 7) % 50) as f64 * 10.0).collect();
+    let pixels: Vec<f64> = (0..n)
+        .map(|i| 1000.0 + ((i * 7) % 50) as f64 * 10.0)
+        .collect();
 
     let sample_path = temp.path().join("sample.npy");
     let poni_path = temp.path().join("det.poni");
@@ -383,18 +386,17 @@ fn integration_glassure_patterns_supports_1d_overlay_and_chebyshev_backgrounds()
     let tth_cheb_unsub = f64_vec(&tth_cheb.result["unsubtractedSample"]["intensity"]);
     let tth_cheb_bkg = f64_vec(&tth_cheb.result["background"]["intensity"]);
     assert_eq!(tth_cheb_q, f64_vec(&tth_cheb.result["background"]["q"]));
-    assert_eq!(tth_cheb_q, f64_vec(&tth_cheb.result["unsubtractedSample"]["q"]));
+    assert_eq!(
+        tth_cheb_q,
+        f64_vec(&tth_cheb.result["unsubtractedSample"]["q"])
+    );
     for i in 0..tth_cheb_sample.len() {
         assert!((tth_cheb_sample[i] + tth_cheb_bkg[i] - tth_cheb_unsub[i]).abs() < 1e-8);
     }
 
     // Switch session to "d_A" (descending d-spacing) with Chebyshev 1D range & smoothing in d_A,
     // plus an active 2D background -> verifies d_A range safety and hasMultipleBackgrounds.
-    call(
-        &mut session,
-        "integration_settings",
-        json!({"unit": "d_A"}),
-    );
+    call(&mut session, "integration_settings", json!({"unit": "d_A"}));
     let d_state = call(&mut session, "state", json!({}));
     let d_axis = f64_vec(&d_state.result["pattern"]["x"]);
     let d_low = d_axis.iter().copied().fold(f64::INFINITY, f64::min) + 0.05;
@@ -427,14 +429,21 @@ fn integration_glassure_patterns_supports_1d_overlay_and_chebyshev_backgrounds()
     assert_eq!(d_bkg_q, d_unsub_q);
     assert!(d_sample_q.windows(2).all(|w| w[0] < w[1]));
     for &sq in &d_sample_q {
-        assert!(d_unsub_q.contains(&sq), "exact q bit preserved for d_A bin {sq}");
+        assert!(
+            d_unsub_q.contains(&sq),
+            "exact q bit preserved for d_A bin {sq}"
+        );
         let d_val = tau / sq;
         assert!(d_val > d_low && d_val < d_high);
     }
     assert!(d_sample_y.iter().all(|v| v.is_finite()));
 
     // Clear 2D background in d_A so pattern1d becomes primary with range intact, then also check q_A^-1.
-    call(&mut session, "integration_image_background", json!({"reset": true}));
+    call(
+        &mut session,
+        "integration_image_background",
+        json!({"reset": true}),
+    );
     let d_cheb = call(&mut session, "integration_glassure_patterns", json!({}));
     assert_eq!(d_cheb.result["backgroundKind"], "pattern1d");
     assert_eq!(d_cheb.result["hasMultipleBackgrounds"], false);
@@ -467,7 +476,10 @@ fn integration_glassure_patterns_supports_1d_overlay_and_chebyshev_backgrounds()
     let cheb_unsub = f64_vec(&cheb_reply.result["unsubtractedSample"]["intensity"]);
     let cheb_bkg = f64_vec(&cheb_reply.result["background"]["intensity"]);
     assert_eq!(cheb_q, f64_vec(&cheb_reply.result["background"]["q"]));
-    assert_eq!(cheb_q, f64_vec(&cheb_reply.result["unsubtractedSample"]["q"]));
+    assert_eq!(
+        cheb_q,
+        f64_vec(&cheb_reply.result["unsubtractedSample"]["q"])
+    );
     for i in 0..cheb_sample.len() {
         assert!((cheb_sample[i] + cheb_bkg[i] - cheb_unsub[i]).abs() < 1e-8);
     }
@@ -543,11 +555,7 @@ fn batch_glassure_profiles_integrates_hdf5_stack_and_chunks_in_full_f64_precisio
         "integration_settings",
         json!({"unit": "2th_deg", "trim_zeros": false}),
     );
-    let nav_tth = call(
-        &mut session,
-        "integration_navigation",
-        json!({"frame": 2}),
-    );
+    let nav_tth = call(&mut session, "integration_navigation", json!({"frame": 2}));
     let tth_x = f64_vec(&nav_tth.result["pattern"]["x"]);
     let nav_tth_y = f64_vec(&nav_tth.result["pattern"]["y"]);
     assert_eq!(y1, nav_tth_y);
@@ -575,11 +583,7 @@ fn batch_glassure_profiles_integrates_hdf5_stack_and_chunks_in_full_f64_precisio
     let y1_direct = decode_f64_buffer(&q_batch_direct, &direct_frames[0]["intensity"]);
     let y2_direct = decode_f64_buffer(&q_batch_direct, &direct_frames[1]["intensity"]);
 
-    let nav1 = call(
-        &mut session,
-        "integration_navigation",
-        json!({"frame": 2}),
-    );
+    let nav1 = call(&mut session, "integration_navigation", json!({"frame": 2}));
     assert_eq!(f64_vec(&nav1.result["pattern"]["x"]), q_direct);
     let nav1_y = f64_vec(&nav1.result["pattern"]["y"]);
     assert_eq!(y1_direct.len(), nav1_y.len());
@@ -662,8 +666,16 @@ fn integration_glassure_patterns_handles_combined_detectors_with_2d_background()
     let bkg_a = temp.path().join("bkg_a.npy");
     let poni_a = temp.path().join("det_a.poni");
     let poni_b = temp.path().join("det_b.poni");
-    write_npy_f64(&img_a, shape, &(0..n).map(|i| 400.0 + i as f64).collect::<Vec<_>>());
-    write_npy_f64(&img_b, shape, &(0..n).map(|i| 300.0 + 0.5 * i as f64).collect::<Vec<_>>());
+    write_npy_f64(
+        &img_a,
+        shape,
+        &(0..n).map(|i| 400.0 + i as f64).collect::<Vec<_>>(),
+    );
+    write_npy_f64(
+        &img_b,
+        shape,
+        &(0..n).map(|i| 300.0 + 0.5 * i as f64).collect::<Vec<_>>(),
+    );
     write_npy_f64(&bkg_a, shape, &vec![50.0; n]);
     write_poni(&poni_a, 0.35e-10);
     fs::write(
@@ -722,7 +734,13 @@ fn integration_glassure_patterns_handles_combined_detectors_with_2d_background()
     // Keep 2D background ONLY on detector A (config 0) while Threshold Mask runs on detector B (config 1),
     // and ensure detector B has pixels below threshold (at 50.0) that get masked identically in all 3 runs!
     let img_b_with_masked = (0..n)
-        .map(|i| if i % 5 == 0 { 20.0 } else { 300.0 + 0.5 * i as f64 })
+        .map(|i| {
+            if i % 5 == 0 {
+                20.0
+            } else {
+                300.0 + 0.5 * i as f64
+            }
+        })
         .collect::<Vec<_>>();
     write_npy_f64(&img_b, shape, &img_b_with_masked);
     call(&mut session, "open_image", json!({"path": img_b}));
@@ -779,5 +797,8 @@ fn integration_glassure_patterns_handles_combined_detectors_with_2d_background()
     );
     let precedent_reply = call(&mut session, "integration_glassure_patterns", json!({}));
     assert_eq!(precedent_reply.result["backgroundKind"], "image2d");
-    assert_eq!(precedent_reply.result["sample"], threshold_reply.result["sample"]);
+    assert_eq!(
+        precedent_reply.result["sample"],
+        threshold_reply.result["sample"]
+    );
 }

@@ -153,7 +153,8 @@ impl Plans {
                             let g = parameters.native_geometry(*shape)?;
                             let tth = g.calc_tth_all();
                             let azimuth = g.calc_azimuth_all();
-                            let polarization = g.calc_polarization(key.polarization, &tth, &azimuth);
+                            let polarization =
+                                g.calc_polarization(key.polarization, &tth, &azimuth);
                             let normalization = g
                                 .calc_solid_angle()
                                 .into_iter()
@@ -183,8 +184,8 @@ impl Plans {
                                     Some(radial),
                                 )?)
                             };
-                            let absolute =
-                                (g.poni.pixel1 / g.poni.distance) * (g.poni.pixel2 / g.poni.distance);
+                            let absolute = (g.poni.pixel1 / g.poni.distance)
+                                * (g.poni.pixel2 / g.poni.distance);
                             let mut engine = Integrator::new(g)
                                 .with_method(if *ss > 1 {
                                     IntegrationMethod::Supersampled { n_ss: *ss }

@@ -165,7 +165,11 @@ fn sort_curve_ascending(mut curve: Curve) -> Curve {
     curve
 }
 
-fn validate_source_domain(x: &[f64], from_unit: &str, wavelength: Option<f64>) -> Result<(), String> {
+fn validate_source_domain(
+    x: &[f64],
+    from_unit: &str,
+    wavelength: Option<f64>,
+) -> Result<(), String> {
     if x.is_empty() {
         return Err("Pattern has no radial samples.".into());
     }
@@ -185,7 +189,9 @@ fn validate_source_domain(x: &[f64], from_unit: &str, wavelength: Option<f64>) -
                 return Err(CALIBRATION_REQUIRED_ERROR.into());
             }
             if x.iter().any(|&v| !v.is_finite() || v < 0.0 || v > 180.0) {
-                return Err("2theta coordinates must be finite and within [0, 180] degrees.".into());
+                return Err(
+                    "2theta coordinates must be finite and within [0, 180] degrees.".into(),
+                );
             }
         }
         _ => return Err(format!("Unsupported pattern unit: {from_unit}")),
@@ -274,7 +280,9 @@ fn convert_q_curve_to_unit(
         out_y.push(y);
     }
     if out_x.is_empty() {
-        return Err("Integrated pattern has no samples within the active radial unit domain.".into());
+        return Err(
+            "Integrated pattern has no samples within the active radial unit domain.".into(),
+        );
     }
     let map = (exact_map.len() == out_x.len()).then_some(exact_map);
     Ok((
@@ -642,8 +650,8 @@ impl Session {
         } else {
             stem.into_owned()
         };
-        let source_path = (!image.path.as_os_str().is_empty())
-            .then(|| image.path.to_string_lossy().into_owned());
+        let source_path =
+            (!image.path.as_os_str().is_empty()).then(|| image.path.to_string_lossy().into_owned());
         let frame_index = (image.frames > 1).then_some(image.frame);
         (name, source_path, frame_index)
     }
@@ -827,9 +835,7 @@ impl Session {
         let sub_curve = extract_curve_xy(&sub_json)?;
         let bkg_curve = bkg_json.as_ref().map(extract_curve_xy).transpose()?;
         if unsub_curve.q != sub_curve.q
-            || bkg_curve
-                .as_ref()
-                .is_some_and(|bkg| bkg.q != unsub_curve.q)
+            || bkg_curve.as_ref().is_some_and(|bkg| bkg.q != unsub_curve.q)
         {
             return Err("Integrated Glassure radial grids diverged.".into());
         }
@@ -1027,7 +1033,7 @@ impl Session {
             let bkg_res = if include_background {
                 let bkg_images: Vec<combination::DetectorImage> = states
                     .iter()
-                    .zip(per_det_bkg.into_iter())
+                    .zip(per_det_bkg)
                     .map(|(state, maybe_plane)| {
                         let plane = maybe_plane
                             .unwrap_or_else(|| Arc::new(vec![0.0; state.sub_values.len()]));
@@ -1140,13 +1146,19 @@ impl Session {
             return Err("Batch series has an invalid recorded wavelength.".into());
         }
         if series.unit == "2th_deg" && series.wavelength.is_none() {
-            return Err("This stored batch has no recorded wavelength for angular conversion.".into());
+            return Err(
+                "This stored batch has no recorded wavelength for angular conversion.".into(),
+            );
         }
 
         let (x_slice, data_slice, batch_background_applied): (&[f64], &[f64], bool) =
             if apply_batch_background {
                 let [bin_start, bin_end] = series.background_bins();
-                (&series.x[bin_start..bin_end], series.background_data(), series.batch_background.subtract)
+                (
+                    &series.x[bin_start..bin_end],
+                    series.background_data(),
+                    series.batch_background.subtract,
+                )
             } else {
                 (series.x.as_slice(), series.data.as_slice(), false)
             };
@@ -1202,8 +1214,7 @@ impl Session {
 
         let source_x = Arc::new(x_slice.to_vec());
         let converted_q = convert_axis_to_q_checked(&source_x, &series.unit, series.wavelength)?;
-        let reverse_order =
-            converted_q.len() > 1 && converted_q[0] > *converted_q.last().unwrap();
+        let reverse_order = converted_q.len() > 1 && converted_q[0] > *converted_q.last().unwrap();
         let q: Vec<f64> = if reverse_order {
             converted_q.iter().rev().copied().collect()
         } else {
@@ -1250,11 +1261,7 @@ impl Session {
                     .get(entry.path.as_str())
                     .copied()
                     .unwrap_or(false)
-                || entry_counts
-                    .get(entry.path.as_str())
-                    .copied()
-                    .unwrap_or(0)
-                    > 1;
+                || entry_counts.get(entry.path.as_str()).copied().unwrap_or(0) > 1;
             let name = if entry.path.is_empty() {
                 format!("Stored pattern · {}", entry.frame + 1)
             } else {
@@ -1380,8 +1387,7 @@ mod tests {
         std::fs::write(&bg_path, "1.0 10.0\n2.0 20.0\n4.0 30.0\n").unwrap();
 
         assert_eq!(
-            invoke_session(&mut session, "integration_settings", json!({"unit": "d_A"}))
-                .result["ok"],
+            invoke_session(&mut session, "integration_settings", json!({"unit": "d_A"})).result["ok"],
             true
         );
         assert_eq!(
@@ -1489,7 +1495,12 @@ mod tests {
             true
         );
         assert_eq!(
-            invoke_session(&mut session, "integration_settings", json!({"unit": "q_A^-1"})).result["ok"],
+            invoke_session(
+                &mut session,
+                "integration_settings",
+                json!({"unit": "q_A^-1"})
+            )
+            .result["ok"],
             true
         );
         assert_eq!(

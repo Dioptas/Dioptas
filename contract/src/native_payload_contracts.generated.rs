@@ -226,7 +226,9 @@ pub fn validate_fields(action: &str, payload: &Value) -> Result<PayloadCoverage,
         "cake_profile" => fields::<CakeProfilePayloadFields<'_>>(payload)?,
         "save_cake_profile" => fields::<CakeProfilePayloadFields<'_>>(payload)?,
         "choose_hdf5_companion" => fields::<Hdf5CompanionPayloadFields>(payload)?,
-        "integration_glassure_patterns" => fields::<IntegrationGlassurePatternsPayloadFields>(payload)?,
+        "integration_glassure_patterns" => {
+            fields::<IntegrationGlassurePatternsPayloadFields>(payload)?
+        }
         "batch_glassure_profiles" => fields::<BatchGlassureProfilesPayloadFields>(payload)?,
         "configuration" => {
             match payload["operation"].as_str().unwrap_or("select") {

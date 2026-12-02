@@ -74,7 +74,7 @@ jobs:
         run: |
           cargo test --locked -p dioptas-contract -p dioptas-web
           python3 -m pip install --no-cache-dir numpy build wheel
-          python3 -m unittest jupyter/tests/test_euxfel_worker.py
+          python3 -m unittest discover -s jupyter/tests -v
       - name: Stage assets and build manylinux_2_28_x86_64 wheel
         run: |
           python3 jupyter/stage_wheel_assets.py --profile release
@@ -87,6 +87,7 @@ jobs:
           python3 -m venv /tmp/dioptas-wheel-test
           /tmp/dioptas-wheel-test/bin/pip install --no-cache-dir artifacts/jupyter-wheel/*.whl
           /tmp/dioptas-wheel-test/bin/python - <<'EOF'
+          from pathlib import Path
           import subprocess
           from dioptas_jupyter import setup_dioptas
           cfg = setup_dioptas()
@@ -94,6 +95,8 @@ jobs:
           print("Configured command:", cmd)
           out = subprocess.check_output([cmd[0], "--help"], text=True)
           assert "--unix-socket" in out and "--euxfel-python" in out
+          labext = Path("/tmp/dioptas-wheel-test/share/jupyter/labextensions/dioptas-jupyter-labextension/package.json")
+          assert labext.is_file(), f"Missing bundled labextension: {labext}"
           print("Wheel smoke check passed.")
           EOF
       - name: Upload JupyterLab Linux wheel

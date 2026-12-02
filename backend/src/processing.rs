@@ -427,9 +427,7 @@ impl Processing {
     }
     #[cfg(feature = "dioptrin")]
     pub fn has_background(&self, shape: [usize; 2]) -> bool {
-        self.background
-            .as_ref()
-            .is_some_and(|p| p.shape == shape)
+        self.background.as_ref().is_some_and(|p| p.shape == shape)
     }
     pub fn project_flat(&self) -> Option<(&str, [usize; 2], &[f64], bool)> {
         self.flat.as_ref().map(|p| {
