@@ -207,19 +207,6 @@
   padding-top: 8px;
   border-top: 1px solid var(--border);
 }
-.calibration-manual-rings {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  font-size: var(--text-meta);
-  color: var(--ui-muted);
-  white-space: nowrap;
-}
-.calibration-manual-rings input {
-  width: 58px;
-  text-align: right;
-  padding: 3px 6px;
-}
 .calibration-rot3-action {
   display: flex;
   flex-direction: column;

@@ -558,87 +558,84 @@ impl Session {
         };
         let outcome = (|| {
             control.check()?;
-            let refine_from_current_image = |candidate: &mut Snapshot,
-                                             apply_fixed_starts: bool|
-             -> Result<(), String> {
-                let mut plugins = self.plugins.clone();
-                let mut processing = self.processing.clone();
-                let data = processing.values(
-                    image,
-                    self.image_generation,
-                    &candidate.geometry,
-                    &self.control,
-                )?;
-                let mask_bool: Option<Vec<bool>> = if self.settings.use_mask {
-                    let current_mask = plugins.refresh(
-                        &data,
-                        shape,
-                        self.scientific_generation.saturating_add(1),
-                        Some(&candidate.geometry),
-                        &self.mask,
-                        &control,
+            let refine_from_current_image =
+                |candidate: &mut Snapshot, apply_fixed_starts: bool| -> Result<(), String> {
+                    let mut plugins = self.plugins.clone();
+                    let mut processing = self.processing.clone();
+                    let data = processing.values(
+                        image,
+                        self.image_generation,
+                        &candidate.geometry,
+                        &self.control,
                     )?;
-                    Some(current_mask.into_iter().map(|v| v != 0).collect())
-                } else {
-                    None
-                };
-                let reference = match &candidate.data.reference.intensities {
-                    Some(intensities) => Calibrant::from_d_spacings_and_intensities(
-                        &candidate.data.reference.name,
-                        candidate.data.reference.spacings.clone(),
-                        intensities.iter().map(|&v| Some(v * 100.0)).collect(),
-                    ),
-                    None => Calibrant::from_d_spacings(
-                        &candidate.data.reference.name,
-                        candidate.data.reference.spacings.clone(),
-                    ),
-                };
-                let free = candidate.data.free;
-                let refine_mask = ParamMask {
-                    distance: free[0],
-                    poni1: free[1],
-                    poni2: free[2],
-                    rot1: free[3],
-                    rot2: free[4],
-                    rot3: false,
-                    wavelength: free[6],
-                };
-                let mut start_poni = geometry(shape, &candidate.geometry)?.poni.clone();
-                if apply_fixed_starts {
-                    if !free[0] {
-                        start_poni.distance = candidate.data.start[0];
+                    let mask_bool: Option<Vec<bool>> = if self.settings.use_mask {
+                        let current_mask = plugins.refresh(
+                            &data,
+                            shape,
+                            self.scientific_generation.saturating_add(1),
+                            Some(&candidate.geometry),
+                            &self.mask,
+                            &control,
+                        )?;
+                        Some(current_mask.into_iter().map(|v| v != 0).collect())
+                    } else {
+                        None
+                    };
+                    let reference = match &candidate.data.reference.intensities {
+                        Some(intensities) => Calibrant::from_d_spacings_and_intensities(
+                            &candidate.data.reference.name,
+                            candidate.data.reference.spacings.clone(),
+                            intensities.iter().map(|&v| Some(v * 100.0)).collect(),
+                        ),
+                        None => Calibrant::from_d_spacings(
+                            &candidate.data.reference.name,
+                            candidate.data.reference.spacings.clone(),
+                        ),
+                    };
+                    let free = candidate.data.free;
+                    let refine_mask = ParamMask {
+                        distance: free[0],
+                        poni1: free[1],
+                        poni2: free[2],
+                        rot1: free[3],
+                        rot2: free[4],
+                        rot3: false,
+                        wavelength: free[6],
+                    };
+                    let mut start_poni = geometry(shape, &candidate.geometry)?.poni.clone();
+                    if apply_fixed_starts {
+                        if !free[0] {
+                            start_poni.distance = candidate.data.start[0];
+                        }
+                        if !free[1] {
+                            start_poni.poni1 = candidate.data.start[1];
+                        }
+                        if !free[2] {
+                            start_poni.poni2 = candidate.data.start[2];
+                        }
+                        if !free[3] {
+                            start_poni.rot1 = candidate.data.start[3];
+                        }
+                        if !free[4] {
+                            start_poni.rot2 = candidate.data.start[4];
+                        }
+                        if !free[5] {
+                            start_poni.rot3 = candidate.data.start[5];
+                        }
+                        if !free[6] {
+                            start_poni.wavelength = candidate.data.start[6];
+                        }
                     }
-                    if !free[1] {
-                        start_poni.poni1 = candidate.data.start[1];
-                    }
-                    if !free[2] {
-                        start_poni.poni2 = candidate.data.start[2];
-                    }
-                    if !free[3] {
-                        start_poni.rot1 = candidate.data.start[3];
-                    }
-                    if !free[4] {
-                        start_poni.rot2 = candidate.data.start[4];
-                    }
-                    if !free[5] {
-                        start_poni.rot3 = candidate.data.start[5];
-                    }
-                    if !free[6] {
-                        start_poni.wavelength = candidate.data.start[6];
-                    }
-                }
-                let ring_cap = (!apply_fixed_starts).then(|| self.workflow.number_of_rings.max(1));
-                let max_rings_val = ring_cap.unwrap_or(16);
-                let opts = RefineImageOptions {
-                    refine_mask,
-                    max_rings: ring_cap,
-                    max_ring_index: ring_cap.unwrap_or(100).max(100),
-                    polarization_factor: (fit_rot3 && candidate.polarization.abs() >= 0.05)
-                        .then_some(candidate.polarization),
-                    detector: candidate.geometry.detector.clone(),
-                    ..Default::default()
-                };
-                let refined = crate::worker_pool::install(|| {
+                    let opts = RefineImageOptions {
+                        refine_mask,
+                        max_rings: None,
+                        max_ring_index: reference.n_rings().max(100),
+                        polarization_factor: (fit_rot3 && candidate.polarization.abs() >= 0.05)
+                            .then_some(candidate.polarization),
+                        detector: candidate.geometry.detector.clone(),
+                        ..Default::default()
+                    };
+                    let refined = crate::worker_pool::install(|| {
                     let first = refine_image(
                         &data,
                         shape[0],
@@ -656,7 +653,7 @@ impl Session {
                     wide_opts.refine_mask.wavelength = false;
                     wide_opts.search_half_width_px = Some(36);
                     wide_opts.n_passes = 5;
-                    wide_opts.max_rings = Some(max_rings_val.clamp(3, 6));
+                    wide_opts.max_rings = Some(6);
                     if let Ok(mid) = refine_image(
                         &data,
                         shape[0],
@@ -685,7 +682,7 @@ impl Session {
                     }
                     let mut extract_opts = opts.clone();
                     extract_opts.search_half_width_px = Some(36);
-                    extract_opts.max_rings = Some(max_rings_val.clamp(4, 8));
+                    extract_opts.max_rings = Some(8);
                     let pts = extract_ring_peaks(
                         &data,
                         shape[0],
@@ -797,48 +794,48 @@ impl Session {
                         "Image refinement failed: {e}; previous geometry and picked peaks restored."
                     )
                 })?;
-                control.check()?;
-                let p = refined.calibration.poni;
-                candidate.geometry = Geometry {
-                    dist: p.distance,
-                    poni1: p.poni1,
-                    poni2: p.poni2,
-                    rot1: p.rot1,
-                    rot2: p.rot2,
-                    rot3: p.rot3,
-                    pixel1: p.pixel1,
-                    pixel2: p.pixel2,
-                    wavelength: p.wavelength,
-                    ..candidate.geometry.clone()
+                    control.check()?;
+                    let p = refined.calibration.poni;
+                    candidate.geometry = Geometry {
+                        dist: p.distance,
+                        poni1: p.poni1,
+                        poni2: p.poni2,
+                        rot1: p.rot1,
+                        rot2: p.rot2,
+                        rot3: p.rot3,
+                        pixel1: p.pixel1,
+                        pixel2: p.pixel2,
+                        wavelength: p.wavelength,
+                        ..candidate.geometry.clone()
+                    };
+                    candidate.geometry.validate()?;
+                    if !refined.calibration.rms_rad.is_finite() {
+                        return Err(
+                            "Refinement produced a nonfinite residual; previous geometry restored."
+                                .into(),
+                        );
+                    }
+                    candidate.calibrated = true;
+                    candidate.name = Some("current".into());
+                    candidate.data.confirmed = true;
+                    candidate.data.rms = Some(refined.calibration.rms_rad.to_degrees());
+                    candidate.data.source = "fitted".into();
+                    candidate.data.reference_chosen = true;
+                    candidate.data.reference_wavelength = candidate.geometry.wavelength;
+                    candidate.data.saved = false;
+                    candidate.data.dirty = false;
+                    candidate.data.picks = points_to_groups(&refined.points);
+                    candidate.data.start = [
+                        candidate.geometry.dist,
+                        candidate.geometry.poni1,
+                        candidate.geometry.poni2,
+                        candidate.geometry.rot1,
+                        candidate.geometry.rot2,
+                        candidate.geometry.rot3,
+                        candidate.geometry.wavelength,
+                    ];
+                    Ok(())
                 };
-                candidate.geometry.validate()?;
-                if !refined.calibration.rms_rad.is_finite() {
-                    return Err(
-                        "Refinement produced a nonfinite residual; previous geometry restored."
-                            .into(),
-                    );
-                }
-                candidate.calibrated = true;
-                candidate.name = Some("current".into());
-                candidate.data.confirmed = true;
-                candidate.data.rms = Some(refined.calibration.rms_rad.to_degrees());
-                candidate.data.source = "fitted".into();
-                candidate.data.reference_chosen = true;
-                candidate.data.reference_wavelength = candidate.geometry.wavelength;
-                candidate.data.saved = false;
-                candidate.data.dirty = false;
-                candidate.data.picks = points_to_groups(&refined.points);
-                candidate.data.start = [
-                    candidate.geometry.dist,
-                    candidate.geometry.poni1,
-                    candidate.geometry.poni2,
-                    candidate.geometry.rot1,
-                    candidate.geometry.rot2,
-                    candidate.geometry.rot3,
-                    candidate.geometry.wavelength,
-                ];
-                Ok(())
-            };
             if zero_config_refine {
                 publish(&candidate, 0, 1, "Refining calibration from image", None);
                 refine_from_current_image(&mut candidate, true)?;
@@ -1031,6 +1028,7 @@ impl Session {
             let opts = AutoCalibrateImageOptions {
                 starting_distance,
                 refine_mask,
+                max_ring_index: reference.n_rings().max(100),
                 polarization_factor: (fit_rot3 && candidate.polarization.abs() >= 0.05)
                     .then_some(candidate.polarization),
                 detector: detector.clone(),

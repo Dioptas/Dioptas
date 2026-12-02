@@ -3990,53 +3990,6 @@ export default function App() {
                                 />
                                 Automatic refinement
                               </label>
-                              <label
-                                className="calibration-manual-rings"
-                                title="Maximum number of rings used by automatic refinement"
-                              >
-                                Rings
-                                <Input
-                                  aria-label="Number of rings"
-                                  type="number"
-                                  min="1"
-                                  max="100"
-                                  step="1"
-                                  key={`manual-rings-${state?.calibration.workflow?.numberOfRings ?? 15}`}
-                                  defaultValue={
-                                    state?.calibration.workflow
-                                      ?.numberOfRings ?? 15
-                                  }
-                                  disabled={
-                                    !ready ||
-                                    !(
-                                      state?.calibration.workflow
-                                        ?.automaticRefinement ?? true
-                                    )
-                                  }
-                                  onBlur={(e) => {
-                                    const n = Math.round(
-                                      Number(e.target.value),
-                                    );
-                                    if (
-                                      Number.isFinite(n) &&
-                                      n >= 1 &&
-                                      n <= 100 &&
-                                      n !==
-                                        (state?.calibration.workflow
-                                          ?.numberOfRings ?? 15)
-                                    ) {
-                                      void run("workflow_settings", {
-                                        numberOfRings: n,
-                                      });
-                                    }
-                                  }}
-                                  onKeyDown={(e) => {
-                                    if (e.key === "Enter") {
-                                      e.currentTarget.blur();
-                                    }
-                                  }}
-                                />
-                              </label>
                             </div>
                           )}
                         </>
