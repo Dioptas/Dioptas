@@ -32,7 +32,7 @@ phasesmith-model = "0.9.0"
 phasesmith-single-crystal = { version = "0.9.0", default-features = false, features = ["spots", "solution"] }
 phasesmith-persistence = "0.9.0"
 phasesmith-workflows = { version = "0.9.0", features = ["single-crystal"] }
-peritheos = { git = "https://github.com/CPrescher/peritheos", rev = "3c79b1aedf28c348a49cc22d9f24d92895546283" }
+peritheos = "0.18.0"
 nalgebra = "0.35"
 tiff = "0.8"
 base64 = "0.22"

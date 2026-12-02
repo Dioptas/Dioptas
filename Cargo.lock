@@ -3015,7 +3015,8 @@ checksum = "9b4f627cb1b25917193a259e49bdad08f671f8d9708acfd5fe0a8c1455d87220"
 [[package]]
 name = "peritheos"
 version = "0.18.0"
-source = "git+https://github.com/CPrescher/peritheos?rev=3c79b1aedf28c348a49cc22d9f24d92895546283#3c79b1aedf28c348a49cc22d9f24d92895546283"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6109daafae89a9e7fb9c86bfd5065b170b8032946f2c70bce6655a5d88bd763d"
 dependencies = [
  "rand 0.8.8",
  "serde",
