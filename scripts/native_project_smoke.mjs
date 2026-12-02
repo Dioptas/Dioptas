@@ -201,6 +201,14 @@ try {
       await page
         .getByRole("button", { name: "Open project", exact: true })
         .click();
+      const replaceProject = page.getByRole("dialog", {
+        name: "Replace unsaved workspace changes?",
+      });
+      await replaceProject.waitFor();
+      await replaceProject
+        .getByRole("button", { name: "Open project", exact: true })
+        .click();
+      await replaceProject.waitFor({ state: "detached" });
       await page.waitForFunction(
         () =>
           document.querySelector('[aria-label="Active configuration"]')?.options

@@ -15,6 +15,7 @@ try {
       browser = await type.launch({ headless: true });
     try {
       let exportMode = "cancel";
+      let resolveSpottinessSave = null;
       const errors = [];
       const invoke = async (a, p = {}) => {
         const r = await native.invoke(a, p);
@@ -45,15 +46,16 @@ try {
       await page.exposeFunction("__nativeInvoke", async (a, p) => {
         if (a === "integration_save_spottiness") {
           if (exportMode === "cancel") return { ok: true, cancelled: true };
-          return native.browserResult(
-            await native.invoke(a, {
-              ...p,
-              path: path.join(
-                temp,
-                exportMode === "error" ? "missing/spread.csv" : `${name}.csv`,
-              ),
-            }),
-          );
+          const response = await native.invoke(a, {
+            ...p,
+            path: path.join(
+              temp,
+              exportMode === "error" ? "missing/spread.csv" : `${name}.csv`,
+            ),
+          });
+          resolveSpottinessSave?.(response);
+          resolveSpottinessSave = null;
+          return native.browserResult(response);
         }
         return native.browserResult(await invoke(a, p));
       });
@@ -266,8 +268,17 @@ try {
         "Cancelling Spottiness save must retain a correction preview",
       );
       exportMode = "save";
+      const spottinessSaved = new Promise((resolve) => {
+        resolveSpottinessSave = resolve;
+      });
       await save.click();
-      await page.waitForTimeout(250);
+      await spottinessSaved;
+      await page.waitForFunction(
+        () =>
+          !Array.from(document.querySelectorAll("button")).find(
+            (b) => b.textContent === "Save Spottiness…",
+          )?.disabled,
+      );
       assert.match(
         await readFile(path.join(temp, `${name}.csv`), "utf8"),
         /integrated_mean,azimuthal_std,relative_spread/,

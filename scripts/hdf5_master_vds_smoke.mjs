@@ -189,6 +189,14 @@ try {
       await ready();
       assert.equal(await pixel(), 50);
       await button("Open project").click();
+      const replaceProject = page.getByRole("dialog", {
+        name: "Replace unsaved workspace changes?",
+      });
+      await replaceProject.waitFor();
+      await replaceProject
+        .getByRole("button", { name: "Open project", exact: true })
+        .click();
+      await replaceProject.waitFor({ state: "detached" });
       await ready();
       assert.equal(await pixel(), 11);
       await button("Integration next frame").click();

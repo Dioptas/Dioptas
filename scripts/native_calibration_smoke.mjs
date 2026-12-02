@@ -144,6 +144,7 @@ for (const [name, type] of [["chromium", chromium], ...withWebkit(webkit)]) {
       (
         await native.invoke("open_image", {
           path: path.join(root, "tests/data/CeO2_Pilatus1M.tif"),
+          reset_image_state: true,
         })
       ).ok,
       true,

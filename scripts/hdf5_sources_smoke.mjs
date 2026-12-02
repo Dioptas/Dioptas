@@ -776,13 +776,14 @@ try {
       await ready();
       await choose("/a");
       await button("Open project").click();
-      const drafts = page.getByRole("dialog", {
-        name: "Replace unapplied edits?",
+      const replaceProject = page.getByRole("dialog", {
+        name: "Replace unsaved workspace changes?",
       });
-      if (await drafts.count())
-        await drafts
-          .getByRole("button", { name: "Open project", exact: true })
-          .click();
+      await replaceProject.waitFor();
+      await replaceProject
+        .getByRole("button", { name: "Open project", exact: true })
+        .click();
+      await replaceProject.waitFor({ state: "detached" });
       await ready();
       assert.equal(await selector().inputValue(), "/b");
       report.checks.push(

@@ -373,6 +373,14 @@ try {
       await page
         .getByRole("button", { name: "Open project", exact: true })
         .click();
+      const replaceProject = page.getByRole("dialog", {
+        name: "Replace unsaved workspace changes?",
+      });
+      await replaceProject.waitFor();
+      await replaceProject
+        .getByRole("button", { name: "Open project", exact: true })
+        .click();
+      await replaceProject.waitFor({ state: "detached" });
       await wait((s) => s.integration.transfer.enabled);
       assert.deepEqual((await invoke("state")).pattern, before);
       for (const width of [1440, 1100]) {
