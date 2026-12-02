@@ -10,6 +10,9 @@ const archived = JSON.parse(
 );
 assert.match(archived.sourceRevision, /^[a-f0-9]{40}$/);
 const commands = new Set(archived.commands);
+// Legacy commands intentionally retired in favor of explicit commands
+// (e.g. `open_image` instead of bundled `example`).
+const retired = new Set(["example"]);
 const native = nativeClient();
 const routed = [];
 try {
@@ -19,12 +22,22 @@ try {
     .sort()
     .filter((c) => c !== "cancel_refinement")) {
     const result = await native.invoke(command);
+    if (retired.has(command)) {
+      assert.equal(result.ok, false, `${command} should remain retired`);
+      assert.match(String(result.error), /not migrated/);
+      routed.push({ command, result: "retired" });
+      continue;
+    }
     assert(
       !String(result.error).includes("not migrated"),
       `${command}: ${result.error}`,
     );
     routed.push({ command, result: result.ok ? "accepted" : "validated" });
   }
+  const opened = await native.invoke("open_image", {
+    path: path.join(root, "tests/data/CeO2_Pilatus1M.tif"),
+  });
+  assert.equal(opened.ok, true, `open_image: ${opened.error}`);
   assert.equal((await native.invoke("cancel_refinement")).ok, true);
   routed.push({ command: "cancel_refinement", result: "accepted" });
   const unknown = await native.invoke("__unported_audit_command__");

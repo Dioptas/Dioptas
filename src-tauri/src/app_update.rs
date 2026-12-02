@@ -183,6 +183,7 @@ pub async fn update_apply(
     {
         use tauri::Manager;
         let host = app.state::<crate::Host>();
+        host.closing.store(true, Ordering::SeqCst);
         host.active_commands.stop();
         let commands = host.active_commands.clone();
         let recovery = host.recovery.clone();
@@ -198,15 +199,34 @@ pub async fn update_apply(
         crate::release_host(&app);
     }
     let version = update.version.clone();
-    let installed = tauri::async_runtime::spawn_blocking(move || {
+    let installed = match tauri::async_runtime::spawn_blocking(move || {
         let result = update.install(&bytes);
         (result, bytes)
     })
     .await
-    .map_err(|error| error.to_string())?;
+    {
+        Ok(installed) => installed,
+        Err(error) => {
+            #[cfg(windows)]
+            {
+                use tauri::Manager;
+                app.state::<crate::Host>()
+                    .exit_ready
+                    .store(true, Ordering::SeqCst);
+            }
+            return Err(error.to_string());
+        }
+    };
     if let (Err(error), bytes) = installed {
         // Keep the verified package so the user can retry without downloading.
         *state.package.lock().unwrap() = Some((version, bytes));
+        #[cfg(windows)]
+        {
+            use tauri::Manager;
+            app.state::<crate::Host>()
+                .exit_ready
+                .store(true, Ordering::SeqCst);
+        }
         let restart = if cfg!(windows) {
             " Restart Dioptas before continuing to work."
         } else {

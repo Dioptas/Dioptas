@@ -156,6 +156,10 @@ async function candidates(version, change = () => {}) {
   const setup = `Dioptas_${version}_x64-setup.exe`;
   await writeFile(path.join(windows, setup), "setup");
   await writeFile(path.join(windows, "Dioptas_9.9.9_x64-setup.exe"), "fixture");
+  await writeFile(
+    path.join(windows, "verification.json"),
+    JSON.stringify({ ok: true }),
+  );
   reports.windows = [
     windows,
     {
@@ -329,6 +333,44 @@ test("Windows signing policy allows unsigned prereleases, rejects signpath-test,
     );
   } finally {
     await rm(failedVerification, { recursive: true, force: true });
+  }
+
+  const missingStableVerification = await candidates("0.15.0");
+  try {
+    await rm(
+      path.join(
+        missingStableVerification,
+        "windows",
+        "run",
+        "verification.json",
+      ),
+    );
+    await assert.rejects(
+      collectCandidates(missingStableVerification, "0.15.0"),
+      /Missing verification\.json/,
+    );
+  } finally {
+    await rm(missingStableVerification, { recursive: true, force: true });
+  }
+
+  const missingPrereleaseVerification = await candidates("0.15.0-rc.1");
+  try {
+    await rm(
+      path.join(
+        missingPrereleaseVerification,
+        "windows",
+        "run",
+        "verification.json",
+      ),
+    );
+    const { assets } = await collectCandidates(
+      missingPrereleaseVerification,
+      "0.15.0-rc.1",
+      "a".repeat(40),
+    );
+    assert(assets.some((asset) => asset.updater === "windows-x86_64"));
+  } finally {
+    await rm(missingPrereleaseVerification, { recursive: true, force: true });
   }
 });
 

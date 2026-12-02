@@ -250,7 +250,9 @@ impl Session {
                     *self.phase_guide_field.borrow_mut() = None;
                     self.pending_distortion = None;
                 }
-                Ok(Some(self.configuration_reply()))
+                let mut reply = self.configuration_reply();
+                reply.result["scxrd"] = Value::Null;
+                Ok(Some(reply))
             }
             "open_project" => {
                 check_keys(args, &["path"])?;
@@ -657,5 +659,17 @@ mod tests {
         // A saved/opened project owns a snapshot, leaving the destination free
         // for rename and replacement even on Windows.
         std::fs::rename(&path, temporary.path().join("renamed.dio")).unwrap();
+    }
+
+    #[test]
+    fn new_project_clears_scxrd_and_returns_null_scxrd_in_reply() {
+        let mut session = Session::new(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(".."));
+        let reply = session
+            .project_command("new_project", &json!({}))
+            .unwrap()
+            .expect("new_project should return a reply");
+        assert_eq!(reply.result.get("scxrd"), Some(&Value::Null));
+        assert!(session.scxrd_undo.is_empty());
+        assert!(session.scxrd_redo.is_empty());
     }
 }

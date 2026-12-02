@@ -169,6 +169,15 @@ export async function collectCandidates(directory, version, revision) {
     assert.equal(report.version, version, `Candidate version in ${folder}`);
     assert.equal(report.sourceDirty, false, `${folder} was built from edits`);
     assert.equal(report.identifier, "org.dioptas.desktop");
+    const isWindowsCandidate =
+      !report.dmg &&
+      (report.builds ?? []).some(
+        (build) =>
+          build.version === version &&
+          path
+            .basename((build.installer ?? build.file).replaceAll("\\", "/"))
+            .endsWith("-setup.exe"),
+      );
     try {
       const raw = await readFile(
         path.join(folder, "verification.json"),
@@ -181,7 +190,15 @@ export async function collectCandidates(directory, version, revision) {
         `Candidate verification failed in ${folder}`,
       );
     } catch (error) {
-      if (error.code !== "ENOENT") throw error;
+      if (error.code === "ENOENT") {
+        if (isWindowsCandidate && !isPrerelease(version)) {
+          throw new Error(
+            `Missing verification.json for stable Windows candidate in ${folder}`,
+          );
+        }
+      } else {
+        throw error;
+      }
     }
     revisions.add(report.sourceRevision);
     if (report.dmg) {

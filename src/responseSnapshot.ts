@@ -98,7 +98,8 @@ export function reduceResponseSnapshot(
       position: result.batchPosition ?? next.batch.position,
     };
   if ("batchWarning" in result) next.batchWarning = result.batchWarning ?? null;
-  if (result.scxrd) next.scxrd = result.scxrd;
+  if (Object.prototype.hasOwnProperty.call(result, "scxrd"))
+    next.scxrd = result.scxrd ?? null;
   if ("map" in result) next.map = result.map ?? null;
   if ("mapWarning" in result) next.mapWarning = result.mapWarning ?? null;
   if (result.state) {

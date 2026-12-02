@@ -989,9 +989,11 @@ export default function App() {
                         currentState.current?.revision ??
                         null,
                     );
-                    if (
-                      command === "new_project" ||
-                      command === "open_project"
+                    if (command === "new_project") {
+                      setCleanScxrdRevision(0);
+                    } else if (
+                      command === "open_project" &&
+                      Object.prototype.hasOwnProperty.call(result, "scxrd")
                     ) {
                       setCleanScxrdRevision(result.scxrd?.revision ?? 0);
                     }

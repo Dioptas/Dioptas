@@ -46,6 +46,7 @@ function populated() {
       phaseLines: [],
     },
     map: { points: 2 },
+    scxrd: { revision: 3 },
     rings: [{ points: [] }],
     linked: { twoTheta: 5 },
     batchWarning: "old",
@@ -65,6 +66,7 @@ test("omitted fields retain owners; explicit nullable fields clear only their de
     cake: null,
     batch: null,
     map: null,
+    scxrd: null,
     linked: null,
     batchWarning: null,
     mapWarning: null,
@@ -78,6 +80,7 @@ test("omitted fields retain owners; explicit nullable fields clear only their de
     "cake",
     "batch",
     "map",
+    "scxrd",
     "linked",
     "batchWarning",
     "mapWarning",
@@ -86,6 +89,11 @@ test("omitted fields retain owners; explicit nullable fields clear only their de
   for (const key of ["image", "rawImage", "mask", "rings", "state"])
     assert.equal(cleared[key], previous[key], key);
   assert.equal(previous.pattern.y[0], 3);
+  const replaced = reduceResponseSnapshot(previous, {
+    ok: true,
+    scxrd: { revision: 4 },
+  });
+  assert.deepEqual(replaced.scxrd, { revision: 4 });
 });
 test("image clear then replacement preserves full resolution and exact binary owners", () => {
   const previous = populated(),
