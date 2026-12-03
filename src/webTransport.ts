@@ -80,6 +80,7 @@ export interface EuxfelRunState {
   siblingRuns?: EuxfelSiblingRun[];
   hasPrevRun: boolean;
   hasNextRun: boolean;
+  companionWarnings?: string[];
 }
 
 export interface EuxfelOpenRequest {

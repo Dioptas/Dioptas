@@ -1430,7 +1430,8 @@ async fn run_euxfel_step(
         );
     }
 
-    let worker_req = match action {
+    let active_cfg = euxfel_bridge.selected_config();
+    let mut worker_req = match action {
         EuxfelAction::Direct(val) => val,
         EuxfelAction::StepFrame { direction, step } => {
             let Some(act) = euxfel_bridge.active() else {
@@ -1470,6 +1471,9 @@ async fn run_euxfel_step(
             json!({ "op": "step_run", "direction": direction })
         }
     };
+    if let Some(obj) = worker_req.as_object_mut() {
+        obj.insert("activeConfig".to_owned(), json!(active_cfg));
+    }
 
     let bridge_clone = euxfel_bridge.clone();
     let reply = match tokio::task::spawn_blocking(move || bridge_clone.call(worker_req)).await {
@@ -1501,6 +1505,73 @@ async fn run_euxfel_step(
     }
     // Only cancel in-flight progressive passes once we actually have a new frame to load.
     let my_gen = progressive_gen.fetch_add(1, std::sync::atomic::Ordering::AcqRel) + 1;
+
+    // Update companion configurations FIRST so the active configuration's final
+    // `open_external_frame` immediately computes up-to-date Combine Patterns / Cakes.
+    if let Some(companions) = reply["companionFrames"].as_array()
+        && !companions.is_empty()
+    {
+        for comp in companions {
+            let Some(comp_idx) = comp["configIndex"].as_u64().map(|v| v as usize) else {
+                continue;
+            };
+            if comp_idx == active_cfg {
+                continue;
+            }
+            if session
+                .call(
+                    "configuration",
+                    json!({ "operation": "select", "index": comp_idx }),
+                    Vec::new(),
+                    None,
+                )
+                .await
+                .is_err()
+            {
+                continue;
+            }
+            let c_data_path = comp["dataPath"].as_str().unwrap_or("").to_owned();
+            let c_display_path = comp["displayPath"].as_str().unwrap_or("").to_owned();
+            let c_selected_source = comp["selectedSource"].as_str().unwrap_or("").to_owned();
+            let c_frame = comp["frame"].as_u64().unwrap_or(0) as usize;
+            let c_frames = comp["frames"].as_u64().unwrap_or(1).max(1) as usize;
+            let c_ext_payload = json!({
+                "data_path": c_data_path,
+                "display_path": c_display_path,
+                "frame": c_frame,
+                "frames": c_frames,
+                "sources": comp["sources"],
+                "selected_source": c_selected_source,
+                "file_info": comp["fileInfo"],
+                "defer_integration": false,
+            });
+            if let Ok(c_packet) = session
+                .call("open_external_frame", c_ext_payload, Vec::new(), None)
+                .await
+                && euxfel::packet_committed_replacement(&c_packet)
+            {
+                let _ = euxfel_bridge.set_config_if_generation(
+                    expected_gen,
+                    comp_idx,
+                    euxfel::ActiveEuxfel {
+                        display_path: c_display_path,
+                        selected_source: c_selected_source,
+                        frame: c_frame,
+                        frames: c_frames,
+                    },
+                    comp["euxfel"].clone(),
+                );
+            }
+        }
+        let _ = session
+            .call(
+                "configuration",
+                json!({ "operation": "select", "index": active_cfg }),
+                Vec::new(),
+                None,
+            )
+            .await;
+    }
 
     let data_path = reply["dataPath"].as_str().unwrap_or("").to_owned();
     let display_path = reply["displayPath"].as_str().unwrap_or("").to_owned();
@@ -1542,8 +1613,9 @@ async fn run_euxfel_step(
         }
     };
 
-    if !euxfel_bridge.set_active_if_generation(
+    if !euxfel_bridge.set_config_if_generation(
         expected_gen,
+        active_cfg,
         euxfel::ActiveEuxfel {
             display_path,
             selected_source,
@@ -1759,6 +1831,15 @@ async fn handle_socket(
                             euxfel_action = Some(EuxfelAction::StepFrame { direction, step });
                         }
                     }
+                    "configuration_navigation" if euxfel_bridge.active().is_some() => {
+                        let direction = payload["direction"].as_i64().unwrap_or(1);
+                        let step = payload["step"].as_i64().unwrap_or(1).max(1);
+                        if payload["target"].as_str() == Some("folder") {
+                            euxfel_action = Some(EuxfelAction::StepRun { direction });
+                        } else {
+                            euxfel_action = Some(EuxfelAction::StepFrame { direction, step });
+                        }
+                    }
                     "open_image" => {
                         if let Some(act) = euxfel_bridge.active() {
                             let same_or_no_path = payload.get("path").is_none()
@@ -1828,19 +1909,24 @@ async fn handle_socket(
                     continue;
                 }
 
-                // 3. Serialize non-EuXFEL image/project replacements with `euxfel_bridge.step_lock`
-                // so an in-flight `open_external_frame` cannot overwrite a newly opened local file,
-                // and only clear active EuXFEL state if the replacement actually committed (not a
-                // failed open or deferred source/calibration-reset confirmation prompt).
-                let replaces_image_or_project = matches!(
+                // 3. Serialize non-EuXFEL image/project/configuration changes with
+                // `euxfel_bridge.step_lock` so an in-flight `open_external_frame` cannot
+                // overwrite a newly opened local file or wrong configuration.
+                let is_config_cmd = matches!(
                     req.action.as_str(),
-                    "open_image" | "new_project" | "open_project"
+                    "configuration" | "configuration_select"
                 );
-                let state_euxfel_meta = if req.action == "state" {
-                    euxfel_bridge.last_meta()
+                let config_op = if req.action == "configuration_select" {
+                    Some("select".to_owned())
+                } else if req.action == "configuration" {
+                    Some(payload["operation"].as_str().unwrap_or("select").to_owned())
                 } else {
                     None
                 };
+                let replaces_image = req.action == "open_image";
+                let replaces_project =
+                    matches!(req.action.as_str(), "new_project" | "open_project");
+                let needs_step_lock = replaces_image || replaces_project || is_config_cmd;
 
                 let session = session.clone();
                 let euxfel_bridge_for_task = euxfel_bridge.clone();
@@ -1862,11 +1948,12 @@ async fn handle_socket(
                 let trace = std::env::var_os("DIOPTAS_WEB_TRACE").is_some();
                 tokio::spawn(async move {
                     let t_start = std::time::Instant::now();
-                    let _step_guard = if replaces_image_or_project {
+                    let _step_guard = if needs_step_lock {
                         Some(euxfel_bridge_for_task.step_lock.lock().await)
                     } else {
                         None
                     };
+                    let prev_cfg = euxfel_bridge_for_task.selected_config();
                     let mut packet = match session
                         .call(
                             &req.action,
@@ -1880,12 +1967,108 @@ async fn handle_socket(
                         Err(error) => metadata_packet(json!({ "ok": false, "error": error })),
                     };
                     let proc_ms = t_start.elapsed().as_secs_f64() * 1000.0;
-                    if replaces_image_or_project && euxfel::packet_committed_replacement(&packet) {
+                    if replaces_project && euxfel::packet_committed_replacement(&packet) {
                         euxfel_bridge_for_task.clear_active();
+                        let active_after = if let Some((idx, count)) =
+                            euxfel::packet_configuration_state(&packet)
+                        {
+                            euxfel_bridge_for_task.sync_configuration_state(idx, count);
+                            idx
+                        } else {
+                            0
+                        };
+                        if euxfel_bridge_for_task.has_worker() {
+                            let b = euxfel_bridge_for_task.clone();
+                            let _ = tokio::task::spawn_blocking(move || {
+                                b.call(json!({
+                                    "op": "sync_config",
+                                    "action": "clear_all",
+                                    "activeConfig": active_after,
+                                }))
+                            })
+                            .await;
+                        }
                         packet =
                             euxfel::inject_euxfel_metadata(&packet, Value::Null).unwrap_or(packet);
-                    } else if let Some(meta) = state_euxfel_meta {
-                        packet = euxfel::inject_euxfel_metadata(&packet, meta).unwrap_or(packet);
+                    } else if replaces_image && euxfel::packet_committed_replacement(&packet) {
+                        euxfel_bridge_for_task.clear_active_config();
+                        if euxfel_bridge_for_task.has_worker() {
+                            let b = euxfel_bridge_for_task.clone();
+                            let _ = tokio::task::spawn_blocking(move || {
+                                b.call(json!({
+                                    "op": "sync_config",
+                                    "action": "clear_config",
+                                    "index": prev_cfg,
+                                }))
+                            })
+                            .await;
+                        }
+                        packet =
+                            euxfel::inject_euxfel_metadata(&packet, Value::Null).unwrap_or(packet);
+                    } else if let Some(op) = config_op
+                        && let Some((new_cfg, new_count)) =
+                            euxfel::packet_configuration_state(&packet)
+                    {
+                        let prev_count = euxfel_bridge_for_task.config_count();
+                        let (meta, sync_req) = match op.as_str() {
+                            "select" => (
+                                euxfel_bridge_for_task.on_config_selected(new_cfg, new_count),
+                                Some(json!({
+                                    "op": "sync_config",
+                                    "action": "select",
+                                    "index": new_cfg,
+                                })),
+                            ),
+                            "add" | "duplicate" => {
+                                let meta = euxfel_bridge_for_task
+                                    .on_config_added(prev_cfg, new_cfg, new_count);
+                                let sync = (new_count > prev_count).then(|| {
+                                    json!({
+                                        "op": "sync_config",
+                                        "action": op,
+                                        "fromIndex": prev_cfg,
+                                        "newIndex": new_cfg,
+                                    })
+                                });
+                                (meta, sync)
+                            }
+                            "remove" => {
+                                let (meta, removed) = euxfel_bridge_for_task
+                                    .on_config_removed(prev_cfg, new_cfg, new_count);
+                                let sync = removed.then(|| {
+                                    json!({
+                                        "op": "sync_config",
+                                        "action": "remove",
+                                        "removedIndex": prev_cfg,
+                                        "newIndex": new_cfg,
+                                    })
+                                });
+                                (meta, sync)
+                            }
+                            _ => (euxfel_bridge_for_task.last_meta(), None),
+                        };
+                        if let Some(sync_payload) = sync_req
+                            && euxfel_bridge_for_task.has_worker()
+                        {
+                            let b = euxfel_bridge_for_task.clone();
+                            let _ = tokio::task::spawn_blocking(move || b.call(sync_payload)).await;
+                        }
+                        packet =
+                            euxfel::inject_euxfel_metadata(&packet, meta.unwrap_or(Value::Null))
+                                .unwrap_or(packet);
+                    } else if req.action == "state" {
+                        let cfg_idx = if let Some((idx, count)) =
+                            euxfel::packet_configuration_state(&packet)
+                        {
+                            euxfel_bridge_for_task.sync_configuration_state(idx, count);
+                            idx
+                        } else {
+                            euxfel_bridge_for_task.selected_config()
+                        };
+                        if let Some(meta) = euxfel_bridge_for_task.meta_for(cfg_idx) {
+                            packet =
+                                euxfel::inject_euxfel_metadata(&packet, meta).unwrap_or(packet);
+                        }
                     }
                     drop(_step_guard);
                     send_encoded_reply(

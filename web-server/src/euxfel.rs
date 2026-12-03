@@ -8,6 +8,7 @@ use axum::{
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
+    collections::HashMap,
     io::{BufRead, BufReader, Write},
     path::{Path, PathBuf},
     process::{Child, ChildStdin, ChildStdout, Command, Stdio},
@@ -196,10 +197,17 @@ pub struct ActiveEuxfel {
     pub frames: usize,
 }
 
+#[derive(Clone, Debug)]
+struct ConfigEuxfel {
+    active: ActiveEuxfel,
+    meta: Value,
+}
+
 struct BridgeState {
     generation: u64,
-    active: Option<ActiveEuxfel>,
-    last_meta: Option<Value>,
+    selected_config: usize,
+    config_count: usize,
+    configs: HashMap<usize, ConfigEuxfel>,
 }
 
 pub struct EuxfelSessionBridge {
@@ -219,8 +227,9 @@ impl EuxfelSessionBridge {
             worker: Mutex::new(None),
             state: Mutex::new(BridgeState {
                 generation: 1,
-                active: None,
-                last_meta: None,
+                selected_config: 0,
+                config_count: 1,
+                configs: HashMap::new(),
             }),
             step_lock: tokio::sync::Mutex::new(()),
         }
@@ -230,21 +239,57 @@ impl EuxfelSessionBridge {
         self.config.enabled
     }
 
+    pub fn has_worker(&self) -> bool {
+        self.worker.lock().unwrap().is_some()
+    }
+
     pub fn generation(&self) -> u64 {
         self.state.lock().unwrap().generation
     }
 
+    pub fn selected_config(&self) -> usize {
+        self.state.lock().unwrap().selected_config
+    }
+
+    pub fn config_count(&self) -> usize {
+        self.state.lock().unwrap().config_count
+    }
+
+    pub fn sync_configuration_state(&self, selected_config: usize, config_count: usize) {
+        let mut guard = self.state.lock().unwrap();
+        guard.selected_config = selected_config;
+        guard.config_count = config_count.max(1);
+    }
+
     pub fn active(&self) -> Option<ActiveEuxfel> {
-        self.state.lock().unwrap().active.clone()
+        let guard = self.state.lock().unwrap();
+        guard
+            .configs
+            .get(&guard.selected_config)
+            .map(|c| c.active.clone())
     }
 
     pub fn last_meta(&self) -> Option<Value> {
-        self.state.lock().unwrap().last_meta.clone()
+        let guard = self.state.lock().unwrap();
+        guard
+            .configs
+            .get(&guard.selected_config)
+            .map(|c| c.meta.clone())
     }
 
-    pub fn set_active_if_generation(
+    pub fn meta_for(&self, config_index: usize) -> Option<Value> {
+        self.state
+            .lock()
+            .unwrap()
+            .configs
+            .get(&config_index)
+            .map(|c| c.meta.clone())
+    }
+
+    pub fn set_config_if_generation(
         &self,
         expected_gen: u64,
+        config_index: usize,
         active: ActiveEuxfel,
         meta: Value,
     ) -> bool {
@@ -252,16 +297,73 @@ impl EuxfelSessionBridge {
         if guard.generation != expected_gen {
             return false;
         }
-        guard.active = Some(active);
-        guard.last_meta = Some(meta);
+        guard
+            .configs
+            .insert(config_index, ConfigEuxfel { active, meta });
         true
+    }
+
+    pub fn on_config_selected(&self, new_index: usize, new_count: usize) -> Option<Value> {
+        let mut guard = self.state.lock().unwrap();
+        guard.selected_config = new_index;
+        guard.config_count = new_count.max(1);
+        guard.configs.get(&new_index).map(|c| c.meta.clone())
+    }
+
+    pub fn on_config_added(
+        &self,
+        from_index: usize,
+        new_index: usize,
+        new_count: usize,
+    ) -> Option<Value> {
+        let mut guard = self.state.lock().unwrap();
+        if new_count > guard.config_count
+            && let Some(cloned) = guard.configs.get(&from_index).cloned()
+        {
+            guard.configs.insert(new_index, cloned);
+        }
+        guard.selected_config = new_index;
+        guard.config_count = new_count.max(1);
+        guard.configs.get(&new_index).map(|c| c.meta.clone())
+    }
+
+    pub fn on_config_removed(
+        &self,
+        removed_index: usize,
+        new_index: usize,
+        new_count: usize,
+    ) -> (Option<Value>, bool) {
+        let mut guard = self.state.lock().unwrap();
+        let actually_removed = new_count < guard.config_count;
+        if actually_removed {
+            guard.configs.remove(&removed_index);
+            let old = std::mem::take(&mut guard.configs);
+            for (k, v) in old {
+                let shifted = if k > removed_index { k - 1 } else { k };
+                guard.configs.insert(shifted, v);
+            }
+        }
+        guard.selected_config = new_index;
+        guard.config_count = new_count.max(1);
+        (
+            guard.configs.get(&new_index).map(|c| c.meta.clone()),
+            actually_removed,
+        )
+    }
+
+    pub fn clear_active_config(&self) {
+        let mut guard = self.state.lock().unwrap();
+        guard.generation = guard.generation.wrapping_add(1);
+        let idx = guard.selected_config;
+        guard.configs.remove(&idx);
     }
 
     pub fn clear_active(&self) {
         let mut guard = self.state.lock().unwrap();
         guard.generation = guard.generation.wrapping_add(1);
-        guard.active = None;
-        guard.last_meta = None;
+        guard.selected_config = 0;
+        guard.config_count = 1;
+        guard.configs.clear();
     }
 
     pub fn close_worker(&self) {
@@ -338,6 +440,26 @@ pub fn packet_committed_replacement(packet: &[u8]) -> bool {
         return false;
     }
     true
+}
+
+/// Extract `(configurationIndex, configurationCount)` from a successful `dioptas-processor` reply packet.
+pub fn packet_configuration_state(packet: &[u8]) -> Option<(usize, usize)> {
+    if packet.len() < 4 {
+        return None;
+    }
+    let header_len = u32::from_le_bytes(packet[..4].try_into().ok()?) as usize;
+    if 4 + header_len > packet.len() {
+        return None;
+    }
+    let header: Value = serde_json::from_slice(&packet[4..4 + header_len]).ok()?;
+    let result = header.get("result")?;
+    if result["ok"].as_bool() != Some(true) {
+        return None;
+    }
+    let state = result.get("state")?;
+    let idx = state["configurationIndex"].as_u64()? as usize;
+    let count = state["configurationCount"].as_u64()? as usize;
+    Some((idx, count))
 }
 
 pub struct EuxfelMetaWorker {
@@ -527,8 +649,9 @@ mod tests {
     fn set_active_if_generation_is_atomic_against_clear_active() {
         let bridge = EuxfelSessionBridge::new(disabled_config(), None);
         let gen0 = bridge.generation();
-        assert!(bridge.set_active_if_generation(
+        assert!(bridge.set_config_if_generation(
             gen0,
+            0,
             ActiveEuxfel {
                 display_path: "/gpfs/r0500".into(),
                 selected_source: "VAREX::image".into(),
@@ -542,8 +665,9 @@ mod tests {
         assert!(bridge.active().is_none());
         assert!(bridge.last_meta().is_none());
         // Stale generation must not resurrect cleared state.
-        assert!(!bridge.set_active_if_generation(
+        assert!(!bridge.set_config_if_generation(
             gen0,
+            0,
             ActiveEuxfel {
                 display_path: "/gpfs/r0500".into(),
                 selected_source: "VAREX::image".into(),
@@ -618,5 +742,81 @@ mod tests {
         .unwrap_err();
         assert_eq!(err.0, StatusCode::FORBIDDEN);
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn multi_configuration_bridge_tracks_per_config_detectors_and_lifecycle() {
+        let bridge = EuxfelSessionBridge::new(disabled_config(), None);
+        let gen0 = bridge.generation();
+
+        // Config 0 -> Varex
+        assert!(bridge.set_config_if_generation(
+            gen0,
+            0,
+            ActiveEuxfel {
+                display_path: "/gpfs/r0500".into(),
+                selected_source: "VAREX::image".into(),
+                frame: 0,
+                frames: 10,
+            },
+            json!({ "run": 500, "selectedSource": "VAREX::image" }),
+        ));
+
+        // Add Config 1 -> clones Config 0 initially, then selects Jungfrau on Config 1.
+        let cloned = bridge.on_config_added(0, 1, 2);
+        assert_eq!(bridge.selected_config(), 1);
+        assert_eq!(cloned.unwrap()["selectedSource"], json!("VAREX::image"));
+        assert!(bridge.set_config_if_generation(
+            gen0,
+            1,
+            ActiveEuxfel {
+                display_path: "/gpfs/r0500".into(),
+                selected_source: "JNGFR::adc".into(),
+                frame: 0,
+                frames: 10,
+            },
+            json!({ "run": 500, "selectedSource": "JNGFR::adc" }),
+        ));
+
+        // Switch back to Config 0 -> sees Varex; Config 1 still remembers Jungfrau.
+        let m0 = bridge.on_config_selected(0, 2).unwrap();
+        assert_eq!(m0["selectedSource"], json!("VAREX::image"));
+        assert_eq!(bridge.active().unwrap().selected_source, "VAREX::image");
+        assert_eq!(
+            bridge.meta_for(1).unwrap()["selectedSource"],
+            json!("JNGFR::adc")
+        );
+
+        // Local file open on Config 0 clears ONLY Config 0; Config 1 stays intact.
+        bridge.clear_active_config();
+        assert!(bridge.active().is_none());
+        let m1 = bridge.on_config_selected(1, 2).unwrap();
+        assert_eq!(m1["selectedSource"], json!("JNGFR::adc"));
+
+        // Remove Config 0 (actually removed: count 2 -> 1) shifts Config 1 down to index 0.
+        let (after_remove, removed) = bridge.on_config_removed(0, 0, 1);
+        assert!(removed);
+        assert_eq!(after_remove.unwrap()["selectedSource"], json!("JNGFR::adc"));
+
+        // No-op remove when count is already 1 must NOT wipe Config 0.
+        let (after_noop, removed_noop) = bridge.on_config_removed(0, 0, 1);
+        assert!(!removed_noop);
+        assert_eq!(after_noop.unwrap()["selectedSource"], json!("JNGFR::adc"));
+    }
+
+    #[test]
+    fn packet_configuration_state_reads_index_and_count() {
+        let hdr = serde_json::to_vec(&json!({
+            "result": {
+                "ok": true,
+                "state": { "configurationIndex": 1, "configurationCount": 3 }
+            },
+            "buffers": []
+        }))
+        .unwrap();
+        let mut pkt = Vec::new();
+        pkt.extend_from_slice(&(hdr.len() as u32).to_le_bytes());
+        pkt.extend_from_slice(&hdr);
+        assert_eq!(packet_configuration_state(&pkt), Some((1, 3)));
     }
 }

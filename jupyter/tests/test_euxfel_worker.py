@@ -1123,6 +1123,205 @@ class TestEuxfelWorker(unittest.TestCase):
             ew.extra_data = orig_ed
             self.assertTrue(f1.closed)
 
+    def test_multi_configuration_per_config_detector_sync_across_runs_and_shots(self) -> None:
+        # Run 500: Varex (16x16, raw uint16 pedestal 1000 + shot) + Jungfrau (16x32, proc float32).
+        tids_500 = list(range(12000, 12008))
+        varex_500 = np.full((8, 16, 16), 1000, dtype=np.uint16)
+        varex_500[4] = 1200
+        varex_500[6] = 1400
+        jf_500 = np.zeros((8, 1, 16, 32), dtype=np.float32)
+        for i in range(8):
+            jf_500[i] = float(500 + i)
+        pp_500 = [10.0, 10.0, 10.0, 10.0, 20.0, 20.0, 30.0, 30.0]
+
+        # Run 520: Both Varex and Jungfrau with distinct values + 2 shots (idx 4, idx 6).
+        tids_520 = list(range(13000, 13008))
+        varex_520 = np.full((8, 16, 16), 2000, dtype=np.uint16)
+        varex_520[4] = 2500
+        varex_520[6] = 2900
+        jf_520 = np.zeros((8, 1, 16, 32), dtype=np.float32)
+        for i in range(8):
+            jf_520[i] = float(520 + i)
+        pp_520 = [10.0, 10.0, 10.0, 10.0, 20.0, 20.0, 30.0, 30.0]
+
+        # Run 525: ONLY Varex (no Jungfrau!).
+        tids_525 = list(range(14000, 14004))
+        varex_525 = np.full((4, 16, 16), 3000, dtype=np.uint16)
+        pp_525 = [10.0, 10.0, 20.0, 20.0]
+
+        def _make_run(tids, vx, jf, pp):
+            instr = {
+                "HED_EXP_VAREX/CAM/1:daqOutput": {
+                    "data.image.pixels": _FakeKeyData(tids, vx, (16, 16)),
+                }
+            }
+            instr["HED_EXP_VAREX/CAM/1:daqOutput"]["data.image.pixels"].dtype = np.uint16
+            if jf is not None:
+                instr["HED_IA1_JF500K3/CORR/JNGFR03:daqOutput"] = {
+                    "data.adc": _FakeKeyData(tids, jf, (1, 16, 32)),
+                }
+                instr["HED_IA1_JF500K3/CORR/JNGFR03:daqOutput"]["data.adc"].dtype = np.float32
+            return _FakeRun(
+                instrument=instr,
+                control={
+                    "HED_XTD6_PPU/MDL/PPU_TRIGGER": {
+                        "rotor.targetPosition.value": _FakeKeyData(tids, pp, ()),
+                    }
+                },
+            )
+
+        runs = {
+            500: _make_run(tids_500, varex_500, jf_500, pp_500),
+            520: _make_run(tids_520, varex_520, jf_520, pp_520),
+            525: _make_run(tids_525, varex_525, None, pp_525),
+        }
+        orig_ed = ew.extra_data
+        fake_ed = types.SimpleNamespace(
+            __version__="test",
+            by_id=type("_ById", (), {"__getitem__": staticmethod(lambda ids: ids)})(),
+            open_run=lambda proposal, run, data="all": runs[run],
+            RunDirectory=lambda path: runs[500],
+        )
+        ew.extra_data = fake_ed
+        session = ew.EuxfelSession()
+        try:
+            # 1. Config 0 opens run 500 on Varex 1 with Shots + Auto Dark ON.
+            r0 = session.handle(
+                {
+                    "op": "open_run",
+                    "proposal": 7316,
+                    "run": 500,
+                    "data": "all",
+                    "detector": "varex",
+                    "pulsePicker": {"enabled": True, "check": False},
+                    "autoDark": {"enabled": True, "frames": 2},
+                }
+            )
+            self.assertTrue(r0["ok"])
+            self.assertIn("VAREX", r0["selectedSource"])
+            self.assertTrue(r0["euxfel"]["autoDark"]["enabled"])
+            self.assertEqual(r0["euxfel"]["trainId"], 12004)
+            self.assertAlmostEqual(float(np.load(r0["dataPath"])[0, 0]), 200.0, places=2)
+
+            # 2. Add Config 1 and switch Config 1 to calibrated Jungfrau (proc).
+            session.handle({"op": "sync_config", "action": "add", "fromIndex": 0, "newIndex": 1})
+            r1 = session.handle(
+                {
+                    "op": "get_frame",
+                    "source": "HED_IA1_JF500K3/CORR/JNGFR03:daqOutput::data.adc",
+                    "frame": 0,
+                }
+            )
+            self.assertTrue(r1["ok"])
+            self.assertIn("JNGFR03", r1["selectedSource"])
+            # Auto dark automatically disabled when switching from raw Varex to calibrated proc Jungfrau.
+            self.assertFalse(r1["euxfel"]["autoDark"]["enabled"])
+            self.assertEqual(np.load(r1["dataPath"]).shape, (16, 32))
+            self.assertAlmostEqual(float(np.load(r1["dataPath"])[0, 0]), 504.0, places=2)
+
+            # 3. Switch back to Config 0 (Varex) and open Run 520:
+            # BOTH Config 0 (Varex) AND Config 1 (Jungfrau) update to Run 520 with their own detectors!
+            session.handle({"op": "sync_config", "action": "select", "index": 0})
+            r520 = session.handle(
+                {
+                    "op": "open_run",
+                    "proposal": 7316,
+                    "run": 520,
+                    "data": "all",
+                    "source": r0["selectedSource"],
+                }
+            )
+            self.assertTrue(r520["ok"])
+            self.assertIn("VAREX", r520["selectedSource"])
+            self.assertEqual(r520["euxfel"]["trainId"], 13004)
+            self.assertAlmostEqual(float(np.load(r520["dataPath"])[0, 0]), 500.0, places=2)
+            # Companion frame for Config 1 must be Jungfrau at the EXACT SAME trainId (13004)!
+            companions = r520.get("companionFrames", [])
+            self.assertEqual(len(companions), 1)
+            c1 = companions[0]
+            self.assertEqual(c1["configIndex"], 1)
+            self.assertIn("JNGFR03", c1["selectedSource"])
+            self.assertEqual(c1["euxfel"]["trainId"], 13004)
+            # Both .npy files must coexist on disk!
+            self.assertTrue(Path(r520["dataPath"]).is_file())
+            self.assertTrue(Path(c1["dataPath"]).is_file())
+            self.assertEqual(np.load(c1["dataPath"]).shape, (16, 32))
+            self.assertAlmostEqual(float(np.load(c1["dataPath"])[0, 0]), 524.0, places=2)
+
+            # 4. Stepping to Shot 2 (frame 1 -> trainId 13006) on Config 0 also syncs Config 1 to trainId 13006!
+            shot2 = session.handle({"op": "get_frame", "frame": 1})
+            self.assertTrue(shot2["ok"])
+            self.assertEqual(shot2["euxfel"]["trainId"], 13006)
+            self.assertAlmostEqual(float(np.load(shot2["dataPath"])[0, 0]), 900.0, places=2)
+            c1_shot2 = shot2["companionFrames"][0]
+            self.assertEqual(c1_shot2["configIndex"], 1)
+            self.assertEqual(c1_shot2["euxfel"]["trainId"], 13006)
+            self.assertAlmostEqual(float(np.load(c1_shot2["dataPath"])[0, 0]), 526.0, places=2)
+
+            # 5. Opening Run 525 (Varex only, no Jungfrau): Config 0 updates cleanly,
+            # Config 1 stays locked to Jungfrau (no auto-switch) and reports a warning!
+            r525 = session.handle(
+                {
+                    "op": "open_run",
+                    "proposal": 7316,
+                    "run": 525,
+                    "data": "all",
+                    "source": r0["selectedSource"],
+                }
+            )
+            self.assertTrue(r525["ok"])
+            self.assertEqual(r525["euxfel"]["run"], 525)
+            self.assertEqual(r525.get("companionFrames", []), [])
+            self.assertEqual(len(r525.get("companionWarnings", [])), 1)
+            self.assertIn("Config 2", r525["companionWarnings"][0])
+            self.assertEqual(session.config_states[1]["run_number"], 520)
+            self.assertIn("JNGFR03", session.config_states[1]["selected_source"])
+
+            # 5b. Selecting Config 1 (still on Run 520) and stepping/configuring reopens Run 520 cleanly.
+            session.handle({"op": "sync_config", "action": "select", "index": 1})
+            self.assertEqual(session.frame_entries, [])
+            r1_reopen = session.handle({"op": "get_frame", "frame": 1, "activeConfig": 1})
+            self.assertTrue(r1_reopen["ok"])
+            self.assertEqual(r1_reopen["euxfel"]["run"], 520)
+            self.assertEqual(r1_reopen["euxfel"]["trainId"], 13006)
+            self.assertIn("JNGFR03", r1_reopen["selectedSource"])
+
+            # 5c. Switching to a cleared/local config and back must NOT leak detector state into it.
+            session.handle({"op": "sync_config", "action": "clear_config", "index": 0})
+            session.handle({"op": "sync_config", "action": "select", "index": 0})
+            self.assertEqual(session.selected_source, "")
+            session.handle({"op": "sync_config", "action": "select", "index": 1})
+            self.assertNotIn(0, session.config_states)
+            self.assertIn("JNGFR03", session.selected_source)
+
+            # 6. Removing Config 0 shifts Config 1 down to index 0.
+            session.handle({"op": "sync_config", "action": "remove", "removedIndex": 0, "newIndex": 0})
+            self.assertEqual(session.active_config, 0)
+            self.assertIn("JNGFR03", session.selected_source)
+            self.assertEqual(list(session.config_states.keys()), [0])
+
+            # 7. Opening a run with activeConfig=1 on a fresh session registers under Config 1, not 0.
+            fresh = ew.EuxfelSession()
+            try:
+                rf = fresh.handle(
+                    {
+                        "op": "open_run",
+                        "proposal": 7316,
+                        "run": 500,
+                        "data": "all",
+                        "detector": "varex",
+                        "activeConfig": 1,
+                    }
+                )
+                self.assertTrue(rf["ok"])
+                self.assertEqual(fresh.active_config, 1)
+                self.assertEqual(list(fresh.config_states.keys()), [1])
+            finally:
+                fresh.cleanup()
+        finally:
+            session.cleanup()
+            ew.extra_data = orig_ed
+
 
 if __name__ == "__main__":
     unittest.main()

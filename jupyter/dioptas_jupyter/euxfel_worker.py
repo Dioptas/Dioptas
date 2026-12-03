@@ -102,6 +102,7 @@ _DARK_CHUNK_TRAINS = 8
 _DARK_CACHE_MAX = 4
 _MAX_SHOT_CHECK_PROBED_EDGES = 2
 _FRAME_CACHE_MAX = 8
+_MAX_TEMP_FILES = 16
 _SIBLING_RUNS_TTL_SEC = 15.0
 _INSPECT_CACHE_TTL_SEC = 5.0
 _PREFER_RAW_FAST_PROC_H5_THRESHOLD = 8
@@ -1108,6 +1109,9 @@ class EuxfelSession:
         self.tmp_dir: Path | None = None
         self.frame_counter = 0
         self.last_temp_file: Path | None = None
+        self._temp_files: list[Path] = []
+        self.active_config: int = 0
+        self.config_states: dict[int, dict[str, Any]] = {}
 
         self.run_obj: Any = None
         self.run_dir: Path | None = None
@@ -1185,6 +1189,15 @@ class EuxfelSession:
             "_dark_cache": dict(self._dark_cache),
             "_shot_check_cache": dict(self._shot_check_cache),
             "_frame_cache": dict(self._frame_cache),
+            "active_config": self.active_config,
+            "config_states": {
+                k: {
+                    **v,
+                    "auto_dark": dict(v.get("auto_dark", {})),
+                    "pp_config": dict(v.get("pp_config", {})),
+                }
+                for k, v in self.config_states.items()
+            },
         }
 
     def _restore_state(self, snap: dict[str, Any]) -> None:
@@ -1216,6 +1229,298 @@ class EuxfelSession:
         self._dark_cache = snap["_dark_cache"]
         self._shot_check_cache = snap["_shot_check_cache"]
         self._frame_cache = snap["_frame_cache"]
+        self.active_config = snap["active_config"]
+        self.config_states = snap["config_states"]
+
+    def _save_active_config(self) -> None:
+        if not self.run_obj or not self.selected_source:
+            return
+        self.config_states[self.active_config] = {
+            "selected_source": self.selected_source,
+            "detector_lock": self.detector_lock,
+            "locked_label": self.locked_label,
+            "locked_calibrated": self.locked_calibrated,
+            "auto_dark": dict(self.auto_dark),
+            "pulse_mode": self.pulse_mode,
+            "pp_config": dict(self.pp_config),
+            "current_frame": self.current_frame,
+            "proposal": self.proposal,
+            "run_number": self.run_number,
+            "data_type": self.data_type,
+            "run_dir": str(self.run_dir) if self.run_dir else None,
+        }
+
+    def _apply_saved_config_fields(self, cfg: dict[str, Any]) -> None:
+        self.selected_source = str(cfg.get("selected_source") or "")
+        self.detector_lock = bool(cfg.get("detector_lock", True))
+        self.locked_label = str(cfg.get("locked_label") or self.selected_source)
+        self.locked_calibrated = bool(cfg.get("locked_calibrated", False))
+        self.auto_dark = dict(cfg.get("auto_dark") or {"enabled": False, "frames": 10})
+        self.pulse_mode = str(cfg.get("pulse_mode") or "step")
+        self.pp_config = dict(
+            cfg.get("pp_config")
+            or {"enabled": False, "channel": "", "offset": 0, "window": 0, "check": True}
+        )
+        self.current_frame = int(cfg.get("current_frame", 0))
+
+    def _any_companion_needs_proc(self) -> bool:
+        for idx, cfg in self.config_states.items():
+            if idx == self.active_config:
+                continue
+            if cfg.get("locked_calibrated"):
+                return True
+            src = str(cfg.get("selected_source") or "").upper()
+            if "CORR" in src or "JNGFR" in src or "__LAZY_PROC__" in src:
+                return True
+        return False
+
+    def _config_matches_loaded_run(self, cfg: dict[str, Any]) -> bool:
+        if self.run_obj is None:
+            return False
+        if self.proposal is not None:
+            return (
+                cfg.get("proposal") == self.proposal
+                and cfg.get("run_number") == self.run_number
+            )
+        return self.run_dir is not None and cfg.get("run_dir") == str(self.run_dir)
+
+    def _clear_active_detector_fields(self) -> None:
+        self.selected_source = ""
+        self.locked_label = ""
+        self.locked_calibrated = False
+        self.frame_entries = []
+        self.total_shots = 0
+
+    def _find_frame_for_train(
+        self, target_tid: int, target_shot: int | None, fallback_frame: int
+    ) -> int:
+        if not self.frame_entries:
+            return 0
+        for i, entry in enumerate(self.frame_entries):
+            if entry[0] == target_tid:
+                return i
+        if target_shot is not None:
+            for i, entry in enumerate(self.frame_entries):
+                if entry[3] == target_shot:
+                    return i
+        best_i = 0
+        best_dist = abs(self.frame_entries[0][0] - target_tid)
+        for i, entry in enumerate(self.frame_entries):
+            dist = abs(entry[0] - target_tid)
+            if dist < best_dist:
+                best_dist = dist
+                best_i = i
+        return best_i
+
+    def _sync_companion_configs(
+        self,
+        target_tid: int,
+        target_shot: int | None,
+        fallback_frame: int,
+        *,
+        require_same_run: bool,
+    ) -> tuple[list[dict[str, Any]], list[str]]:
+        self._save_active_config()
+        other_indices = [
+            idx for idx in sorted(self.config_states.keys()) if idx != self.active_config
+        ]
+        if not other_indices or not self.run_obj:
+            return [], []
+
+        saved_active = {
+            "selected_source": self.selected_source,
+            "detector_lock": self.detector_lock,
+            "locked_label": self.locked_label,
+            "locked_calibrated": self.locked_calibrated,
+            "auto_dark": dict(self.auto_dark),
+            "pulse_mode": self.pulse_mode,
+            "pp_config": dict(self.pp_config),
+            "frame_entries": list(self.frame_entries),
+            "total_shots": self.total_shots,
+            "pp_no_shots": self.pp_no_shots,
+            "shot_checks_by_tid": dict(self.shot_checks_by_tid),
+            "current_frame": self.current_frame,
+        }
+        real_active = [s for s in self.sources if not s.get("lazyProc")]
+        companions: list[dict[str, Any]] = []
+        warnings: list[str] = []
+        cur_run_dir = str(self.run_dir) if self.run_dir else None
+
+        try:
+            for cfg_idx in other_indices:
+                cfg = self.config_states.get(cfg_idx)
+                if not cfg:
+                    continue
+                cfg_src = str(cfg.get("selected_source") or "")
+                if not cfg_src:
+                    continue
+                if require_same_run:
+                    same_prop_run = (
+                        self.proposal is not None
+                        and cfg.get("proposal") == self.proposal
+                        and cfg.get("run_number") == self.run_number
+                    )
+                    same_dir = (
+                        self.proposal is None
+                        and cur_run_dir is not None
+                        and cfg.get("run_dir") == cur_run_dir
+                    )
+                    if not (same_prop_run or same_dir):
+                        continue
+
+                src_meta = next((s for s in real_active if s["dataset"] == cfg_src), None)
+                if src_meta is None:
+                    if not cfg.get("detector_lock", True) and real_active:
+                        src_meta = real_active[0]
+                    else:
+                        if not require_same_run:
+                            lbl = str(cfg.get("locked_label") or cfg_src)
+                            warnings.append(
+                                f"Config {cfg_idx + 1} ({lbl}): not in {self.display_label} (kept previous image)"
+                            )
+                        continue
+
+                try:
+                    self._apply_saved_config_fields(cfg)
+                    self.selected_source = src_meta["dataset"]
+                    self.locked_label = str(src_meta.get("label") or self.selected_source)
+                    self.locked_calibrated = bool(src_meta.get("calibrated", False))
+                    ch = str(self.pp_config.get("channel") or "")
+                    if ch and ch not in self.pp_channels:
+                        self.pp_config["enabled"] = False
+                        self.pp_config["channel"] = (
+                            self.pp_channels[0] if self.pp_channels else ""
+                        )
+                    elif not ch and self.pp_channels:
+                        self.pp_config["channel"] = self.pp_channels[0]
+                    self._rebuild_frame_index()
+                    if not self.frame_entries:
+                        if not require_same_run:
+                            warnings.append(
+                                f"Config {cfg_idx + 1} ({self.locked_label}): 0 frames in {self.display_label}"
+                            )
+                        continue
+                    matched_idx = self._find_frame_for_train(
+                        target_tid, target_shot, fallback_frame
+                    )
+                    comp_reply = self._read_frame(matched_idx)
+                    comp_reply["configIndex"] = cfg_idx
+                    companions.append(comp_reply)
+                    self.config_states[cfg_idx] = {
+                        "selected_source": self.selected_source,
+                        "detector_lock": self.detector_lock,
+                        "locked_label": self.locked_label,
+                        "locked_calibrated": self.locked_calibrated,
+                        "auto_dark": dict(self.auto_dark),
+                        "pulse_mode": self.pulse_mode,
+                        "pp_config": dict(self.pp_config),
+                        "current_frame": self.current_frame,
+                        "proposal": self.proposal,
+                        "run_number": self.run_number,
+                        "data_type": self.data_type,
+                        "run_dir": cur_run_dir,
+                    }
+                except Exception as exc:
+                    if not require_same_run:
+                        lbl = str(cfg.get("locked_label") or cfg_src)
+                        warnings.append(f"Config {cfg_idx + 1} ({lbl}): {exc}")
+        finally:
+            self.selected_source = saved_active["selected_source"]
+            self.detector_lock = saved_active["detector_lock"]
+            self.locked_label = saved_active["locked_label"]
+            self.locked_calibrated = saved_active["locked_calibrated"]
+            self.auto_dark = saved_active["auto_dark"]
+            self.pulse_mode = saved_active["pulse_mode"]
+            self.pp_config = saved_active["pp_config"]
+            self.frame_entries = saved_active["frame_entries"]
+            self.total_shots = saved_active["total_shots"]
+            self.pp_no_shots = saved_active["pp_no_shots"]
+            self.shot_checks_by_tid = saved_active["shot_checks_by_tid"]
+            self.current_frame = saved_active["current_frame"]
+
+        return companions, warnings
+
+    def _handle_sync_config(self, req: dict[str, Any]) -> dict[str, Any]:
+        action = str(req.get("action") or "")
+        if action == "select":
+            new_idx = int(req.get("index", 0))
+            self._save_active_config()
+            self.active_config = new_idx
+            cfg = self.config_states.get(new_idx)
+            if cfg is not None:
+                self._apply_saved_config_fields(cfg)
+                if self._config_matches_loaded_run(cfg):
+                    try:
+                        self._rebuild_frame_index()
+                        if self.frame_entries:
+                            self.current_frame = max(
+                                0, min(self.current_frame, len(self.frame_entries) - 1)
+                            )
+                    except Exception:
+                        pass
+                else:
+                    self.frame_entries = []
+                    self.total_shots = 0
+            else:
+                self._clear_active_detector_fields()
+            return {"ok": True, "activeConfig": self.active_config}
+        if action in ("add", "duplicate"):
+            from_idx = int(req.get("fromIndex", self.active_config))
+            new_idx = int(req.get("newIndex", from_idx + 1))
+            self._save_active_config()
+            src_cfg = self.config_states.get(from_idx)
+            if src_cfg is not None:
+                cloned = {
+                    **src_cfg,
+                    "auto_dark": dict(src_cfg.get("auto_dark", {})),
+                    "pp_config": dict(src_cfg.get("pp_config", {})),
+                }
+                self.config_states[new_idx] = cloned
+                self._apply_saved_config_fields(cloned)
+            else:
+                self._clear_active_detector_fields()
+            self.active_config = new_idx
+            return {"ok": True, "activeConfig": self.active_config}
+        if action == "remove":
+            rem_idx = int(req.get("removedIndex", self.active_config))
+            new_idx = int(req.get("newIndex", 0))
+            self._save_active_config()
+            self.config_states.pop(rem_idx, None)
+            shifted: dict[int, dict[str, Any]] = {}
+            for k, v in self.config_states.items():
+                shifted[k - 1 if k > rem_idx else k] = v
+            self.config_states = shifted
+            self.active_config = new_idx
+            cfg = self.config_states.get(new_idx)
+            if cfg is not None:
+                self._apply_saved_config_fields(cfg)
+                if self._config_matches_loaded_run(cfg):
+                    try:
+                        self._rebuild_frame_index()
+                        if self.frame_entries:
+                            self.current_frame = max(
+                                0, min(self.current_frame, len(self.frame_entries) - 1)
+                            )
+                    except Exception:
+                        pass
+                else:
+                    self.frame_entries = []
+                    self.total_shots = 0
+            else:
+                self._clear_active_detector_fields()
+            return {"ok": True, "activeConfig": self.active_config}
+        if action == "clear_config":
+            idx = int(req.get("index", self.active_config))
+            self.config_states.pop(idx, None)
+            if idx == self.active_config:
+                self._clear_active_detector_fields()
+            return {"ok": True, "activeConfig": self.active_config}
+        if action == "clear_all":
+            self.config_states.clear()
+            self.active_config = int(req.get("activeConfig", 0))
+            self._clear_active_detector_fields()
+            return {"ok": True, "activeConfig": self.active_config}
+        return {"ok": False, "error": f"Unknown sync_config action: {action}"}
 
     def cleanup(self) -> None:
         if self.run_obj is not None:
@@ -1225,6 +1530,7 @@ class EuxfelSession:
             shutil.rmtree(self.tmp_dir, ignore_errors=True)
         self.tmp_dir = None
         self.last_temp_file = None
+        self._temp_files.clear()
 
     def _write_frame_npy(self, arr: np.ndarray) -> str:
         arr = np.ascontiguousarray(arr)
@@ -1237,11 +1543,14 @@ class EuxfelSession:
         self.frame_counter += 1
         out_path = self.tmp_dir / f"frame_{self.frame_counter}.npy"
         np.save(out_path, arr)
-        if self.last_temp_file and self.last_temp_file != out_path:
-            try:
-                self.last_temp_file.unlink()
-            except OSError:
-                pass
+        self._temp_files.append(out_path)
+        while len(self._temp_files) > _MAX_TEMP_FILES:
+            old = self._temp_files.pop(0)
+            if old != out_path:
+                try:
+                    old.unlink()
+                except OSError:
+                    pass
         self.last_temp_file = out_path
         return str(out_path)
 
@@ -2264,6 +2573,7 @@ class EuxfelSession:
             # detectors remain selectable via lazy upgrade placeholders.
             prefer_raw_fast = (
                 not disable_raw_fast
+                and not self._any_companion_needs_proc()
                 and data_type == "all"
                 and effective_lock_early
                 and proc_run_dir is not None
@@ -2524,11 +2834,69 @@ class EuxfelSession:
             self._pending_snapshots.pop(self.run_number, None)
         if old_run is not None and old_run is not run_obj:
             _close_run_obj(old_run)
+        self._save_active_config()
+
+        if req.get("_syncCompanions", True):
+            ex_meta = reply.get("euxfel") or {}
+            companions, warnings = self._sync_companion_configs(
+                int(ex_meta.get("trainId", 0)),
+                ex_meta.get("shotIndex"),
+                int(reply.get("frame", 0)),
+                require_same_run=False,
+            )
+            if companions:
+                reply["companionFrames"] = companions
+            if warnings:
+                reply["companionWarnings"] = warnings
+                if isinstance(reply.get("euxfel"), dict):
+                    reply["euxfel"]["companionWarnings"] = warnings
         return reply
+
+    def _reopen_saved_config_run(
+        self,
+        cfg: dict[str, Any],
+        *,
+        root: Any,
+        frame: int,
+        detector_lock: bool | None = None,
+    ) -> dict[str, Any] | None:
+        if cfg.get("proposal") is not None and cfg.get("run_number") is not None:
+            open_req: dict[str, Any] = {
+                "proposal": cfg["proposal"],
+                "run": cfg["run_number"],
+                "data": cfg.get("data_type") or self.data_type,
+                "root": root,
+                "source": self.selected_source,
+                "frame": frame,
+                "pulsePicker": dict(self.pp_config),
+                "autoDark": dict(self.auto_dark),
+                "pulseMode": self.pulse_mode,
+                "_syncCompanions": False,
+            }
+        elif cfg.get("run_dir"):
+            open_req = {
+                "path": cfg["run_dir"],
+                "root": root,
+                "source": self.selected_source,
+                "frame": frame,
+                "pulsePicker": dict(self.pp_config),
+                "autoDark": dict(self.auto_dark),
+                "pulseMode": self.pulse_mode,
+                "_syncCompanions": False,
+            }
+        else:
+            return None
+        if detector_lock is not None:
+            open_req["detectorLock"] = detector_lock
+        return self.open_run(open_req)
 
     def handle(self, req: dict[str, Any]) -> dict[str, Any]:
         op = req.get("op")
         root = req.get("root")
+        if op != "sync_config" and "activeConfig" in req and req["activeConfig"] is not None:
+            req_cfg = int(req["activeConfig"])
+            if req_cfg != self.active_config:
+                self._handle_sync_config({"action": "select", "index": req_cfg})
         if op == "probe":
             return {
                 "ok": True,
@@ -2562,6 +2930,8 @@ class EuxfelSession:
             return self.inspect_run(req)
         if op == "open_run":
             return self.open_run(req)
+        if op == "sync_config":
+            return self._handle_sync_config(req)
         if op == "get_frame":
             if not self.run_obj:
                 return {"ok": False, "error": "No EuXFEL run is open."}
@@ -2576,6 +2946,15 @@ class EuxfelSession:
                     (src_meta is not None and src_meta.get("lazyProc"))
                     or (src_meta is None and self._loaded_data_type != self.data_type)
                 ) and self.proposal is not None and self.run_number is not None:
+                    prev_calibrated = self.locked_calibrated
+                    next_auto_dark = dict(self.auto_dark)
+                    if (
+                        src_meta is not None
+                        and src_meta.get("calibrated")
+                        and not prev_calibrated
+                        and next_auto_dark.get("enabled")
+                    ):
+                        next_auto_dark["enabled"] = False
                     upgrade_req: dict[str, Any] = {
                         "proposal": self.proposal,
                         "run": self.run_number,
@@ -2583,10 +2962,11 @@ class EuxfelSession:
                         "root": root,
                         "frame": int(req.get("frame", 0)),
                         "pulsePicker": dict(self.pp_config),
-                        "autoDark": dict(self.auto_dark),
+                        "autoDark": next_auto_dark,
                         "pulseMode": self.pulse_mode,
                         "strictSource": False,
                         "_disableRawFast": True,
+                        "_syncCompanions": False,
                     }
                     if src_meta is not None and src_meta.get("lazyProc"):
                         upgrade_req["detector"] = src_meta.get("detector") or "jungfrau"
@@ -2614,15 +2994,49 @@ class EuxfelSession:
                     return {"ok": False, "error": f"Unknown source: {source}"}
                 snap = self._snapshot_state()
                 try:
+                    prev_calibrated = self.locked_calibrated
                     self.selected_source = source
                     self.locked_label = str(src_meta.get("label") or source)
                     self.locked_calibrated = bool(src_meta.get("calibrated", False))
+                    if (
+                        self.locked_calibrated
+                        and not prev_calibrated
+                        and self.auto_dark.get("enabled")
+                    ):
+                        self.auto_dark["enabled"] = False
                     self._rebuild_frame_index()
-                    return self._read_frame(int(req.get("frame", self.current_frame)))
+                    reply = self._read_frame(int(req.get("frame", self.current_frame)))
+                    self._save_active_config()
+                    return reply
                 except Exception:
                     self._restore_state(snap)
                     raise
-            return self._read_frame(int(req.get("frame", self.current_frame)))
+            cfg = self.config_states.get(self.active_config)
+            if cfg is not None and not self._config_matches_loaded_run(cfg):
+                reopened = self._reopen_saved_config_run(
+                    cfg,
+                    root=root,
+                    frame=int(req.get("frame", self.current_frame)),
+                )
+                if reopened is not None:
+                    return reopened
+            if not any(s["dataset"] == self.selected_source for s in self.sources):
+                return {
+                    "ok": False,
+                    "error": f"{self.locked_label or self.selected_source} is not present in {self.display_label}.",
+                }
+            reply = self._read_frame(int(req.get("frame", self.current_frame)))
+            self._save_active_config()
+            ex_meta = reply.get("euxfel") or {}
+            companions, _ = self._sync_companion_configs(
+                int(ex_meta.get("trainId", 0)),
+                ex_meta.get("shotIndex"),
+                int(reply.get("frame", 0)),
+                require_same_run=True,
+            )
+            if companions:
+                reply["companionFrames"] = companions
+            return reply
         if op == "configure":
             if not self.run_obj:
                 return {"ok": False, "error": "No EuXFEL run is open."}
@@ -2642,10 +3056,23 @@ class EuxfelSession:
                         index_changed = True
                 if isinstance(req.get("autoDark"), dict):
                     self._apply_auto_dark_patch(req["autoDark"])
+                cfg = self.config_states.get(self.active_config)
+                if cfg is not None and not self._config_matches_loaded_run(cfg):
+                    reopened = self._reopen_saved_config_run(
+                        cfg,
+                        root=root,
+                        frame=0 if index_changed else self.current_frame,
+                        detector_lock=self.detector_lock,
+                    )
+                    if reopened is not None:
+                        return reopened
                 if index_changed:
                     self._rebuild_frame_index()
-                    return self._read_frame(0)
-                return self._read_frame(self.current_frame)
+                    reply = self._read_frame(0)
+                else:
+                    reply = self._read_frame(self.current_frame)
+                self._save_active_config()
+                return reply
             except Exception:
                 self._restore_state(snap)
                 raise

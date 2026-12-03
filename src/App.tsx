@@ -1173,6 +1173,16 @@ export default function App() {
       ) {
         setSelectedPicks((previous) => (previous.length ? [] : previous));
       }
+      const companionWarnings = (
+        raw.euxfel as { companionWarnings?: unknown } | undefined
+      )?.companionWarnings;
+      if (Array.isArray(companionWarnings) && companionWarnings.length > 0) {
+        setNotice(
+          companionWarnings
+            .filter((w): w is string => typeof w === "string" && w.length > 0)
+            .join(" · "),
+        );
+      }
       apply(prepared, isFileOpen || sizeChanged, false);
       return { ok: true };
     });
