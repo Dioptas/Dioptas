@@ -736,9 +736,7 @@ impl Processing {
                 );
             }
             if bulge >= distance {
-                return Err(
-                    "Center bulge must be smaller than sample-to-window distance.".into(),
-                );
+                return Err("Center bulge must be smaller than sample-to-window distance.".into());
             }
         }
         #[cfg(not(feature = "dioptrin"))]
@@ -1331,19 +1329,30 @@ mod tests {
                 .unwrap()[0];
         assert!((t_center_pos - (-1.28 * 0.5_f64).exp()).abs() < 1e-15);
 
-        let t_flat =
-            crate::analytical_absorption::build("window", &json!({
+        let t_flat = crate::analytical_absorption::build(
+            "window",
+            &json!({
                 "thickness": 0.5, "absorption_coefficient": 1.28,
                 "distance": 250.0, "aperture_width": 430.0, "aperture_height": 430.0,
                 "corner_radius": 215.0, "bulge": 0.0,
                 "window_tilt": 0.0, "window_rotation": 0.0
-            }), &[angle], &[0.0], &control).unwrap()[0];
+            }),
+            &[angle],
+            &[0.0],
+            &control,
+        )
+        .unwrap()[0];
         let t_pos =
             crate::analytical_absorption::build("window", &pos_win, &[angle], &[0.0], &control)
                 .unwrap()[0];
-        let t_rounded =
-            crate::analytical_absorption::build("window", &rounded_rect, &[angle], &[0.0], &control)
-                .unwrap()[0];
+        let t_rounded = crate::analytical_absorption::build(
+            "window",
+            &rounded_rect,
+            &[angle],
+            &[0.0],
+            &control,
+        )
+        .unwrap()[0];
         let t_neg =
             crate::analytical_absorption::build("window", &neg_win, &[angle], &[0.0], &control)
                 .unwrap()[0];

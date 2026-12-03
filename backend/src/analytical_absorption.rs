@@ -87,7 +87,8 @@ fn kernel(kind: &str, p: &Value) -> Result<Kernel, String> {
                         let kx = tth_sin * azi_cos;
                         let ky = tth_sin * azi_sin;
                         let kz = tth_cos;
-                        let u = t_hit * (tilt_cos * rot_cos * kx + tilt_cos * rot_sin * ky - tilt_sin * kz);
+                        let u = t_hit
+                            * (tilt_cos * rot_cos * kx + tilt_cos * rot_sin * ky - tilt_sin * kz);
                         let v = t_hit * (-rot_sin * kx + rot_cos * ky);
                         let qx = (u.abs() - inner_w).max(0.0);
                         let qy = (v.abs() - inner_h).max(0.0);
