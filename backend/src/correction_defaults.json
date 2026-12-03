@@ -121,6 +121,72 @@
       "density": 3.51
     }
   },
+  "window": {
+    "enabled": false,
+    "parameters": {
+      "thickness": 0.5,
+      "absorption_coefficient": 1.28,
+      "distance": 250.0,
+      "aperture_width": 430.0,
+      "aperture_height": 430.0,
+      "corner_radius": 50.0,
+      "bulge": 12.0,
+      "window_tilt": 0.0,
+      "window_rotation": 0.0
+    },
+    "fields": {
+      "thickness": {
+        "label": "Thickness (mm)",
+        "min": 0,
+        "max": 1000
+      },
+      "absorption_coefficient": {
+        "label": "Absorption coefficient (mm\u207b\u00b9)",
+        "min": 0,
+        "max": 1000000.0
+      },
+      "distance": {
+        "label": "Sample-to-window distance (mm)",
+        "min": 0.001,
+        "max": 100000.0
+      },
+      "aperture_width": {
+        "label": "Aperture width (mm)",
+        "min": 0.001,
+        "max": 20000.0
+      },
+      "aperture_height": {
+        "label": "Aperture height (mm)",
+        "min": 0.001,
+        "max": 20000.0
+      },
+      "corner_radius": {
+        "label": "Corner radius (mm)",
+        "min": 0.0,
+        "max": 10000.0
+      },
+      "bulge": {
+        "label": "Center bulge (mm)",
+        "min": -1000.0,
+        "max": 1000.0
+      },
+      "window_tilt": {
+        "label": "Tilt (\u00b0)",
+        "min": -89,
+        "max": 89
+      },
+      "window_rotation": {
+        "label": "Rotation (\u00b0)",
+        "min": -360,
+        "max": 360
+      }
+    },
+    "material": {
+      "mode": "manual",
+      "formula": "Al",
+      "density": 2.7
+    }
+  },
   "slab": {
     "enabled": false,
     "parameters": {

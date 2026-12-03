@@ -622,7 +622,12 @@ impl Processing {
     pub fn correction(&mut self, args: &Value, calibrated: bool) -> Result<(), String> {
         let kind = args["kind"]
             .as_str()
-            .filter(|v| ["cbn", "oiadac", "plate", "slab", "cylinder", "sphere"].contains(v))
+            .filter(|v| {
+                [
+                    "cbn", "oiadac", "plate", "window", "slab", "cylinder", "sphere",
+                ]
+                .contains(v)
+            })
             .ok_or("Unsupported correction.")?;
         let enabled = args["enabled"]
             .as_bool()
@@ -657,9 +662,9 @@ impl Processing {
             }
         }
         if let Some(patch) = args.get("material") {
-            if !["plate", "slab", "cylinder", "sphere"].contains(&kind) {
+            if !["plate", "window", "slab", "cylinder", "sphere"].contains(&kind) {
                 return Err(
-                    "Material lookup is available for plate, slab, cylinder and sphere absorption."
+                    "Material lookup is available for plate, window, slab, cylinder and sphere absorption."
                         .into(),
                 );
             }
@@ -711,6 +716,29 @@ impl Processing {
         {
             return Err("Small seat radius must not exceed large seat radius.".into());
         }
+        if kind == "window" {
+            let bulge = entry["parameters"]["bulge"].as_f64().unwrap();
+            let width = entry["parameters"]["aperture_width"].as_f64().unwrap();
+            let height = entry["parameters"]["aperture_height"].as_f64().unwrap();
+            let corner_r = entry["parameters"]["corner_radius"].as_f64().unwrap();
+            let distance = entry["parameters"]["distance"].as_f64().unwrap();
+            let min_half = 0.5 * width.min(height);
+            if corner_r > min_half {
+                return Err(
+                    "Corner radius must not exceed half of the smaller aperture dimension.".into(),
+                );
+            }
+            let area = width * height - (4.0 - std::f64::consts::PI) * corner_r * corner_r;
+            let eq_radius = (area / std::f64::consts::PI).sqrt();
+            if bulge.abs() > eq_radius {
+                return Err(
+                    "Center bulge magnitude must not exceed the equivalent aperture radius.".into(),
+                );
+            }
+            if bulge >= distance {
+                return Err("Center bulge must be smaller than sample-to-window distance.".into());
+            }
+        }
         #[cfg(not(feature = "dioptrin"))]
         if enabled {
             return Err(
@@ -722,7 +750,7 @@ impl Processing {
         Ok(())
     }
     fn resolve_materials(&mut self, geometry: &Geometry) -> Result<(), String> {
-        for kind in ["plate", "slab", "cylinder", "sphere"] {
+        for kind in ["plate", "window", "slab", "cylinder", "sphere"] {
             let entry = &mut self.corrections[kind];
             if entry["enabled"] == true && entry["material"]["mode"] == "formula" {
                 let mu = material_mu(&entry["material"], geometry.wavelength)?;
@@ -974,7 +1002,7 @@ mod series_tests {
             "rot1":0.01,"rot2":-0.02,"rot3":0.,"pixel1":0.0001,"pixel2":0.0001,"wavelength":0.5e-10,"polarization_factor":0.965})).unwrap();
         let control = crate::control::Control::default();
         for kind in [
-            "none", "cbn", "oiadac", "plate", "slab", "cylinder", "sphere",
+            "none", "cbn", "oiadac", "plate", "window", "slab", "cylinder", "sphere",
         ] {
             let mut processing = Processing::default();
             processing.restore_background(
@@ -1250,5 +1278,131 @@ mod tests {
         p["absorption_coefficient"] = json!(3.);
         p["thickness"] = json!(0.);
         assert_eq!(absorption("slab", &p, 0.5, 0.3), 1.);
+    }
+    #[test]
+    fn curved_window_matches_plate_when_flat_and_follows_spherical_cap_geometry() {
+        let control = crate::control::Control::default();
+        let tth: Vec<_> = (0..64).map(|i| i as f64 / 64. * 0.7).collect();
+        let azi: Vec<_> = (0..64).map(|i| i as f64 * 0.1 - 1.0).collect();
+
+        // 1. Zero bulge must match flat plate identically (including with tilt/rotation).
+        let flat_win = json!({
+            "thickness": 0.5, "absorption_coefficient": 1.28,
+            "distance": 250.0, "aperture_width": 430.0, "aperture_height": 430.0,
+            "corner_radius": 50.0, "bulge": 0.0,
+            "window_tilt": 12.0, "window_rotation": 27.0
+        });
+        let plate = json!({
+            "thickness": 0.5, "absorption_coefficient": 1.28,
+            "plate_tilt": 12.0, "plate_rotation": 27.0
+        });
+        let w_flat =
+            crate::analytical_absorption::build("window", &flat_win, &tth, &azi, &control).unwrap();
+        let w_plate =
+            crate::analytical_absorption::build("plate", &plate, &tth, &azi, &control).unwrap();
+        for (a, b) in w_flat.iter().zip(&w_plate) {
+            assert_eq!(a.to_bits(), b.to_bits());
+        }
+
+        // 2. Positive bulge (toward sample) increases oblique path; negative bulge decreases it.
+        let pos_win = json!({
+            "thickness": 0.5, "absorption_coefficient": 1.28,
+            "distance": 250.0, "aperture_width": 430.0, "aperture_height": 430.0,
+            "corner_radius": 215.0, "bulge": 12.0,
+            "window_tilt": 0.0, "window_rotation": 0.0
+        });
+        let neg_win = json!({
+            "thickness": 0.5, "absorption_coefficient": 1.28,
+            "distance": 250.0, "aperture_width": 430.0, "aperture_height": 430.0,
+            "corner_radius": 215.0, "bulge": -12.0,
+            "window_tilt": 0.0, "window_rotation": 0.0
+        });
+        let rounded_rect = json!({
+            "thickness": 0.5, "absorption_coefficient": 1.28,
+            "distance": 250.0, "aperture_width": 430.0, "aperture_height": 430.0,
+            "corner_radius": 50.0, "bulge": 12.0,
+            "window_tilt": 0.0, "window_rotation": 0.0
+        });
+        let angle = 35.8_f64.to_radians();
+        let t_center_pos =
+            crate::analytical_absorption::build("window", &pos_win, &[0.0], &[0.0], &control)
+                .unwrap()[0];
+        assert!((t_center_pos - (-1.28 * 0.5_f64).exp()).abs() < 1e-15);
+
+        let t_flat = crate::analytical_absorption::build(
+            "window",
+            &json!({
+                "thickness": 0.5, "absorption_coefficient": 1.28,
+                "distance": 250.0, "aperture_width": 430.0, "aperture_height": 430.0,
+                "corner_radius": 215.0, "bulge": 0.0,
+                "window_tilt": 0.0, "window_rotation": 0.0
+            }),
+            &[angle],
+            &[0.0],
+            &control,
+        )
+        .unwrap()[0];
+        let t_pos =
+            crate::analytical_absorption::build("window", &pos_win, &[angle], &[0.0], &control)
+                .unwrap()[0];
+        let t_rounded = crate::analytical_absorption::build(
+            "window",
+            &rounded_rect,
+            &[angle],
+            &[0.0],
+            &control,
+        )
+        .unwrap()[0];
+        let t_neg =
+            crate::analytical_absorption::build("window", &neg_win, &[angle], &[0.0], &control)
+                .unwrap()[0];
+        // Rounded square has larger equivalent radius than inscribed circle -> gentler curvature for same bulge.
+        assert!(t_pos < t_rounded && t_rounded < t_flat && t_flat < t_neg);
+
+        // 3. Concentric negative bulge (sample at sphere center: L = Rc - |w0|) gives normal incidence everywhere.
+        let r = 200.0_f64;
+        let w0 = -50.0_f64;
+        let rc = (r * r + w0 * w0) / (2.0 * w0.abs());
+        let concentric = json!({
+            "thickness": 0.5, "absorption_coefficient": 1.0,
+            "distance": rc - w0.abs(), "aperture_width": 2.0 * r, "aperture_height": 2.0 * r,
+            "corner_radius": r, "bulge": w0,
+            "window_tilt": 0.0, "window_rotation": 0.0
+        });
+        let expected_normal = (-0.5_f64).exp();
+        let vals = crate::analytical_absorption::build(
+            "window",
+            &concentric,
+            &[0.0, 0.2, 0.4],
+            &[0.0, 1.0, 2.0],
+            &control,
+        )
+        .unwrap();
+        for v in vals {
+            assert!((v - expected_normal).abs() < 1e-12);
+        }
+
+        // 4. Parameter validation rejects impossible apertures and spherical caps.
+        let mut proc = Processing::default();
+        assert!(proc
+            .correction(
+                &json!({"kind":"window","enabled":true,"parameters":{"aperture_width":200.0,"aperture_height":200.0,"corner_radius":120.0}}),
+                true
+            )
+            .is_err());
+        let mut proc = Processing::default();
+        assert!(proc
+            .correction(
+                &json!({"kind":"window","enabled":true,"parameters":{"aperture_width":200.0,"aperture_height":200.0,"corner_radius":100.0,"bulge":120.0}}),
+                true
+            )
+            .is_err());
+        let mut proc = Processing::default();
+        assert!(proc
+            .correction(
+                &json!({"kind":"window","enabled":true,"parameters":{"distance":20.0,"aperture_width":400.0,"aperture_height":400.0,"corner_radius":50.0,"bulge":25.0}}),
+                true
+            )
+            .is_err());
     }
 }

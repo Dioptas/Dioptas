@@ -220,7 +220,9 @@ fn correction_previews_are_native_divisors_and_never_change_science_or_ownership
             json!({"source":key,"path":source}),
         );
     }
-    for kind in ["cbn", "oiadac", "plate", "slab", "cylinder", "sphere"] {
+    for kind in [
+        "cbn", "oiadac", "plate", "window", "slab", "cylinder", "sphere",
+    ] {
         let before_correction = call(&mut s, "state", json!({}));
         let corrected = call(
             &mut s,

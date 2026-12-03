@@ -115,6 +115,7 @@ export function IntegrationCorrectionControls({
       cbn: "cBN seat",
       oiadac: "detector absorption",
       plate: "plate absorption",
+      window: "curved window absorption",
       slab: "slab self-absorption",
       cylinder: "cylinder absorption",
       sphere: "sphere absorption",
@@ -198,6 +199,7 @@ export function IntegrationCorrectionControls({
             ["flat", "Flat field"],
             ["transfer", "Transfer"],
             ["plate", "Plate"],
+            ["window", "Window"],
             ["slab", "Slab"],
             ["cylinder", "Cylinder"],
             ["sphere", "Sphere"],
@@ -349,6 +351,15 @@ export function IntegrationCorrectionControls({
                   : "Self-absorption integrated through a uniformly scattering slab."}{" "}
                 Tilt is relative to the incident beam; rotation is about the
                 beam.
+              </p>
+            )}
+            {tab === "window" && (
+              <p className="integration-note">
+                Absorption by a spherical-cap vacuum window in the diffracted
+                beam. Supports circular (corner radius = half width/height) and
+                rounded-rectangular apertures. Positive bulge bows toward the
+                sample (0 is flat). Tilt is relative to the incident beam;
+                rotation is about the beam.
               </p>
             )}
             {(tab === "cylinder" || tab === "sphere") && (
