@@ -718,10 +718,22 @@ impl Processing {
         }
         if kind == "window" {
             let bulge = entry["parameters"]["bulge"].as_f64().unwrap();
-            let radius = entry["parameters"]["aperture_radius"].as_f64().unwrap();
+            let width = entry["parameters"]["aperture_width"].as_f64().unwrap();
+            let height = entry["parameters"]["aperture_height"].as_f64().unwrap();
+            let corner_r = entry["parameters"]["corner_radius"].as_f64().unwrap();
             let distance = entry["parameters"]["distance"].as_f64().unwrap();
-            if bulge.abs() > radius {
-                return Err("Center bulge magnitude must not exceed aperture radius.".into());
+            let min_half = 0.5 * width.min(height);
+            if corner_r > min_half {
+                return Err(
+                    "Corner radius must not exceed half of the smaller aperture dimension.".into(),
+                );
+            }
+            let area = width * height - (4.0 - std::f64::consts::PI) * corner_r * corner_r;
+            let eq_radius = (area / std::f64::consts::PI).sqrt();
+            if bulge.abs() > eq_radius {
+                return Err(
+                    "Center bulge magnitude must not exceed the equivalent aperture radius.".into(),
+                );
             }
             if bulge >= distance {
                 return Err(
@@ -1278,7 +1290,8 @@ mod tests {
         // 1. Zero bulge must match flat plate identically (including with tilt/rotation).
         let flat_win = json!({
             "thickness": 0.5, "absorption_coefficient": 1.28,
-            "distance": 250.0, "aperture_radius": 215.0, "bulge": 0.0,
+            "distance": 250.0, "aperture_width": 430.0, "aperture_height": 430.0,
+            "corner_radius": 50.0, "bulge": 0.0,
             "window_tilt": 12.0, "window_rotation": 27.0
         });
         let plate = json!({
@@ -1296,12 +1309,20 @@ mod tests {
         // 2. Positive bulge (toward sample) increases oblique path; negative bulge decreases it.
         let pos_win = json!({
             "thickness": 0.5, "absorption_coefficient": 1.28,
-            "distance": 250.0, "aperture_radius": 215.0, "bulge": 12.0,
+            "distance": 250.0, "aperture_width": 430.0, "aperture_height": 430.0,
+            "corner_radius": 215.0, "bulge": 12.0,
             "window_tilt": 0.0, "window_rotation": 0.0
         });
         let neg_win = json!({
             "thickness": 0.5, "absorption_coefficient": 1.28,
-            "distance": 250.0, "aperture_radius": 215.0, "bulge": -12.0,
+            "distance": 250.0, "aperture_width": 430.0, "aperture_height": 430.0,
+            "corner_radius": 215.0, "bulge": -12.0,
+            "window_tilt": 0.0, "window_rotation": 0.0
+        });
+        let rounded_rect = json!({
+            "thickness": 0.5, "absorption_coefficient": 1.28,
+            "distance": 250.0, "aperture_width": 430.0, "aperture_height": 430.0,
+            "corner_radius": 50.0, "bulge": 12.0,
             "window_tilt": 0.0, "window_rotation": 0.0
         });
         let angle = 35.8_f64.to_radians();
@@ -1313,16 +1334,21 @@ mod tests {
         let t_flat =
             crate::analytical_absorption::build("window", &json!({
                 "thickness": 0.5, "absorption_coefficient": 1.28,
-                "distance": 250.0, "aperture_radius": 215.0, "bulge": 0.0,
+                "distance": 250.0, "aperture_width": 430.0, "aperture_height": 430.0,
+                "corner_radius": 215.0, "bulge": 0.0,
                 "window_tilt": 0.0, "window_rotation": 0.0
             }), &[angle], &[0.0], &control).unwrap()[0];
         let t_pos =
             crate::analytical_absorption::build("window", &pos_win, &[angle], &[0.0], &control)
                 .unwrap()[0];
+        let t_rounded =
+            crate::analytical_absorption::build("window", &rounded_rect, &[angle], &[0.0], &control)
+                .unwrap()[0];
         let t_neg =
             crate::analytical_absorption::build("window", &neg_win, &[angle], &[0.0], &control)
                 .unwrap()[0];
-        assert!(t_pos < t_flat && t_flat < t_neg);
+        // Rounded square has larger equivalent radius than inscribed circle -> gentler curvature for same bulge.
+        assert!(t_pos < t_rounded && t_rounded < t_flat && t_flat < t_neg);
 
         // 3. Concentric negative bulge (sample at sphere center: L = Rc - |w0|) gives normal incidence everywhere.
         let r = 200.0_f64;
@@ -1330,29 +1356,42 @@ mod tests {
         let rc = (r * r + w0 * w0) / (2.0 * w0.abs());
         let concentric = json!({
             "thickness": 0.5, "absorption_coefficient": 1.0,
-            "distance": rc - w0.abs(), "aperture_radius": r, "bulge": w0,
+            "distance": rc - w0.abs(), "aperture_width": 2.0 * r, "aperture_height": 2.0 * r,
+            "corner_radius": r, "bulge": w0,
             "window_tilt": 0.0, "window_rotation": 0.0
         });
         let expected_normal = (-0.5_f64).exp();
-        let vals =
-            crate::analytical_absorption::build("window", &concentric, &[0.0, 0.2, 0.4], &[0.0, 1.0, 2.0], &control)
-                .unwrap();
+        let vals = crate::analytical_absorption::build(
+            "window",
+            &concentric,
+            &[0.0, 0.2, 0.4],
+            &[0.0, 1.0, 2.0],
+            &control,
+        )
+        .unwrap();
         for v in vals {
             assert!((v - expected_normal).abs() < 1e-12);
         }
 
-        // 4. Parameter validation rejects impossible spherical caps.
+        // 4. Parameter validation rejects impossible apertures and spherical caps.
         let mut proc = Processing::default();
         assert!(proc
             .correction(
-                &json!({"kind":"window","enabled":true,"parameters":{"aperture_radius":100.0,"bulge":120.0}}),
+                &json!({"kind":"window","enabled":true,"parameters":{"aperture_width":200.0,"aperture_height":200.0,"corner_radius":120.0}}),
                 true
             )
             .is_err());
         let mut proc = Processing::default();
         assert!(proc
             .correction(
-                &json!({"kind":"window","enabled":true,"parameters":{"distance":20.0,"aperture_radius":200.0,"bulge":25.0}}),
+                &json!({"kind":"window","enabled":true,"parameters":{"aperture_width":200.0,"aperture_height":200.0,"corner_radius":100.0,"bulge":120.0}}),
+                true
+            )
+            .is_err());
+        let mut proc = Processing::default();
+        assert!(proc
+            .correction(
+                &json!({"kind":"window","enabled":true,"parameters":{"distance":20.0,"aperture_width":400.0,"aperture_height":400.0,"corner_radius":50.0,"bulge":25.0}}),
                 true
             )
             .is_err());

@@ -37,11 +37,16 @@ fn kernel(kind: &str, p: &Value) -> Result<Kernel, String> {
         let thickness = n("thickness");
         let mu = n("absorption_coefficient");
         let distance = n("distance");
-        let radius = n("aperture_radius");
+        let half_w = 0.5 * n("aperture_width");
+        let half_h = 0.5 * n("aperture_height");
+        let corner_r = n("corner_radius");
+        let area = 4.0 * half_w * half_h - (4.0 - std::f64::consts::PI) * corner_r * corner_r;
+        let radius = (area / std::f64::consts::PI).sqrt();
         let bulge = n("bulge");
         let tilt = n("window_tilt").to_radians();
         let rotation = n("window_rotation").to_radians();
         let (tilt_cos, tilt_sin) = (tilt.cos(), tilt.sin());
+        let (rot_cos, rot_sin) = (rotation.cos(), rotation.sin());
         let curved = bulge.abs() > 1e-12;
         let rc = if curved {
             (radius * radius + bulge * bulge) / (2.0 * bulge.abs())
@@ -55,11 +60,15 @@ fn kernel(kind: &str, p: &Value) -> Result<Kernel, String> {
         };
         let dc_over_rc_sq = if curved { (dc / rc).powi(2) } else { 1.0 };
         let sign = bulge.signum();
+        let inner_w = half_w - corner_r;
+        let inner_h = half_h - corner_r;
         Ok(Box::new(move |tth, azi| {
             if thickness == 0.0 || mu == 0.0 {
                 return 1.0;
             }
-            let c0 = tilt_cos * tth.cos() + tilt_sin * tth.sin() * (azi - rotation).cos();
+            let (tth_sin, tth_cos) = tth.sin_cos();
+            let d_azi = azi - rotation;
+            let c0 = tilt_cos * tth_cos + tilt_sin * tth_sin * d_azi.cos();
             let flat_cos = c0.abs().max(1e-10);
             let cosine = if !curved {
                 flat_cos
@@ -71,9 +80,25 @@ fn kernel(kind: &str, p: &Value) -> Result<Kernel, String> {
                 } else {
                     let cos_alpha = disc_norm.sqrt();
                     let t_hit = dc * c0 - sign * rc * cos_alpha;
-                    let r_hit = t_hit * sin_sq.sqrt();
-                    if t_hit > 0.0 && r_hit <= radius {
-                        cos_alpha.max(1e-10)
+                    if t_hit > 0.0 {
+                        // Project hit point onto local window plane axes (u, v) to test the
+                        // rounded-rectangle aperture boundary.
+                        let (azi_sin, azi_cos) = azi.sin_cos();
+                        let kx = tth_sin * azi_cos;
+                        let ky = tth_sin * azi_sin;
+                        let kz = tth_cos;
+                        let u = t_hit * (tilt_cos * rot_cos * kx + tilt_cos * rot_sin * ky - tilt_sin * kz);
+                        let v = t_hit * (-rot_sin * kx + rot_cos * ky);
+                        let qx = (u.abs() - inner_w).max(0.0);
+                        let qy = (v.abs() - inner_h).max(0.0);
+                        if u.abs() <= half_w
+                            && v.abs() <= half_h
+                            && qx.hypot(qy) <= corner_r + 1e-12
+                        {
+                            cos_alpha.max(1e-10)
+                        } else {
+                            flat_cos
+                        }
                     } else {
                         flat_cos
                     }

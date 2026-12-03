@@ -127,7 +127,9 @@
       "thickness": 0.5,
       "absorption_coefficient": 1.28,
       "distance": 250.0,
-      "aperture_radius": 215.0,
+      "aperture_width": 430.0,
+      "aperture_height": 430.0,
+      "corner_radius": 50.0,
       "bulge": 12.0,
       "window_tilt": 0.0,
       "window_rotation": 0.0
@@ -148,9 +150,19 @@
         "min": 0.001,
         "max": 100000.0
       },
-      "aperture_radius": {
-        "label": "Aperture radius (mm)",
+      "aperture_width": {
+        "label": "Aperture width (mm)",
         "min": 0.001,
+        "max": 20000.0
+      },
+      "aperture_height": {
+        "label": "Aperture height (mm)",
+        "min": 0.001,
+        "max": 20000.0
+      },
+      "corner_radius": {
+        "label": "Corner radius (mm)",
+        "min": 0.0,
         "max": 10000.0
       },
       "bulge": {

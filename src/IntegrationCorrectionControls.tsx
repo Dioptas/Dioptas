@@ -356,8 +356,10 @@ export function IntegrationCorrectionControls({
             {tab === "window" && (
               <p className="integration-note">
                 Absorption by a spherical-cap vacuum window in the diffracted
-                beam. Positive bulge bows toward the sample (0 is flat). Tilt is
-                relative to the incident beam; rotation is about the beam.
+                beam. Supports circular (corner radius = half width/height) and
+                rounded-rectangular apertures. Positive bulge bows toward the
+                sample (0 is flat). Tilt is relative to the incident beam;
+                rotation is about the beam.
               </p>
             )}
             {(tab === "cylinder" || tab === "sphere") && (
