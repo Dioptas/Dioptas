@@ -33,6 +33,54 @@ fn kernel(kind: &str, p: &Value) -> Result<Kernel, String> {
             };
             thickness * (-incident.min(outgoing) * thickness).exp() * ratio
         }))
+    } else if kind == "window" {
+        let thickness = n("thickness");
+        let mu = n("absorption_coefficient");
+        let distance = n("distance");
+        let radius = n("aperture_radius");
+        let bulge = n("bulge");
+        let tilt = n("window_tilt").to_radians();
+        let rotation = n("window_rotation").to_radians();
+        let (tilt_cos, tilt_sin) = (tilt.cos(), tilt.sin());
+        let curved = bulge.abs() > 1e-12;
+        let rc = if curved {
+            (radius * radius + bulge * bulge) / (2.0 * bulge.abs())
+        } else {
+            0.0
+        };
+        let dc = if curved {
+            distance + (radius * radius - bulge * bulge) / (2.0 * bulge)
+        } else {
+            0.0
+        };
+        let dc_over_rc_sq = if curved { (dc / rc).powi(2) } else { 1.0 };
+        let sign = bulge.signum();
+        Ok(Box::new(move |tth, azi| {
+            if thickness == 0.0 || mu == 0.0 {
+                return 1.0;
+            }
+            let c0 = tilt_cos * tth.cos() + tilt_sin * tth.sin() * (azi - rotation).cos();
+            let flat_cos = c0.abs().max(1e-10);
+            let cosine = if !curved {
+                flat_cos
+            } else {
+                let sin_sq = (1.0 - c0 * c0).max(0.0);
+                let disc_norm = 1.0 - dc_over_rc_sq * sin_sq;
+                if disc_norm <= 0.0 {
+                    flat_cos
+                } else {
+                    let cos_alpha = disc_norm.sqrt();
+                    let t_hit = dc * c0 - sign * rc * cos_alpha;
+                    let r_hit = t_hit * sin_sq.sqrt();
+                    if t_hit > 0.0 && r_hit <= radius {
+                        cos_alpha.max(1e-10)
+                    } else {
+                        flat_cos
+                    }
+                }
+            };
+            (-mu * thickness / cosine).exp()
+        }))
     } else if kind == "cbn" {
         let diam = n("diamond_thickness");
         let ds = n("seat_thickness");

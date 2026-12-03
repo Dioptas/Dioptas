@@ -432,7 +432,9 @@ pub(super) fn load(
     s.processing.factor = finite(&img["factor"], "Image scale factor", -1e12, 1e12)?;
     if let Some(shape) = shape {
         if let Some(drafts) = doc["native_desktop"]["correction_drafts"].as_object() {
-            for kind in ["cbn", "oiadac", "plate", "slab", "cylinder", "sphere"] {
+            for kind in [
+                "cbn", "oiadac", "plate", "window", "slab", "cylinder", "sphere",
+            ] {
                 if let Some(draft) = drafts.get(kind) {
                     let mut args = json!({"kind":kind,"enabled":draft["enabled"],"parameters":draft["parameters"]});
                     if let Some(material) = draft.get("material") {
@@ -522,7 +524,7 @@ pub(super) fn load(
         if let Some(corrections) = img["corrections"].as_object() {
             for (name, parameters) in corrections {
                 match name.as_str() {
-                    "cbn" | "oiadac" | "plate" | "slab" | "cylinder" | "sphere" => {
+                    "cbn" | "oiadac" | "plate" | "window" | "slab" | "cylinder" | "sphere" => {
                         let mut parameters = parameters.clone();
                         if name == "cbn"
                             && let Some(value) = parameters
@@ -949,7 +951,9 @@ pub(super) fn save(
     );
     let processing = s.processing.details();
     let mut corrections = json!({});
-    for kind in ["cbn", "oiadac", "plate", "slab", "cylinder", "sphere"] {
+    for kind in [
+        "cbn", "oiadac", "plate", "window", "slab", "cylinder", "sphere",
+    ] {
         if processing["corrections"][kind]["enabled"] == true {
             let mut parameters = processing["corrections"][kind]["parameters"].clone();
             if kind == "oiadac" {
