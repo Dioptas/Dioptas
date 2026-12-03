@@ -322,6 +322,7 @@ struct AppState {
     fs: fs_api::FsConfig,
     euxfel: euxfel::EuxfelConfig,
     euxfel_meta: Arc<euxfel::EuxfelMetaWorker>,
+    glassure_url: Option<String>,
     sessions: Arc<SessionPool>,
     auth: AuthConfig,
     allow_custom_commands: bool,
@@ -1195,6 +1196,7 @@ async fn index_html(State(state): State<AppState>) -> Result<Html<String>, (Stat
         "startDir": state.fs.start_dir.to_string_lossy(),
         "rootDir": state.fs.root.as_ref().map(|r| r.to_string_lossy().into_owned()),
         "euxfel": state.euxfel.enabled,
+        "glassureUrl": state.glassure_url,
     });
     let snippet = format!(
         "<script>window.__DIOPTAS_WEB__={};</script>",
@@ -2125,6 +2127,7 @@ struct CliArgs {
     euxfel: bool,
     euxfel_python: Option<PathBuf>,
     euxfel_worker: Option<PathBuf>,
+    glassure_url: Option<String>,
 }
 
 fn parse_args() -> Result<CliArgs, String> {
@@ -2145,6 +2148,7 @@ fn parse_args() -> Result<CliArgs, String> {
         euxfel: false,
         euxfel_python: None,
         euxfel_worker: None,
+        glassure_url: None,
     };
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -2205,6 +2209,9 @@ fn parse_args() -> Result<CliArgs, String> {
                     args.next().ok_or("--euxfel-worker requires a value")?,
                 ));
             }
+            "--glassure-url" => {
+                cli.glassure_url = Some(args.next().ok_or("--glassure-url requires a value")?);
+            }
             "-h" | "--help" => {
                 println!(
                     "dioptas-web [OPTIONS]\n\
@@ -2224,7 +2231,8 @@ fn parse_args() -> Result<CliArgs, String> {
                      \x20 --allow-custom-commands        Allow custom_command save/run/delete over WebSocket\n\
                      \x20 --euxfel                       Enable EuXFEL EXtra-data integration\n\
                      \x20 --euxfel-python <PATH>         Python interpreter with extra_data installed\n\
-                     \x20 --euxfel-worker <PATH>         Path to euxfel_worker.py"
+                     \x20 --euxfel-worker <PATH>         Path to euxfel_worker.py\n\
+                     \x20 --glassure-url <URL>           Optional paired Glassure URL (or DIOPTAS_GLASSURE_URL)"
                 );
                 std::process::exit(0);
             }
@@ -2376,6 +2384,12 @@ async fn main() {
     ));
     let shutdown_euxfel_meta = euxfel_meta.clone();
 
+    let glassure_url = cli
+        .glassure_url
+        .or_else(|| std::env::var("DIOPTAS_GLASSURE_URL").ok())
+        .map(|u| u.trim().to_owned())
+        .filter(|u| !u.is_empty());
+
     let state = AppState {
         dist_dir,
         processor: ProcessorConfig {
@@ -2390,6 +2404,7 @@ async fn main() {
         },
         euxfel,
         euxfel_meta,
+        glassure_url,
         sessions,
         auth,
         allow_custom_commands: cli.allow_custom_commands,

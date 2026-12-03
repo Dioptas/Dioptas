@@ -156,6 +156,7 @@ export interface GlassureBridgeEnvironment {
   locationHref: () => string;
   healthUrl: () => string | null;
   glassureAutoUrl: () => string | null;
+  bootstrapGlassureUrl?: () => string | null;
   fetch: (url: string) => Promise<{
     ok: boolean;
     json: () => Promise<unknown>;
@@ -300,6 +301,57 @@ export function normalizeGlassureUrl(raw: string): URL | null {
     return host === "localhost" || host === "127.0.0.1" ? url : null;
   }
   return null;
+}
+
+/**
+ * Resolve a host-injected `glassureUrl` (from `window.__DIOPTAS_WEB__.glassureUrl`)
+ * against the browser's current URL. When Dioptas itself is served through a
+ * JupyterHub `.../proxy/<port>/` path and the configured Glassure URL points at
+ * a loopback port (`http://127.0.0.1:<port>/...`), automatically rewrite it to
+ * the sibling same-origin `.../proxy/<port>/...` path so both JupyterHub and
+ * direct-localhost access work from the same paired launcher.
+ */
+export function resolveBootstrapGlassureUrl(
+  rawUrl: string | null | undefined,
+  locationHref: string,
+): URL | null {
+  const trimmed = (rawUrl ?? "").trim();
+  if (!trimmed) return null;
+
+  let loc: URL;
+  try {
+    loc = new URL(locationHref);
+  } catch {
+    return normalizeGlassureUrl(trimmed);
+  }
+
+  let resolved: URL;
+  try {
+    const base = new URL(loc.href);
+    if (!base.pathname.endsWith("/") && !base.pathname.endsWith(".html")) {
+      base.pathname += "/";
+    }
+    resolved = new URL(trimmed, base);
+  } catch {
+    return null;
+  }
+
+  const proxyMatch = loc.pathname.match(/^(.*\/proxy\/)\d+(?:\/|$)/);
+  const hostLower = resolved.hostname.toLowerCase();
+  if (
+    proxyMatch &&
+    (hostLower === "127.0.0.1" || hostLower === "localhost") &&
+    resolved.port
+  ) {
+    const subPath = resolved.pathname.replace(/^\/+/, "");
+    const rewritten = new URL(
+      `${proxyMatch[1]}${resolved.port}/${subPath}${resolved.search}${resolved.hash}`,
+      loc.origin,
+    );
+    return normalizeGlassureUrl(rewritten.href);
+  }
+
+  return normalizeGlassureUrl(resolved.href);
 }
 
 export function withBridgeQueryParam(targetUrl: string): string {
@@ -637,10 +689,16 @@ export class GlassureBridgeClient {
     this.settings = readGlassureSettings(env.storage);
     if (!this.env.isTauri()) {
       this.setupTransport();
-      if (this.settings.mode === "auto") {
+      if (this.settings.mode === "auto" && !this.resolveBootstrapTarget()) {
         void this.probeJupyterHealth();
       }
     }
+  }
+
+  private resolveBootstrapTarget(): URL | null {
+    const raw = this.env.bootstrapGlassureUrl?.();
+    if (!raw) return null;
+    return resolveBootstrapGlassureUrl(raw, this.env.locationHref());
   }
 
   getSnapshot(): GlassureBridgeSnapshot {
@@ -724,13 +782,27 @@ export class GlassureBridgeClient {
       };
     }
 
-    // Auto (JupyterLab / same-origin live tab) mode:
+    // Auto (JupyterLab / paired launcher / same-origin live tab) mode:
+    const bootstrapUrl = this.resolveBootstrapTarget();
+    const bootstrapSameOrigin =
+      bootstrapUrl !== null &&
+      currentOrigin !== null &&
+      bootstrapUrl.origin === currentOrigin;
     if (this.discoveredUrl !== null || this.liveTabs.size > 0) {
       return {
         available: true,
         transport: "same-origin",
-        targetUrl: this.discoveredUrl,
+        targetUrl:
+          this.discoveredUrl ?? (bootstrapSameOrigin ? bootstrapUrl.href : null),
         targetOrigin: currentOrigin,
+      };
+    }
+    if (bootstrapUrl !== null) {
+      return {
+        available: true,
+        transport: bootstrapSameOrigin ? "same-origin" : "cross-origin",
+        targetUrl: bootstrapUrl.href,
+        targetOrigin: bootstrapUrl.origin,
       };
     }
     return {
@@ -842,7 +914,7 @@ export class GlassureBridgeClient {
         this.teardownTransport();
       } else {
         this.setupTransport();
-        if (this.settings.mode === "auto") {
+        if (this.settings.mode === "auto" && !this.resolveBootstrapTarget()) {
           void this.probeJupyterHealth();
         }
       }

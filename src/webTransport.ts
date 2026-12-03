@@ -8,6 +8,7 @@ export interface DioptasWebBootstrap {
   startDir?: string;
   rootDir?: string | null;
   euxfel?: boolean;
+  glassureUrl?: string | null;
 }
 
 export interface EuxfelPulsePickerConfig {

@@ -13,6 +13,7 @@ import {
   canSendPatternToGlassure,
   normalizeGlassureUrl,
   readGlassureSettings,
+  resolveBootstrapGlassureUrl,
   type GlassureBatchSendResult,
   type GlassureBridgeEnvironment,
   type GlassureBridgeSnapshot,
@@ -21,7 +22,7 @@ import {
 } from "./glassureBridge";
 import { forwardInvoke } from "./commandDispatch";
 import type { Pattern, State } from "./types";
-import { isWebHost, resolveWebUrl } from "./webTransport";
+import { isWebHost, resolveWebUrl, webBootstrap } from "./webTransport";
 
 export { canSendPatternToGlassure };
 
@@ -52,10 +53,12 @@ function createBrowserEnvironment(): GlassureBridgeEnvironment {
     if (isTauri() || typeof window === "undefined") return false;
     return isWebHost() || window.location.protocol.startsWith("http");
   };
-  const hasSiblingProxySubpath = () => {
-    if (!canProbeWeb()) return false;
+  const siblingGlassurePrefix = () => {
+    if (!canProbeWeb()) return null;
     const p = window.location.pathname;
-    return p !== "/" && p !== "/index.html" && p !== "";
+    if (p === "/" || p === "/index.html" || p === "") return null;
+    if (/\/proxy\/\d+(?:\/|$)/.test(p)) return "../../glassure/";
+    return "../glassure/";
   };
   return {
     isTauri: () => isTauri(),
@@ -63,12 +66,15 @@ function createBrowserEnvironment(): GlassureBridgeEnvironment {
       typeof window !== "undefined"
         ? window.location.href
         : "http://127.0.0.1/",
-    healthUrl: () =>
-      hasSiblingProxySubpath()
-        ? resolveWebUrl("../glassure/api/health").href
-        : null,
-    glassureAutoUrl: () =>
-      hasSiblingProxySubpath() ? resolveWebUrl("../glassure/").href : null,
+    healthUrl: () => {
+      const prefix = siblingGlassurePrefix();
+      return prefix ? resolveWebUrl(`${prefix}api/health`).href : null;
+    },
+    glassureAutoUrl: () => {
+      const prefix = siblingGlassurePrefix();
+      return prefix ? resolveWebUrl(prefix).href : null;
+    },
+    bootstrapGlassureUrl: () => webBootstrap()?.glassureUrl ?? null,
     fetch: async (url: string) => {
       const controller =
         typeof AbortController !== "undefined" ? new AbortController() : null;
@@ -130,6 +136,28 @@ function getInitialGlassureSnapshot(): GlassureBridgeSnapshot {
         typeof window !== "undefined" && window.location.origin !== "null"
           ? window.location.origin
           : null;
+      return {
+        available: true,
+        transport:
+          currentOrigin !== null && parsed.origin === currentOrigin
+            ? "same-origin"
+            : "cross-origin",
+        targetUrl: parsed.href,
+        liveCount: 0,
+        crossOriginReady: false,
+        discoveredUrl: null,
+        settings,
+      };
+    }
+  }
+  if (settings.mode === "auto" && typeof window !== "undefined") {
+    const parsed = resolveBootstrapGlassureUrl(
+      webBootstrap()?.glassureUrl,
+      window.location.href,
+    );
+    if (parsed) {
+      const currentOrigin =
+        window.location.origin !== "null" ? window.location.origin : null;
       return {
         available: true,
         transport:

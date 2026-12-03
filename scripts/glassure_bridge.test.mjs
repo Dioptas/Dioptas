@@ -17,6 +17,7 @@ import {
   encodeCompactHashImportUrl,
   hasActiveGlassureBackground,
   normalizeGlassureUrl,
+  resolveBootstrapGlassureUrl,
   writeGlassureSettings,
 } from "../src/glassureBridge.ts";
 
@@ -53,6 +54,7 @@ function createHarness(overrides = {}) {
     glassureAutoUrl:
       overrides.glassureAutoUrl ??
       (() => "https://hub.example/user/alice/glassure/"),
+    bootstrapGlassureUrl: overrides.bootstrapGlassureUrl,
     fetch:
       overrides.fetch ??
       (async () => ({
@@ -1092,4 +1094,56 @@ test("canSendPatternToGlassure and hasActiveGlassureBackground handle imported p
     }),
     true,
   );
+});
+
+test("resolveBootstrapGlassureUrl rewrites loopback ports on JupyterHub proxy and keeps localhost direct", () => {
+  const jhubUrl = resolveBootstrapGlassureUrl(
+    "http://127.0.0.1:8766/?token=secret123",
+    "https://max-jhub.desy.de/user/alice/proxy/8765/?token=dioptas",
+  );
+  assert.equal(
+    jhubUrl?.href,
+    "https://max-jhub.desy.de/user/alice/proxy/8766/?token=secret123",
+  );
+
+  const localUrl = resolveBootstrapGlassureUrl(
+    "http://127.0.0.1:8766/?token=secret123",
+    "http://127.0.0.1:8765/?token=dioptas",
+  );
+  assert.equal(localUrl?.href, "http://127.0.0.1:8766/?token=secret123");
+
+  const relUrl = resolveBootstrapGlassureUrl(
+    "../8766/?token=secret123",
+    "https://max-jhub.desy.de/user/alice/proxy/8765/",
+  );
+  assert.equal(
+    relUrl?.href,
+    "https://max-jhub.desy.de/user/alice/proxy/8766/?token=secret123",
+  );
+});
+
+test("auto mode uses paired bootstrapGlassureUrl for both JupyterHub same-origin and local cross-origin", () => {
+  const jhub = createHarness({
+    locationHref: () =>
+      "https://max-jhub.desy.de/user/alice/proxy/8765/?token=dioptas",
+    bootstrapGlassureUrl: () => "http://127.0.0.1:8766/?token=glassure",
+  });
+  const jhubSnap = jhub.client.getSnapshot();
+  assert.equal(jhubSnap.available, true);
+  assert.equal(jhubSnap.transport, "same-origin");
+  assert.equal(
+    jhubSnap.targetUrl,
+    "https://max-jhub.desy.de/user/alice/proxy/8766/?token=glassure",
+  );
+  jhub.client.dispose();
+
+  const local = createHarness({
+    locationHref: () => "http://127.0.0.1:8765/?token=dioptas",
+    bootstrapGlassureUrl: () => "http://127.0.0.1:8766/?token=glassure",
+  });
+  const localSnap = local.client.getSnapshot();
+  assert.equal(localSnap.available, true);
+  assert.equal(localSnap.transport, "cross-origin");
+  assert.equal(localSnap.targetUrl, "http://127.0.0.1:8766/?token=glassure");
+  local.client.dispose();
 });
