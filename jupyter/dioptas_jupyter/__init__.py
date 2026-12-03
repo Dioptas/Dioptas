@@ -65,14 +65,46 @@ def _find_euxfel_python() -> str:
         return explicit
     if importlib.util.find_spec("extra_data") is not None:
         return sys.executable
-    # Fallback for EuXFEL Maxwell JupyterHub where the hub server runs in a
-    # minimal Python while extra_data lives in xfel_anaconda3.
+    # Prefer EuXFEL Maxwell's official `xfel-current` Jupyter kernel Python
+    # (euxfel-environment-management pixi env with extra_data).
+    xfel_kernel = Path(
+        "/gpfs/exfel/sw/software/local/share/jupyter/kernels/xfel-current/kernel.json"
+    )
+    if xfel_kernel.is_file():
+        try:
+            import json
+
+            spec = json.loads(xfel_kernel.read_text(encoding="utf-8"))
+            argv = spec.get("argv")
+            if isinstance(argv, list) and argv and Path(argv[0]).is_file():
+                return str(argv[0])
+        except Exception:
+            pass
+    eem_root = Path("/gpfs/exfel/sw/software/euxfel-environment-management/environments")
+    if eem_root.is_dir():
+        for candidate in sorted(
+            eem_root.glob("*/.pixi/envs/default/bin/python3"), reverse=True
+        ):
+            if candidate.is_file() and (candidate.parent.parent / "lib").is_dir():
+                if any(
+                    (candidate.parent.parent / "lib").glob(
+                        "python*/site-packages/extra_data"
+                    )
+                ):
+                    return str(candidate)
+    # Legacy fallback for older Maxwell installations using xfel_anaconda3.
     xfel_root = Path("/gpfs/exfel/sw/software/xfel_anaconda3")
     if xfel_root.is_dir():
-        candidates = sorted(xfel_root.glob("*/bin/python"), reverse=True)
-        for candidate in candidates:
-            if candidate.is_file():
-                return str(candidate)
+        for candidate in sorted(xfel_root.glob("*/bin/python"), reverse=True):
+            if candidate.is_file() and (
+                candidate.parent.parent / "lib"
+            ).is_dir():
+                if any(
+                    (candidate.parent.parent / "lib").glob(
+                        "python*/site-packages/extra_data"
+                    )
+                ):
+                    return str(candidate)
     return sys.executable
 
 

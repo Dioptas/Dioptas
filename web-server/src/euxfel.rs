@@ -11,10 +11,7 @@ use std::{
     io::{BufRead, BufReader, Write},
     path::{Path, PathBuf},
     process::{Child, ChildStdin, ChildStdout, Command, Stdio},
-    sync::{
-        Mutex,
-        atomic::{AtomicU64, Ordering},
-    },
+    sync::{Mutex, mpsc},
     thread,
     time::Duration,
 };
@@ -76,18 +73,33 @@ fn probe_extra_data(python: &Path, script: &Path) -> bool {
     if let Some(mut stdin) = child.stdin.take() {
         let _ = writeln!(stdin, r#"{{"op":"probe"}}"#);
     }
-    let available = child
-        .stdout
-        .take()
-        .and_then(|stdout| {
-            let mut line = String::new();
-            BufReader::new(stdout).read_line(&mut line).ok()?;
-            let val: Value = serde_json::from_str(&line).ok()?;
-            val["available"].as_bool()
-        })
-        .unwrap_or(false);
-    let _ = child.wait();
-    available
+    let Some(stdout) = child.stdout.take() else {
+        let _ = child.kill();
+        let _ = child.wait();
+        return false;
+    };
+    let (tx, rx) = mpsc::channel::<bool>();
+    thread::spawn(move || {
+        let mut line = String::new();
+        let available = BufReader::new(stdout)
+            .read_line(&mut line)
+            .ok()
+            .and_then(|_| serde_json::from_str::<Value>(&line).ok())
+            .and_then(|val| val["available"].as_bool())
+            .unwrap_or(false);
+        let _ = tx.send(available);
+    });
+    match rx.recv_timeout(Duration::from_secs(8)) {
+        Ok(available) => {
+            let _ = child.wait();
+            available
+        }
+        Err(_) => {
+            let _ = child.kill();
+            let _ = child.wait();
+            false
+        }
+    }
 }
 
 pub struct EuxfelWorker {
@@ -148,11 +160,28 @@ impl Drop for EuxfelWorker {
     fn drop(&mut self) {
         // Close stdin first so Python's `finally: session.cleanup()` removes `/dev/shm` temp files.
         let _ = self.stdin.take();
-        for _ in 0..20 {
+        for _ in 0..16 {
             if matches!(self.child.try_wait(), Ok(Some(_))) {
                 return;
             }
             thread::sleep(Duration::from_millis(25));
+        }
+        // Send SIGTERM before SIGKILL on Unix so blocked GPFS reads still invoke Python's SIGTERM cleanup.
+        #[cfg(unix)]
+        {
+            let pid = self.child.id().to_string();
+            let _ = Command::new("kill")
+                .args(["-TERM", &pid])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+            for _ in 0..12 {
+                if matches!(self.child.try_wait(), Ok(Some(_))) {
+                    return;
+                }
+                thread::sleep(Duration::from_millis(25));
+            }
         }
         let _ = self.child.kill();
         let _ = self.child.wait();
@@ -167,24 +196,32 @@ pub struct ActiveEuxfel {
     pub frames: usize,
 }
 
+struct BridgeState {
+    generation: u64,
+    active: Option<ActiveEuxfel>,
+    last_meta: Option<Value>,
+}
+
 pub struct EuxfelSessionBridge {
     config: EuxfelConfig,
+    root: Option<PathBuf>,
     worker: Mutex<Option<EuxfelWorker>>,
-    active: Mutex<Option<ActiveEuxfel>>,
-    last_meta: Mutex<Option<Value>>,
-    generation: AtomicU64,
-    /// Serializes (worker frame write -> processor open_external_frame) per WS session.
+    state: Mutex<BridgeState>,
+    /// Serializes (worker frame write -> processor open_external_frame) and local file opens per WS session.
     pub step_lock: tokio::sync::Mutex<()>,
 }
 
 impl EuxfelSessionBridge {
-    pub fn new(config: EuxfelConfig) -> Self {
+    pub fn new(config: EuxfelConfig, root: Option<PathBuf>) -> Self {
         Self {
             config,
+            root,
             worker: Mutex::new(None),
-            active: Mutex::new(None),
-            last_meta: Mutex::new(None),
-            generation: AtomicU64::new(1),
+            state: Mutex::new(BridgeState {
+                generation: 1,
+                active: None,
+                last_meta: None,
+            }),
             step_lock: tokio::sync::Mutex::new(()),
         }
     }
@@ -194,35 +231,37 @@ impl EuxfelSessionBridge {
     }
 
     pub fn generation(&self) -> u64 {
-        self.generation.load(Ordering::SeqCst)
+        self.state.lock().unwrap().generation
     }
 
     pub fn active(&self) -> Option<ActiveEuxfel> {
-        self.active.lock().unwrap().clone()
+        self.state.lock().unwrap().active.clone()
     }
 
     pub fn last_meta(&self) -> Option<Value> {
-        self.last_meta.lock().unwrap().clone()
+        self.state.lock().unwrap().last_meta.clone()
     }
 
     pub fn set_active_if_generation(
         &self,
         expected_gen: u64,
-        state: ActiveEuxfel,
+        active: ActiveEuxfel,
         meta: Value,
     ) -> bool {
-        if self.generation.load(Ordering::SeqCst) != expected_gen {
+        let mut guard = self.state.lock().unwrap();
+        if guard.generation != expected_gen {
             return false;
         }
-        *self.active.lock().unwrap() = Some(state);
-        *self.last_meta.lock().unwrap() = Some(meta);
+        guard.active = Some(active);
+        guard.last_meta = Some(meta);
         true
     }
 
     pub fn clear_active(&self) {
-        self.generation.fetch_add(1, Ordering::SeqCst);
-        *self.active.lock().unwrap() = None;
-        *self.last_meta.lock().unwrap() = None;
+        let mut guard = self.state.lock().unwrap();
+        guard.generation = guard.generation.wrapping_add(1);
+        guard.active = None;
+        guard.last_meta = None;
     }
 
     pub fn close_worker(&self) {
@@ -230,7 +269,12 @@ impl EuxfelSessionBridge {
         let _ = self.worker.lock().unwrap().take();
     }
 
-    pub fn call(&self, request: Value) -> Result<Value, String> {
+    pub fn call(&self, mut request: Value) -> Result<Value, String> {
+        if let Some(root) = &self.root
+            && let Some(obj) = request.as_object_mut()
+        {
+            obj.insert("root".into(), json!(root.to_string_lossy()));
+        }
         let mut guard = self.worker.lock().unwrap();
         if guard.is_none() {
             *guard = Some(EuxfelWorker::spawn(&self.config)?);
@@ -267,6 +311,143 @@ pub fn inject_euxfel_metadata(packet: &[u8], euxfel_meta: Value) -> Result<Vec<u
     Ok(out)
 }
 
+/// Inspect a processor packet to check whether an `open_image` / `open_project` / `new_project`
+/// call actually committed a replacement (not an error, cancellation, or deferred modal prompt).
+pub fn packet_committed_replacement(packet: &[u8]) -> bool {
+    if packet.len() < 4 {
+        return false;
+    }
+    let header_len = u32::from_le_bytes(packet[..4].try_into().unwrap()) as usize;
+    if 4 + header_len > packet.len() {
+        return false;
+    }
+    let Ok(header) = serde_json::from_slice::<Value>(&packet[4..4 + header_len]) else {
+        return false;
+    };
+    let Some(result) = header.get("result") else {
+        return false;
+    };
+    if result["ok"].as_bool() != Some(true) {
+        return false;
+    }
+    if result["cancelled"].as_bool() == Some(true)
+        || result["needsSourceSelection"].as_bool() == Some(true)
+        || result["confirmCalibrationReset"].as_bool() == Some(true)
+        || result["needsDecision"].as_bool() == Some(true)
+    {
+        return false;
+    }
+    true
+}
+
+pub struct EuxfelMetaWorker {
+    config: EuxfelConfig,
+    start_dir: PathBuf,
+    root: Option<PathBuf>,
+    worker: Mutex<Option<EuxfelWorker>>,
+}
+
+impl EuxfelMetaWorker {
+    pub fn new(config: EuxfelConfig, start_dir: PathBuf, root: Option<PathBuf>) -> Self {
+        Self {
+            config,
+            start_dir,
+            root,
+            worker: Mutex::new(None),
+        }
+    }
+
+    pub fn enabled(&self) -> bool {
+        self.config.enabled
+    }
+
+    pub fn start_dir(&self) -> &Path {
+        &self.start_dir
+    }
+
+    pub fn root(&self) -> Option<&Path> {
+        self.root.as_deref()
+    }
+
+    pub fn call(&self, mut request: Value) -> Result<Value, String> {
+        if let Some(root) = &self.root
+            && let Some(obj) = request.as_object_mut()
+        {
+            obj.insert("root".into(), json!(root.to_string_lossy()));
+        }
+        let mut guard = self.worker.lock().unwrap();
+        if guard.is_none() {
+            *guard = Some(EuxfelWorker::spawn(&self.config)?);
+        }
+        let result = guard.as_mut().unwrap().call(&request);
+        if result.is_err() {
+            *guard = None;
+        }
+        result
+    }
+
+    pub fn close(&self) {
+        let _ = self.worker.lock().unwrap().take();
+    }
+}
+
+fn validate_data_type(raw: Option<String>) -> Result<String, (StatusCode, String)> {
+    let data = raw
+        .unwrap_or_else(|| "all".into())
+        .trim()
+        .to_ascii_lowercase();
+    if data != "all" && data != "proc" && data != "raw" {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "data must be 'all', 'proc', or 'raw'.".into(),
+        ));
+    }
+    Ok(data)
+}
+
+async fn call_meta_worker(
+    meta: std::sync::Arc<EuxfelMetaWorker>,
+    request: Value,
+    fallback_err: &'static str,
+) -> Result<Json<Value>, (StatusCode, String)> {
+    if !meta.enabled() {
+        return Err((
+            StatusCode::NOT_IMPLEMENTED,
+            "EXtra-data integration is not enabled on this server.".into(),
+        ));
+    }
+    let reply = tokio::task::spawn_blocking(move || meta.call(request))
+        .await
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+        .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+
+    if reply["ok"].as_bool() != Some(true) {
+        let msg = reply["error"].as_str().unwrap_or(fallback_err).to_owned();
+        let status = if reply["forbidden"].as_bool() == Some(true) {
+            StatusCode::FORBIDDEN
+        } else {
+            StatusCode::BAD_REQUEST
+        };
+        return Err((status, msg));
+    }
+    Ok(Json(reply))
+}
+
+pub async fn list_proposals(
+    State(meta): State<std::sync::Arc<EuxfelMetaWorker>>,
+) -> Result<Json<Value>, (StatusCode, String)> {
+    let start_dir = meta.start_dir().to_string_lossy().into_owned();
+    call_meta_worker(
+        meta,
+        json!({
+            "op": "list_proposals",
+            "startDir": start_dir,
+        }),
+        "Failed to list EuXFEL proposals.",
+    )
+    .await
+}
+
 #[derive(Deserialize)]
 pub struct ListRunsQuery {
     pub proposal: u64,
@@ -274,47 +455,168 @@ pub struct ListRunsQuery {
 }
 
 pub async fn list_runs(
-    State(config): State<EuxfelConfig>,
+    State(meta): State<std::sync::Arc<EuxfelMetaWorker>>,
     Query(query): Query<ListRunsQuery>,
 ) -> Result<Json<Value>, (StatusCode, String)> {
-    if !config.enabled {
-        return Err((
-            StatusCode::NOT_IMPLEMENTED,
-            "EXtra-data integration is not enabled on this server.".into(),
-        ));
-    }
-    let data = query
-        .data
-        .unwrap_or_else(|| "proc".into())
-        .trim()
-        .to_ascii_lowercase();
-    if data != "proc" && data != "raw" {
-        return Err((
-            StatusCode::BAD_REQUEST,
-            "data must be 'proc' or 'raw'.".into(),
-        ));
-    }
-    let proposal = query.proposal;
-    let reply = tokio::task::spawn_blocking(move || {
-        let mut worker = EuxfelWorker::spawn(&config)?;
-        worker.call(&json!({
+    let data = validate_data_type(query.data)?;
+    call_meta_worker(
+        meta,
+        json!({
             "op": "list_runs",
-            "proposal": proposal,
+            "proposal": query.proposal,
             "data": data,
-        }))
-    })
+        }),
+        "Failed to list EuXFEL runs.",
+    )
     .await
-    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
-    .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+}
 
-    if reply["ok"].as_bool() != Some(true) {
-        return Err((
-            StatusCode::BAD_REQUEST,
-            reply["error"]
-                .as_str()
-                .unwrap_or("Failed to list EuXFEL runs.")
-                .to_owned(),
-        ));
+#[derive(Deserialize)]
+pub struct InspectRunQuery {
+    pub proposal: Option<u64>,
+    pub run: Option<u64>,
+    pub data: Option<String>,
+    pub path: Option<String>,
+}
+
+pub async fn inspect_run(
+    State(meta): State<std::sync::Arc<EuxfelMetaWorker>>,
+    Query(query): Query<InspectRunQuery>,
+) -> Result<Json<Value>, (StatusCode, String)> {
+    let data = validate_data_type(query.data)?;
+    let mut req = json!({
+        "op": "inspect_run",
+        "data": data,
+    });
+    if let Some(proposal) = query.proposal {
+        req["proposal"] = json!(proposal);
     }
-    Ok(Json(reply))
+    if let Some(run) = query.run {
+        req["run"] = json!(run);
+    }
+    if let Some(path) = query.path {
+        let trimmed = path.trim();
+        if !trimmed.is_empty() {
+            if trimmed.contains('\0') {
+                return Err((StatusCode::BAD_REQUEST, "Path contains NUL byte.".into()));
+            }
+            if let Some(root) = meta.root() {
+                let validated = crate::fs_api::validate_path_within_root(trimmed, root)?;
+                req["path"] = json!(validated.to_string_lossy());
+            } else {
+                req["path"] = json!(trimmed);
+            }
+        }
+    }
+    call_meta_worker(meta, req, "Failed to inspect EuXFEL run.").await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn disabled_config() -> EuxfelConfig {
+        EuxfelConfig {
+            python: None,
+            worker_script: None,
+            enabled: false,
+        }
+    }
+
+    #[test]
+    fn set_active_if_generation_is_atomic_against_clear_active() {
+        let bridge = EuxfelSessionBridge::new(disabled_config(), None);
+        let gen0 = bridge.generation();
+        assert!(bridge.set_active_if_generation(
+            gen0,
+            ActiveEuxfel {
+                display_path: "/gpfs/r0500".into(),
+                selected_source: "VAREX::image".into(),
+                frame: 0,
+                frames: 10,
+            },
+            json!({ "run": 500 }),
+        ));
+        assert!(bridge.active().is_some());
+        bridge.clear_active();
+        assert!(bridge.active().is_none());
+        assert!(bridge.last_meta().is_none());
+        // Stale generation must not resurrect cleared state.
+        assert!(!bridge.set_active_if_generation(
+            gen0,
+            ActiveEuxfel {
+                display_path: "/gpfs/r0500".into(),
+                selected_source: "VAREX::image".into(),
+                frame: 1,
+                frames: 10,
+            },
+            json!({ "run": 500 }),
+        ));
+        assert!(bridge.active().is_none());
+    }
+
+    #[test]
+    fn inject_euxfel_metadata_preserves_trailing_binary_buffers() {
+        let header = serde_json::to_vec(&json!({
+            "result": { "ok": true },
+            "buffers": [{ "id": "b1", "length": 4 }]
+        }))
+        .unwrap();
+        let mut packet = Vec::new();
+        packet.extend_from_slice(&(header.len() as u32).to_le_bytes());
+        packet.extend_from_slice(&header);
+        packet.extend_from_slice(&[1, 2, 3, 4]);
+
+        let out = inject_euxfel_metadata(&packet, json!({ "run": 42 })).unwrap();
+        let hlen = u32::from_le_bytes(out[..4].try_into().unwrap()) as usize;
+        let parsed: Value = serde_json::from_slice(&out[4..4 + hlen]).unwrap();
+        assert_eq!(parsed["result"]["euxfel"]["run"], json!(42));
+        assert_eq!(&out[4 + hlen..], &[1, 2, 3, 4]);
+    }
+
+    #[test]
+    fn packet_committed_replacement_distinguishes_deferred_prompts() {
+        let make = |res: Value| {
+            let hdr = serde_json::to_vec(&json!({ "result": res, "buffers": [] })).unwrap();
+            let mut pkt = Vec::new();
+            pkt.extend_from_slice(&(hdr.len() as u32).to_le_bytes());
+            pkt.extend_from_slice(&hdr);
+            pkt
+        };
+        assert!(packet_committed_replacement(&make(json!({ "ok": true }))));
+        assert!(!packet_committed_replacement(&make(json!({ "ok": false }))));
+        assert!(!packet_committed_replacement(&make(
+            json!({ "ok": true, "needsSourceSelection": true })
+        )));
+        assert!(!packet_committed_replacement(&make(
+            json!({ "ok": true, "confirmCalibrationReset": true })
+        )));
+        assert!(!packet_committed_replacement(&make(
+            json!({ "ok": true, "cancelled": true })
+        )));
+    }
+
+    #[tokio::test]
+    async fn inspect_run_rejects_paths_outside_root_jail() {
+        let tmp = std::env::temp_dir().join(format!("dioptas-euxfel-test-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&tmp);
+        let meta = std::sync::Arc::new(EuxfelMetaWorker::new(
+            disabled_config(),
+            tmp.clone(),
+            Some(tmp.clone()),
+        ));
+        let err = inspect_run(
+            State(meta),
+            Query(InspectRunQuery {
+                proposal: None,
+                run: None,
+                data: Some("all".into()),
+                path: Some("/etc/passwd".into()),
+            }),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.0, StatusCode::FORBIDDEN);
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
 }

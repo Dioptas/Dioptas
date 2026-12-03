@@ -164,6 +164,7 @@ impl SessionPool {
         key: &str,
         processor_cfg: &ProcessorConfig,
         euxfel_cfg: &euxfel::EuxfelConfig,
+        root: Option<PathBuf>,
     ) -> Result<SessionLease, String> {
         let mut evicted = Vec::new();
         {
@@ -205,7 +206,7 @@ impl SessionPool {
                 .await;
         }
 
-        let euxfel = Arc::new(euxfel::EuxfelSessionBridge::new(euxfel_cfg.clone()));
+        let euxfel = Arc::new(euxfel::EuxfelSessionBridge::new(euxfel_cfg.clone(), root));
         let live = Arc::new(LiveSession {
             processor,
             euxfel,
@@ -320,6 +321,7 @@ struct AppState {
     processor: ProcessorConfig,
     fs: fs_api::FsConfig,
     euxfel: euxfel::EuxfelConfig,
+    euxfel_meta: Arc<euxfel::EuxfelMetaWorker>,
     sessions: Arc<SessionPool>,
     auth: AuthConfig,
     allow_custom_commands: bool,
@@ -334,6 +336,12 @@ impl axum::extract::FromRef<AppState> for fs_api::FsConfig {
 impl axum::extract::FromRef<AppState> for euxfel::EuxfelConfig {
     fn from_ref(state: &AppState) -> Self {
         state.euxfel.clone()
+    }
+}
+
+impl axum::extract::FromRef<AppState> for Arc<euxfel::EuxfelMetaWorker> {
+    fn from_ref(state: &AppState) -> Self {
+        state.euxfel_meta.clone()
     }
 }
 
@@ -738,6 +746,7 @@ fn action_supersedes_progressive(action: &str) -> bool {
         action,
         "progress"
             | "pixel"
+            | "integrate"
             | "validation_position"
             | "image_levels"
             | "map_levels"
@@ -1289,6 +1298,117 @@ enum EuxfelAction {
 }
 
 #[allow(clippy::too_many_arguments)]
+async fn send_encoded_reply(
+    req_id: u64,
+    action: &str,
+    packet: Vec<u8>,
+    proc_ms: f64,
+    allow_deflate: bool,
+    allow_bf16: bool,
+    use_progressive: bool,
+    pass_gen: u64,
+    out_tx: &mpsc::Sender<Message>,
+    progressive_gen: &std::sync::atomic::AtomicU64,
+    progressive_msg_id: &std::sync::atomic::AtomicU64,
+    progressive_send_lock: &tokio::sync::Mutex<()>,
+    trace: bool,
+) {
+    let raw_bytes = packet.len();
+    let packet = Arc::new(packet);
+    let packet_for_p1 = packet.clone();
+    let (framed, progressive_specs, bf16_ms, deflate_ms, wire_bytes) =
+        tokio::task::spawn_blocking(move || {
+            frame_reply_timed(
+                req_id,
+                &packet_for_p1,
+                allow_deflate,
+                allow_bf16,
+                use_progressive,
+            )
+        })
+        .await
+        .unwrap_or_else(|_| {
+            (
+                frame_reply(
+                    req_id,
+                    &metadata_packet(json!({ "ok": false, "error": "Compression worker failed" })),
+                    false,
+                    false,
+                ),
+                Vec::new(),
+                0.0,
+                0.0,
+                0,
+            )
+        });
+    let chunks = framed.len();
+    let t_send = std::time::Instant::now();
+    send_reply_frames(out_tx, framed).await;
+    let send_ms = t_send.elapsed().as_secs_f64() * 1000.0;
+    if trace && raw_bytes >= 32 * 1024 {
+        eprintln!(
+            "[dioptas-web] action={} proc={:.1}ms bf16={:.1}ms deflate={:.1}ms queue={:.1}ms raw={:.2}MB wire={:.2}MB chunks={} prog={}",
+            action,
+            proc_ms,
+            bf16_ms,
+            deflate_ms,
+            send_ms,
+            raw_bytes as f64 / (1024.0 * 1024.0),
+            wire_bytes as f64 / (1024.0 * 1024.0),
+            chunks,
+            !progressive_specs.is_empty(),
+        );
+    }
+    if !progressive_specs.is_empty() {
+        // Serialize progressive sends per socket so chunked passes
+        // from concurrent replies can never interleave on `out_tx`.
+        let _send_guard = progressive_send_lock.lock().await;
+        'passes: for pass in [2u8, 3u8] {
+            if progressive_gen.load(std::sync::atomic::Ordering::Acquire) != pass_gen {
+                if trace {
+                    eprintln!(
+                        "[dioptas-web] progressive pass={} cancelled (superseded)",
+                        pass
+                    );
+                }
+                break;
+            }
+            for spec in &progressive_specs {
+                if progressive_gen.load(std::sync::atomic::Ordering::Acquire) != pass_gen {
+                    break 'passes;
+                }
+                let spec_c = spec.clone();
+                let pkt_c = packet.clone();
+                let stream_id =
+                    progressive_msg_id.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let Ok((p_frames, p_deflate_ms, p_wire)) = tokio::task::spawn_blocking(move || {
+                    let body = encode_progressive_pass(&spec_c, &pkt_c, pass);
+                    frame_body_timed(stream_id, &body, allow_deflate, true)
+                })
+                .await
+                else {
+                    break 'passes;
+                };
+                let p_chunks = p_frames.len();
+                if !send_reply_frames_cancellable(out_tx, p_frames, progressive_gen, pass_gen).await
+                {
+                    break 'passes;
+                }
+                if trace {
+                    eprintln!(
+                        "[dioptas-web] progressive pass={} deflate={:.1}ms wire={:.2}MB chunks={}",
+                        pass,
+                        p_deflate_ms,
+                        p_wire as f64 / (1024.0 * 1024.0),
+                        p_chunks,
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn run_euxfel_step(
     euxfel_bridge: Arc<euxfel::EuxfelSessionBridge>,
     session: Arc<ProcessorSession>,
@@ -1296,22 +1416,27 @@ async fn run_euxfel_step(
     action: EuxfelAction,
     expected_gen: u64,
     defer_integration: bool,
+    requested_products: Option<Value>,
     cached_buffers: Vec<String>,
     cached_products: Option<Value>,
-) -> Vec<u8> {
+) -> (Vec<u8>, Option<u64>) {
     // Hold per-session lock across (worker temp write -> processor open_external_frame)
     // so rapid clicks compute from the latest frame and never unlink an unread temp file.
     let _guard = euxfel_bridge.step_lock.lock().await;
     if euxfel_bridge.generation() != expected_gen {
-        return metadata_packet(json!({ "ok": true, "cancelled": true }));
+        return (
+            metadata_packet(json!({ "ok": true, "cancelled": true })),
+            None,
+        );
     }
 
     let worker_req = match action {
         EuxfelAction::Direct(val) => val,
         EuxfelAction::StepFrame { direction, step } => {
             let Some(act) = euxfel_bridge.active() else {
-                return metadata_packet(
-                    json!({ "ok": false, "error": "No EuXFEL run is active." }),
+                return (
+                    metadata_packet(json!({ "ok": false, "error": "No EuXFEL run is active." })),
+                    None,
                 );
             };
             let target =
@@ -1320,16 +1445,18 @@ async fn run_euxfel_step(
         }
         EuxfelAction::JumpFrame { frame } => {
             let Some(act) = euxfel_bridge.active() else {
-                return metadata_packet(
-                    json!({ "ok": false, "error": "No EuXFEL run is active." }),
+                return (
+                    metadata_packet(json!({ "ok": false, "error": "No EuXFEL run is active." })),
+                    None,
                 );
             };
             json!({ "op": "get_frame", "source": act.selected_source, "frame": frame })
         }
         EuxfelAction::SelectSource { dataset } => {
             let Some(act) = euxfel_bridge.active() else {
-                return metadata_packet(
-                    json!({ "ok": false, "error": "No EuXFEL run is active." }),
+                return (
+                    metadata_packet(json!({ "ok": false, "error": "No EuXFEL run is active." })),
+                    None,
                 );
             };
             let source = if dataset.is_empty() {
@@ -1347,20 +1474,33 @@ async fn run_euxfel_step(
     let bridge_clone = euxfel_bridge.clone();
     let reply = match tokio::task::spawn_blocking(move || bridge_clone.call(worker_req)).await {
         Ok(Ok(val)) => val,
-        Ok(Err(error)) => return metadata_packet(json!({ "ok": false, "error": error })),
-        Err(error) => return metadata_packet(json!({ "ok": false, "error": error.to_string() })),
+        Ok(Err(error)) => {
+            return (
+                metadata_packet(json!({ "ok": false, "error": error })),
+                None,
+            );
+        }
+        Err(error) => {
+            return (
+                metadata_packet(json!({ "ok": false, "error": error.to_string() })),
+                None,
+            );
+        }
     };
 
     if reply["ok"].as_bool() != Some(true) || reply["unchanged"].as_bool() == Some(true) {
-        return metadata_packet(reply);
+        return (metadata_packet(reply), None);
     }
     // Re-check generation right before mutating dioptas-processor so a slow poll
     // can never overwrite a local file or project opened while GPFS was busy.
     if euxfel_bridge.generation() != expected_gen {
-        return metadata_packet(json!({ "ok": true, "cancelled": true }));
+        return (
+            metadata_packet(json!({ "ok": true, "cancelled": true })),
+            None,
+        );
     }
     // Only cancel in-flight progressive passes once we actually have a new frame to load.
-    progressive_gen.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+    let my_gen = progressive_gen.fetch_add(1, std::sync::atomic::Ordering::AcqRel) + 1;
 
     let data_path = reply["dataPath"].as_str().unwrap_or("").to_owned();
     let display_path = reply["displayPath"].as_str().unwrap_or("").to_owned();
@@ -1380,6 +1520,9 @@ async fn run_euxfel_step(
     if defer_integration {
         ext_payload["defer_integration"] = json!(true);
     }
+    if let Some(products) = requested_products {
+        ext_payload["requested_products"] = products;
+    }
 
     let packet = match session
         .call(
@@ -1391,7 +1534,12 @@ async fn run_euxfel_step(
         .await
     {
         Ok(packet) => packet,
-        Err(error) => return metadata_packet(json!({ "ok": false, "error": error })),
+        Err(error) => {
+            return (
+                metadata_packet(json!({ "ok": false, "error": error })),
+                None,
+            );
+        }
     };
 
     if !euxfel_bridge.set_active_if_generation(
@@ -1404,10 +1552,14 @@ async fn run_euxfel_step(
         },
         reply["euxfel"].clone(),
     ) {
-        return metadata_packet(json!({ "ok": true, "cancelled": true }));
+        return (
+            metadata_packet(json!({ "ok": true, "cancelled": true })),
+            None,
+        );
     }
 
-    euxfel::inject_euxfel_metadata(&packet, reply["euxfel"].clone()).unwrap_or(packet)
+    let out = euxfel::inject_euxfel_metadata(&packet, reply["euxfel"].clone()).unwrap_or(packet);
+    (out, Some(my_gen))
 }
 
 async fn handle_socket(
@@ -1420,7 +1572,12 @@ async fn handle_socket(
 ) {
     let lease = match state
         .sessions
-        .get_or_spawn(&session_key, &state.processor, &state.euxfel)
+        .get_or_spawn(
+            &session_key,
+            &state.processor,
+            &state.euxfel,
+            state.fs.root.clone(),
+        )
         .await
     {
         Ok(lease) => lease,
@@ -1508,6 +1665,7 @@ async fn handle_socket(
 
                 // 1. Explicit EuXFEL commands (only when enabled).
                 let defer_integration = payload["defer_integration"].as_bool().unwrap_or(false);
+                let requested_products = payload.get("requested_products").cloned();
                 let mut euxfel_action: Option<EuxfelAction> = None;
                 match req.action.as_str() {
                     "euxfel_open_run" | "euxfel_configure" | "euxfel_step_run"
@@ -1516,6 +1674,15 @@ async fn handle_socket(
                             let packet = metadata_packet(json!({
                                 "ok": false,
                                 "error": "EXtra-data integration is not enabled on this server."
+                            }));
+                            send_reply_frames(&out_tx, frame_reply(req.id, &packet, false, false))
+                                .await;
+                            continue;
+                        }
+                        if !payload.is_object() {
+                            let packet = metadata_packet(json!({
+                                "ok": false,
+                                "error": "EuXFEL command payload must be a JSON object."
                             }));
                             send_reply_frames(&out_tx, frame_reply(req.id, &packet, false, false))
                                 .await;
@@ -1581,18 +1748,15 @@ async fn handle_socket(
                         }
                     }
                     "integration_navigation" if euxfel_bridge.active().is_some() => {
-                        let target = payload["target"].as_str().unwrap_or("image");
-                        if target == "frame" {
-                            if let Some(frame) = payload["frame"].as_u64() {
-                                euxfel_action = Some(EuxfelAction::JumpFrame { frame });
-                            } else {
-                                let direction = payload["direction"].as_i64().unwrap_or(1);
-                                let step = payload["step"].as_i64().unwrap_or(1).max(1);
-                                euxfel_action = Some(EuxfelAction::StepFrame { direction, step });
-                            }
-                        } else {
-                            let direction = payload["direction"].as_i64().unwrap_or(1);
-                            euxfel_action = Some(EuxfelAction::StepRun { direction });
+                        if let Some(frame) = payload["frame"].as_u64() {
+                            // `integration_navigation.frame` is 1-based (`1..=frames`),
+                            // while `euxfel_worker.py` uses 0-based frame indices.
+                            euxfel_action = Some(EuxfelAction::JumpFrame {
+                                frame: frame.saturating_sub(1),
+                            });
+                        } else if let Some(direction) = payload["direction"].as_i64() {
+                            let step = payload["step"].as_i64().unwrap_or(1).max(1);
+                            euxfel_action = Some(EuxfelAction::StepFrame { direction, step });
                         }
                     }
                     "open_image" => {
@@ -1613,34 +1777,43 @@ async fn handle_socket(
                     let euxfel_bridge = euxfel_bridge.clone();
                     let session = session.clone();
                     let progressive_gen = progressive_gen.clone();
+                    let progressive_msg_id = progressive_msg_id.clone();
+                    let progressive_send_lock = progressive_send_lock.clone();
                     let out_tx = out_tx.clone();
+                    let action_name = req.action.clone();
+                    let trace = std::env::var_os("DIOPTAS_WEB_TRACE").is_some();
                     tokio::spawn(async move {
-                        let packet = run_euxfel_step(
+                        let t_start = std::time::Instant::now();
+                        let (packet, pass_gen) = run_euxfel_step(
                             euxfel_bridge,
                             session,
-                            progressive_gen,
+                            progressive_gen.clone(),
                             action,
                             expected_gen,
                             defer_integration,
+                            requested_products,
                             req.cached_buffers,
                             req.cached_products,
                         )
                         .await;
-                        let framed = tokio::task::spawn_blocking(move || {
-                            frame_reply(req.id, &packet, allow_deflate, allow_bf16)
-                        })
-                        .await
-                        .unwrap_or_else(|_| {
-                            frame_reply(
-                                req.id,
-                                &metadata_packet(
-                                    json!({ "ok": false, "error": "Compression worker failed" }),
-                                ),
-                                false,
-                                false,
-                            )
-                        });
-                        send_reply_frames(&out_tx, framed).await;
+                        let proc_ms = t_start.elapsed().as_secs_f64() * 1000.0;
+                        let use_progressive = allow_progressive && pass_gen.is_some();
+                        send_encoded_reply(
+                            req.id,
+                            &action_name,
+                            packet,
+                            proc_ms,
+                            allow_deflate,
+                            allow_bf16,
+                            use_progressive,
+                            pass_gen.unwrap_or(0),
+                            &out_tx,
+                            &progressive_gen,
+                            &progressive_msg_id,
+                            &progressive_send_lock,
+                            trace,
+                        )
+                        .await;
                     });
                     continue;
                 }
@@ -1655,18 +1828,14 @@ async fn handle_socket(
                     continue;
                 }
 
-                // 3. Dispatching a real non-EuXFEL image/project clears any active or
-                // in-flight EuXFEL run unconditionally so an in-flight `euxfel_open_run`
-                // cannot race and overwrite the newly opened local image/project.
-                let mut cleared_euxfel = false;
-                if matches!(
+                // 3. Serialize non-EuXFEL image/project replacements with `euxfel_bridge.step_lock`
+                // so an in-flight `open_external_frame` cannot overwrite a newly opened local file,
+                // and only clear active EuXFEL state if the replacement actually committed (not a
+                // failed open or deferred source/calibration-reset confirmation prompt).
+                let replaces_image_or_project = matches!(
                     req.action.as_str(),
                     "open_image" | "new_project" | "open_project"
-                ) {
-                    euxfel_bridge.clear_active();
-                    cleared_euxfel = true;
-                }
-
+                );
                 let state_euxfel_meta = if req.action == "state" {
                     euxfel_bridge.last_meta()
                 } else {
@@ -1674,6 +1843,7 @@ async fn handle_socket(
                 };
 
                 let session = session.clone();
+                let euxfel_bridge_for_task = euxfel_bridge.clone();
                 let out_tx = out_tx.clone();
                 let progressive_gen = progressive_gen.clone();
                 let progressive_msg_id = progressive_msg_id.clone();
@@ -1684,10 +1854,19 @@ async fn handle_socket(
                 } else {
                     progressive_gen.load(std::sync::atomic::Ordering::Acquire)
                 };
-                let use_progressive = allow_progressive && req.action != "progress";
+                let use_progressive = allow_progressive
+                    && !matches!(
+                        req.action.as_str(),
+                        "progress" | "integrate" | "display_products"
+                    );
                 let trace = std::env::var_os("DIOPTAS_WEB_TRACE").is_some();
                 tokio::spawn(async move {
                     let t_start = std::time::Instant::now();
+                    let _step_guard = if replaces_image_or_project {
+                        Some(euxfel_bridge_for_task.step_lock.lock().await)
+                    } else {
+                        None
+                    };
                     let mut packet = match session
                         .call(
                             &req.action,
@@ -1701,119 +1880,30 @@ async fn handle_socket(
                         Err(error) => metadata_packet(json!({ "ok": false, "error": error })),
                     };
                     let proc_ms = t_start.elapsed().as_secs_f64() * 1000.0;
-                    if cleared_euxfel {
+                    if replaces_image_or_project && euxfel::packet_committed_replacement(&packet) {
+                        euxfel_bridge_for_task.clear_active();
                         packet =
                             euxfel::inject_euxfel_metadata(&packet, Value::Null).unwrap_or(packet);
                     } else if let Some(meta) = state_euxfel_meta {
                         packet = euxfel::inject_euxfel_metadata(&packet, meta).unwrap_or(packet);
                     }
-                    let raw_bytes = packet.len();
-                    let packet = Arc::new(packet);
-                    let packet_for_p1 = packet.clone();
-                    let (framed, progressive_specs, bf16_ms, deflate_ms, wire_bytes) =
-                        tokio::task::spawn_blocking(move || {
-                            frame_reply_timed(
-                                req.id,
-                                &packet_for_p1,
-                                allow_deflate,
-                                allow_bf16,
-                                use_progressive,
-                            )
-                        })
-                        .await
-                        .unwrap_or_else(|_| {
-                            (
-                                frame_reply(
-                                    req.id,
-                                    &metadata_packet(
-                                        json!({ "ok": false, "error": "Compression worker failed" }),
-                                    ),
-                                    false,
-                                    false,
-                                ),
-                                Vec::new(),
-                                0.0,
-                                0.0,
-                                0,
-                            )
-                        });
-                    let chunks = framed.len();
-                    let t_send = std::time::Instant::now();
-                    send_reply_frames(&out_tx, framed).await;
-                    let send_ms = t_send.elapsed().as_secs_f64() * 1000.0;
-                    if trace && raw_bytes >= 32 * 1024 {
-                        eprintln!(
-                            "[dioptas-web] action={} proc={:.1}ms bf16={:.1}ms deflate={:.1}ms queue={:.1}ms raw={:.2}MB wire={:.2}MB chunks={} prog={}",
-                            req.action,
-                            proc_ms,
-                            bf16_ms,
-                            deflate_ms,
-                            send_ms,
-                            raw_bytes as f64 / (1024.0 * 1024.0),
-                            wire_bytes as f64 / (1024.0 * 1024.0),
-                            chunks,
-                            !progressive_specs.is_empty(),
-                        );
-                    }
-                    if !progressive_specs.is_empty() {
-                        // Serialize progressive sends per socket so chunked passes
-                        // from concurrent replies can never interleave on `out_tx`.
-                        let _send_guard = progressive_send_lock.lock().await;
-                        let pass_gen = my_gen;
-                        'passes: for pass in [2u8, 3u8] {
-                            if progressive_gen.load(std::sync::atomic::Ordering::Acquire)
-                                != pass_gen
-                            {
-                                if trace {
-                                    eprintln!(
-                                        "[dioptas-web] progressive pass={} cancelled (superseded)",
-                                        pass
-                                    );
-                                }
-                                break;
-                            }
-                            for spec in &progressive_specs {
-                                if progressive_gen.load(std::sync::atomic::Ordering::Acquire)
-                                    != pass_gen
-                                {
-                                    break 'passes;
-                                }
-                                let spec_c = spec.clone();
-                                let pkt_c = packet.clone();
-                                let stream_id = progressive_msg_id
-                                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                                let Ok((p_frames, p_deflate_ms, p_wire)) =
-                                    tokio::task::spawn_blocking(move || {
-                                        let body = encode_progressive_pass(&spec_c, &pkt_c, pass);
-                                        frame_body_timed(stream_id, &body, allow_deflate, true)
-                                    })
-                                    .await
-                                else {
-                                    break 'passes;
-                                };
-                                let p_chunks = p_frames.len();
-                                if !send_reply_frames_cancellable(
-                                    &out_tx,
-                                    p_frames,
-                                    &progressive_gen,
-                                    pass_gen,
-                                )
-                                .await
-                                {
-                                    break 'passes;
-                                }
-                                if trace {
-                                    eprintln!(
-                                        "[dioptas-web] progressive pass={} deflate={:.1}ms wire={:.2}MB chunks={}",
-                                        pass,
-                                        p_deflate_ms,
-                                        p_wire as f64 / (1024.0 * 1024.0),
-                                        p_chunks,
-                                    );
-                                }
-                            }
-                        }
-                    }
+                    drop(_step_guard);
+                    send_encoded_reply(
+                        req.id,
+                        &req.action,
+                        packet,
+                        proc_ms,
+                        allow_deflate,
+                        allow_bf16,
+                        use_progressive,
+                        my_gen,
+                        &out_tx,
+                        &progressive_gen,
+                        &progressive_msg_id,
+                        &progressive_send_lock,
+                        trace,
+                    )
+                    .await;
                 });
             }
             Message::Ping(payload) => {
@@ -2096,6 +2186,13 @@ async fn main() {
         allowed_hosts,
     };
 
+    let euxfel_meta = Arc::new(euxfel::EuxfelMetaWorker::new(
+        euxfel.clone(),
+        start_dir.clone(),
+        web_root.clone(),
+    ));
+    let shutdown_euxfel_meta = euxfel_meta.clone();
+
     let state = AppState {
         dist_dir,
         processor: ProcessorConfig {
@@ -2109,6 +2206,7 @@ async fn main() {
             home_dir,
         },
         euxfel,
+        euxfel_meta,
         sessions,
         auth,
         allow_custom_commands: cli.allow_custom_commands,
@@ -2129,7 +2227,9 @@ async fn main() {
             "/api/upload",
             post(fs_api::upload_file).layer(DefaultBodyLimit::max(512 * 1024 * 1024)),
         )
+        .route("/api/euxfel/proposals", get(euxfel::list_proposals))
         .route("/api/euxfel/runs", get(euxfel::list_runs))
+        .route("/api/euxfel/run-sources", get(euxfel::inspect_run))
         .route("/ws", get(ws_upgrade))
         .layer(middleware::from_fn_with_state(
             state.clone(),
@@ -2155,6 +2255,7 @@ async fn main() {
             .await
             .expect("dioptas-web server error");
         shutdown_sessions.checkpoint_and_close_all().await;
+        let _ = tokio::task::spawn_blocking(move || shutdown_euxfel_meta.close()).await;
         let _ = std::fs::remove_file(&socket_path);
         return;
     }
@@ -2176,6 +2277,7 @@ async fn main() {
         .await
         .expect("dioptas-web server error");
     shutdown_sessions.checkpoint_and_close_all().await;
+    let _ = tokio::task::spawn_blocking(move || shutdown_euxfel_meta.close()).await;
 }
 
 #[cfg(test)]

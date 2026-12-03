@@ -14,10 +14,12 @@ import {
 } from "lucide-react";
 import { Button, Dialog, Input, Portal, Select } from "./ui";
 import {
+  getEuxfelState,
   isEuxfelEnabled,
   isWebHost,
   registerServerFileChooser,
   resolveWebUrl,
+  type EuxfelSourceInfo,
   type WebChooserRequest,
   type WebChooserResult,
 } from "./webTransport";
@@ -45,13 +47,53 @@ interface ActivePrompt {
   resolve: (selection: WebChooserResult) => void;
 }
 
+interface EuxfelProposalEntry {
+  proposal: number;
+  name: string;
+  instrument: string;
+  cycle: string;
+  path: string;
+  archived?: boolean;
+}
+
 interface EuxfelRunEntry {
   run: number;
   name: string;
   path: string;
+  hasProc?: boolean;
+  hasRaw?: boolean;
+  archived?: boolean;
+  modifiedMs?: number | null;
+  hasVarex?: boolean;
+  hasJungfrau?: boolean;
+  jungfrauCount?: number;
+  jungfrauCalibrated?: boolean;
+  detectors?: string[];
+}
+
+interface EuxfelInspectResult {
+  proposal: number | null;
+  run: number | null;
+  data: string;
+  label: string;
+  path: string | null;
+  trainCount: number;
+  creationDate: string | null;
+  ppEdges?: number;
+  hasShots?: boolean | null;
+  firstShotFrame?: number | null;
+  sources: EuxfelSourceInfo[];
+  emptySources: EuxfelSourceInfo[];
 }
 
 const EUXFEL_PROPOSAL_KEY = "dioptas.web.euxfel.proposal";
+const EUXFEL_DATA_TYPE_KEY = "dioptas.web.euxfel.dataType";
+const EUXFEL_SOURCE_KEY = "dioptas.web.euxfel.preferredSource";
+const EUXFEL_DETECTOR_KEY = "dioptas.web.euxfel.preferredDetector";
+const DIALOG_TAB_KEY = "dioptas.web.dialog.tab";
+
+type EuxfelDataType = "all" | "proc" | "raw";
+type EuxfelDetectorPref = "auto" | "varex" | "jungfrau";
 
 type SortKey = "name" | "modified" | "size";
 type SortDir = "asc" | "desc";
@@ -200,18 +242,77 @@ function ServerFileDialogModal({
   onDone: (selection: WebChooserResult, visitedDir?: string) => void;
 }) {
   const showEuxfelTab = isEuxfelEnabled() && request.allowEuxfel;
-  const [tab, setTab] = useState<"files" | "euxfel">("files");
+  const activeEuxfel = showEuxfelTab ? getEuxfelState() : null;
+  const [tab, setTab] = useState<"files" | "euxfel">(() => {
+    if (!showEuxfelTab) return "files";
+    if (request.initialTab === "euxfel" || request.initialTab === "files") {
+      return request.initialTab;
+    }
+    if (activeEuxfel) return "euxfel";
+    try {
+      const saved = localStorage.getItem(DIALOG_TAB_KEY);
+      if (saved === "files" || saved === "euxfel") return saved;
+    } catch {
+      /* ignore */
+    }
+    return "euxfel";
+  });
+  const [euxfelProposals, setEuxfelProposals] = useState<EuxfelProposalEntry[]>(
+    [],
+  );
   const [proposalInput, setProposalInput] = useState(() => {
+    if (activeEuxfel?.proposal) return String(activeEuxfel.proposal);
     try {
       return localStorage.getItem(EUXFEL_PROPOSAL_KEY) ?? "";
     } catch {
       return "";
     }
   });
-  const [euxfelDataType, setEuxfelDataType] = useState<"proc" | "raw">("proc");
+  const [euxfelDataType, setEuxfelDataType] = useState<EuxfelDataType>(() => {
+    const activeData = activeEuxfel?.data;
+    if (activeData === "all" || activeData === "proc" || activeData === "raw") {
+      return activeData;
+    }
+    try {
+      const saved = localStorage.getItem(EUXFEL_DATA_TYPE_KEY);
+      if (saved === "all" || saved === "proc" || saved === "raw") return saved;
+    } catch {
+      /* ignore */
+    }
+    return "all";
+  });
   const [euxfelRuns, setEuxfelRuns] = useState<EuxfelRunEntry[]>([]);
+  const [loadedRunsMeta, setLoadedRunsMeta] = useState<{
+    proposal: number;
+    data: EuxfelDataType;
+  } | null>(null);
   const [euxfelRunSearch, setEuxfelRunSearch] = useState("");
+  const [euxfelDetectorPref, setEuxfelDetectorPref] =
+    useState<EuxfelDetectorPref>(() => {
+      try {
+        const saved = localStorage.getItem(EUXFEL_DETECTOR_KEY);
+        if (saved === "varex" || saved === "jungfrau" || saved === "auto") {
+          return saved;
+        }
+      } catch {
+        /* ignore */
+      }
+      return "auto";
+    });
   const [selectedRun, setSelectedRun] = useState<EuxfelRunEntry | null>(null);
+  const [runInspection, setRunInspection] =
+    useState<EuxfelInspectResult | null>(null);
+  const [inspectLoading, setInspectLoading] = useState(false);
+  const [inspectError, setInspectError] = useState("");
+  const [selectedSource, setSelectedSource] = useState<string>(() => {
+    if (activeEuxfel?.selectedSource) return activeEuxfel.selectedSource;
+    try {
+      return localStorage.getItem(EUXFEL_SOURCE_KEY) ?? "";
+    } catch {
+      return "";
+    }
+  });
+  const [showOtherCameras, setShowOtherCameras] = useState(false);
   const [euxfelRunPath, setEuxfelRunPath] = useState("");
   const [euxfelLoading, setEuxfelLoading] = useState(false);
   const [euxfelError, setEuxfelError] = useState("");
@@ -235,6 +336,23 @@ function ServerFileDialogModal({
   const lastClickIndexRef = useRef<number | null>(null);
   const fetchSeqRef = useRef(0);
   const euxfelSeqRef = useRef(0);
+  const inspectSeqRef = useRef(0);
+  const fetchAbortRef = useRef<AbortController | null>(null);
+  const euxfelAbortRef = useRef<AbortController | null>(null);
+  const inspectAbortRef = useRef<AbortController | null>(null);
+  const euxfelBootstrappedRef = useRef(false);
+  const selectedSourceRef = useRef(selectedSource);
+  selectedSourceRef.current = selectedSource;
+  const detectorPrefRef = useRef(euxfelDetectorPref);
+  detectorPrefRef.current = euxfelDetectorPref;
+
+  useEffect(() => {
+    return () => {
+      fetchAbortRef.current?.abort();
+      euxfelAbortRef.current?.abort();
+      inspectAbortRef.current?.abort();
+    };
+  }, []);
 
   const activeFilter = request.filters[filterIndex];
   const isFolderMode = request.kind === "pickFolder";
@@ -248,6 +366,9 @@ function ServerFileDialogModal({
       fallbackOnFailure = false,
     ) => {
       const seq = ++fetchSeqRef.current;
+      fetchAbortRef.current?.abort();
+      const controller = new AbortController();
+      fetchAbortRef.current = controller;
       setLoading(true);
       setError("");
       setOverwriteTarget(null);
@@ -261,7 +382,7 @@ function ServerFileDialogModal({
         }
         if (showHidden) url.searchParams.set("show_hidden", "true");
 
-        const res = await fetch(url.toString());
+        const res = await fetch(url.toString(), { signal: controller.signal });
         if (!res.ok) {
           if (fallbackOnFailure && targetPath) {
             // Stale initial directory (e.g. removed folder): fall back to server startDir.
@@ -277,7 +398,12 @@ function ServerFileDialogModal({
         setSelectedPaths(preserveSelection ?? []);
         lastClickIndexRef.current = null;
       } catch (err) {
-        if (seq !== fetchSeqRef.current) return;
+        if (
+          seq !== fetchSeqRef.current ||
+          (err instanceof DOMException && err.name === "AbortError")
+        ) {
+          return;
+        }
         setError(err instanceof Error ? err.message : String(err));
       } finally {
         if (seq === fetchSeqRef.current) setLoading(false);
@@ -287,9 +413,10 @@ function ServerFileDialogModal({
   );
 
   useEffect(() => {
+    if (tab !== "files") return;
     void fetchDir(pathInput || initialDirectory, undefined, !listing);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [filterIndex, showHidden]);
+  }, [tab, filterIndex, showHidden]);
 
   const currentDir = listing?.path ?? pathInput;
   const isBookmarked = Boolean(currentDir && bookmarks.includes(currentDir));
@@ -433,27 +560,104 @@ function ServerFileDialogModal({
     link.remove();
   };
 
+  const switchTab = (next: "files" | "euxfel") => {
+    setTab(next);
+    try {
+      localStorage.setItem(DIALOG_TAB_KEY, next);
+    } catch {
+      /* ignore */
+    }
+  };
+
+  const inspectEuxfelRun = useCallback(
+    async (
+      propNum: number | null,
+      runEntry: EuxfelRunEntry,
+      dataType: EuxfelDataType,
+    ) => {
+      const seq = ++inspectSeqRef.current;
+      inspectAbortRef.current?.abort();
+      const controller = new AbortController();
+      inspectAbortRef.current = controller;
+      setInspectLoading(true);
+      setInspectError("");
+      try {
+        const url = resolveWebUrl("api/euxfel/run-sources");
+        if (propNum && propNum > 0) {
+          url.searchParams.set("proposal", String(propNum));
+          url.searchParams.set("run", String(runEntry.run));
+        } else {
+          url.searchParams.set("path", runEntry.path);
+        }
+        url.searchParams.set("data", dataType);
+        const res = await fetch(url.toString(), { signal: controller.signal });
+        if (!res.ok) {
+          const text = await res.text();
+          throw new Error(text || `HTTP ${res.status}`);
+        }
+        const data = (await res.json()) as EuxfelInspectResult;
+        if (seq !== inspectSeqRef.current) return;
+        setRunInspection(data);
+        const sources = data.sources ?? [];
+        const detPref = detectorPrefRef.current;
+        const preferred = selectedSourceRef.current;
+        const prefSourceObj = sources.find((s) => s.dataset === preferred);
+        if (
+          prefSourceObj &&
+          (detPref === "auto" || prefSourceObj.detector === detPref)
+        ) {
+          setSelectedSource(prefSourceObj.dataset);
+        } else if (detPref !== "auto") {
+          const detMatch = sources.find((s) => s.detector === detPref);
+          setSelectedSource(detMatch?.dataset ?? "");
+        } else if (sources.length > 0) {
+          setSelectedSource(sources[0].dataset);
+        } else {
+          setSelectedSource("");
+        }
+      } catch (err) {
+        if (
+          seq !== inspectSeqRef.current ||
+          (err instanceof DOMException && err.name === "AbortError")
+        ) {
+          return;
+        }
+        setInspectError(err instanceof Error ? err.message : String(err));
+        setRunInspection(null);
+      } finally {
+        if (seq === inspectSeqRef.current) setInspectLoading(false);
+      }
+    },
+    [],
+  );
+
   const fetchEuxfelRuns = useCallback(
-    async (propText: string, dataType: "proc" | "raw") => {
+    async (propText: string, dataType: EuxfelDataType) => {
       const cleaned = propText.trim().replace(/^p/i, "");
       const num = Number(cleaned);
       if (!cleaned || !Number.isInteger(num) || num <= 0) {
-        setEuxfelError("Enter a valid numeric proposal number (e.g. 3045).");
+        setEuxfelError("Enter a valid numeric proposal number (e.g. 11658).");
         return;
       }
       try {
         localStorage.setItem(EUXFEL_PROPOSAL_KEY, String(num));
+        localStorage.setItem(EUXFEL_DATA_TYPE_KEY, dataType);
       } catch {
         /* ignore */
       }
       const seq = ++euxfelSeqRef.current;
+      euxfelAbortRef.current?.abort();
+      const controller = new AbortController();
+      euxfelAbortRef.current = controller;
       setEuxfelLoading(true);
       setEuxfelError("");
+      setRunInspection(null);
+      setInspectError("");
       try {
         const url = resolveWebUrl("api/euxfel/runs");
         url.searchParams.set("proposal", String(num));
         url.searchParams.set("data", dataType);
-        const res = await fetch(url.toString());
+        const res = await fetch(url.toString(), { signal: controller.signal });
         if (!res.ok) {
           const text = await res.text();
           throw new Error(text || `HTTP ${res.status}`);
@@ -462,49 +666,223 @@ function ServerFileDialogModal({
         if (seq !== euxfelSeqRef.current) return;
         const runs = data.runs ?? [];
         setEuxfelRuns(runs);
-        setSelectedRun(runs[runs.length - 1] ?? null);
+        setLoadedRunsMeta({ proposal: num, data: dataType });
+        const activeState = getEuxfelState();
+        const currentRunNum =
+          activeState?.proposal === num ? activeState.run : null;
+        const initialRun =
+          (currentRunNum != null
+            ? runs.find((r) => r.run === currentRunNum)
+            : null) ??
+          runs[runs.length - 1] ??
+          null;
+        setSelectedRun(initialRun);
+        if (initialRun) {
+          void inspectEuxfelRun(num, initialRun, dataType);
+        }
       } catch (err) {
-        if (seq !== euxfelSeqRef.current) return;
+        if (
+          seq !== euxfelSeqRef.current ||
+          (err instanceof DOMException && err.name === "AbortError")
+        ) {
+          return;
+        }
         setEuxfelError(err instanceof Error ? err.message : String(err));
         setEuxfelRuns([]);
+        setLoadedRunsMeta(null);
         setSelectedRun(null);
       } finally {
         if (seq === euxfelSeqRef.current) setEuxfelLoading(false);
       }
     },
-    [],
+    [inspectEuxfelRun],
   );
+
+  useEffect(() => {
+    if (!showEuxfelTab || tab !== "euxfel" || euxfelBootstrappedRef.current) {
+      return;
+    }
+    const controller = new AbortController();
+    let cancelled = false;
+    const bootstrap = async () => {
+      let initialProposal = proposalInput.trim();
+      try {
+        const res = await fetch(
+          resolveWebUrl("api/euxfel/proposals").toString(),
+          { signal: controller.signal },
+        );
+        if (res.ok && !cancelled) {
+          const data = (await res.json()) as {
+            defaultProposal?: number | null;
+            proposals?: EuxfelProposalEntry[];
+          };
+          if (Array.isArray(data.proposals)) {
+            setEuxfelProposals(data.proposals);
+          }
+          if (!initialProposal && data.defaultProposal && euxfelSeqRef.current === 0) {
+            initialProposal = String(data.defaultProposal);
+            setProposalInput(initialProposal);
+          }
+        }
+      } catch {
+        // Proposal discovery is best-effort; user can always enter a proposal manually.
+      }
+      if (!cancelled) {
+        euxfelBootstrappedRef.current = true;
+        if (initialProposal && euxfelSeqRef.current === 0) {
+          void fetchEuxfelRuns(initialProposal, euxfelDataType);
+        }
+      }
+    };
+    void bootstrap();
+    return () => {
+      cancelled = true;
+      controller.abort();
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [showEuxfelTab, tab]);
+
+  const selectDetectorPref = (next: EuxfelDetectorPref) => {
+    setEuxfelDetectorPref(next);
+    try {
+      localStorage.setItem(EUXFEL_DETECTOR_KEY, next);
+    } catch {
+      /* ignore */
+    }
+    const sources = runInspection?.sources ?? [];
+    if (next === "auto") {
+      if (!selectedSource && sources.length > 0) {
+        setSelectedSource(sources[0].dataset);
+      }
+      return;
+    }
+    const match = sources.find((s) => s.detector === next);
+    setSelectedSource(match?.dataset ?? "");
+  };
 
   const visibleEuxfelRuns = useMemo(() => {
     const q = euxfelRunSearch.trim().toLowerCase();
-    const list = q
-      ? euxfelRuns.filter(
-          (r) =>
-            r.name.toLowerCase().includes(q) || String(r.run).includes(q),
-        )
-      : euxfelRuns;
+    const list = euxfelRuns.filter((r) => {
+      if (!q) return true;
+      return (
+        r.name.toLowerCase().includes(q) ||
+        String(r.run).includes(q) ||
+        (r.detectors ?? []).some((d) => d.toLowerCase().includes(q))
+      );
+    });
     return [...list].reverse();
   }, [euxfelRuns, euxfelRunSearch]);
 
-  const openSelectedEuxfelRun = () => {
-    const directPath = euxfelRunPath.trim();
-    if (directPath) {
-      onDone({ euxfelRun: { path: directPath, data: euxfelDataType } }, currentDir);
-      return;
+  const inspectedXrdSources = useMemo(
+    () => (runInspection?.sources ?? []).filter((s) => s.category === "xrd"),
+    [runInspection],
+  );
+  const inspectedOtherSources = useMemo(
+    () => (runInspection?.sources ?? []).filter((s) => s.category !== "xrd"),
+    [runInspection],
+  );
+  const inspectedEmptySources = useMemo(
+    () => runInspection?.emptySources ?? [],
+    [runInspection],
+  );
+
+  const selectedSourceInfo = useMemo(
+    () =>
+      (runInspection?.sources ?? []).find(
+        (s) => s.dataset === selectedSource,
+      ) ?? null,
+    [runInspection, selectedSource],
+  );
+
+  const commitEuxfelRun = (
+    runEntry: EuxfelRunEntry,
+    sourceDataset?: string,
+    explicitDetectorOverride?: "varex" | "jungfrau",
+  ) => {
+    const boundProp = loadedRunsMeta?.proposal;
+    const boundData = loadedRunsMeta?.data ?? euxfelDataType;
+    const inspectedMatchesRun =
+      runInspection?.run === runEntry.run &&
+      (boundProp == null || runInspection?.proposal === boundProp);
+    const chosenSource =
+      sourceDataset ??
+      (inspectedMatchesRun && selectedSource ? selectedSource : undefined);
+    const chosenDetector =
+      explicitDetectorOverride ??
+      (sourceDataset
+        ? undefined
+        : euxfelDetectorPref !== "auto"
+          ? euxfelDetectorPref
+          : undefined);
+    if (chosenSource) {
+      try {
+        localStorage.setItem(EUXFEL_SOURCE_KEY, chosenSource);
+      } catch {
+        /* ignore */
+      }
     }
-    if (!selectedRun) return;
-    const propNum = Number(proposalInput.trim().replace(/^p/i, ""));
+    const chosenSourceObj = inspectedMatchesRun
+      ? (runInspection?.sources ?? []).find((s) => s.dataset === chosenSource)
+      : undefined;
+    const openingRawVarex = Boolean(
+      chosenSourceObj
+        ? chosenSourceObj.detector === "varex" && !chosenSourceObj.calibrated
+        : chosenDetector === "varex",
+    );
+    const initialDefaults = !activeEuxfel
+      ? {
+          pulsePicker: { enabled: true, check: true },
+          ...(openingRawVarex
+            ? { autoDark: { enabled: true, frames: 5 } }
+            : {}),
+        }
+      : {};
     onDone(
       {
         euxfelRun: {
-          proposal: Number.isInteger(propNum) && propNum > 0 ? propNum : undefined,
-          run: selectedRun.run,
-          data: euxfelDataType,
-          path: selectedRun.path,
+          proposal:
+            boundProp != null && Number.isInteger(boundProp) && boundProp > 0
+              ? boundProp
+              : undefined,
+          run: runEntry.run,
+          data: boundData,
+          path: runEntry.path,
+          source: chosenSource,
+          detector: chosenDetector,
+          ...initialDefaults,
         },
       },
       currentDir,
     );
+  };
+
+  const openSelectedEuxfelRun = () => {
+    const directPath = euxfelRunPath.trim();
+    if (directPath) {
+      const initialDefaults = !activeEuxfel
+        ? {
+            pulsePicker: { enabled: true, check: true },
+            ...(euxfelDetectorPref === "varex"
+              ? { autoDark: { enabled: true, frames: 5 } }
+              : {}),
+          }
+        : {};
+      onDone(
+        {
+          euxfelRun: {
+            path: directPath,
+            data: euxfelDataType,
+            detector:
+              euxfelDetectorPref !== "auto" ? euxfelDetectorPref : undefined,
+            ...initialDefaults,
+          },
+        },
+        currentDir,
+      );
+      return;
+    }
+    if (!selectedRun) return;
+    commitEuxfelRun(selectedRun);
   };
 
   const confirm = async () => {
@@ -643,7 +1021,9 @@ function ServerFileDialogModal({
 
   const confirmLabel =
     tab === "euxfel"
-      ? "Open Run"
+      ? selectedSourceInfo && !euxfelRunPath.trim()
+        ? `Open ${selectedSourceInfo.label}`
+        : "Open Run"
       : isFolderMode
         ? "Choose folder"
         : isSaveMode
@@ -673,17 +1053,17 @@ function ServerFileDialogModal({
           <div className="server-file-tabs">
             <Button
               type="button"
-              variant={tab === "files" ? "primary" : undefined}
-              onClick={() => setTab("files")}
+              variant={tab === "euxfel" ? "primary" : undefined}
+              onClick={() => switchTab("euxfel")}
             >
-              Files
+              EuXFEL Run
             </Button>
             <Button
               type="button"
-              variant={tab === "euxfel" ? "primary" : undefined}
-              onClick={() => setTab("euxfel")}
+              variant={tab === "files" ? "primary" : undefined}
+              onClick={() => switchTab("files")}
             >
-              EuXFEL Run
+              Files
             </Button>
           </div>
         )}
@@ -691,12 +1071,22 @@ function ServerFileDialogModal({
 
       {tab === "euxfel" ? (
         <>
-          <div className="server-file-toolbar">
+          <div className="server-file-toolbar server-file-euxfel-toolbar">
             <Input
+              className="server-file-euxfel-proposal-input"
               aria-label="EuXFEL proposal number"
-              placeholder="Proposal (e.g. 3045)"
+              placeholder="Proposal (e.g. 11658)"
               value={proposalInput}
-              onChange={(e) => setProposalInput(e.target.value)}
+              onChange={(e) => {
+                const nextVal = e.target.value;
+                setProposalInput(nextVal);
+                const parsed = Number(nextVal.trim().replace(/^p/i, ""));
+                if (loadedRunsMeta && parsed !== loadedRunsMeta.proposal) {
+                  setSelectedRun(null);
+                  setRunInspection(null);
+                  setInspectError("");
+                }
+              }}
               onKeyDown={(e) => {
                 if (e.key === "Enter") {
                   e.preventDefault();
@@ -704,30 +1094,66 @@ function ServerFileDialogModal({
                 }
               }}
             />
+            {euxfelProposals.length > 0 && (
+              <Select
+                aria-label="Detected EuXFEL proposals"
+                className="server-file-euxfel-proposal-select"
+                value={
+                  euxfelProposals.some(
+                    (p) =>
+                      String(p.proposal) ===
+                      proposalInput.trim().replace(/^p/i, ""),
+                  )
+                    ? proposalInput.trim().replace(/^p/i, "")
+                    : ""
+                }
+                onChange={(e) => {
+                  const val = e.target.value;
+                  if (!val) return;
+                  setProposalInput(val);
+                  void fetchEuxfelRuns(val, euxfelDataType);
+                }}
+              >
+                <option value="">Beamtimes…</option>
+                {euxfelProposals.map((p) => (
+                  <option key={p.proposal} value={String(p.proposal)}>
+                    {p.name}
+                    {p.instrument ? ` · ${p.instrument}` : ""}
+                    {p.cycle ? ` (${p.cycle})` : ""}
+                    {p.archived ? " · archived" : ""}
+                  </option>
+                ))}
+              </Select>
+            )}
             <Select
               aria-label="EuXFEL data type"
               value={euxfelDataType}
               onChange={(e) => {
-                const next = e.target.value === "raw" ? "raw" : "proc";
+                const rawVal = e.target.value;
+                const next: EuxfelDataType =
+                  rawVal === "proc" || rawVal === "raw" ? rawVal : "all";
                 setEuxfelDataType(next);
                 if (proposalInput.trim()) {
                   void fetchEuxfelRuns(proposalInput, next);
                 }
               }}
             >
-              <option value="proc">proc</option>
-              <option value="raw">raw</option>
+              <option value="all">all (proc + raw)</option>
+              <option value="proc">proc only</option>
+              <option value="raw">raw only</option>
             </Select>
             <Button
               type="button"
-              variant="primary"
+              aria-label="Refresh proposal runs"
+              title="Refresh proposal runs"
               disabled={euxfelLoading || !proposalInput.trim()}
               onClick={() => void fetchEuxfelRuns(proposalInput, euxfelDataType)}
             >
-              {euxfelLoading ? "Loading…" : "List Runs"}
+              <RefreshCw size={15} />
             </Button>
             <Button
               type="button"
+              variant="primary"
               disabled={euxfelLoading || !proposalInput.trim()}
               title="Open the newest run in this proposal"
               onClick={() => {
@@ -735,19 +1161,33 @@ function ServerFileDialogModal({
                   proposalInput.trim().replace(/^p/i, ""),
                 );
                 if (!Number.isInteger(propNum) || propNum <= 0) {
-                  setEuxfelError("Enter a valid numeric proposal (e.g. 3045).");
+                  setEuxfelError("Enter a valid numeric proposal (e.g. 11658).");
                   return;
                 }
                 try {
                   localStorage.setItem(EUXFEL_PROPOSAL_KEY, String(propNum));
+                  localStorage.setItem(EUXFEL_DATA_TYPE_KEY, euxfelDataType);
                 } catch {
                   // ignore
                 }
+                const initialDefaults = !activeEuxfel
+                  ? {
+                      pulsePicker: { enabled: true, check: true },
+                      ...(euxfelDetectorPref === "varex"
+                        ? { autoDark: { enabled: true, frames: 5 } }
+                        : {}),
+                    }
+                  : {};
                 onDone(
                   {
                     euxfelRun: {
                       proposal: propNum,
                       data: euxfelDataType,
+                      detector:
+                        euxfelDetectorPref !== "auto"
+                          ? euxfelDetectorPref
+                          : undefined,
+                      ...initialDefaults,
                     },
                   },
                   currentDir,
@@ -756,13 +1196,57 @@ function ServerFileDialogModal({
             >
               Open Latest
             </Button>
+          </div>
+
+          <div className="server-file-search-row server-file-euxfel-filters">
             <Input
-              className="server-file-path-input"
+              className="server-file-search-input"
               aria-label="Filter runs"
-              placeholder="Filter run #…"
+              placeholder="Filter run # or detector…"
               value={euxfelRunSearch}
               onChange={(e) => setEuxfelRunSearch(e.target.value)}
             />
+            {euxfelRunSearch && (
+              <Button
+                type="button"
+                aria-label="Clear run filter"
+                title="Clear run filter"
+                onClick={() => setEuxfelRunSearch("")}
+              >
+                <X size={14} />
+              </Button>
+            )}
+            <div className="server-file-euxfel-det-filters" role="group" aria-label="Preferred detector to open">
+              {(
+                [
+                  ["auto", "Auto"],
+                  ["varex", "Varex"],
+                  ["jungfrau", "Jungfrau"],
+                ] as const
+              ).map(([key, label]) => (
+                <Button
+                  key={key}
+                  type="button"
+                  variant={euxfelDetectorPref === key ? "primary" : undefined}
+                  aria-pressed={euxfelDetectorPref === key}
+                  title={
+                    key === "auto"
+                      ? "Automatically pick the primary XRD detector in each run"
+                      : `Always select and open ${label} when opening a run`
+                  }
+                  onClick={() => selectDetectorPref(key)}
+                >
+                  {label}
+                </Button>
+              ))}
+            </div>
+            <span className="server-file-euxfel-count">
+              {euxfelRuns.length > 0
+                ? visibleEuxfelRuns.length === euxfelRuns.length
+                  ? `${euxfelRuns.length} runs`
+                  : `${visibleEuxfelRuns.length} / ${euxfelRuns.length}`
+                : ""}
+            </span>
           </div>
 
           {euxfelError && (
@@ -771,59 +1255,330 @@ function ServerFileDialogModal({
             </div>
           )}
 
-          <div className="server-file-euxfel-list" role="listbox" aria-label="EuXFEL runs">
-            {visibleEuxfelRuns.length > 0 ? (
-              visibleEuxfelRuns.map((entry) => {
-                const selected = selectedRun?.run === entry.run;
-                return (
-                  <div
-                    key={entry.path}
-                    role="option"
-                    aria-selected={selected}
-                    tabIndex={0}
-                    className={`server-file-row is-dir${selected ? " selected" : ""}`}
-                    onClick={() => {
-                      setSelectedRun(entry);
-                      setEuxfelRunPath("");
-                    }}
-                    onDoubleClick={() => {
-                      setSelectedRun(entry);
-                      setEuxfelRunPath("");
-                      const propNum = Number(
-                        proposalInput.trim().replace(/^p/i, ""),
-                      );
-                      onDone(
-                        {
-                          euxfelRun: {
-                            proposal:
-                              Number.isInteger(propNum) && propNum > 0
-                                ? propNum
-                                : undefined,
-                            run: entry.run,
-                            data: euxfelDataType,
-                            path: entry.path,
-                          },
-                        },
-                        currentDir,
-                      );
-                    }}
-                  >
-                    <span className="server-file-row-icon">
-                      <Folder size={15} />
-                    </span>
-                    <span className="server-file-row-name">{entry.name}</span>
-                    <span className="server-file-row-date">{euxfelDataType}</span>
-                    <span className="server-file-row-size">Run {entry.run}</span>
-                  </div>
-                );
-              })
-            ) : (
-              <div className="server-file-empty">
-                {euxfelLoading
-                  ? "Scanning proposal runs…"
-                  : "Enter a proposal number and click List Runs, or enter a run directory below."}
+          <div className="server-file-euxfel-body">
+            <div className="server-file-main">
+              <div className="server-file-euxfel-columns">
+                <span>Run</span>
+                <span>Detectors</span>
+                <span className="server-file-col-right">Data</span>
+                <span className="server-file-col-right">Modified</span>
               </div>
-            )}
+              <div
+                className="server-file-list"
+                role="listbox"
+                aria-label="EuXFEL runs"
+              >
+                {visibleEuxfelRuns.length > 0 ? (
+                  visibleEuxfelRuns.map((entry, idx) => {
+                    const selected = selectedRun?.run === entry.run;
+                    const dataTag = entry.archived
+                      ? entry.hasProc
+                        ? "proc · arc"
+                        : "archived"
+                      : entry.hasProc && entry.hasRaw
+                        ? "proc + raw"
+                        : entry.hasProc
+                          ? "proc"
+                          : entry.hasRaw
+                            ? "raw"
+                            : loadedRunsMeta?.data ?? euxfelDataType;
+                    const selectRunEntry = (target: EuxfelRunEntry) => {
+                      setSelectedRun(target);
+                      setEuxfelRunPath("");
+                      void inspectEuxfelRun(
+                        loadedRunsMeta?.proposal ?? null,
+                        target,
+                        loadedRunsMeta?.data ?? euxfelDataType,
+                      );
+                    };
+                    return (
+                      <div
+                        key={`${entry.run}-${entry.path}`}
+                        role="option"
+                        aria-selected={selected}
+                        tabIndex={0}
+                        className={`server-file-euxfel-row${selected ? " selected" : ""}`}
+                        onClick={() => selectRunEntry(entry)}
+                        onDoubleClick={() => {
+                          setSelectedRun(entry);
+                          setEuxfelRunPath("");
+                          commitEuxfelRun(entry);
+                        }}
+                        onKeyDown={(e) => {
+                          if (e.key === "Enter") {
+                            e.preventDefault();
+                            commitEuxfelRun(entry);
+                          } else if (e.key === " ") {
+                            e.preventDefault();
+                            selectRunEntry(entry);
+                          } else if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+                            e.preventDefault();
+                            const delta = e.key === "ArrowDown" ? 1 : -1;
+                            const nextEntry = visibleEuxfelRuns[idx + delta];
+                            if (nextEntry) {
+                              selectRunEntry(nextEntry);
+                              const sibling =
+                                delta > 0
+                                  ? e.currentTarget.nextElementSibling
+                                  : e.currentTarget.previousElementSibling;
+                              if (sibling instanceof HTMLElement) sibling.focus();
+                            }
+                          }
+                        }}
+                      >
+                        <span className="server-file-euxfel-run-name">
+                          {entry.name}
+                        </span>
+                        <span
+                          className="server-file-euxfel-run-detectors"
+                          title={(entry.detectors ?? []).join(", ")}
+                        >
+                          {entry.detectors && entry.detectors.length > 0
+                            ? entry.detectors.join(" · ")
+                            : "—"}
+                        </span>
+                        <span className="server-file-row-date">{dataTag}</span>
+                        <span className="server-file-row-date">
+                          {formatModified(entry.modifiedMs ?? null)}
+                        </span>
+                      </div>
+                    );
+                  })
+                ) : (
+                  <div className="server-file-empty">
+                    {euxfelLoading
+                      ? `Scanning runs in proposal ${proposalInput.trim() || "…"}…`
+                      : euxfelRuns.length > 0
+                        ? "No runs match your filter."
+                        : "Enter a proposal number and press Enter, or enter a run directory below."}
+                  </div>
+                )}
+              </div>
+            </div>
+
+            <div className="server-file-euxfel-inspector" aria-label="Detectors in selected run">
+              <div className="server-file-euxfel-inspector-header">
+                <span className="server-file-euxfel-inspector-title">
+                  {selectedRun ? `Detectors in ${selectedRun.name}` : "Detectors"}
+                </span>
+                {runInspection && (
+                  <span className="server-file-euxfel-inspector-meta">
+                    {runInspection.trainCount.toLocaleString("en-US")} trains
+                    {runInspection.hasShots === true
+                      ? runInspection.firstShotFrame != null
+                        ? ` · PPU from #${runInspection.firstShotFrame}`
+                        : " · PPU active"
+                      : runInspection.hasShots === false
+                        ? " · No PPU shots (dark)"
+                        : ""}
+                  </span>
+                )}
+              </div>
+              <div className="server-file-euxfel-inspector-body">
+                {inspectLoading ? (
+                  <div className="server-file-empty">
+                    Inspecting run with EXtra-data…
+                  </div>
+                ) : inspectError ? (
+                  <div role="alert" className="server-file-error">
+                    {inspectError}
+                  </div>
+                ) : !selectedRun ? (
+                  <div className="server-file-empty">
+                    Select a run to view its Varex &amp; Jungfrau detectors.
+                  </div>
+                ) : runInspection ? (
+                  <>
+                    {inspectedXrdSources.length > 0 && (
+                      <div className="server-file-euxfel-section">
+                        <div className="server-file-places-heading">
+                          XRD Detectors
+                        </div>
+                        <div role="listbox" aria-label="XRD Detectors">
+                          {inspectedXrdSources.map((src, idx) => {
+                            const isSelected = selectedSource === src.dataset;
+                            return (
+                              <div
+                                key={src.dataset}
+                                role="option"
+                                aria-selected={isSelected}
+                                tabIndex={0}
+                                className={`server-file-euxfel-source${isSelected ? " selected" : ""}`}
+                                title={src.dataset}
+                                onClick={() => {
+                                  setSelectedSource(src.dataset);
+                                  setEuxfelRunPath("");
+                                }}
+                                onDoubleClick={() => {
+                                  setSelectedSource(src.dataset);
+                                  setEuxfelRunPath("");
+                                  commitEuxfelRun(selectedRun, src.dataset);
+                                }}
+                                onKeyDown={(e) => {
+                                  if (e.key === "Enter") {
+                                    e.preventDefault();
+                                    commitEuxfelRun(selectedRun, src.dataset);
+                                  } else if (e.key === " ") {
+                                    e.preventDefault();
+                                    setSelectedSource(src.dataset);
+                                    setEuxfelRunPath("");
+                                  } else if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+                                    e.preventDefault();
+                                    const delta = e.key === "ArrowDown" ? 1 : -1;
+                                    const nextSrc = inspectedXrdSources[idx + delta];
+                                    if (nextSrc) {
+                                      setSelectedSource(nextSrc.dataset);
+                                      setEuxfelRunPath("");
+                                      const sibling =
+                                        delta > 0
+                                          ? e.currentTarget.nextElementSibling
+                                          : e.currentTarget.previousElementSibling;
+                                      if (sibling instanceof HTMLElement) sibling.focus();
+                                    }
+                                  }
+                                }}
+                              >
+                                <div className="server-file-euxfel-source-top">
+                                  <span className="server-file-euxfel-source-label">
+                                    {src.label}
+                                  </span>
+                                  <span className="server-file-euxfel-source-tag">
+                                    {src.calibrated ? "proc" : "raw"}
+                                  </span>
+                                </div>
+                                <div className="server-file-euxfel-source-meta">
+                                  {src.shape[1]} × {src.shape[0]} ·{" "}
+                                  {src.frames.toLocaleString("en-US")}{" "}
+                                  {src.frames === 1 ? "frame" : "frames"}
+                                  {src.pulsesPerEntry && src.pulsesPerEntry > 1
+                                    ? ` (${src.pulsesPerEntry}/train)`
+                                    : ""}
+                                </div>
+                              </div>
+                            );
+                          })}
+                        </div>
+                      </div>
+                    )}
+
+                    {inspectedEmptySources.length > 0 && (
+                      <div className="server-file-euxfel-section">
+                        <div className="server-file-places-heading">
+                          No frames in this run
+                        </div>
+                        {inspectedEmptySources.map((src) => (
+                          <div
+                            key={src.dataset}
+                            className="server-file-euxfel-source is-empty"
+                            title={`${src.dataset} (0 recorded frames)`}
+                          >
+                            <div className="server-file-euxfel-source-top">
+                              <span className="server-file-euxfel-source-label">
+                                {src.label}
+                              </span>
+                              <span className="server-file-euxfel-source-tag">
+                                0 frames
+                              </span>
+                            </div>
+                            <div className="server-file-euxfel-source-meta">
+                              {src.shape[1]} × {src.shape[0]}
+                            </div>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+
+                    {inspectedXrdSources.length === 0 &&
+                      inspectedOtherSources.length === 0 && (
+                        <div className="server-file-empty">
+                          No 2D detector frames in this run
+                          {euxfelDataType === "proc"
+                            ? " (try switching to all or raw)."
+                            : "."}
+                        </div>
+                      )}
+
+                    {inspectedOtherSources.length > 0 && (
+                      <div className="server-file-euxfel-section">
+                        <Button
+                          type="button"
+                          variant="quiet"
+                          className="server-file-euxfel-other-toggle"
+                          aria-expanded={showOtherCameras}
+                          onClick={() => setShowOtherCameras((v) => !v)}
+                        >
+                          {showOtherCameras ? "▾" : "▸"} Other cameras (
+                          {inspectedOtherSources.length})
+                        </Button>
+                        {showOtherCameras && (
+                          <div role="listbox" aria-label="Other cameras">
+                            {inspectedOtherSources.map((src, idx) => {
+                              const isSelected = selectedSource === src.dataset;
+                              return (
+                                <div
+                                  key={src.dataset}
+                                  role="option"
+                                  aria-selected={isSelected}
+                                  tabIndex={0}
+                                  className={`server-file-euxfel-source${isSelected ? " selected" : ""}`}
+                                  title={src.dataset}
+                                  onClick={() => {
+                                    setSelectedSource(src.dataset);
+                                    setEuxfelRunPath("");
+                                  }}
+                                  onDoubleClick={() => {
+                                    setSelectedSource(src.dataset);
+                                    setEuxfelRunPath("");
+                                    commitEuxfelRun(selectedRun, src.dataset);
+                                  }}
+                                  onKeyDown={(e) => {
+                                    if (e.key === "Enter") {
+                                      e.preventDefault();
+                                      commitEuxfelRun(selectedRun, src.dataset);
+                                    } else if (e.key === " ") {
+                                      e.preventDefault();
+                                      setSelectedSource(src.dataset);
+                                      setEuxfelRunPath("");
+                                    } else if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+                                      e.preventDefault();
+                                      const delta = e.key === "ArrowDown" ? 1 : -1;
+                                      const nextSrc = inspectedOtherSources[idx + delta];
+                                      if (nextSrc) {
+                                        setSelectedSource(nextSrc.dataset);
+                                        setEuxfelRunPath("");
+                                        const sibling =
+                                          delta > 0
+                                            ? e.currentTarget.nextElementSibling
+                                            : e.currentTarget.previousElementSibling;
+                                        if (sibling instanceof HTMLElement) sibling.focus();
+                                      }
+                                    }
+                                  }}
+                                >
+                                  <div className="server-file-euxfel-source-top">
+                                    <span className="server-file-euxfel-source-label">
+                                      {src.label}
+                                    </span>
+                                    <span className="server-file-euxfel-source-tag">
+                                      {src.calibrated ? "proc" : "raw"}
+                                    </span>
+                                  </div>
+                                  <div className="server-file-euxfel-source-meta">
+                                    {src.shape[1]} × {src.shape[0]} ·{" "}
+                                    {src.frames.toLocaleString("en-US")}{" "}
+                                    {src.frames === 1 ? "frame" : "frames"}
+                                  </div>
+                                </div>
+                              );
+                            })}
+                          </div>
+                        )}
+                      </div>
+                    )}
+                  </>
+                ) : null}
+              </div>
+            </div>
           </div>
 
           <div className="server-file-save-row">
@@ -831,7 +1586,7 @@ function ServerFileDialogModal({
             <Input
               id="euxfel-run-dir"
               className="server-file-save-input"
-              placeholder="/gpfs/exfel/exp/.../proc/r0042"
+              placeholder="/gpfs/exfel/exp/.../raw/r0051"
               value={euxfelRunPath}
               onChange={(e) => setEuxfelRunPath(e.target.value)}
               onKeyDown={(e) => {
