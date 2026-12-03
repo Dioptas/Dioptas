@@ -101,6 +101,38 @@ def _is_stale(binary: Path | None, *source_roots: Path) -> bool:
     return any(_newest_source_mtime(r) > bin_mtime for r in source_roots)
 
 
+def _publish_binary(built: Path, dest: Path) -> Path:
+    """Atomically install a built binary into `dest` (mode 0755) for shared use."""
+    if built.resolve() == dest.resolve():
+        try:
+            os.chmod(dest, 0o755)
+        except OSError:
+            pass
+        return dest
+    try:
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        tmp = dest.with_name(f".{dest.name}.{os.getpid()}.tmp")
+        shutil.copy2(built, tmp)
+        os.chmod(tmp, 0o755)
+        os.replace(tmp, dest)
+        return dest
+    except OSError as exc:
+        print(f"Warning: could not publish {dest}: {exc}", file=sys.stderr, flush=True)
+        return built
+
+
+def _ensure_world_readable(root: Path) -> None:
+    """Best-effort chmod so shared GPFS/NFS builds stay readable by beamtime users."""
+    for p in (root, *root.rglob("*")):
+        try:
+            mode = p.stat().st_mode
+            want = (mode | 0o555) if p.is_dir() else (mode | 0o444)
+            if want != mode:
+                os.chmod(p, want)
+        except OSError:
+            pass
+
+
 def _find_binary(name: str, profile: str, target_dir: Path) -> Path | None:
     exe = f"{name}.exe" if os.name == "nt" else name
     candidates = [
@@ -130,7 +162,7 @@ def _pick_free_port(host: str, preferred: int) -> int:
 
 
 def _jupyter_public_origin() -> str:
-    for env_key in ("JUPYTERHUB_PUBLIC_URL", "JUPYTER_SERVER_URL", "JUPYTERHUB_HOST"):
+    for env_key in ("JUPYTERHUB_PUBLIC_URL", "JUPYTERHUB_PUBLIC_HUB_URL", "JUPYTERHUB_HOST"):
         raw = os.environ.get(env_key, "").strip()
         if not raw:
             continue
@@ -164,41 +196,84 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--host", default="127.0.0.1", help="Bind host (default: 127.0.0.1)")
     parser.add_argument("--port", type=int, default=8765, help="Bind port (default: 8765, 0 = ephemeral)")
     parser.add_argument("--profile", choices=("release", "debug"), default="release", help="Cargo profile")
-    parser.add_argument("--build", action="store_true", help="Rebuild frontend and dioptas-web before starting")
+    parser.add_argument("--build", action="store_true", help="Rebuild frontend, dioptas-web, and dioptas-processor")
+    parser.add_argument("--build-only", action="store_true", help="Rebuild and publish shared binaries/dist, then exit")
+    parser.add_argument("--no-build", action="store_true", help="Use prebuilt dist/ and binaries without running npm/cargo")
     parser.add_argument("--build-frontend", action="store_true", help="Rebuild frontend (npm run build) before starting")
     parser.add_argument("--build-server", action="store_true", help="Rebuild dioptas-web before starting")
+    parser.add_argument("--build-processor", action="store_true", help="Rebuild dioptas-processor before starting")
     parser.add_argument("--start-dir", default=os.getcwd(), help="Initial server directory (default: cwd)")
     parser.add_argument("--allowed-host", action="append", default=[], help="Extra allowed Host/Origin hostname")
     args = parser.parse_args(argv)
 
-    target_dir = _default_target_dir()
+    build_all = args.build or args.build_only
+    target_dir = REPO_ROOT / "target" if args.no_build else _default_target_dir()
     env = os.environ.copy()
-    env["CARGO_TARGET_DIR"] = str(target_dir)
+    if not args.no_build:
+        env["CARGO_TARGET_DIR"] = str(target_dir)
 
     dist_dir = REPO_ROOT / "dist"
-    if (
-        args.build
+    need_frontend = (
+        build_all
         or args.build_frontend
-        or _is_stale(dist_dir / "index.html", REPO_ROOT / "src")
-    ):
+        or (not args.no_build and _is_stale(dist_dir / "index.html", REPO_ROOT / "src"))
+    )
+    if args.no_build and not (dist_dir / "index.html").is_file():
+        print(
+            f"Error: prebuilt frontend missing at {dist_dir / 'index.html'}. Run with --build-only first.",
+            file=sys.stderr,
+        )
+        return 1
+    if need_frontend:
         print("==> npm run build", flush=True)
         subprocess.run([shutil.which("npm") or "npm", "run", "build"], cwd=REPO_ROOT, env=env, check=True)
+        _ensure_world_readable(dist_dir)
+
+    exe_suffix = ".exe" if os.name == "nt" else ""
+    shared_dir = REPO_ROOT / "target" / args.profile
 
     web_bin = _find_binary("dioptas-web", args.profile, target_dir)
-    if (
-        args.build
+    if args.no_build and web_bin is None:
+        print(
+            "Error: prebuilt dioptas-web binary not found. Run with --build-only first.",
+            file=sys.stderr,
+        )
+        return 1
+    need_server = (
+        build_all
         or args.build_server
-        or _is_stale(web_bin, REPO_ROOT / "web-server" / "src", REPO_ROOT / "contract" / "src")
-    ):
+        or web_bin is None
+        or (
+            not args.no_build
+            and _is_stale(web_bin, REPO_ROOT / "web-server" / "src", REPO_ROOT / "contract" / "src")
+        )
+    )
+    if need_server:
         cargo_cmd = [shutil.which("cargo") or "cargo", "build", "--locked", "-p", "dioptas-web"]
         if args.profile == "release":
             cargo_cmd.append("--release")
         print(f"==> {' '.join(cargo_cmd)} (CARGO_TARGET_DIR={target_dir})", flush=True)
         subprocess.run(cargo_cmd, cwd=REPO_ROOT, env=env, check=True)
-        web_bin = target_dir / args.profile / ("dioptas-web.exe" if os.name == "nt" else "dioptas-web")
+        built_web = target_dir / args.profile / f"dioptas-web{exe_suffix}"
+        web_bin = _publish_binary(built_web, shared_dir / f"dioptas-web{exe_suffix}")
 
     proc_bin = _find_binary("dioptas-processor", args.profile, target_dir)
-    if proc_bin is None:
+    if args.no_build and proc_bin is None:
+        print(
+            "Error: prebuilt dioptas-processor binary not found. Run with --build-only first.",
+            file=sys.stderr,
+        )
+        return 1
+    need_proc = (
+        build_all
+        or args.build_processor
+        or proc_bin is None
+        or (
+            not args.no_build
+            and _is_stale(proc_bin, REPO_ROOT / "backend" / "src", REPO_ROOT / "contract" / "src")
+        )
+    )
+    if need_proc:
         cargo_cmd = [
             shutil.which("cargo") or "cargo",
             "build",
@@ -212,7 +287,12 @@ def main(argv: list[str] | None = None) -> int:
             cargo_cmd.append("--release")
         print(f"==> {' '.join(cargo_cmd)} (CARGO_TARGET_DIR={target_dir})", flush=True)
         subprocess.run(cargo_cmd, cwd=REPO_ROOT, env=env, check=True)
-        proc_bin = target_dir / args.profile / ("dioptas-processor.exe" if os.name == "nt" else "dioptas-processor")
+        built_proc = target_dir / args.profile / f"dioptas-processor{exe_suffix}"
+        proc_bin = _publish_binary(built_proc, shared_dir / f"dioptas-processor{exe_suffix}")
+
+    if args.build_only:
+        print(f"Published shared build:\n  frontend:  {dist_dir / 'index.html'}\n  server:    {web_bin}\n  processor: {proc_bin}", flush=True)
+        return 0
 
     port = _pick_free_port(args.host, args.port)
     token = os.environ.get("DIOPTAS_WEB_TOKEN") or secrets.token_hex(24)
