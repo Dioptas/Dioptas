@@ -150,7 +150,7 @@ fn geometric_edits_are_atomic_and_history_covers_unmask_mode() {
         json!({"operation":"polygon","points":[[1,2],[3,4]]}),
         json!({"operation":"arc","points":[[1,1],[2,2],[3,3],[4,4]]}),
         json!({"operation":"above","threshold":"invalid"}),
-        json!({"operation":"rectangle","points":[[1,1],[8,4]]}),
+        json!({"operation":"rectangle","points":[[1,1],[1e12,4]]}),
         json!({"operation":"invert","erase":1}),
     ] {
         assert_eq!(s.invoke(&request("mask_edit", args)).result["ok"], false);
@@ -158,6 +158,58 @@ fn geometric_edits_are_atomic_and_history_covers_unmask_mode() {
     }
     call(&mut s, "redo_mask", json!({}));
 }
+#[test]
+fn out_of_bounds_mask_shapes_and_strokes_clip_to_detector() {
+    let temp = tempfile::tempdir().unwrap();
+    let p = temp.path().join("counts.tif");
+    image(&p);
+    let mut s = Session::new(root());
+    call(&mut s, "open_image", json!({"path":p}));
+
+    // Rectangle starting outside (-5, -5) and ending inside (2, 2) clips cleanly to [0..2, 0..2].
+    let rect = call(
+        &mut s,
+        "mask_edit",
+        json!({"operation":"rectangle","points":[[-5,-5],[2,2]]}),
+    );
+    assert_eq!(rect.result["state"]["maskedPixels"], 4);
+
+    // Completely off-detector rectangle is a safe no-op.
+    let off = call(
+        &mut s,
+        "mask_edit",
+        json!({"operation":"rectangle","points":[[-10,-10],[-2,-2]]}),
+    );
+    assert_eq!(off.result["state"]["maskedPixels"], 4);
+
+    call(&mut s, "clear_mask", json!({}));
+    // Circle centered outside (-1, 1) with radius 2.5 overlaps detector column 0..=1.
+    let circ = call(
+        &mut s,
+        "mask_edit",
+        json!({"operation":"circle","points":[[-1,1],[1.5,1]]}),
+    );
+    assert!(circ.result["state"]["maskedPixels"].as_u64().unwrap() > 0);
+
+    call(&mut s, "clear_mask", json!({}));
+    // Polygon with all vertices outside the detector covers the entire 5x8 detector.
+    let poly = call(
+        &mut s,
+        "mask_edit",
+        json!({"operation":"polygon","points":[[-5,-5],[10,-5],[10,10],[-5,10]]}),
+    );
+    assert_eq!(poly.result["state"]["maskedPixels"], 40);
+
+    call(&mut s, "clear_mask", json!({}));
+    // Brush stroke centered outside (-1, 1) with radius 2.0 paints pixels inside the detector.
+    let stroke = call(
+        &mut s,
+        "mask_stroke",
+        json!({"points":[[-1.0,1.0]],"radius":2.0,"erase":false}),
+    );
+    assert!(stroke.result["state"]["maskedPixels"].as_u64().unwrap() > 0);
+}
+
 #[test]
 fn transformed_configurations_and_offline_project_caches_are_independent() {
     let temp = tempfile::tempdir().unwrap();

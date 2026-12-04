@@ -93,6 +93,8 @@ export function RasterView({
   resetKey = 0,
   onStroke,
   onHover,
+  onDrawHover,
+  allowOutsideImage = false,
   onResolution,
   cake = false,
   showCakeAzimuthAxis = true,
@@ -145,6 +147,8 @@ export function RasterView({
       yResolution?: number;
     } | null,
   ) => void;
+  onDrawHover?: (point: { x: number; y: number } | null) => void;
+  allowOutsideImage?: boolean;
   onResolution?: (resolution: { x: number; y: number }) => void;
   onPick?: (point: { x: number; y: number }) => void;
   onInspect?: (point: {
@@ -1150,11 +1154,17 @@ export function RasterView({
     const screen = { x: event.clientX - box.left, y: event.clientY - box.top };
     const x = (screen.x - ox) / sx,
       y = raster.fullHeight - (screen.y - oy) / sy;
+    const rawPoint = Number.isFinite(x) && Number.isFinite(y) ? { x, y } : null;
     return {
       screen,
+      rawPoint,
       point:
-        x >= 0 && y >= 0 && x < raster.fullWidth && y < raster.fullHeight
-          ? { x, y }
+        rawPoint &&
+        x >= 0 &&
+        y >= 0 &&
+        x < raster.fullWidth &&
+        y < raster.fullHeight
+          ? rawPoint
           : null,
     };
   }
@@ -1266,16 +1276,19 @@ export function RasterView({
           if (navigation.onPointerDown(event, !brushDrag || !!busy, cake))
             return;
           if (busy || !brushDrag || event.button !== 0) return;
-          const { point, screen } = position(event);
+          const { point, rawPoint, screen } = position(event);
+          const drawPoint = allowOutsideImage ? rawPoint : point;
           event.currentTarget.setPointerCapture(event.pointerId);
           drag.current = { x: screen.x, y: screen.y, points: [] };
-          if (point) addPoint(point);
+          if (drawPoint) addPoint(drawPoint);
         }}
         onPointerMove={(event) => {
           if (profileResize.onPointerMove(event)) return;
           if (cake && axisGesture?.move(event)) return;
-          const { point, screen } = position(event);
+          const { point, rawPoint, screen } = position(event);
+          const drawPoint = allowOutsideImage ? rawPoint : point;
           setCursor(screen);
+          onDrawHover?.(drawPoint);
           if (point) {
             const x = Math.floor(point.x / raster.step),
               y = Math.floor(point.y / raster.step);
@@ -1289,18 +1302,22 @@ export function RasterView({
           } else onHover?.(null);
           if (roiInteraction.onPointerMove(event)) return;
           navigation.onPointerMove(event);
-          if (drag.current && point) addPoint(point);
+          if (drag.current && drawPoint) addPoint(drawPoint);
         }}
         onPointerUp={(event) => {
           if (cake && axisGesture?.finish(event)) return;
           if (roiInteraction.onPointerUp(event)) return;
           const result =
             profileResize.onPointerUp(event) ?? navigation.onPointerUp(event);
-          const { point } = position(event);
-          if (result === "click" && point && !busy) {
-            if (painting) onStroke?.([[point.x, point.y]], tool === "erase");
-            else if (tool === "pick") onPick?.(point);
-            else {
+          const { point, rawPoint } = position(event);
+          const drawPoint = allowOutsideImage ? rawPoint : point;
+          if (result === "click" && !busy) {
+            if (painting) {
+              if (drawPoint)
+                onStroke?.([[drawPoint.x, drawPoint.y]], tool === "erase");
+            } else if (tool === "pick") {
+              if (drawPoint) onPick?.(drawPoint);
+            } else if (point) {
               const value =
                 data[
                   Math.floor(point.y / raster.step) * raster.width +
@@ -1314,7 +1331,7 @@ export function RasterView({
               });
             }
           }
-          if (drag.current && point) addPoint(point);
+          if (drag.current && drawPoint) addPoint(drawPoint);
           const points = drag.current?.points;
           drag.current = null;
           if (event.currentTarget.hasPointerCapture(event.pointerId))
@@ -1337,6 +1354,7 @@ export function RasterView({
         onPointerLeave={() => {
           profileResize.onPointerLeave();
           setCursor(null);
+          onDrawHover?.(null);
           onHover?.(null);
         }}
       />

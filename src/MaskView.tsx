@@ -221,6 +221,7 @@ export function MaskView({
             radius={tools.diameter / 2}
             busy={busy}
             resetKey={resetKey}
+            allowOutsideImage
             onPick={pick}
             overlay={
               points.length
@@ -230,10 +231,8 @@ export function MaskView({
             onImageDoubleClick={() => {
               if (tools.shape === "polygon") finish();
             }}
-            onHover={(p) => {
-              setHover(p ? [p.x, p.y] : null);
-              onHover(p);
-            }}
+            onDrawHover={(p) => setHover(p ? [p.x, p.y] : null)}
+            onHover={onHover}
             onStroke={(points, erase) =>
               void submitDrawing(
                 {

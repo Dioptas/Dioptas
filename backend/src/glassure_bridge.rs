@@ -964,7 +964,8 @@ impl Session {
                 .into());
         }
 
-        let (key, states) = self.collect_combination_inputs("q_A^-1")?;
+        let (key, states) = self.collect_combination_inputs("q_A^-1", false)?;
+        let masks: Vec<&[u8]> = states.iter().map(|s| s.mask.as_slice()).collect();
         let mut wavelengths = Vec::with_capacity(states.len());
         for state in &states {
             let w = validate_wavelength(
@@ -974,9 +975,12 @@ impl Session {
             )?;
             wavelengths.push(w);
         }
-        let reused_plan = self.combination_plans.as_ref().filter(|p| p.key == key);
+        let reused_plan = self
+            .combination_plans
+            .as_ref()
+            .filter(|p| p.can_reuse_for_pattern(&key, &masks));
         let owned_plan = if reused_plan.is_none() {
-            Some(combination::Plans::build(key)?)
+            Some(combination::Plans::build(key, &masks)?)
         } else {
             None
         };
@@ -1057,11 +1061,11 @@ impl Session {
             })
             .collect::<Result<Vec<_>, _>>()?;
 
-        let sub_res = plans.integrate(&sub_images, true, false)?;
+        let sub_res = plans.integrate_pattern(&sub_images, &masks, false)?;
         let (unsub_intensity, bkg_intensity) = if bkg_entries.is_empty() {
             (sub_res.intensity.clone(), None)
         } else {
-            let unsub_res = plans.integrate(&unsub_images, true, false)?;
+            let unsub_res = plans.integrate_pattern(&unsub_images, &masks, false)?;
             if unsub_res.radial != sub_res.radial {
                 return Err("Combined Glassure radial grids diverged.".into());
             }
@@ -1075,7 +1079,7 @@ impl Session {
                         (plane, state.shape, empty_var.clone())
                     })
                     .collect();
-                let res = plans.integrate(&bkg_images, true, false)?;
+                let res = plans.integrate_pattern(&bkg_images, &masks, false)?;
                 if res.radial != sub_res.radial {
                     return Err("Combined Glassure background radial grids diverged.".into());
                 }
