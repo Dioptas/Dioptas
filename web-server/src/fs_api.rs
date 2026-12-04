@@ -713,12 +713,34 @@ pub async fn upload_file(
             format!("Cannot write file: {e}"),
         ));
     }
-    if let Err(e) = tokio::fs::rename(&tmp, &target).await {
-        let _ = tokio::fs::remove_file(&tmp).await;
-        return Err((
-            StatusCode::INTERNAL_SERVER_ERROR,
-            format!("Cannot replace file: {e}"),
-        ));
+    if query.overwrite {
+        if let Err(e) = tokio::fs::rename(&tmp, &target).await {
+            let _ = tokio::fs::remove_file(&tmp).await;
+            return Err((
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("Cannot replace file: {e}"),
+            ));
+        }
+    } else {
+        match tokio::fs::hard_link(&tmp, &target).await {
+            Ok(()) => {
+                let _ = tokio::fs::remove_file(&tmp).await;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                let _ = tokio::fs::remove_file(&tmp).await;
+                return Err((
+                    StatusCode::CONFLICT,
+                    format!("File already exists: {filename}"),
+                ));
+            }
+            Err(e) => {
+                let _ = tokio::fs::remove_file(&tmp).await;
+                return Err((
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("Cannot create file: {e}"),
+                ));
+            }
+        }
     }
     Ok(Json(UploadResult {
         path: target.to_string_lossy().into_owned(),
