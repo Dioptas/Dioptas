@@ -120,6 +120,15 @@ jobs:
           [ -f "${wheels[0]}" ] || { echo "::error::Expected dioptas_jupyter-${pep440}-*.whl in jupyter-wheel artifact"; exit 1; }
           cp "${wheels[@]}" release/
           cat candidates/jupyter-wheel/SHA256SUMS >> release/SHA256SUMS
+      - name: Retain the signed release files
+        uses: actions/upload-artifact@v7
+        with:
+          name: Dioptas-native-release
+          path: |
+            release/
+            !release/release.json
+          if-no-files-found: error
+          retention-days: 14
       - name: Create the GitHub release
         env:
           GH_TOKEN: ${{ github.token }}
@@ -147,10 +156,3 @@ jobs:
           [ "$PUBLISH" = true ] || arguments+=(--draft)
           rm release/release.json
           gh release create "$version" "${arguments[@]}" release/*
-      - name: Retain the published files
-        uses: actions/upload-artifact@v7
-        with:
-          name: Dioptas-native-release
-          path: release/
-          if-no-files-found: error
-          retention-days: 14
