@@ -924,7 +924,7 @@ function ServerFileDialogModal({
       const finalTarget =
         defaultExt && !alreadyHasAllowedExt ? `${target}.${defaultExt}` : target;
 
-      if (overwriteTarget === finalTarget || overwriteTarget === target) {
+      if (overwriteTarget === finalTarget) {
         onDone([finalTarget], currentDir);
         return;
       }
@@ -940,17 +940,6 @@ function ServerFileDialogModal({
           }
           setOverwriteTarget(finalTarget);
           return;
-        }
-        if (finalTarget !== target) {
-          const directStat = await statServerPath(target);
-          if (directStat?.exists) {
-            if (directStat.isDir) {
-              setError("A folder with that name already exists.");
-              return;
-            }
-            setOverwriteTarget(target);
-            return;
-          }
         }
         onDone([finalTarget], currentDir);
       } catch (err) {

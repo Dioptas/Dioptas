@@ -1839,12 +1839,6 @@ async fn handle_socket(
                     req.payload
                 };
                 live.touch();
-                if !matches!(
-                    req.action.as_str(),
-                    "state" | "progress" | "pixel" | "validation_position" | "display_products"
-                ) {
-                    live.recovery_protected.store(false, Ordering::Release);
-                }
 
                 // 0a. Block host-internal recovery/development actions over WebSocket.
                 if is_blocked_ws_action(&req.action) {
@@ -2076,6 +2070,7 @@ async fn handle_socket(
                 let needs_step_lock = replaces_image || replaces_project || is_config_cmd;
 
                 let session = session.clone();
+                let live_for_task = live.clone();
                 let euxfel_bridge_for_task = euxfel_bridge.clone();
                 let out_tx = out_tx.clone();
                 let progressive_gen = progressive_gen.clone();
@@ -2125,6 +2120,14 @@ async fn handle_socket(
                         Err(error) => metadata_packet(json!({ "ok": false, "error": error })),
                     };
                     let proc_ms = t_start.elapsed().as_secs_f64() * 1000.0;
+                    if supersedes
+                        && req.action != "state"
+                        && euxfel::packet_committed_replacement(&packet)
+                    {
+                        live_for_task
+                            .recovery_protected
+                            .store(false, Ordering::Release);
+                    }
                     if replaces_project && euxfel::packet_committed_replacement(&packet) {
                         euxfel_bridge_for_task.clear_active();
                         let active_after = if let Some((idx, count)) =
@@ -2492,15 +2495,31 @@ async fn main() {
     let euxfel =
         euxfel::EuxfelConfig::detect(cli.euxfel_python, cli.euxfel_worker, cli.euxfel, &root_dir);
 
-    // Namespace checkpoints by deployment scope (root/start_dir + transport) so
-    // independent local/Jupyter servers under the same OS account do not collide.
+    // Namespace checkpoints by a deterministic FNV-1a 64-bit hash of deployment
+    // scope (root/start_dir + transport) so independent servers under the same
+    // OS account do not collide and the path stays stable across Rust upgrades.
     let scope_id = {
-        use std::hash::{Hash, Hasher};
-        let mut h = std::collections::hash_map::DefaultHasher::new();
-        web_root.as_ref().unwrap_or(&start_dir).hash(&mut h);
+        let mut h: u64 = 0xcbf29ce484222325;
+        let mut mix = |bytes: &[u8]| {
+            for &b in bytes {
+                h ^= u64::from(b);
+                h = h.wrapping_mul(0x100000001b3);
+            }
+        };
+        mix(web_root
+            .as_ref()
+            .unwrap_or(&start_dir)
+            .to_string_lossy()
+            .as_bytes());
         #[cfg(unix)]
-        cli.unix_socket.is_some().hash(&mut h);
-        format!("{:016x}", h.finish())
+        mix(if cli.unix_socket.is_some() {
+            b"\0unix"
+        } else {
+            b"\0tcp"
+        });
+        #[cfg(not(unix))]
+        mix(b"\0tcp");
+        format!("{h:016x}")
     };
     let checkpoint_dir = std::env::var_os("XDG_CACHE_HOME")
         .map(PathBuf::from)

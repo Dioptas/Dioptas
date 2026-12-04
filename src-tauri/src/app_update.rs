@@ -196,14 +196,13 @@ pub async fn update_apply(
                         .to_string(),
                 );
             }
-            if let Ok(processor) = processor {
-                if let Err(error) = recovery.checkpoint(&processor, true)
-                    && !crate::processor::is_disconnected_error(&error)
-                {
-                    return Err(format!(
-                        "Could not save recovery checkpoint before updating: {error}"
-                    ));
-                }
+            if let Ok(processor) = processor
+                && let Err(error) = recovery.checkpoint(&processor, true)
+                && !crate::processor::is_disconnected_error(&error)
+            {
+                return Err(format!(
+                    "Could not save recovery checkpoint before updating: {error}"
+                ));
             }
             Ok(())
         })
