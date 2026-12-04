@@ -68,6 +68,10 @@ export interface EuxfelRunState {
   nextShotFrame?: number | null;
   frame: number;
   frames: number;
+  averageRun?: boolean;
+  averageFrames?: number | null;
+  averageTrains?: number | null;
+  averageShots?: number | null;
   pulseMode: "step" | "mean" | "sum";
   pulsePicker: EuxfelPulsePickerConfig;
   pulsePickerChannels: string[];
@@ -93,6 +97,7 @@ export interface EuxfelOpenRequest {
   detector?: "varex" | "jungfrau";
   pulsePicker?: Partial<EuxfelPulsePickerConfig>;
   autoDark?: Partial<{ enabled: boolean; frames: number }>;
+  averageRun?: boolean;
 }
 
 export type WebChooserResult =

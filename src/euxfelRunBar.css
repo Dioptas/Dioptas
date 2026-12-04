@@ -96,6 +96,10 @@
   text-align: center;
 }
 
+.euxfel-shot-stepper-inactive .euxfel-shot-stepper-label {
+  color: var(--muted);
+}
+
 .euxfel-settings-popover {
   position: fixed;
   z-index: 40;

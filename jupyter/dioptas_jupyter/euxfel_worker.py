@@ -114,6 +114,9 @@ _MAX_PP_OFFSET = 1000
 _MAX_DARK_FRAMES = 100
 _DARK_CHUNK_TRAINS = 8
 _DARK_CACHE_MAX = 4
+_AVG_CHUNK_TRAINS = 8
+_AVG_CHUNK_MAX_BYTES = 128 * 1024 * 1024
+_AVERAGE_CACHE_MAX = 4
 _MAX_SHOT_CHECK_PROBED_EDGES = 2
 _FRAME_CACHE_MAX = 8
 _MAX_TEMP_FILES = 16
@@ -1151,12 +1154,16 @@ class EuxfelSession:
             "frames": 10,
         }
         self._dark_cache: dict[tuple[Any, ...], tuple[np.ndarray, int, str]] = {}
+        self._average_cache: dict[
+            tuple[Any, ...], tuple[np.ndarray, int, int, float, frozenset[int]]
+        ] = {}
         self._shot_check_cache: dict[tuple[Any, ...], list[dict[str, Any]]] = {}
         self._frame_cache: dict[tuple[Any, ...], tuple[np.ndarray, int]] = {}
         self._sibling_runs_cache: tuple[tuple[str, str], float, list[dict[str, Any]]] | None = None
         self.shot_checks_by_tid: dict[int, dict[str, Any]] = {}
         self.pp_no_shots: bool = False
         self.pulse_mode: str = "step"  # "step" | "mean" | "sum"
+        self.average_run: bool = False
 
         # (train_id, pulse_idx_or_None, pulses_in_train, shot_num_or_None)
         self.frame_entries: list[tuple[int, int | None, int, int | None]] = []
@@ -1186,6 +1193,7 @@ class EuxfelSession:
             "pp_config": dict(self.pp_config),
             "auto_dark": dict(self.auto_dark),
             "pulse_mode": self.pulse_mode,
+            "average_run": self.average_run,
             "frame_entries": list(self.frame_entries),
             "total_shots": self.total_shots,
             "pp_no_shots": self.pp_no_shots,
@@ -1193,6 +1201,7 @@ class EuxfelSession:
             "current_frame": self.current_frame,
             "sibling_runs": [dict(r) for r in self.sibling_runs],
             "_dark_cache": dict(self._dark_cache),
+            "_average_cache": dict(self._average_cache),
             "_shot_check_cache": dict(self._shot_check_cache),
             "_frame_cache": dict(self._frame_cache),
             "active_config": self.active_config,
@@ -1226,6 +1235,7 @@ class EuxfelSession:
         self.pp_config = snap["pp_config"]
         self.auto_dark = snap["auto_dark"]
         self.pulse_mode = snap["pulse_mode"]
+        self.average_run = snap["average_run"]
         self.frame_entries = snap["frame_entries"]
         self.total_shots = snap["total_shots"]
         self.pp_no_shots = snap["pp_no_shots"]
@@ -1233,6 +1243,7 @@ class EuxfelSession:
         self.current_frame = snap["current_frame"]
         self.sibling_runs = snap["sibling_runs"]
         self._dark_cache = snap["_dark_cache"]
+        self._average_cache = snap["_average_cache"]
         self._shot_check_cache = snap["_shot_check_cache"]
         self._frame_cache = snap["_frame_cache"]
         self.active_config = snap["active_config"]
@@ -1255,6 +1266,7 @@ class EuxfelSession:
                     "locked_calibrated": self.locked_calibrated,
                     "auto_dark": dict(self.auto_dark),
                     "pulse_mode": self.pulse_mode,
+                    "average_run": self.average_run,
                     "pp_config": dict(self.pp_config),
                     "current_frame": self.current_frame,
                 }
@@ -1268,6 +1280,7 @@ class EuxfelSession:
             "locked_calibrated": self.locked_calibrated,
             "auto_dark": dict(self.auto_dark),
             "pulse_mode": self.pulse_mode,
+            "average_run": self.average_run,
             "pp_config": dict(self.pp_config),
             "current_frame": self.current_frame,
             "proposal": self.proposal,
@@ -1283,6 +1296,7 @@ class EuxfelSession:
         self.locked_calibrated = bool(cfg.get("locked_calibrated", False))
         self.auto_dark = dict(cfg.get("auto_dark") or {"enabled": False, "frames": 10})
         self.pulse_mode = str(cfg.get("pulse_mode") or "step")
+        self.average_run = bool(cfg.get("average_run", False))
         self.pp_config = dict(
             cfg.get("pp_config")
             or {"enabled": False, "channel": "", "offset": 0, "window": 0, "check": True}
@@ -1314,6 +1328,7 @@ class EuxfelSession:
         self.selected_source = ""
         self.locked_label = ""
         self.locked_calibrated = False
+        self.average_run = False
         self.frame_entries = []
         self.total_shots = 0
 
@@ -1369,6 +1384,7 @@ class EuxfelSession:
             "locked_calibrated": self.locked_calibrated,
             "auto_dark": dict(self.auto_dark),
             "pulse_mode": self.pulse_mode,
+            "average_run": self.average_run,
             "pp_config": dict(self.pp_config),
             "frame_entries": list(self.frame_entries),
             "total_shots": self.total_shots,
@@ -1417,6 +1433,11 @@ class EuxfelSession:
 
                 try:
                     self._apply_saved_config_fields(cfg)
+                    if require_same_run:
+                        # Stepping to a specific frame/shot on the active config also exits
+                        # run-average mode on synced same-run companions so Combine Patterns/Cakes
+                        # never mixes a single train with a full-run average.
+                        self.average_run = False
                     self.selected_source = src_meta["dataset"]
                     self.locked_label = str(src_meta.get("label") or self.selected_source)
                     self.locked_calibrated = bool(src_meta.get("calibrated", False))
@@ -1451,6 +1472,7 @@ class EuxfelSession:
                         "locked_calibrated": self.locked_calibrated,
                         "auto_dark": dict(self.auto_dark),
                         "pulse_mode": self.pulse_mode,
+                        "average_run": self.average_run,
                         "pp_config": dict(self.pp_config),
                         "current_frame": self.current_frame,
                         "proposal": self.proposal,
@@ -1469,6 +1491,7 @@ class EuxfelSession:
             self.locked_calibrated = saved_active["locked_calibrated"]
             self.auto_dark = saved_active["auto_dark"]
             self.pulse_mode = saved_active["pulse_mode"]
+            self.average_run = saved_active["average_run"]
             self.pp_config = saved_active["pp_config"]
             self.frame_entries = saved_active["frame_entries"]
             self.total_shots = saved_active["total_shots"]
@@ -2218,6 +2241,286 @@ class EuxfelSession:
         self._dark_cache[cache_key] = result
         return result
 
+    @staticmethod
+    def _group_chunk_by_train(
+        chunk_tids: list[int], sub: Any, arr: np.ndarray
+    ) -> list[tuple[int, np.ndarray]]:
+        """Return ordered `(train_id, planes_3d)` groups from an EXtra-data chunk."""
+        if arr.size == 0:
+            return []
+        if arr.ndim == 2:
+            tid = int(chunk_tids[0]) if chunk_tids else 0
+            return [(tid, arr[np.newaxis, ...])]
+        if arr.ndim == 3:
+            n_entries = int(arr.shape[0])
+            if n_entries == 0:
+                return []
+            coords: list[int] | None = None
+            if hasattr(sub, "train_id_coordinates"):
+                try:
+                    raw_coords = [int(t) for t in sub.train_id_coordinates()]
+                    if len(raw_coords) == n_entries:
+                        coords = raw_coords
+                except Exception:
+                    coords = None
+            if coords is None:
+                if len(chunk_tids) == n_entries:
+                    coords = [int(t) for t in chunk_tids]
+                else:
+                    tid = int(chunk_tids[0]) if chunk_tids else 0
+                    return [(tid, arr)]
+            groups: dict[int, list[int]] = {}
+            for i, tid in enumerate(coords):
+                groups.setdefault(tid, []).append(i)
+            out: list[tuple[int, np.ndarray]] = []
+            for tid, idxs in groups.items():
+                if len(idxs) == 1:
+                    i0 = idxs[0]
+                    out.append((tid, arr[i0 : i0 + 1]))
+                elif idxs[-1] - idxs[0] + 1 == len(idxs):
+                    out.append((tid, arr[idxs[0] : idxs[-1] + 1]))
+                else:
+                    out.append((tid, arr[idxs]))
+            return out
+        if arr.ndim == 4:
+            if arr.shape[0] == 0 or arr.shape[1] == 0:
+                return []
+            n_entries = int(arr.shape[0])
+            coords = None
+            if hasattr(sub, "train_id_coordinates"):
+                try:
+                    raw_coords = [int(t) for t in sub.train_id_coordinates()]
+                    if len(raw_coords) == n_entries:
+                        coords = raw_coords
+                except Exception:
+                    coords = None
+            if coords is None:
+                if len(chunk_tids) == n_entries:
+                    coords = [int(t) for t in chunk_tids]
+                else:
+                    coords = list(range(n_entries))
+            groups = {}
+            for i, tid in enumerate(coords):
+                groups.setdefault(tid, []).append(i)
+            h, w = int(arr.shape[-2]), int(arr.shape[-1])
+            out = []
+            for tid, idxs in groups.items():
+                if len(idxs) == 1:
+                    out.append((tid, arr[idxs[0]]))
+                elif idxs[-1] - idxs[0] + 1 == len(idxs):
+                    out.append((tid, arr[idxs[0] : idxs[-1] + 1].reshape(-1, h, w)))
+                else:
+                    out.append((tid, arr[idxs].reshape(-1, h, w)))
+            return out
+        raise ValueError(f"Unsupported detector array shape {arr.shape}")
+
+    @staticmethod
+    def _accumulate_2d(
+        acc: np.ndarray | None,
+        valid_counts: np.ndarray | None,
+        used_items: int,
+        plane2d: np.ndarray,
+        is_float: bool,
+    ) -> tuple[np.ndarray, np.ndarray | None]:
+        """Accumulate one 2D image into `(acc, valid_counts)` without allocating 3D copies."""
+        if acc is not None and acc.shape != plane2d.shape:
+            raise ValueError(
+                f"Inconsistent frame shapes in run: {acc.shape} vs {plane2d.shape}"
+            )
+        if not is_float:
+            if acc is None:
+                acc = np.array(plane2d, dtype=np.float64, copy=True)
+            else:
+                acc += plane2d
+                if valid_counts is not None:
+                    valid_counts += 1
+            return acc, valid_counts
+        finite = np.isfinite(plane2d)
+        if finite.all():
+            if acc is None:
+                acc = np.array(plane2d, dtype=np.float64, copy=True)
+            else:
+                acc += plane2d
+                if valid_counts is not None:
+                    valid_counts += 1
+            return acc, valid_counts
+        if acc is None:
+            acc = np.zeros(plane2d.shape, dtype=np.float64)
+            valid_counts = np.zeros(plane2d.shape, dtype=np.int64)
+        elif valid_counts is None:
+            valid_counts = np.full(acc.shape, used_items, dtype=np.int64)
+        acc[finite] += plane2d[finite]
+        valid_counts[finite] += 1
+        return acc, valid_counts
+
+    @staticmethod
+    def _reduce_train_planes(
+        planes: np.ndarray, mode: str, is_float: bool
+    ) -> np.ndarray:
+        """Reduce all pulses in one train to a 2D float64 image (`mean` or `sum`)."""
+        n_planes = int(planes.shape[0])
+        if n_planes == 1:
+            return planes[0].astype(np.float64, copy=False)
+        t_sum = np.sum(planes, axis=0, dtype=np.float64)
+        if not is_float or np.isfinite(t_sum).all():
+            return t_sum if mode == "sum" else (t_sum / float(n_planes))
+        t_acc = np.zeros(t_sum.shape, dtype=np.float64)
+        t_cnt = np.zeros(t_sum.shape, dtype=np.int64)
+        for p in range(n_planes):
+            plane = planes[p]
+            finite = np.isfinite(plane)
+            if finite.all():
+                t_acc += plane
+                t_cnt += 1
+            else:
+                t_acc[finite] += plane[finite]
+                t_cnt[finite] += 1
+        out = np.full(t_sum.shape, np.nan, dtype=np.float64)
+        mask = t_cnt > 0
+        if mode == "sum":
+            # Scale partial-NaN train pixels to the train's pulse count so transient NaNs
+            # do not bias the train sum downward.
+            out[mask] = (t_acc[mask] / t_cnt[mask]) * float(n_planes)
+        else:
+            out[mask] = t_acc[mask] / t_cnt[mask]
+        return out
+
+    def _compute_average_frame(
+        self, src_meta: dict[str, Any]
+    ) -> tuple[np.ndarray, int, int, float, frozenset[int]]:
+        """Compute (and cache) the mean 2D image across all active frames in the run."""
+        if not self.run_obj or not self.frame_entries:
+            raise ValueError(
+                "No frames available to average for the selected source."
+            )
+        selected_tids = list(dict.fromkeys(entry[0] for entry in self.frame_entries))
+        cache_key = (self.selected_source, self.pulse_mode, tuple(selected_tids))
+        cached = self._average_cache.get(cache_key)
+        if cached is not None:
+            return cached
+
+        # Bound chunk reads by memory budget so high-pulse-count 4D trains (e.g.
+        # 128 pulses/train float32) never exhaust JupyterHub memory.
+        shape = src_meta.get("shape") or [0, 0]
+        h_est = int(shape[0]) if len(shape) >= 2 else 0
+        w_est = int(shape[1]) if len(shape) >= 2 else 0
+        pulses_hint = max(1, int(src_meta.get("pulsesPerEntry") or 1))
+        try:
+            itemsize = int(np.dtype(src_meta.get("dtype") or "float32").itemsize)
+        except Exception:
+            itemsize = 4
+        est_train_bytes = h_est * w_est * pulses_hint * itemsize
+        if est_train_bytes > 0:
+            chunk_trains = max(
+                1, min(_AVG_CHUNK_TRAINS, _AVG_CHUNK_MAX_BYTES // est_train_bytes)
+            )
+        else:
+            chunk_trains = _AVG_CHUNK_TRAINS
+
+        kd = self.run_obj[src_meta["source"], src_meta["key"]]
+        acc: np.ndarray | None = None
+        valid_counts: np.ndarray | None = None
+        used_planes = 0
+        used_trains = 0
+        used_items = 0
+        contributing_tids: set[int] = set()
+        per_train_mode = self.pulse_mode in ("mean", "sum")
+
+        for start_i in range(0, len(selected_tids), chunk_trains):
+            chunk_tids = selected_tids[start_i : start_i + chunk_trains]
+            sub = kd.select_trains(extra_data.by_id[chunk_tids])
+            arr = np.asarray(sub.ndarray())
+            train_groups = self._group_chunk_by_train(chunk_tids, sub, arr)
+            if not train_groups:
+                continue
+
+            is_float = np.issubdtype(arr.dtype, np.floating)
+            all_single_plane = all(int(tp.shape[0]) == 1 for _, tp in train_groups)
+
+            # Fast chunk path for 1-plane-per-train data (e.g. Varex) or pulse_mode="step"
+            # when we haven't seen NaNs yet (or integer data, which cannot have NaNs).
+            if (not per_train_mode or all_single_plane) and (
+                not is_float or valid_counts is None
+            ):
+                if arr.ndim == 2:
+                    flat_planes = arr[np.newaxis, ...]
+                elif arr.ndim == 3:
+                    flat_planes = arr
+                else:
+                    flat_planes = arr.reshape(-1, arr.shape[-2], arr.shape[-1])
+                n_chunk_planes = int(flat_planes.shape[0])
+                chunk_sum = np.sum(flat_planes, axis=0, dtype=np.float64)
+                if not is_float or np.isfinite(chunk_sum).all():
+                    if acc is None:
+                        acc = np.array(chunk_sum, dtype=np.float64, copy=True)
+                    else:
+                        if acc.shape != chunk_sum.shape:
+                            raise ValueError(
+                                f"Inconsistent frame shapes in run: {acc.shape} vs {chunk_sum.shape}"
+                            )
+                        acc += chunk_sum
+                        if valid_counts is not None:
+                            valid_counts += n_chunk_planes
+                    used_planes += n_chunk_planes
+                    used_trains += len(train_groups)
+                    used_items += n_chunk_planes
+                    for tid, _ in train_groups:
+                        contributing_tids.add(tid)
+                    continue
+
+            # Memory-safe 2D plane/train accumulation (no 3D NaN copies; exact per-train
+            # weighting for `mean` and `sum` when pulse counts vary across trains).
+            for tid, t_planes in train_groups:
+                n_t_planes = int(t_planes.shape[0])
+                if n_t_planes == 0:
+                    continue
+                if per_train_mode:
+                    train_img = self._reduce_train_planes(
+                        t_planes, self.pulse_mode, is_float
+                    )
+                    acc, valid_counts = self._accumulate_2d(
+                        acc, valid_counts, used_items, train_img, True
+                    )
+                    used_items += 1
+                else:
+                    for p in range(n_t_planes):
+                        acc, valid_counts = self._accumulate_2d(
+                            acc, valid_counts, used_items, t_planes[p], is_float
+                        )
+                        used_items += 1
+                used_planes += n_t_planes
+                used_trains += 1
+                contributing_tids.add(tid)
+
+        if acc is None or used_items <= 0 or used_planes <= 0:
+            raise ValueError("No valid frames available to average.")
+
+        if valid_counts is not None:
+            avg = np.full(acc.shape, np.nan, dtype=np.float64)
+            mask = valid_counts > 0
+            avg[mask] = acc[mask] / valid_counts[mask]
+            avg2d = avg.astype(np.float32)
+        else:
+            avg2d = (acc / float(used_items)).astype(np.float32)
+
+        if self.pulse_mode == "sum" and used_trains > 0 and used_planes > used_trains:
+            dark_scale = float(used_planes) / float(used_trains)
+        else:
+            dark_scale = 1.0
+
+        result = (
+            avg2d,
+            used_planes,
+            used_trains,
+            dark_scale,
+            frozenset(contributing_tids),
+        )
+        if len(self._average_cache) >= _AVERAGE_CACHE_MAX:
+            oldest = next(iter(self._average_cache))
+            del self._average_cache[oldest]
+        self._average_cache[cache_key] = result
+        return result
+
     def _read_frame(self, frame_index: int) -> dict[str, Any]:
         if not self.frame_entries:
             raise ValueError(
@@ -2230,55 +2533,75 @@ class EuxfelSession:
         src_meta = next(
             s for s in self.sources if s["dataset"] == self.selected_source
         )
-        frame_key = (self.selected_source, tid, pulse_idx, self.pulse_mode)
-        cached_entry = self._frame_cache.get(frame_key)
-        if cached_entry is not None:
-            frame2d, summed_pulses = cached_entry
+        avg_frames = 0
+        avg_trains = 0
+        avg_shots = 0
+        if self.average_run:
+            (
+                frame2d,
+                avg_frames,
+                avg_trains,
+                dark_scale,
+                contributing_tids,
+            ) = self._compute_average_frame(src_meta)
+            avg_shots = len(
+                {
+                    entry[3]
+                    for entry in self.frame_entries
+                    if entry[3] is not None and entry[0] in contributing_tids
+                }
+            )
         else:
-            kd = self.run_obj[src_meta["source"], src_meta["key"]]
-            sub = kd.select_trains(extra_data.by_id[[tid]])
-            arr = np.asarray(sub.ndarray())
-            summed_pulses = 1
-
-            if arr.ndim == 2:
-                frame2d = arr
-            elif arr.ndim == 3:
-                if arr.shape[0] == 0:
-                    raise ValueError(f"Train {tid} contains 0 frames.")
-                if pulse_idx is None:
-                    if self.pulse_mode == "sum":
-                        frame2d = np.sum(arr, axis=0, dtype=np.float32)
-                        summed_pulses = int(arr.shape[0])
-                    else:
-                        frame2d = np.mean(arr, axis=0, dtype=np.float32)
-                else:
-                    p = min(max(0, pulse_idx), arr.shape[0] - 1)
-                    frame2d = arr[p]
-            elif arr.ndim == 4:
-                if arr.shape[0] == 0 or arr.shape[1] == 0:
-                    raise ValueError(f"Train {tid} contains 0 frames.")
-                block = arr.reshape(-1, arr.shape[-2], arr.shape[-1])
-                if pulse_idx is None:
-                    if self.pulse_mode == "sum":
-                        frame2d = np.sum(block, axis=0, dtype=np.float32)
-                        summed_pulses = int(block.shape[0])
-                    else:
-                        frame2d = np.mean(block, axis=0, dtype=np.float32)
-                else:
-                    p = min(max(0, pulse_idx), block.shape[0] - 1)
-                    frame2d = block[p]
+            frame_key = (self.selected_source, tid, pulse_idx, self.pulse_mode)
+            cached_entry = self._frame_cache.get(frame_key)
+            if cached_entry is not None:
+                frame2d, summed_pulses = cached_entry
             else:
-                raise ValueError(f"Unsupported detector array shape {arr.shape}")
+                kd = self.run_obj[src_meta["source"], src_meta["key"]]
+                sub = kd.select_trains(extra_data.by_id[[tid]])
+                arr = np.asarray(sub.ndarray())
+                summed_pulses = 1
 
-            # Cache up to _FRAME_CACHE_MAX owned 2D planes (never retain views
-            # into multi-pulse train blocks) so toggling Auto Dark or stepping
-            # back doesn't re-read 16+ MB from GPFS/dCache.
-            owned_frame = frame2d.copy() if frame2d.base is not None else frame2d
-            if len(self._frame_cache) >= _FRAME_CACHE_MAX:
-                oldest = next(iter(self._frame_cache))
-                del self._frame_cache[oldest]
-            self._frame_cache[frame_key] = (owned_frame, summed_pulses)
-            frame2d = owned_frame
+                if arr.ndim == 2:
+                    frame2d = arr
+                elif arr.ndim == 3:
+                    if arr.shape[0] == 0:
+                        raise ValueError(f"Train {tid} contains 0 frames.")
+                    if pulse_idx is None:
+                        if self.pulse_mode == "sum":
+                            frame2d = np.sum(arr, axis=0, dtype=np.float32)
+                            summed_pulses = int(arr.shape[0])
+                        else:
+                            frame2d = np.mean(arr, axis=0, dtype=np.float32)
+                    else:
+                        p = min(max(0, pulse_idx), arr.shape[0] - 1)
+                        frame2d = arr[p]
+                elif arr.ndim == 4:
+                    if arr.shape[0] == 0 or arr.shape[1] == 0:
+                        raise ValueError(f"Train {tid} contains 0 frames.")
+                    block = arr.reshape(-1, arr.shape[-2], arr.shape[-1])
+                    if pulse_idx is None:
+                        if self.pulse_mode == "sum":
+                            frame2d = np.sum(block, axis=0, dtype=np.float32)
+                            summed_pulses = int(block.shape[0])
+                        else:
+                            frame2d = np.mean(block, axis=0, dtype=np.float32)
+                    else:
+                        p = min(max(0, pulse_idx), block.shape[0] - 1)
+                        frame2d = block[p]
+                else:
+                    raise ValueError(f"Unsupported detector array shape {arr.shape}")
+
+                # Cache up to _FRAME_CACHE_MAX owned 2D planes (never retain views
+                # into multi-pulse train blocks) so toggling Auto Dark or stepping
+                # back doesn't re-read 16+ MB from GPFS/dCache.
+                owned_frame = frame2d.copy() if frame2d.base is not None else frame2d
+                if len(self._frame_cache) >= _FRAME_CACHE_MAX:
+                    oldest = next(iter(self._frame_cache))
+                    del self._frame_cache[oldest]
+                self._frame_cache[frame_key] = (owned_frame, summed_pulses)
+                frame2d = owned_frame
+            dark_scale = float(summed_pulses)
 
         dark_used = 0
         dark_basis = ""
@@ -2287,9 +2610,9 @@ class EuxfelSession:
             if dark_info is not None:
                 dark2d, dark_used, dark_basis = dark_info
                 if dark2d.shape == frame2d.shape:
-                    if summed_pulses > 1:
+                    if dark_scale > 1.0:
                         frame2d = frame2d.astype(np.float32, copy=False) - (
-                            dark2d * float(summed_pulses)
+                            dark2d * float(dark_scale)
                         )
                     else:
                         frame2d = frame2d.astype(np.float32, copy=False) - dark2d
@@ -2299,20 +2622,67 @@ class EuxfelSession:
             (i for i, r in enumerate(self.sibling_runs) if r["run"] == self.run_number),
             -1,
         )
-        file_info_parts = [
-            self.display_label,
-            src_meta.get("label") or self.selected_source,
-            f"Train {tid}",
-        ]
-        if pulses_in_train > 1:
-            if pulse_idx is not None:
-                file_info_parts.append(f"Pulse {pulse_idx}/{pulses_in_train}")
+        if self.average_run:
+            file_info_parts = [
+                self.display_label,
+                src_meta.get("label") or self.selected_source,
+            ]
+            sum_multipulse = (
+                self.pulse_mode == "sum"
+                and avg_trains > 0
+                and avg_frames > avg_trains
+            )
+            if (
+                self.pp_config.get("enabled")
+                and not self.pp_no_shots
+                and avg_shots > 0
+            ):
+                shot_word = "shot" if avg_shots == 1 else "shots"
+                if sum_multipulse:
+                    train_word = "train" if avg_trains == 1 else "trains"
+                    if avg_trains == avg_shots:
+                        file_info_parts.append(
+                            f"Average ({avg_shots} {shot_word}, sum)"
+                        )
+                    else:
+                        file_info_parts.append(
+                            f"Average ({avg_trains} {train_word}, {avg_shots} {shot_word}, sum)"
+                        )
+                elif avg_frames == avg_shots:
+                    file_info_parts.append(f"Average ({avg_shots} {shot_word})")
+                else:
+                    frame_word = "frame" if avg_frames == 1 else "frames"
+                    file_info_parts.append(
+                        f"Average ({avg_frames} {frame_word}, {avg_shots} {shot_word})"
+                    )
             else:
-                file_info_parts.append(f"{self.pulse_mode}({pulses_in_train} pulses)")
-        if shot_num is not None:
-            file_info_parts.append(f"Shot {shot_num}/{self.total_shots}")
-        if self.auto_dark.get("enabled") and dark_used > 0:
-            file_info_parts.append(f"Dark −{dark_used} ({dark_basis})")
+                if sum_multipulse:
+                    train_word = "train" if avg_trains == 1 else "trains"
+                    file_info_parts.append(
+                        f"Average ({avg_trains} {train_word}, sum)"
+                    )
+                else:
+                    frame_word = "frame" if avg_frames == 1 else "frames"
+                    file_info_parts.append(f"Average ({avg_frames} {frame_word})")
+            if self.auto_dark.get("enabled") and dark_used > 0:
+                file_info_parts.append(f"Dark −{dark_used} ({dark_basis})")
+        else:
+            file_info_parts = [
+                self.display_label,
+                src_meta.get("label") or self.selected_source,
+                f"Train {tid}",
+            ]
+            if pulses_in_train > 1:
+                if pulse_idx is not None:
+                    file_info_parts.append(f"Pulse {pulse_idx}/{pulses_in_train}")
+                else:
+                    file_info_parts.append(
+                        f"{self.pulse_mode}({pulses_in_train} pulses)"
+                    )
+            if shot_num is not None:
+                file_info_parts.append(f"Shot {shot_num}/{self.total_shots}")
+            if self.auto_dark.get("enabled") and dark_used > 0:
+                file_info_parts.append(f"Dark −{dark_used} ({dark_basis})")
 
         prev_shot_frame: int | None = None
         next_shot_frame: int | None = None
@@ -2332,10 +2702,19 @@ class EuxfelSession:
                         next_best_shot = es
                         next_shot_frame = i
 
+        if self.average_run:
+            display_path = (
+                str(self.run_dir.with_name(f"{self.run_dir.name}_avg"))
+                if self.run_dir
+                else f"{self.display_label}_avg"
+            )
+        else:
+            display_path = str(self.run_dir) if self.run_dir else self.display_label
+
         return {
             "ok": True,
             "dataPath": data_path,
-            "displayPath": str(self.run_dir) if self.run_dir else self.display_label,
+            "displayPath": display_path,
             "fileInfo": " · ".join(file_info_parts),
             "frame": idx,
             "frames": len(self.frame_entries),
@@ -2362,6 +2741,19 @@ class EuxfelSession:
                 "nextShotFrame": next_shot_frame,
                 "frame": idx,
                 "frames": len(self.frame_entries),
+                "averageRun": self.average_run,
+                "averageFrames": avg_frames if self.average_run else None,
+                "averageTrains": avg_trains if self.average_run else None,
+                "averageShots": (
+                    avg_shots
+                    if (
+                        self.average_run
+                        and self.pp_config.get("enabled")
+                        and not self.pp_no_shots
+                        and avg_shots > 0
+                    )
+                    else None
+                ),
                 "pulseMode": self.pulse_mode,
                 "pulsePicker": dict(self.pp_config),
                 "pulsePickerChannels": self.pp_channels,
@@ -2781,10 +3173,24 @@ class EuxfelSession:
         ):
             chosen_source = str(requested_source)
         elif requested_detector:
-            match = next(
-                (s for s in real_active if s.get("detector") == requested_detector),
-                None,
-            )
+            target_unit_hint = str(req.get("_targetUnit") or "").strip().upper()
+            match = None
+            if target_unit_hint:
+                match = next(
+                    (
+                        s
+                        for s in real_active
+                        if s.get("detector") == requested_detector
+                        and target_unit_hint in s["source"].upper()
+                        and s.get("calibrated")
+                    ),
+                    None,
+                )
+            if match is None:
+                match = next(
+                    (s for s in real_active if s.get("detector") == requested_detector),
+                    None,
+                )
             if match is None:
                 _close_run_obj(run_obj)
                 avail = ", ".join(s["label"] for s in active[:4])
@@ -2841,6 +3247,7 @@ class EuxfelSession:
             self.run_obj = run_obj
             self.detector_lock = effective_lock
             self._dark_cache.clear()
+            self._average_cache.clear()
             self._shot_check_cache.clear()
             self._frame_cache.clear()
             if isinstance(req.get("pulsePicker"), dict):
@@ -2849,6 +3256,8 @@ class EuxfelSession:
                 self._apply_auto_dark_patch(req["autoDark"])
             if req.get("pulseMode") in ("step", "mean", "sum"):
                 self.pulse_mode = req["pulseMode"]
+            if "averageRun" in req:
+                self.average_run = bool(req["averageRun"])
 
             self.sources = active
             self.empty_sources = empty_xrd
@@ -2919,30 +3328,34 @@ class EuxfelSession:
         root: Any,
         frame: int | None = None,
         detector_lock: bool | None = None,
+        source: str | None = None,
     ) -> dict[str, Any] | None:
         target_frame = int(cfg.get("current_frame", 0)) if frame is None else int(frame)
+        target_source = self.selected_source if source is None else source
         if cfg.get("proposal") is not None and cfg.get("run_number") is not None:
             open_req: dict[str, Any] = {
                 "proposal": cfg["proposal"],
                 "run": cfg["run_number"],
                 "data": cfg.get("data_type") or self.data_type,
                 "root": root,
-                "source": self.selected_source,
+                "source": target_source,
                 "frame": target_frame,
                 "pulsePicker": dict(self.pp_config),
                 "autoDark": dict(self.auto_dark),
                 "pulseMode": self.pulse_mode,
+                "averageRun": self.average_run,
                 "_syncCompanions": False,
             }
         elif cfg.get("run_dir"):
             open_req = {
                 "path": cfg["run_dir"],
                 "root": root,
-                "source": self.selected_source,
+                "source": target_source,
                 "frame": target_frame,
                 "pulsePicker": dict(self.pp_config),
                 "autoDark": dict(self.auto_dark),
                 "pulseMode": self.pulse_mode,
+                "averageRun": self.average_run,
                 "_syncCompanions": False,
             }
         else:
@@ -2997,110 +3410,164 @@ class EuxfelSession:
             if not self.run_obj:
                 return {"ok": False, "error": "No EuXFEL run is open."}
             cfg = self.config_states.get(self.active_config)
-            if cfg is not None and not self._config_matches_loaded_run(cfg):
-                reopened = self._reopen_saved_config_run(
-                    cfg,
-                    root=root,
-                    frame=int(req.get("frame", self.current_frame)),
-                )
-                if reopened is not None and not req.get("source"):
-                    return reopened
-                if reopened is not None and not reopened.get("ok"):
-                    return reopened
             source = req.get("source")
-            if source and source != self.selected_source:
-                src_meta = next(
-                    (s for s in self.sources if s["dataset"] == source), None
-                )
-                # Transparently upgrade from raw-only fast-path when user selects
-                # a calibrated proc detector in data="all".
-                if (
-                    (src_meta is not None and src_meta.get("lazyProc"))
-                    or (src_meta is None and self._loaded_data_type != self.data_type)
-                ) and self.proposal is not None and self.run_number is not None:
-                    prev_calibrated = self.locked_calibrated
-                    next_auto_dark = dict(self.auto_dark)
-                    if (
-                        src_meta is not None
-                        and src_meta.get("calibrated")
-                        and not prev_calibrated
-                        and next_auto_dark.get("enabled")
-                    ):
-                        next_auto_dark["enabled"] = False
-                    upgrade_req: dict[str, Any] = {
-                        "proposal": self.proposal,
-                        "run": self.run_number,
-                        "data": self.data_type,
-                        "root": root,
-                        "frame": int(req.get("frame", 0)),
-                        "pulsePicker": dict(self.pp_config),
-                        "autoDark": next_auto_dark,
-                        "pulseMode": self.pulse_mode,
-                        "strictSource": False,
-                        "_disableRawFast": True,
-                        "_syncCompanions": False,
-                    }
-                    if src_meta is not None and src_meta.get("lazyProc"):
-                        upgrade_req["detector"] = src_meta.get("detector") or "jungfrau"
-                        target_unit = str(src_meta.get("source") or "").upper()
-                    else:
-                        upgrade_req["source"] = source
-                        target_unit = ""
-                    reply = self.open_run(upgrade_req)
-                    if reply.get("ok") and target_unit:
-                        # Prefer the specific calibrated unit if multiple modules exist.
-                        exact = next(
-                            (
-                                s["dataset"]
-                                for s in self.sources
-                                if target_unit in s["source"].upper() and s.get("calibrated")
-                            ),
-                            None,
+            switching_source = bool(source and source != self.selected_source)
+            prev_average_run = self.average_run
+            prev_frame = self.current_frame
+            if not switching_source:
+                self.average_run = False
+            try:
+                if cfg is not None and not self._config_matches_loaded_run(cfg):
+                    is_lazy_placeholder = bool(
+                        isinstance(source, str) and source.startswith("__lazy_proc__::")
+                    )
+                    reopened = self._reopen_saved_config_run(
+                        cfg,
+                        root=root,
+                        frame=int(req.get("frame", self.current_frame)),
+                        source=(
+                            source
+                            if (switching_source and not is_lazy_placeholder)
+                            else None
+                        ),
+                    )
+                    if reopened is not None and not reopened.get("ok"):
+                        self.average_run = prev_average_run
+                        self.current_frame = prev_frame
+                        return reopened
+                    if reopened is not None and not switching_source:
+                        ex_meta = reopened.get("euxfel") or {}
+                        companions, _ = self._sync_companion_configs(
+                            int(ex_meta.get("trainId", 0)),
+                            ex_meta.get("shotIndex"),
+                            int(reopened.get("frame", 0)),
+                            require_same_run=True,
+                            target_pulse=ex_meta.get("pulseIndex"),
                         )
-                        if exact and exact != self.selected_source:
-                            return self.handle(
-                                {"op": "get_frame", "source": exact, "frame": int(req.get("frame", 0)), "root": root}
-                            )
-                    return reply
-                if src_meta is None:
-                    return {"ok": False, "error": f"Unknown source: {source}"}
-                snap = self._snapshot_state()
-                try:
-                    prev_calibrated = self.locked_calibrated
-                    self.selected_source = source
-                    self.locked_label = str(src_meta.get("label") or source)
-                    self.locked_calibrated = bool(src_meta.get("calibrated", False))
+                        if companions:
+                            reopened["companionFrames"] = companions
+                        return reopened
                     if (
-                        self.locked_calibrated
-                        and not prev_calibrated
-                        and self.auto_dark.get("enabled")
+                        reopened is not None
+                        and switching_source
+                        and self.selected_source == source
                     ):
-                        self.auto_dark["enabled"] = False
-                    self._rebuild_frame_index()
-                    reply = self._read_frame(int(req.get("frame", self.current_frame)))
-                    self._save_active_config()
-                    return reply
-                except Exception:
-                    self._restore_state(snap)
-                    raise
-            if not any(s["dataset"] == self.selected_source for s in self.sources):
-                return {
-                    "ok": False,
-                    "error": f"{self.locked_label or self.selected_source} is not present in {self.display_label}.",
-                }
-            reply = self._read_frame(int(req.get("frame", self.current_frame)))
-            self._save_active_config()
-            ex_meta = reply.get("euxfel") or {}
-            companions, _ = self._sync_companion_configs(
-                int(ex_meta.get("trainId", 0)),
-                ex_meta.get("shotIndex"),
-                int(reply.get("frame", 0)),
-                require_same_run=True,
-                target_pulse=ex_meta.get("pulseIndex"),
-            )
-            if companions:
-                reply["companionFrames"] = companions
-            return reply
+                        return reopened
+                if switching_source:
+                    src_meta = next(
+                        (s for s in self.sources if s["dataset"] == source), None
+                    )
+                    # Transparently upgrade from raw-only fast-path when user selects
+                    # a calibrated proc detector in data="all".
+                    if (
+                        (src_meta is not None and src_meta.get("lazyProc"))
+                        or (src_meta is None and self._loaded_data_type != self.data_type)
+                    ) and self.proposal is not None and self.run_number is not None:
+                        prev_calibrated = self.locked_calibrated
+                        next_auto_dark = dict(self.auto_dark)
+                        if (
+                            src_meta is not None
+                            and src_meta.get("calibrated")
+                            and not prev_calibrated
+                            and next_auto_dark.get("enabled")
+                        ):
+                            next_auto_dark["enabled"] = False
+                        upgrade_req: dict[str, Any] = {
+                            "proposal": self.proposal,
+                            "run": self.run_number,
+                            "data": self.data_type,
+                            "root": root,
+                            "frame": int(req.get("frame", 0)),
+                            "pulsePicker": dict(self.pp_config),
+                            "autoDark": next_auto_dark,
+                            "pulseMode": self.pulse_mode,
+                            "averageRun": self.average_run,
+                            "strictSource": False,
+                            "_disableRawFast": True,
+                            "_syncCompanions": False,
+                        }
+                        if src_meta is not None and src_meta.get("lazyProc"):
+                            upgrade_req["detector"] = (
+                                src_meta.get("detector") or "jungfrau"
+                            )
+                            target_unit = str(src_meta.get("source") or "").upper()
+                            if target_unit:
+                                upgrade_req["_targetUnit"] = target_unit
+                        else:
+                            upgrade_req["source"] = source
+                            target_unit = ""
+                        reply = self.open_run(upgrade_req)
+                        if reply.get("ok") and target_unit:
+                            # Prefer the specific calibrated unit if multiple modules exist.
+                            exact = next(
+                                (
+                                    s["dataset"]
+                                    for s in self.sources
+                                    if target_unit in s["source"].upper()
+                                    and s.get("calibrated")
+                                ),
+                                None,
+                            )
+                            if exact and exact != self.selected_source:
+                                return self.handle(
+                                    {
+                                        "op": "get_frame",
+                                        "source": exact,
+                                        "frame": int(req.get("frame", 0)),
+                                        "root": root,
+                                    }
+                                )
+                        return reply
+                    if src_meta is None:
+                        return {"ok": False, "error": f"Unknown source: {source}"}
+                    snap = self._snapshot_state()
+                    try:
+                        prev_calibrated = self.locked_calibrated
+                        self.selected_source = source
+                        self.locked_label = str(src_meta.get("label") or source)
+                        self.locked_calibrated = bool(
+                            src_meta.get("calibrated", False)
+                        )
+                        if (
+                            self.locked_calibrated
+                            and not prev_calibrated
+                            and self.auto_dark.get("enabled")
+                        ):
+                            self.auto_dark["enabled"] = False
+                        self._rebuild_frame_index()
+                        reply = self._read_frame(
+                            int(req.get("frame", self.current_frame))
+                        )
+                        self._save_active_config()
+                        return reply
+                    except Exception:
+                        self._restore_state(snap)
+                        raise
+                if not any(s["dataset"] == self.selected_source for s in self.sources):
+                    self.average_run = prev_average_run
+                    self.current_frame = prev_frame
+                    return {
+                        "ok": False,
+                        "error": f"{self.locked_label or self.selected_source} is not present in {self.display_label}.",
+                    }
+                reply = self._read_frame(int(req.get("frame", self.current_frame)))
+                self._save_active_config()
+                ex_meta = reply.get("euxfel") or {}
+                companions, _ = self._sync_companion_configs(
+                    int(ex_meta.get("trainId", 0)),
+                    ex_meta.get("shotIndex"),
+                    int(reply.get("frame", 0)),
+                    require_same_run=True,
+                    target_pulse=ex_meta.get("pulseIndex"),
+                )
+                if companions:
+                    reply["companionFrames"] = companions
+                return reply
+            except Exception:
+                if not switching_source:
+                    self.average_run = prev_average_run
+                    self.current_frame = prev_frame
+                raise
         if op == "configure":
             if not self.run_obj:
                 return {"ok": False, "error": "No EuXFEL run is open."}
@@ -3120,6 +3587,8 @@ class EuxfelSession:
                         index_changed = True
                 if isinstance(req.get("autoDark"), dict):
                     self._apply_auto_dark_patch(req["autoDark"])
+                if "averageRun" in req:
+                    self.average_run = bool(req["averageRun"])
                 cfg = self.config_states.get(self.active_config)
                 if cfg is not None and not self._config_matches_loaded_run(cfg):
                     reopened = self._reopen_saved_config_run(
@@ -3169,6 +3638,7 @@ class EuxfelSession:
                     "source": self.selected_source,
                     "pulsePicker": self.pp_config,
                     "pulseMode": self.pulse_mode,
+                    "averageRun": self.average_run,
                     "frame": 0,
                 }
             )
@@ -3262,6 +3732,7 @@ class EuxfelSession:
                     "source": self.selected_source,
                     "pulsePicker": self.pp_config,
                     "pulseMode": self.pulse_mode,
+                    "averageRun": self.average_run,
                     "frame": 0,
                 }
             )
