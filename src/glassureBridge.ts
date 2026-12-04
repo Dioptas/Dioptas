@@ -1221,6 +1221,7 @@ export class GlassureBridgeClient {
           this.crossOriginWindow.closed ||
           !targetOrigin
         ) {
+          this.ackWaiters.get(message.requestId)?.cleanup();
           this.resetCrossOriginState();
           this.emit();
           this.emitDisconnected();

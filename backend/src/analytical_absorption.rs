@@ -105,7 +105,8 @@ fn kernel(kind: &str, p: &Value) -> Result<Kernel, String> {
                     }
                 }
             };
-            (-mu * thickness / cosine).max(-700.0).exp()
+            let outgoing = mu / cosine;
+            (-outgoing * thickness).max(-30.0).exp()
         }))
     } else if kind == "cbn" {
         let diam = n("diamond_thickness");

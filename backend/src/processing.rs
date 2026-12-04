@@ -735,14 +735,14 @@ impl Processing {
             let min_half = 0.5 * width.min(height);
             if corner_r > min_half {
                 return Err(
-                    "Corner radius must not exceed half of the smaller aperture dimension.".into(),
+                    "Corner radius must not exceed half of the smaller aperture dimension (reduce corner radius first).".into(),
                 );
             }
             let area = width * height - (4.0 - std::f64::consts::PI) * corner_r * corner_r;
             let eq_radius = (area / std::f64::consts::PI).sqrt();
             if bulge.abs() > eq_radius {
                 return Err(
-                    "Center bulge magnitude must not exceed the equivalent aperture radius.".into(),
+                    "Center bulge magnitude must not exceed the equivalent aperture radius (reduce bulge first).".into(),
                 );
             }
             if bulge >= distance {
@@ -1467,6 +1467,6 @@ mod tests {
             &control,
         )
         .unwrap()[0];
-        assert!(t_grazing.is_finite() && t_grazing > 0.0);
+        assert!(t_grazing.is_finite() && t_grazing > 0.0 && (t_grazing * t_grazing) > 0.0);
     }
 }

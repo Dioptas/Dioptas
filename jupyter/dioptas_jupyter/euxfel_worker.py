@@ -19,6 +19,8 @@ import time
 from pathlib import Path
 from typing import Any
 
+import numpy as np
+
 _EUXFEL_EXP_ROOT = Path("/gpfs/exfel/exp")
 
 
@@ -31,14 +33,11 @@ def _is_euxfel_environment() -> bool:
 
 
 if _is_euxfel_environment():
-    import numpy as np
-
     try:
         import extra_data
     except ImportError:
         extra_data = None  # type: ignore[assignment]
 else:
-    np = None  # type: ignore[assignment]
     extra_data = None  # type: ignore[assignment]
 
 _PP_RE = re.compile(

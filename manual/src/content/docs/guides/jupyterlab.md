@@ -76,7 +76,7 @@ In browser mode, native OS file pickers are replaced by the **Server File Dialog
 Each browser tab connects to a pooled `dioptas-processor` session identified by the `?session=<id>` URL query parameter (alphanumeric, `-`, and `_`, up to 64 characters; defaults to `default`):
 
 - **Instant tab reloads**: reloading a tab reconnects to its live `dioptas-processor` in memory without losing calibration, mask, overlays, or loaded images. Use different `?session=...` values in separate tabs to keep independent workspaces.
-- **Automatic recovery checkpoints**: when a tab disconnects, when an idle session is evicted, or when `dioptas-web` receives `SIGTERM`/`SIGINT` (for example during a JupyterHub server restart), `dioptas-web` writes a `.dio` recovery checkpoint to `$XDG_CACHE_HOME/dioptas-web/session_<id>.dio` (defaulting to `~/.cache/dioptas-web/`, with owner-only `0700`/`0600` permissions) and restores it automatically on the next connect.
+- **Automatic recovery checkpoints**: when a tab disconnects, when an idle session is evicted, or when `dioptas-web` receives `SIGTERM`/`SIGINT` (for example during a JupyterHub server restart), `dioptas-web` writes a `.dio` recovery checkpoint to `$XDG_CACHE_HOME/dioptas-web/session_<id>.dio` (defaulting to `~/.cache/dioptas-web/`, with owner-only `0700`/`0600` permissions) and restores it automatically on the next connect. Up to 24 recent checkpoints (within 7 days) are retained; older files are pruned automatically.
 - **Session pool limits**: up to **8** concurrent sessions are kept in memory. Disconnected sessions are evicted after **30 minutes** of inactivity, or least-recently-used when the pool is full.
 
 ## EuXFEL / Maxwell integration

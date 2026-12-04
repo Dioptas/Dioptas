@@ -129,6 +129,9 @@ impl SessionPool {
             Self::sweep_map(&mut map, SESSION_IDLE_TTL)
         };
         Self::close_evicted_async(evicted, true);
+        if let Ok(mut locks) = self.checkpoint_locks.lock() {
+            locks.retain(|_, lock| Arc::strong_count(lock) > 1);
+        }
     }
 
     fn prune_checkpoints(dir: &Path) {
@@ -1771,8 +1774,15 @@ async fn handle_socket(
                 };
                 let use_progressive = allow_progressive && req.action != "progress";
                 let trace = std::env::var_os("DIOPTAS_WEB_TRACE").is_some();
-                let Ok(permit) = inflight_permits.clone().acquire_owned().await else {
-                    break;
+                // Exempt out-of-band progress/cancel control requests from the in-flight
+                // permit semaphore so progress polling and cancellation can never stall.
+                let permit = if matches!(req.action.as_str(), "progress" | "cancel_refinement") {
+                    None
+                } else {
+                    match inflight_permits.clone().acquire_owned().await {
+                        Ok(p) => Some(p),
+                        Err(_) => break,
+                    }
                 };
                 tokio::spawn(async move {
                     let _permit = permit;
