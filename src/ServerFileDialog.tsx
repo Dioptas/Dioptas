@@ -523,11 +523,23 @@ function ServerFileDialogModal({
           const url = resolveWebUrl("api/upload");
           url.searchParams.set("dir", currentDir);
           url.searchParams.set("filename", file.name);
-          const res = await fetch(url.toString(), {
+          let res = await fetch(url.toString(), {
             method: "POST",
             headers: { "X-Dioptas-Request": "1" },
             body: file,
           });
+          if (res.status === 409) {
+            const replace = window.confirm(
+              `${file.name} already exists in this folder. Replace it?`,
+            );
+            if (!replace) continue;
+            url.searchParams.set("overwrite", "1");
+            res = await fetch(url.toString(), {
+              method: "POST",
+              headers: { "X-Dioptas-Request": "1" },
+              body: file,
+            });
+          }
           if (!res.ok) {
             const text = await res.text();
             throw new Error(text || `Upload failed (HTTP ${res.status})`);
@@ -902,40 +914,45 @@ function ServerFileDialogModal({
       const target = joinServerPath(currentDir, name);
       const defaultExt = defaultSaveExtension(activeFilter, request.defaultName);
       const baseName = folderLabel(name);
-      const withExt =
-        defaultExt && !baseName.includes(".")
-          ? `${target}.${defaultExt}`
-          : null;
+      const lowerBase = baseName.toLowerCase();
+      const allowedExts = (activeFilter?.extensions ?? [])
+        .map((e) => e.trim().replace(/^\./, "").toLowerCase())
+        .filter((e) => e && e !== "*");
+      const alreadyHasAllowedExt =
+        (defaultExt && lowerBase.endsWith(`.${defaultExt.toLowerCase()}`)) ||
+        allowedExts.some((ext) => lowerBase.endsWith(`.${ext}`));
+      const finalTarget =
+        defaultExt && !alreadyHasAllowedExt ? `${target}.${defaultExt}` : target;
 
-      if (overwriteTarget === target || (withExt && overwriteTarget === withExt)) {
-        onDone([target], currentDir);
+      if (overwriteTarget === finalTarget || overwriteTarget === target) {
+        onDone([finalTarget], currentDir);
         return;
       }
 
       setCheckingSave(true);
       setError("");
       try {
-        const directStat = await statServerPath(target);
-        if (directStat?.exists) {
-          if (directStat.isDir) {
+        const finalStat = await statServerPath(finalTarget);
+        if (finalStat?.exists) {
+          if (finalStat.isDir) {
             setError("A folder with that name already exists.");
             return;
           }
-          setOverwriteTarget(target);
+          setOverwriteTarget(finalTarget);
           return;
         }
-        if (withExt) {
-          const extStat = await statServerPath(withExt);
-          if (extStat?.exists) {
-            if (extStat.isDir) {
+        if (finalTarget !== target) {
+          const directStat = await statServerPath(target);
+          if (directStat?.exists) {
+            if (directStat.isDir) {
               setError("A folder with that name already exists.");
               return;
             }
-            setOverwriteTarget(withExt);
+            setOverwriteTarget(target);
             return;
           }
         }
-        onDone([target], currentDir);
+        onDone([finalTarget], currentDir);
       } catch (err) {
         setError(err instanceof Error ? err.message : String(err));
       } finally {

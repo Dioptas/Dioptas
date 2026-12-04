@@ -53,6 +53,7 @@ struct LiveSession {
     euxfel: Arc<euxfel::EuxfelSessionBridge>,
     checkpoint_path: Option<PathBuf>,
     checkpoint_lock: Arc<tokio::sync::Mutex<()>>,
+    recovery_protected: std::sync::atomic::AtomicBool,
     active_connections: AtomicUsize,
     last_activity: Mutex<Instant>,
 }
@@ -139,18 +140,24 @@ impl SessionPool {
             return;
         };
         let now = std::time::SystemTime::now();
-        let mut files: Vec<(PathBuf, std::time::SystemTime)> = entries
-            .filter_map(|e| e.ok())
-            .filter_map(|e| {
-                let path = e.path();
-                let name = path.file_name()?.to_str()?;
-                if !(name.starts_with("session_") && name.ends_with(".dio")) {
-                    return None;
-                }
-                let modified = e.metadata().ok()?.modified().unwrap_or(now);
-                Some((path, modified))
-            })
-            .collect();
+        let mut files: Vec<(PathBuf, std::time::SystemTime)> = Vec::new();
+        let mut history_files: Vec<(PathBuf, std::time::SystemTime)> = Vec::new();
+        for entry in entries.filter_map(|e| e.ok()) {
+            let path = entry.path();
+            let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            let modified = entry
+                .metadata()
+                .ok()
+                .and_then(|m| m.modified().ok())
+                .unwrap_or(now);
+            if name.starts_with("session_") && name.ends_with(".dio") {
+                files.push((path, modified));
+            } else if name.starts_with(".dioptas-recovery-history-") && name.ends_with(".h5") {
+                history_files.push((path, modified));
+            }
+        }
         files.sort_by_key(|a| std::cmp::Reverse(a.1));
         for (idx, (path, modified)) in files.into_iter().enumerate() {
             let too_old = now
@@ -161,6 +168,16 @@ impl SessionPool {
                 let _ = std::fs::remove_file(&path);
                 let history = path.with_extension("dio.history");
                 let _ = std::fs::remove_file(history);
+            }
+        }
+        history_files.sort_by_key(|a| std::cmp::Reverse(a.1));
+        for (idx, (path, modified)) in history_files.into_iter().enumerate() {
+            let too_old = now
+                .duration_since(modified)
+                .map(|age| age > CHECKPOINT_MAX_AGE)
+                .unwrap_or(false);
+            if idx >= CHECKPOINT_MAX_FILES || too_old {
+                let _ = std::fs::remove_file(&path);
             }
         }
     }
@@ -255,10 +272,13 @@ impl SessionPool {
 
         // Restore persisted recovery checkpoint if present, serialized against any
         // in-flight eviction or disconnect checkpoint for the same session key.
+        // If restore fails, protect the existing file from being overwritten by an
+        // empty workspace on disconnect.
+        let mut recovery_failed = false;
         if let Some(path) = &checkpoint_path {
             let _guard = checkpoint_lock.lock().await;
             if path.is_file() {
-                let _ = processor
+                let restored = processor
                     .call(
                         "recovery_restore",
                         json!({ "path": path.to_string_lossy() }),
@@ -266,6 +286,20 @@ impl SessionPool {
                         None,
                     )
                     .await;
+                let ok = restored
+                    .ok()
+                    .and_then(|pkt| {
+                        if pkt.len() < 4 {
+                            return None;
+                        }
+                        let len = u32::from_le_bytes(pkt[..4].try_into().ok()?) as usize;
+                        let hdr: Value = serde_json::from_slice(pkt.get(4..4 + len)?).ok()?;
+                        hdr["result"]["ok"].as_bool()
+                    })
+                    .unwrap_or(false);
+                if !ok {
+                    recovery_failed = true;
+                }
             }
         }
 
@@ -275,6 +309,7 @@ impl SessionPool {
             euxfel,
             checkpoint_path,
             checkpoint_lock,
+            recovery_protected: std::sync::atomic::AtomicBool::new(recovery_failed),
             active_connections: AtomicUsize::new(0),
             last_activity: Mutex::new(Instant::now()),
         });
@@ -324,7 +359,7 @@ impl SessionPool {
     }
 
     async fn checkpoint_session(live: &Arc<LiveSession>) {
-        if !live.processor.is_alive() {
+        if !live.processor.is_alive() || live.recovery_protected.load(Ordering::Acquire) {
             return;
         }
         let Some(path) = &live.checkpoint_path else {
@@ -829,6 +864,13 @@ fn action_supersedes_progressive(action: &str) -> bool {
             | "integration_correction_preload"
             | "integration_glassure_patterns"
             | "batch_glassure_profiles"
+            | "display_products"
+            | "save_project"
+            | "integration_save_pattern"
+            | "integration_save_image"
+            | "integration_save_cake"
+            | "mask_save"
+            | "calibration_save_poni"
     )
 }
 
@@ -1123,7 +1165,7 @@ async fn tcp_security_middleware(
         Err(err) => return err.into_response(),
     };
     let set_cookie = matches!(path.as_str(), "/" | "/index.html")
-        && matches!(auth_source, AuthSource::Header | AuthSource::Query)
+        && auth_source == AuthSource::Query
         && state.auth.token.is_some();
     let mut response = next.run(req).await;
     if set_cookie && let Some(token) = &state.auth.token {
@@ -1297,10 +1339,15 @@ async fn license_asset(
     State(state): State<AppState>,
     AxumPath(rel): AxumPath<String>,
 ) -> Result<Response, (StatusCode, String)> {
-    if rel.contains("..") || rel.starts_with('/') || rel.contains('\\') {
+    let rel_path = Path::new(&rel);
+    if rel.is_empty()
+        || !rel_path
+            .components()
+            .all(|c| matches!(c, std::path::Component::Normal(_)))
+    {
         return Err((StatusCode::BAD_REQUEST, "Invalid asset path".into()));
     }
-    let path = state.dist_dir.join("licenses").join(&rel);
+    let path = state.dist_dir.join("licenses").join(rel_path);
     let bytes = tokio::fs::read(&path)
         .await
         .map_err(|_| (StatusCode::NOT_FOUND, "Asset not found".into()))?;
@@ -1788,6 +1835,12 @@ async fn handle_socket(
                     req.payload
                 };
                 live.touch();
+                if !matches!(
+                    req.action.as_str(),
+                    "state" | "progress" | "pixel" | "validation_position" | "display_products"
+                ) {
+                    live.recovery_protected.store(false, Ordering::Release);
+                }
 
                 // 0a. Block host-internal recovery/development actions over WebSocket.
                 if is_blocked_ws_action(&req.action) {
@@ -2435,10 +2488,20 @@ async fn main() {
     let euxfel =
         euxfel::EuxfelConfig::detect(cli.euxfel_python, cli.euxfel_worker, cli.euxfel, &root_dir);
 
+    // Namespace checkpoints by deployment scope (root/start_dir + transport) so
+    // independent local/Jupyter servers under the same OS account do not collide.
+    let scope_id = {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        web_root.as_ref().unwrap_or(&start_dir).hash(&mut h);
+        #[cfg(unix)]
+        cli.unix_socket.is_some().hash(&mut h);
+        format!("{:016x}", h.finish())
+    };
     let checkpoint_dir = std::env::var_os("XDG_CACHE_HOME")
         .map(PathBuf::from)
         .or_else(|| home_dir.as_ref().map(|h| h.join(".cache")))
-        .map(|base| base.join("dioptas-web"));
+        .map(|base| base.join("dioptas-web").join(scope_id));
     let sessions = Arc::new(SessionPool::new(checkpoint_dir));
     let sweeper_sessions = sessions.clone();
     tokio::spawn(async move {
@@ -3082,10 +3145,14 @@ mod tests {
     }
 
     #[test]
-    fn display_products_supersedes_progressive_and_header_proxy_allows_forwarded_origin() {
+    fn display_products_preserves_progressive_and_header_proxy_allows_forwarded_origin() {
         assert!(
-            action_supersedes_progressive("display_products"),
-            "snapshot-returning display_products must supersede in-flight progressive passes"
+            !action_supersedes_progressive("display_products"),
+            "display_products omits detector pixels and must not strand progressive passes"
+        );
+        assert!(
+            !action_supersedes_progressive("save_project"),
+            "save_project must not strand in-flight progressive passes"
         );
         let auth = AuthConfig {
             tcp_mode: true,

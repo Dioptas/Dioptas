@@ -93,6 +93,8 @@ pub struct PathResult {
 pub struct UploadQuery {
     pub dir: String,
     pub filename: String,
+    #[serde(default)]
+    pub overwrite: bool,
 }
 
 #[derive(Serialize)]
@@ -673,22 +675,51 @@ pub async fn upload_file(
     let filename = validate_single_segment(&query.filename)?;
     let target = dir.join(filename);
 
-    // Reject writing through an existing symlink (prevents escaping --root).
-    if let Ok(meta) = tokio::fs::symlink_metadata(&target).await
-        && meta.file_type().is_symlink()
-    {
-        return Err((
-            StatusCode::FORBIDDEN,
-            "Refusing to overwrite a symbolic link.".into(),
-        ));
+    // Reject writing through an existing symlink (prevents escaping --root),
+    // and require explicit overwrite=1 before replacing an existing regular file.
+    if let Ok(meta) = tokio::fs::symlink_metadata(&target).await {
+        if meta.file_type().is_symlink() {
+            return Err((
+                StatusCode::FORBIDDEN,
+                "Refusing to overwrite a symbolic link.".into(),
+            ));
+        }
+        if meta.is_dir() {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                "A directory with that name already exists.".into(),
+            ));
+        }
+        if !query.overwrite {
+            return Err((
+                StatusCode::CONFLICT,
+                format!("File already exists: {filename}"),
+            ));
+        }
     }
 
-    tokio::fs::write(&target, &body).await.map_err(|e| {
-        (
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let tmp = dir.join(format!(
+        ".dioptas-upload-{}-{nonce}.tmp",
+        std::process::id()
+    ));
+    if let Err(e) = tokio::fs::write(&tmp, &body).await {
+        let _ = tokio::fs::remove_file(&tmp).await;
+        return Err((
             StatusCode::INTERNAL_SERVER_ERROR,
             format!("Cannot write file: {e}"),
-        )
-    })?;
+        ));
+    }
+    if let Err(e) = tokio::fs::rename(&tmp, &target).await {
+        let _ = tokio::fs::remove_file(&tmp).await;
+        return Err((
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("Cannot replace file: {e}"),
+        ));
+    }
     Ok(Json(UploadResult {
         path: target.to_string_lossy().into_owned(),
         size: body.len(),
