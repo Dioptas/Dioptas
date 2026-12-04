@@ -435,7 +435,6 @@ impl Processing {
             .as_ref()
             .map(|p| (p.path.as_str(), p.shape, p.values.as_slice()))
     }
-    #[cfg(feature = "dioptrin")]
     pub fn has_background(&self, shape: [usize; 2]) -> bool {
         self.background.as_ref().is_some_and(|p| p.shape == shape)
     }

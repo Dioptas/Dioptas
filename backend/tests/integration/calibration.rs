@@ -1515,6 +1515,22 @@ fn estimate_apply_and_save_distortion_works_across_single_and_multi_configuratio
             .unwrap()
             .ends_with("estimated.spline")
     );
+
+    // Multi-config apply_distortion must preserve valid per-config revision/history
+    // invariants so recovery_checkpoint -> recovery_restore succeeds cleanly.
+    let ckpt_path = temp.path().join("multi_dist_recovery.dio");
+    call(
+        &mut s,
+        "recovery_checkpoint",
+        json!({"path": &ckpt_path, "ui": {}}),
+    );
+    let mut restored = Session::new(root());
+    let restored_reply = call(
+        &mut restored,
+        "recovery_restore",
+        json!({"path": &ckpt_path}),
+    );
+    assert_eq!(restored_reply["ok"], true);
 }
 
 #[test]

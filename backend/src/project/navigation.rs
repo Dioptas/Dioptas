@@ -60,24 +60,35 @@ fn next_folder(
 ) -> Option<PathBuf> {
     let directory = path.parent()?.to_str()?;
     let filename = path.file_name()?.to_str()?;
-    let filename = if filename_position > 0 {
-        increment(
-            filename,
-            *spans(filename).iter().rev().nth(filename_position - 1)?,
-            filename_step,
-            true,
-        )?
+    let filenames: Vec<String> = if filename_position > 0 {
+        let span = *spans(filename).iter().rev().nth(filename_position - 1)?;
+        let mut out = Vec::new();
+        for padded in [true, false] {
+            if let Some(name) = increment(filename, span, filename_step, padded)
+                && !out.contains(&name)
+            {
+                out.push(name);
+            }
+        }
+        if out.is_empty() {
+            return None;
+        }
+        out
     } else {
-        filename.to_string()
+        vec![filename.to_string()]
     };
     for (index, span) in spans(directory).into_iter().rev().enumerate() {
         if position != 0 && index + 1 != position {
             continue;
         }
-        if let Some(directory) = increment(directory, span, step, true) {
-            let candidate = Path::new(&directory).join(&filename);
-            if candidate.is_file() {
-                return Some(candidate);
+        for padded in [true, false] {
+            if let Some(dir) = increment(directory, span, step, padded) {
+                for fname in &filenames {
+                    let candidate = Path::new(&dir).join(fname);
+                    if candidate.is_file() {
+                        return Some(candidate);
+                    }
+                }
             }
         }
     }
@@ -188,9 +199,12 @@ impl Session {
             self.control.check()?;
             self.select_configuration(index)?;
             let reply = self.dispatch("open_image", &options)?;
-            if reply.result.get("imageChange").is_some() {
+            if reply.result.get("imageChange").is_some()
+                || reply.result.get("calibrationChange").is_some()
+                || reply.result.get("hdf5SourceRequest").is_some()
+            {
                 return Err(format!(
-                    "Configuration {} changes detector dimensions. Open and reset that detector explicitly before grouped browsing; no configurations were advanced.",
+                    "Configuration {} requires an explicit detector, calibration, or HDF5 source selection before grouped browsing; no configurations were advanced.",
                     index + 1
                 ));
             }

@@ -221,3 +221,56 @@ fn combined_cakes_retain_either_source_grid_on_unit_change_and_inspection() {
         );
     }
 }
+
+#[test]
+fn combined_cake_in_d_spacing_uses_q_source_grid_and_label() {
+    let temp = tempfile::tempdir().unwrap();
+    let (image, poni) = fixture(temp.path());
+    let mut s = Session::new(root());
+    setup(&mut s, &image, &poni, true);
+    call(&mut s, "integration_settings", json!({"unit":"d_A"}), true);
+    call(
+        &mut s,
+        "configuration",
+        json!({"operation":"duplicate"}),
+        true,
+    );
+    let combined = call(
+        &mut s,
+        "combination_settings",
+        json!({"patterns":true,"cakes":true}),
+        true,
+    );
+    assert_eq!(combined.result["pattern"]["unit"], "d_A");
+    assert_eq!(
+        combined.result["cake"]["unit"], "q_A^-1",
+        "combined cake in d_A mode is computed on Q and must be labelled q_A^-1"
+    );
+    let cake_range = combined.result["cake"]["radialRange"].as_array().unwrap();
+    let q_low = cake_range[0].as_f64().unwrap();
+    let q_high = cake_range[1].as_f64().unwrap();
+    assert!(q_low >= 0.0 && q_high > q_low);
+    let d_x: Vec<f64> = combined.result["pattern"]["x"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v.as_f64())
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .collect();
+    let q_from_d_min = 2.0 * std::f64::consts::PI / d_x.iter().copied().fold(0.0_f64, f64::max);
+    let q_from_d_max =
+        2.0 * std::f64::consts::PI / d_x.iter().copied().fold(f64::INFINITY, f64::min);
+    assert!(
+        (q_low - q_from_d_min).abs() < 0.1 * q_high && (q_high - q_from_d_max).abs() < 0.1 * q_high,
+        "expected cake radialRange [{q_low}, {q_high}] to match Q range [{q_from_d_min}, {q_from_d_max}]"
+    );
+    let project = temp.path().join("combined_d_a.dio");
+    call(&mut s, "save_project", json!({"path":project}), true);
+    let mut reopened = Session::new(root());
+    let opened = call(&mut reopened, "open_project", json!({"path":project}), true);
+    assert_eq!(opened.result["cake"]["unit"], "q_A^-1");
+    assert_eq!(
+        opened.result["cake"]["radialRange"],
+        combined.result["cake"]["radialRange"]
+    );
+}

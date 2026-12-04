@@ -1277,9 +1277,17 @@ class TestEuxfelWorker(unittest.TestCase):
             self.assertEqual(session.config_states[1]["run_number"], 520)
             self.assertIn("JNGFR03", session.config_states[1]["selected_source"])
 
-            # 5b. Selecting Config 1 (still on Run 520) and stepping/configuring reopens Run 520 cleanly.
+            # 5b. Switching to Config 1 (kept on Run 520) and immediately away to Config 0
+            # must NOT corrupt Config 1's saved run_number (520 -> 525), and stepping/configuring
+            # on Config 1 reopens Run 520 cleanly without TypeError.
             session.handle({"op": "sync_config", "action": "select", "index": 1})
             self.assertEqual(session.frame_entries, [])
+            session.handle({"op": "sync_config", "action": "select", "index": 0})
+            self.assertEqual(session.config_states[1]["run_number"], 520)
+            session.handle({"op": "sync_config", "action": "select", "index": 1})
+            step_kept = session.handle({"op": "step_run", "direction": -1})
+            self.assertIsInstance(step_kept, dict)
+            # Reopen Run 520 on Config 1 via get_frame:
             r1_reopen = session.handle({"op": "get_frame", "frame": 1, "activeConfig": 1})
             self.assertTrue(r1_reopen["ok"])
             self.assertEqual(r1_reopen["euxfel"]["run"], 520)

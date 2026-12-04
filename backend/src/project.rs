@@ -506,7 +506,11 @@ impl Session {
         std::mem::swap(&mut self.project, &mut candidate.project);
         self.restore_checkpoint(candidate.checkpoint());
         #[cfg(feature = "dioptrin")]
-        std::mem::swap(&mut self.engine, &mut candidate.engine);
+        {
+            self.pending_distortion = None;
+            std::mem::swap(&mut self.engine, &mut candidate.engine);
+            self.combination_plans = None;
+        }
         Ok(())
     }
     fn save_native_project(&self, path: &Path) -> Result<(), String> {

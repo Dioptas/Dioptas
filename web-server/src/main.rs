@@ -1650,7 +1650,7 @@ async fn run_euxfel_step(
             if comp_idx == active_cfg {
                 continue;
             }
-            if session
+            let Ok(sel_pkt) = session
                 .call(
                     "configuration",
                     json!({ "operation": "select", "index": comp_idx }),
@@ -1658,8 +1658,10 @@ async fn run_euxfel_step(
                     None,
                 )
                 .await
-                .is_err()
-            {
+            else {
+                continue;
+            };
+            if euxfel::packet_configuration_state(&sel_pkt).map(|(idx, _)| idx) != Some(comp_idx) {
                 continue;
             }
             let c_data_path = comp["dataPath"].as_str().unwrap_or("").to_owned();
@@ -1695,14 +1697,26 @@ async fn run_euxfel_step(
                 );
             }
         }
-        let _ = session
+        let restore_ok = session
             .call(
                 "configuration",
                 json!({ "operation": "select", "index": active_cfg }),
                 Vec::new(),
                 None,
             )
-            .await;
+            .await
+            .ok()
+            .and_then(|pkt| euxfel::packet_configuration_state(&pkt))
+            .is_some_and(|(idx, _)| idx == active_cfg);
+        if !restore_ok {
+            return (
+                metadata_packet(json!({
+                    "ok": false,
+                    "error": format!("Failed to restore active configuration {} after companion sync.", active_cfg + 1)
+                })),
+                None,
+            );
+        }
     }
 
     let data_path = reply["dataPath"].as_str().unwrap_or("").to_owned();
@@ -2067,7 +2081,26 @@ async fn handle_socket(
                 let replaces_image = req.action == "open_image";
                 let replaces_project =
                     matches!(req.action.as_str(), "new_project" | "open_project");
-                let needs_step_lock = replaces_image || replaces_project || is_config_cmd;
+                // Whenever an EuXFEL worker is active, serialize all non-read-only
+                // processor calls with `step_lock` so edits (masks, calibration,
+                // integration settings, etc.) cannot interleave while `run_euxfel_step`
+                // temporarily selects a companion configuration.
+                let needs_step_lock = replaces_image
+                    || replaces_project
+                    || is_config_cmd
+                    || (euxfel_bridge.has_worker()
+                        && !matches!(
+                            req.action.as_str(),
+                            "progress"
+                                | "cancel_refinement"
+                                | "pixel"
+                                | "validation_position"
+                                | "image_levels"
+                                | "integration_diagnostics"
+                                | "integration_phase_guides"
+                                | "integration_correction_preview"
+                                | "integration_correction_preload"
+                        ));
 
                 let session = session.clone();
                 let live_for_task = live.clone();

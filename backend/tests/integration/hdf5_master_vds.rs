@@ -10,7 +10,7 @@ use std::{
     sync::Arc,
 };
 #[path = "../common/hdf5_master_fixtures.rs"]
-mod fixtures;
+pub(crate) mod fixtures;
 fn root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("..")
 }

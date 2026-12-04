@@ -339,6 +339,69 @@ fn generic_folder_rules_select_number_and_independent_filename_step() {
 }
 
 #[test]
+fn unpadded_folder_stepping_crosses_power_of_ten_backward() {
+    let t = tempfile::tempdir().unwrap();
+    let a9 = t.path().join("detA/run_9/img_001.tif");
+    let a10 = t.path().join("detA/run_10/img_001.tif");
+    let b9 = t.path().join("detB/run_9/img_001.tif");
+    let b10 = t.path().join("detB/run_10/img_001.tif");
+    image(&a9, [24, 32], 10);
+    image(&a10, [24, 32], 15);
+    image(&b9, [24, 32], 20);
+    image(&b10, [24, 32], 25);
+    let mut s = setup(&a10, &b10);
+    let r = call(
+        &mut s,
+        "configuration_navigation",
+        json!({"target": "folder", "scope": "all", "direction": -1}),
+    );
+    assert_eq!(
+        r.result["configurationNavigation"]["advanced"],
+        json!([0, 1])
+    );
+    assert!(
+        r.result["state"]["imagePath"]
+            .as_str()
+            .unwrap()
+            .replace('\\', "/")
+            .contains("detB/run_9/img_001.tif")
+    );
+}
+
+#[test]
+fn grouped_navigation_rolls_back_all_detectors_on_hdf5_source_request() {
+    let t = tempfile::tempdir().unwrap();
+    crate::hdf5_master_vds::fixtures::generate(t.path());
+    let a1 = t.path().join("a_001.tif");
+    let a2 = t.path().join("a_002.tif");
+    image(&a1, [24, 32], 10);
+    image(&a2, [24, 32], 30);
+    let b1 = t.path().join("b_001.h5");
+    let b2 = t.path().join("b_002.h5");
+    std::fs::copy(t.path().join("virtual.h5"), &b1).unwrap();
+    std::fs::copy(t.path().join("relocated.h5"), &b2).unwrap();
+    let mut s = setup(&a1, &b1);
+    let before = call(&mut s, "state", json!({}));
+    let r = invoke(
+        &mut s,
+        "configuration_navigation",
+        json!({"target": "file", "direction": 1}),
+    );
+    assert_eq!(r.result["ok"], false);
+    assert!(
+        r.result["error"]
+            .as_str()
+            .unwrap()
+            .contains("no configurations were advanced"),
+        "expected rollback message, got: {}",
+        r.result["error"]
+    );
+    let after = call(&mut s, "state", json!({}));
+    assert_eq!(after.result["state"], before.result["state"]);
+    assert_eq!(select(&mut s, 0).result["state"]["imageName"], "a_001.tif");
+}
+
+#[test]
 fn invalid_generic_rules_preserve_the_session() {
     let t = tempfile::tempdir().unwrap();
     let a = t.path().join("a_001.tif");

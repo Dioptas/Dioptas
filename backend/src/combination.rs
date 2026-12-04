@@ -79,7 +79,8 @@ struct CompatibleDetector {
 #[cfg(feature = "dioptrin")]
 fn radial_unit(unit: &str) -> dioptrin::integration::RadialUnit {
     match unit {
-        "q_A^-1" => dioptrin::integration::RadialUnit::QAngstrom,
+        // Combine d-spacing on wavelength-independent Q so multi-wavelength detectors align.
+        "q_A^-1" | "d_A" => dioptrin::integration::RadialUnit::QAngstrom,
         "q_nm^-1" => dioptrin::integration::RadialUnit::QNm,
         _ => dioptrin::integration::RadialUnit::TthDeg,
     }
@@ -417,8 +418,14 @@ impl Session {
         } else {
             None
         };
+        let any_image_background = configurations.iter().any(|c| {
+            c.image
+                .as_ref()
+                .is_some_and(|im| c.processing.has_background(im.source_shape))
+        });
         json!({"patterns":self.combination.patterns,"cakes":self.combination.cakes,
             "ready":reason.is_none(),"reason":reason,"factor":self.processing.factor,
+            "anyImageBackground":any_image_background,
             "configurations":configurations.iter().enumerate().map(|(i,c)| json!({
                 "index":i,"imageName":c.image.as_ref().and_then(|im|im.path.file_name()).map(|n|n.to_string_lossy()),
                 "calibrated":c.settings.calibrated,"factor":c.processing.factor})).collect::<Vec<_>>(),
@@ -693,7 +700,7 @@ impl Session {
                     if self.settings.unit == "d_A" {
                         crate::pattern::convert_coordinate(
                             *v,
-                            "2th_deg",
+                            "q_A^-1",
                             "d_A",
                             self.settings.geometry.wavelength,
                         )
@@ -734,7 +741,7 @@ impl Session {
                 p.azimuthal[p.azimuthal.len() - 1].to_degrees()
             ]);
             raster.metadata["unit"] = json!(if self.settings.unit == "d_A" {
-                "2th_deg"
+                "q_A^-1"
             } else {
                 &self.settings.unit
             });
