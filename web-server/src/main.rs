@@ -2091,7 +2091,15 @@ async fn handle_socket(
                     || (euxfel_bridge.has_worker()
                         && !matches!(
                             req.action.as_str(),
-                            "progress" | "cancel_refinement" | "pixel" | "validation_position"
+                            "progress"
+                                | "cancel_refinement"
+                                | "pixel"
+                                | "validation_position"
+                                | "image_levels"
+                                | "integration_diagnostics"
+                                | "integration_phase_guides"
+                                | "integration_correction_preview"
+                                | "integration_correction_preload"
                         ));
 
                 let session = session.clone();

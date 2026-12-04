@@ -1156,10 +1156,15 @@ export default function App() {
       // Re-check revision and configuration after awaiting prepareDetectorImage so
       // a concurrent configuration switch is never overwritten by a stale EuXFEL reply.
       const latestCurRev = currentState.current?.revision;
+      const nextCfg = prepared.state?.configurationIndex;
+      const latestCfg = currentState.current?.configurationIndex;
       if (
-        typeof nextRev === "number" &&
-        typeof latestCurRev === "number" &&
-        nextRev < latestCurRev
+        (typeof nextRev === "number" &&
+          typeof latestCurRev === "number" &&
+          nextRev < latestCurRev) ||
+        (typeof nextCfg === "number" &&
+          typeof latestCfg === "number" &&
+          nextCfg !== latestCfg)
       ) {
         return { ok: true, unchanged: true };
       }

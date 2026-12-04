@@ -69,9 +69,9 @@ impl Session {
         self.control.check()?;
         std::mem::swap(&mut self.project, &mut candidate.project);
         self.restore_checkpoint(candidate.checkpoint());
-        self.pending_distortion = None;
         #[cfg(feature = "dioptrin")]
         {
+            self.pending_distortion = None;
             std::mem::swap(&mut self.engine, &mut candidate.engine);
             self.combination_plans = None;
         }

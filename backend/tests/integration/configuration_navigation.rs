@@ -369,6 +369,39 @@ fn unpadded_folder_stepping_crosses_power_of_ten_backward() {
 }
 
 #[test]
+fn grouped_navigation_rolls_back_all_detectors_on_hdf5_source_request() {
+    let t = tempfile::tempdir().unwrap();
+    crate::hdf5_master_vds::fixtures::generate(t.path());
+    let a1 = t.path().join("a_001.tif");
+    let a2 = t.path().join("a_002.tif");
+    image(&a1, [24, 32], 10);
+    image(&a2, [24, 32], 30);
+    let b1 = t.path().join("b_001.h5");
+    let b2 = t.path().join("b_002.h5");
+    std::fs::copy(t.path().join("virtual.h5"), &b1).unwrap();
+    std::fs::copy(t.path().join("relocated.h5"), &b2).unwrap();
+    let mut s = setup(&a1, &b1);
+    let before = call(&mut s, "state", json!({}));
+    let r = invoke(
+        &mut s,
+        "configuration_navigation",
+        json!({"target": "file", "direction": 1}),
+    );
+    assert_eq!(r.result["ok"], false);
+    assert!(
+        r.result["error"]
+            .as_str()
+            .unwrap()
+            .contains("no configurations were advanced"),
+        "expected rollback message, got: {}",
+        r.result["error"]
+    );
+    let after = call(&mut s, "state", json!({}));
+    assert_eq!(after.result["state"], before.result["state"]);
+    assert_eq!(select(&mut s, 0).result["state"]["imageName"], "a_001.tif");
+}
+
+#[test]
 fn invalid_generic_rules_preserve_the_session() {
     let t = tempfile::tempdir().unwrap();
     let a = t.path().join("a_001.tif");

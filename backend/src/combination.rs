@@ -741,7 +741,7 @@ impl Session {
                 p.azimuthal[p.azimuthal.len() - 1].to_degrees()
             ]);
             raster.metadata["unit"] = json!(if self.settings.unit == "d_A" {
-                "2th_deg"
+                "q_A^-1"
             } else {
                 &self.settings.unit
             });
