@@ -775,8 +775,9 @@ try {
       await assertUnitTransitions("q_A^-1");
       const selected = (await invoke("state")).state.configurationIndex;
       await page
-        .getByLabel("Active configuration", { exact: true })
-        .selectOption("0");
+        .getByRole("group", { name: "Active configuration", exact: true })
+        .getByRole("button", { name: "Configuration 1", exact: true })
+        .click();
       await idle();
       await clickPlot(radialPlot);
       await profilePlot.waitFor();

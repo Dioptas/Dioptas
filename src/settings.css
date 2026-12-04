@@ -324,35 +324,99 @@
   flex-direction: column;
 }
 .configuration-controls {
+  position: relative;
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  justify-content: flex-end;
-  gap: 6px;
+  justify-content: flex-start;
+  column-gap: 10px;
+  row-gap: 6px;
   flex-shrink: 0;
-  padding: 6px 12px;
-  border-bottom: 1px solid #ffffff12;
-  background: #181c21;
+  padding: 6px 14px;
+  border-bottom: 1px solid var(--border);
+  background: #202225;
   font-size: var(--text-small);
 }
+.configuration-selector,
+.configuration-actions,
+.configuration-inline-form,
+.configuration-rename,
 .configuration-controls label,
 .configuration-controls form {
   display: flex;
   align-items: center;
-  gap: 6px;
+  gap: 5px;
+  margin: 0;
+}
+.configuration-selector {
+  gap: 8px;
+}
+.configuration-selector-label {
+  color: var(--ui-muted);
+  font-weight: 500;
+  white-space: nowrap;
+}
+.configuration-divider {
+  width: 1px;
+  height: 18px;
+  background: #ffffff1a;
+  flex-shrink: 0;
+}
+.configuration-toggle-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+}
+.configuration-toggle-measure {
+  position: absolute;
+  visibility: hidden;
+  pointer-events: none;
+  white-space: nowrap;
+  left: 0;
+  top: 0;
+}
+.configuration-toggle-button,
+.configuration-toggle-sample {
+  min-width: 30px;
+  max-width: 148px;
+  padding: 0 9px;
+  height: 30px;
+  line-height: 28px;
+  box-sizing: border-box;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+.configuration-toggle-text {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.configuration-toggle-button[aria-pressed="true"] {
+  color: var(--accent);
+  border-color: var(--accent);
+  background: #ff95001c;
+  font-weight: 600;
 }
 .configuration-controls select {
-  min-width: 150px;
-  max-width: 300px;
+  min-width: 68px;
+  max-width: 220px;
 }
 .configuration-controls button,
 .configuration-controls input,
 .configuration-controls select {
   font: inherit;
-  min-height: 28px;
+  height: 30px;
+  min-height: 30px;
+  box-sizing: border-box;
+}
+.configuration-controls button {
+  padding-top: 0;
+  padding-bottom: 0;
+  white-space: nowrap;
 }
 .configuration-controls input {
-  width: 200px;
+  width: 180px;
 }
 
 /* A switch leads its setting: switch left, label and description right. */

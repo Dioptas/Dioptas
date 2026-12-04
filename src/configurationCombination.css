@@ -54,20 +54,32 @@
   flex: 0 0 auto;
   align-items: center;
   border-bottom: 1px solid var(--border);
+  background: #202225;
 }
 .configuration-toolbar .configuration-controls {
-  flex: 1 1 560px;
+  flex: 1 1 auto;
   border-bottom: 0;
   justify-content: flex-start;
   min-width: 0;
 }
 .configuration-controls .configuration-combination {
-  flex: 1 1 390px;
+  flex: 0 1 auto;
+  margin-left: auto;
   padding: 0;
   border: 0;
   background: transparent;
-  justify-content: flex-end;
+  justify-content: flex-start;
+  gap: 6px;
+}
+.configuration-controls.is-wrapped .configuration-combination {
+  margin-left: 0;
+}
+.configuration-controls .configuration-factor {
+  color: var(--ui-muted);
+  font-weight: 500;
 }
 .configuration-controls .configuration-factor input {
-  width: 78px;
+  width: 72px;
+  color: var(--ui-text);
+  font-weight: 400;
 }

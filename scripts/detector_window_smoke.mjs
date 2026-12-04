@@ -860,8 +860,9 @@ for (const [name, browserType] of [
     );
     assert.ok(previousIdentity);
     await page
-      .getByLabel("Active configuration", { exact: true })
-      .selectOption("0");
+      .getByRole("group", { name: "Active configuration", exact: true })
+      .getByRole("button", { name: "Configuration 1", exact: true })
+      .click();
     await ready();
     await child.waitForFunction(
       () =>
@@ -895,8 +896,9 @@ for (const [name, browserType] of [
       "A stale display event changed the new configuration",
     );
     await page
-      .getByLabel("Active configuration", { exact: true })
-      .selectOption("1");
+      .getByRole("group", { name: "Active configuration", exact: true })
+      .getByRole("button", { name: "Configuration 2", exact: true })
+      .click();
     await ready();
     await child.waitForFunction(
       () =>

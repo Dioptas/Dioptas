@@ -2,16 +2,25 @@
 .configuration-navigation-group {
   display: flex;
   align-items: center;
-  flex-wrap: wrap;
-  gap: 5px;
+  flex-wrap: nowrap;
+  gap: 4px;
   min-width: 0;
 }
 .configuration-navigation {
-  gap: 12px;
+  gap: 10px;
+}
+.configuration-navigation-group > span {
+  color: var(--ui-muted);
+  font-weight: 500;
+  margin-right: 2px;
 }
 .configuration-navigation-group > button {
-  padding: 4px;
-  min-width: 26px;
+  padding: 0 5px;
+  min-width: 28px;
+  height: 30px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
 }
 /* Scientific browsing preferences share Settings' surfaces and typography. */
 .configuration-browsing-settings {
