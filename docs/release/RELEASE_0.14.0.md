@@ -68,10 +68,11 @@ The [changelog](../../changelog.md) lists every change.
 | Linux, x64 | `Dioptas_0.14.0_linux_amd64.deb` | Tested on Ubuntu 22.04 and 24.04 |
 | Linux, x64 | `Dioptas_0.14.0_linux_amd64.AppImage` | Ubuntu 24.04 or compatible glibc 2.39+, FUSE 2 |
 
-The macOS installers are Developer ID signed and notarized. The stable Windows
-installer is Authenticode-signed through SignPath Foundation. Linux downloads
-are unsigned. `SHA256SUMS` accompanies the downloads; the `.app.tar.gz` files
-and `latest.json` are for in-app updates.
+The macOS installers are Developer ID signed and notarized. The Windows
+installer for `0.14.0` is **unsigned** and may show publisher or SmartScreen
+warnings (Authenticode signing through SignPath Foundation is planned for the
+next release). Linux downloads are unsigned. `SHA256SUMS` accompanies the
+downloads; the `.app.tar.gz` files and `latest.json` are for in-app updates.
 
 ### JupyterLab / JupyterHub (Linux x86_64)
 

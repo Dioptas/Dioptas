@@ -34,8 +34,9 @@ for the previous candidate.
   Automatic calibration now refines all visible detector rings, and the
   Calibration validation view includes a resizable divider between images and
   pattern.
-- **Windows release signing.** Added two-stage SignPath Foundation signing for
-  stable Windows installers.
+- **Windows signing pipeline.** Added the two-stage SignPath Foundation signing
+  workflow for upcoming Windows releases (`0.14.0` Windows installers remain
+  unsigned while signing setup is finalized).
 
 ## Fixes
 

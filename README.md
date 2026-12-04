@@ -17,9 +17,9 @@ setup executable, or a Linux x64 Debian package or AppImage. See the
 
 The current Rust desktop release is
 [Dioptas 0.14.0](https://github.com/Dioptas/Dioptas/releases/tag/0.14.0),
-with macOS (Developer ID signed and notarized), Windows (Authenticode-signed
-via SignPath Foundation), and Linux installers. The 0.13.x releases remain
-available for the legacy Qt edition.
+with macOS (Developer ID signed and notarized), Windows (currently unsigned;
+SignPath Foundation signing planned for the next release), and Linux
+installers. The 0.13.x releases remain available for the legacy Qt edition.
 See the [0.14.0 release notes](docs/release/RELEASE_0.14.0.md) and
 [native installer guide](docs/release/NATIVE_RELEASE.md) for downloads,
 requirements, and packaging details.

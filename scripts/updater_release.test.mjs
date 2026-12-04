@@ -321,6 +321,35 @@ test("Windows signing policy allows unsigned prereleases, rejects signpath-test,
     await rm(prereleaseTestSigned, { recursive: true, force: true });
   }
 
+  const stableUnsigned = await candidates("0.15.0", (r) => {
+    r.windows[1].signing = "unsigned-test";
+  });
+  try {
+    const { assets } = await collectCandidates(
+      stableUnsigned,
+      "0.15.0",
+      "a".repeat(40),
+      { allowUnsignedWindows: true },
+    );
+    assert(assets.some((asset) => asset.updater === "windows-x86_64"));
+  } finally {
+    await rm(stableUnsigned, { recursive: true, force: true });
+  }
+
+  const stableMissingSigning = await candidates("0.15.0", (r) => {
+    delete r.windows[1].signing;
+  });
+  try {
+    await assert.rejects(
+      collectCandidates(stableMissingSigning, "0.15.0", "a".repeat(40), {
+        allowUnsignedWindows: true,
+      }),
+      /invalid Windows signing state/,
+    );
+  } finally {
+    await rm(stableMissingSigning, { recursive: true, force: true });
+  }
+
   const failedVerification = await candidates("0.15.0");
   try {
     await writeFile(

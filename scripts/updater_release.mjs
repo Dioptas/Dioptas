@@ -155,7 +155,12 @@ async function reports(directory) {
  * Select the release files from the workflow reports. Upgrade-test fixtures of
  * another version in the same artifact are ignored.
  */
-export async function collectCandidates(directory, version, revision) {
+export async function collectCandidates(
+  directory,
+  version,
+  revision,
+  { allowUnsignedWindows = false } = {},
+) {
   const assets = [];
   const add = (asset) => {
     assert(
@@ -241,11 +246,18 @@ export async function collectCandidates(directory, version, revision) {
           `${original} uses SignPath test signing and must not be published`,
         );
         if (!isPrerelease(version)) {
-          assert.equal(
-            report.signing,
-            "authenticode",
-            `${original} is not Authenticode-signed for stable release ${version}`,
-          );
+          if (allowUnsignedWindows) {
+            assert(
+              ["authenticode", "unsigned-test"].includes(report.signing),
+              `${original} has invalid Windows signing state "${report.signing ?? ""}" for release ${version}`,
+            );
+          } else {
+            assert.equal(
+              report.signing,
+              "authenticode",
+              `${original} is not Authenticode-signed for stable release ${version}`,
+            );
+          }
         }
       }
       const kind = windows ? "nsis" : build.kind;
@@ -337,6 +349,7 @@ async function main() {
       candidates: { type: "string" },
       output: { type: "string" },
       revision: { type: "string" },
+      "allow-unsigned-windows": { type: "boolean", default: false },
     },
   });
   assert(values.candidates && values.output, "Use --candidates and --output");
@@ -351,6 +364,7 @@ async function main() {
     path.resolve(values.candidates),
     version,
     values.revision,
+    { allowUnsignedWindows: values["allow-unsigned-windows"] },
   );
   const output = path.resolve(values.output);
   await mkdir(output, { recursive: true });
