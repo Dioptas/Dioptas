@@ -67,7 +67,9 @@ pub(crate) fn drain_active_commands(
     {
         return true;
     }
-    if let Some(processor) = processor {
+    if !commands.has_non_cancellable()
+        && let Some(processor) = processor
+    {
         let _ = processor.request_packet("cancel_refinement", json!({}), vec![]);
     }
     rx.recv_timeout(std::time::Duration::from_secs(5)).is_ok()
@@ -84,7 +86,24 @@ fn begin_close(app: &tauri::AppHandle) {
     let processor = host.processor.clone();
     let app = app.clone();
     tauri::async_runtime::spawn_blocking(move || {
-        let drained = drain_active_commands(&commands, processor.as_ref().ok());
+        let mut drained = drain_active_commands(&commands, processor.as_ref().ok());
+        while !drained {
+            let keep_waiting = app
+                .dialog()
+                .message(
+                    "Dioptas is still finishing a save or background task. Closing now may discard unsaved work.",
+                )
+                .title("Operation still in progress")
+                .buttons(tauri_plugin_dialog::MessageDialogButtons::OkCancelCustom(
+                    "Keep waiting".into(),
+                    "Close without saving".into(),
+                ))
+                .blocking_show();
+            if !keep_waiting {
+                break;
+            }
+            drained = drain_active_commands(&commands, processor.as_ref().ok());
+        }
         if drained && let Ok(processor) = processor {
             use tauri::Emitter;
             let _ = app.emit_to("main", "dioptas-recovery-saving", json!(true));
@@ -163,7 +182,17 @@ async fn desktop_invoke(
     let _admitted = if matches!(action.as_str(), "cancel_refinement" | "progress") {
         None
     } else {
-        Some(host.active_commands.enter()?)
+        let non_cancellable = matches!(
+            action.as_str(),
+            "save_project"
+                | "integration_save_batch"
+                | "integration_save_pattern"
+                | "integration_save_image"
+                | "integration_save_cake"
+                | "mask_save"
+                | "calibration_save_poni"
+        );
+        Some(host.active_commands.enter_with_policy(non_cancellable)?)
     };
     let processor = host.processor.clone()?;
     let cached = cached_buffers.unwrap_or_default();

@@ -175,27 +175,48 @@ pub async fn update_apply(
             }
         }
     };
-    // The Windows installer replaces files in place and the plugin exits this
-    // process as soon as the installer starts, without the normal exit events.
-    // Checkpoint recovery and release the processor first so recent edits are
-    // preserved and the executable is not locked.
-    #[cfg(windows)]
+    // Drain active commands and write the recovery checkpoint BEFORE installing or
+    // restarting on every platform so recent edits are preserved and update restarts
+    // cannot race or skip checkpointing.
     {
         use tauri::Manager;
         let host = app.state::<crate::Host>();
-        host.closing.store(true, Ordering::SeqCst);
+        if host.closing.swap(true, Ordering::SeqCst) {
+            *state.package.lock().unwrap() = Some((update.version.clone(), bytes));
+            return Err("Dioptas is already closing.".into());
+        }
         host.active_commands.stop();
         let commands = host.active_commands.clone();
         let recovery = host.recovery.clone();
         let processor = host.processor.clone();
-        let _ = tauri::async_runtime::spawn_blocking(move || {
-            if crate::drain_active_commands(&commands, processor.as_ref().ok())
-                && let Ok(processor) = processor
-            {
-                let _ = recovery.checkpoint(&processor, true);
+        let checkpoint_result = tauri::async_runtime::spawn_blocking(move || {
+            if !crate::drain_active_commands(&commands, processor.as_ref().ok()) {
+                return Err(
+                    "Wait for the active save or background task to finish before restarting to update."
+                        .to_string(),
+                );
             }
+            if let Ok(processor) = processor {
+                if let Err(error) = recovery.checkpoint(&processor, true)
+                    && !crate::processor::is_disconnected_error(&error)
+                {
+                    return Err(format!(
+                        "Could not save recovery checkpoint before updating: {error}"
+                    ));
+                }
+            }
+            Ok(())
         })
-        .await;
+        .await
+        .map_err(|e| e.to_string())
+        .and_then(|res| res);
+        if let Err(error) = checkpoint_result {
+            *state.package.lock().unwrap() = Some((update.version.clone(), bytes));
+            host.active_commands.resume();
+            host.closing.store(false, Ordering::SeqCst);
+            return Err(error);
+        }
+        #[cfg(windows)]
         crate::release_host(&app);
     }
     let version = update.version.clone();
@@ -207,12 +228,13 @@ pub async fn update_apply(
     {
         Ok(installed) => installed,
         Err(error) => {
-            #[cfg(windows)]
-            {
-                use tauri::Manager;
-                app.state::<crate::Host>()
-                    .exit_ready
-                    .store(true, Ordering::SeqCst);
+            use tauri::Manager;
+            let host = app.state::<crate::Host>();
+            if cfg!(windows) {
+                host.exit_ready.store(true, Ordering::SeqCst);
+            } else {
+                host.active_commands.resume();
+                host.closing.store(false, Ordering::SeqCst);
             }
             return Err(error.to_string());
         }
@@ -220,12 +242,13 @@ pub async fn update_apply(
     if let (Err(error), bytes) = installed {
         // Keep the verified package so the user can retry without downloading.
         *state.package.lock().unwrap() = Some((version, bytes));
-        #[cfg(windows)]
-        {
-            use tauri::Manager;
-            app.state::<crate::Host>()
-                .exit_ready
-                .store(true, Ordering::SeqCst);
+        use tauri::Manager;
+        let host = app.state::<crate::Host>();
+        if cfg!(windows) {
+            host.exit_ready.store(true, Ordering::SeqCst);
+        } else {
+            host.active_commands.resume();
+            host.closing.store(false, Ordering::SeqCst);
         }
         let restart = if cfg!(windows) {
             " Restart Dioptas before continuing to work."
@@ -234,8 +257,15 @@ pub async fn update_apply(
         };
         return Err(format!("Could not install the update: {error}.{restart}"));
     }
-    // macOS and Linux: the new version is in place; the normal exit handlers
-    // save window placement and stop the processor before relaunching.
+    // macOS and Linux: the new version is in place and recovery is already saved;
+    // save window placement and allow immediate restart without re-checkpointing.
+    {
+        use tauri::Manager;
+        crate::map_window::save(&app);
+        app.state::<crate::Host>()
+            .exit_ready
+            .store(true, Ordering::SeqCst);
+    }
     app.request_restart();
     Ok(())
 }

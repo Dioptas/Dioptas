@@ -56,17 +56,33 @@ export function GlassureSettings({
     }
   };
 
+  const safeDisplayUrl = (raw: string | null): string | null => {
+    if (!raw) return null;
+    try {
+      const parsed = new URL(raw);
+      parsed.search = "";
+      parsed.hash = "";
+      return parsed.href;
+    } catch {
+      return raw.split("?")[0].split("#")[0];
+    }
+  };
+  const sameOriginUrl = safeDisplayUrl(discoveredUrl ?? controller.targetUrl);
+  const crossOriginUrl = safeDisplayUrl(controller.targetUrl);
+
   const statusText =
     settings.mode === "disabled"
       ? "Glassure controls are hidden across Integration and Batch toolbars."
       : available
         ? transport === "same-origin"
           ? liveCount > 0
-            ? `Connected to ${liveCount} live Glassure tab${liveCount === 1 ? "" : "s"}${discoveredUrl ? ` at ${discoveredUrl}` : ""}.`
-            : `JupyterLab Glassure server detected at ${discoveredUrl}. Click Send in the Integration or Batch toolbar to open it.`
+            ? `Connected to ${liveCount} live Glassure tab${liveCount === 1 ? "" : "s"}${sameOriginUrl ? ` at ${sameOriginUrl}` : ""}.`
+            : sameOriginUrl
+              ? `Glassure server ready at ${sameOriginUrl}. Click Send in the Integration or Batch toolbar to open it.`
+              : "Glassure server ready. Click Send in the Integration or Batch toolbar to open it."
           : crossOriginReady
-            ? `Connected to Glassure window at ${controller.targetUrl} (full Float64 streaming).`
-            : `Ready to connect to ${controller.targetUrl} via window.postMessage (full Float64 streaming).`
+            ? `Connected to Glassure window at ${crossOriginUrl ?? "configured URL"} (full Float64 streaming).`
+            : `Ready to connect to ${crossOriginUrl ?? "configured URL"} via window.postMessage (full Float64 streaming).`
         : settings.mode === "custom"
           ? "Enter a valid https:// or localhost URL and press Apply to enable Glassure actions."
           : "Waiting for a sibling JupyterLab Glassure server (../glassure/api/health) or a live same-origin Glassure tab.";
