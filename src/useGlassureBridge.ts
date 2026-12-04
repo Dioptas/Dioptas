@@ -189,12 +189,13 @@ function hashPatternCurve(pattern: Pattern | null | undefined): string {
   const ys = pattern.y;
   const n = ys.length;
   let hash = 2166136261;
-  const stride = n > 512 ? Math.floor(n / 256) : 1;
-  for (let i = 0; i < n; i += stride) {
-    const v = ys[i];
-    const scaled =
-      v == null || !Number.isFinite(v) ? 0 : Math.trunc(v * 1e6) | 0;
-    hash = Math.imul(hash ^ scaled, 16777619);
+  for (let i = 0; i < n; i++) {
+    const x = xs[i];
+    const y = ys[i];
+    const sx = x == null || !Number.isFinite(x) ? 0 : Math.trunc(x * 1e6) | 0;
+    const sy = y == null || !Number.isFinite(y) ? 0 : Math.trunc(y * 1e6) | 0;
+    hash = Math.imul(hash ^ sx, 16777619);
+    hash = Math.imul(hash ^ sy, 16777619);
   }
   const xFirst = xs.length ? xs[0] : 0;
   const xLast = xs.length ? xs[xs.length - 1] : 0;
@@ -393,10 +394,10 @@ export function useGlassureBridge({
       if (!r) {
         throw new Error("Dioptas processor is busy.");
       }
+      if ("cancelled" in r && r.cancelled) {
+        throw new Error("Pattern read was cancelled.");
+      }
       if (!r.ok) {
-        if ("cancelled" in r && r.cancelled) {
-          throw new Error("Pattern read was cancelled.");
-        }
         throw new Error(
           ("error" in r && r.error) || "Failed to read pattern for Glassure.",
         );
@@ -418,10 +419,10 @@ export function useGlassureBridge({
       if (!r) {
         throw new Error("Dioptas processor is busy.");
       }
+      if ("cancelled" in r && r.cancelled) {
+        throw new Error("Batch read was cancelled.");
+      }
       if (!r.ok) {
-        if ("cancelled" in r && r.cancelled) {
-          throw new Error("Batch read was cancelled.");
-        }
         throw new Error(
           ("error" in r && r.error) || "Failed to read batch profiles.",
         );

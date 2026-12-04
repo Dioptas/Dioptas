@@ -140,8 +140,6 @@ def _find_binary(name: str, profile: str, target_dir: Path) -> Path | None:
     candidates = [
         target_dir / profile / exe,
         REPO_ROOT / "target" / profile / exe,
-        REPO_ROOT / "target" / "release" / exe,
-        REPO_ROOT / "target" / "debug" / exe,
     ]
     existing = [c for c in candidates if c.is_file()]
     if not existing:
@@ -449,75 +447,26 @@ def main(argv: list[str] | None = None) -> int:
             return 1
 
     # Pass bearer tokens and paired URL via environment (not argv) so multi-user ps/proc cannot read them.
+    prefix = os.environ.get("JUPYTERHUB_SERVICE_PREFIX", "").rstrip("/")
+    origin = _jupyter_public_origin().rstrip("/") if prefix else ""
     dioptas_env = env.copy()
     dioptas_env["DIOPTAS_WEB_TOKEN"] = token
     if glassure_port is not None and glassure_token is not None:
-        connect_host = "127.0.0.1" if args.host in ("0.0.0.0", "") else args.host
-        dioptas_env["DIOPTAS_GLASSURE_URL"] = (
-            f"http://{connect_host}:{glassure_port}/?token={glassure_token}"
-        )
-
-    cmd = [
-        str(web_bin),
-        "--host",
-        args.host,
-        "--port",
-        str(port),
-        "--dist",
-        str(dist_dir),
-        "--processor",
-        str(proc_bin),
-        "--start-dir",
-        resolved_start_dir,
-    ]
-    resources = REPO_ROOT / "resources"
-    if resources.is_dir():
-        cmd.extend(["--resource-dir", str(resources)])
-    for h in allowed_hosts:
-        cmd.extend(["--allowed-host", h])
-
-    worker_script = JUPYTER_DIR / "dioptas_jupyter" / "euxfel_worker.py"
-    if worker_script.is_file():
-        cmd.extend(
-            [
-                "--euxfel-python",
-                _find_euxfel_python(),
-                "--euxfel-worker",
-                str(worker_script),
-            ]
-        )
-
-    prefix = os.environ.get("JUPYTERHUB_SERVICE_PREFIX", "").rstrip("/")
-    origin = _jupyter_public_origin().rstrip("/") if prefix else ""
-
-    if glassure_proc is not None and glassure_port is not None and glassure_token is not None:
-        print("\nAnalysis Suite: Dioptas + Glassure (pre-linked)", flush=True)
-        print(f"  Dioptas  Local:      http://{args.host}:{port}/?token={token}", flush=True)
-        print(f"  Glassure Local:      http://{args.host}:{glassure_port}/?token={glassure_token}", flush=True)
-        if prefix:
+        is_loopback = args.host in ("127.0.0.1", "localhost", "::1", "0.0.0.0", "")
+        if prefix or is_loopback:
+            connect_host = "127.0.0.1" if (prefix or args.host in ("0.0.0.0", "")) else args.host
+            dioptas_env["DIOPTAS_GLASSURE_URL"] = (
+                f"http://{connect_host}:{glassure_port}/?token={glassure_token}"
+            )
+        else:
             print(
-                f"  Dioptas  JupyterHub: {origin}{prefix}/proxy/{port}/?token={token}",
+                f"Warning: --host {args.host} is not loopback; browser Glassure auto-link requires "
+                "localhost/127.0.0.1, HTTPS, or JupyterHub proxy.",
+                file=sys.stderr,
                 flush=True,
             )
-            print(
-                f"  Glassure JupyterHub: {origin}{prefix}/proxy/{glassure_port}/?token={glassure_token}",
-                flush=True,
-            )
-        print(
-            "  Tip: Open Dioptas and click 'Send to Glassure' (auto-opens Glassure), or open both tabs in any order.",
-            flush=True,
-        )
-    else:
-        print("\nDioptas Web (no-install dev server)", flush=True)
-        print(f"  Local URL:      http://{args.host}:{port}/?token={token}", flush=True)
-        if prefix:
-            print(
-                f"  JupyterHub URL: {origin}{prefix}/proxy/{port}/?token={token}",
-                flush=True,
-            )
-    print("  Press Ctrl+C to stop.\n", flush=True)
 
-    dioptas_proc = subprocess.Popen(cmd, cwd=REPO_ROOT, env=dioptas_env)
+    dioptas_proc: subprocess.Popen[bytes] | None = None
     stop_requested = False
 
     def _handle_stop(_signum: int, _frame: object) -> None:
@@ -529,6 +478,64 @@ def main(argv: list[str] | None = None) -> int:
     prev_sigint = signal.signal(signal.SIGINT, _handle_stop)
     prev_sigterm = signal.signal(signal.SIGTERM, _handle_stop)
     try:
+        cmd = [
+            str(web_bin),
+            "--host",
+            args.host,
+            "--port",
+            str(port),
+            "--dist",
+            str(dist_dir),
+            "--processor",
+            str(proc_bin),
+            "--start-dir",
+            resolved_start_dir,
+        ]
+        resources = REPO_ROOT / "resources"
+        if resources.is_dir():
+            cmd.extend(["--resource-dir", str(resources)])
+        for h in allowed_hosts:
+            cmd.extend(["--allowed-host", h])
+
+        worker_script = JUPYTER_DIR / "dioptas_jupyter" / "euxfel_worker.py"
+        if worker_script.is_file():
+            cmd.extend(
+                [
+                    "--euxfel-python",
+                    _find_euxfel_python(),
+                    "--euxfel-worker",
+                    str(worker_script),
+                ]
+            )
+
+        if glassure_proc is not None and glassure_port is not None and glassure_token is not None:
+            print("\nAnalysis Suite: Dioptas + Glassure (pre-linked)", flush=True)
+            print(f"  Dioptas  Local:      http://{args.host}:{port}/?token={token}", flush=True)
+            print(f"  Glassure Local:      http://{args.host}:{glassure_port}/?token={glassure_token}", flush=True)
+            if prefix:
+                print(
+                    f"  Dioptas  JupyterHub: {origin}{prefix}/proxy/{port}/?token={token}",
+                    flush=True,
+                )
+                print(
+                    f"  Glassure JupyterHub: {origin}{prefix}/proxy/{glassure_port}/?token={glassure_token}",
+                    flush=True,
+                )
+            print(
+                "  Tip: Open Dioptas and click 'Send to Glassure' (auto-opens Glassure), or open both tabs in any order.",
+                flush=True,
+            )
+        else:
+            print("\nDioptas Web (no-install dev server)", flush=True)
+            print(f"  Local URL:      http://{args.host}:{port}/?token={token}", flush=True)
+            if prefix:
+                print(
+                    f"  JupyterHub URL: {origin}{prefix}/proxy/{port}/?token={token}",
+                    flush=True,
+                )
+        print("  Press Ctrl+C to stop.\n", flush=True)
+
+        dioptas_proc = subprocess.Popen(cmd, cwd=REPO_ROOT, env=dioptas_env)
         while True:
             d_rc = dioptas_proc.poll()
             if d_rc is not None:

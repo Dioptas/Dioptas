@@ -81,7 +81,7 @@ jobs:
           python3 -m build --wheel --outdir artifacts/jupyter-wheel jupyter/
           wheel tags --remove --platform-tag manylinux_2_28_x86_64 artifacts/jupyter-wheel/*.whl
           ls -lh artifacts/jupyter-wheel/
-          sha256sum artifacts/jupyter-wheel/*.whl > artifacts/jupyter-wheel/SHA256SUMS
+          (cd artifacts/jupyter-wheel && sha256sum *.whl > SHA256SUMS)
       - name: Smoke-test installed wheel in isolated venv
         run: |
           python3 -m venv /tmp/dioptas-wheel-test

@@ -10,21 +10,42 @@ use std::{
 /// must drain even calls that have not yet acquired the processor's gate.
 #[derive(Default)]
 pub struct ActiveCommands {
-    state: Mutex<(bool, usize)>,
+    state: Mutex<(bool, usize, usize)>,
     changed: Condvar,
 }
-pub struct ActiveCommand(Arc<ActiveCommands>);
+pub struct ActiveCommand {
+    commands: Arc<ActiveCommands>,
+    non_cancellable: bool,
+}
 impl ActiveCommands {
     pub fn enter(self: &Arc<Self>) -> Result<ActiveCommand, String> {
+        self.enter_with_policy(false)
+    }
+    pub fn enter_with_policy(
+        self: &Arc<Self>,
+        non_cancellable: bool,
+    ) -> Result<ActiveCommand, String> {
         let mut state = self.state.lock().unwrap();
         if state.0 {
             return Err("Saving the session before closing…".into());
         }
         state.1 += 1;
-        Ok(ActiveCommand(self.clone()))
+        if non_cancellable {
+            state.2 += 1;
+        }
+        Ok(ActiveCommand {
+            commands: self.clone(),
+            non_cancellable,
+        })
+    }
+    pub fn has_non_cancellable(&self) -> bool {
+        self.state.lock().unwrap().2 > 0
     }
     pub fn stop(&self) {
         self.state.lock().unwrap().0 = true;
+    }
+    pub fn resume(&self) {
+        self.state.lock().unwrap().0 = false;
     }
     pub fn wait(&self) {
         let mut state = self.state.lock().unwrap();
@@ -35,8 +56,12 @@ impl ActiveCommands {
 }
 impl Drop for ActiveCommand {
     fn drop(&mut self) {
-        self.0.state.lock().unwrap().1 -= 1;
-        self.0.changed.notify_all();
+        let mut state = self.commands.state.lock().unwrap();
+        state.1 -= 1;
+        if self.non_cancellable {
+            state.2 -= 1;
+        }
+        self.commands.changed.notify_all();
     }
 }
 
@@ -146,11 +171,14 @@ impl Recovery {
                 }
                 let startup = std::mem::take(&mut state.startup);
                 let available = self.path.as_ref().is_some_and(|p| p.exists());
-                // Explicit startup work takes priority and must succeed before
-                // it can replace a retained checkpoint on close.
+                // Explicit startup work takes priority on fresh launch and must succeed
+                // before it can replace a retained checkpoint on close. Forwarded opens
+                // on an already-ready session must not freeze recovery protection if cancelled.
                 if !startup.is_empty() {
-                    state.ready = true;
-                    state.protected_revision = Some(state.revision);
+                    if !state.ready {
+                        state.ready = true;
+                        state.protected_revision = Some(state.revision);
+                    }
                     return Ok(json!({"available":false,"startup":startup}));
                 }
                 if !available {

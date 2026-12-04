@@ -106,7 +106,11 @@ fn kernel(kind: &str, p: &Value) -> Result<Kernel, String> {
                 }
             };
             let outgoing = mu / cosine;
-            (-outgoing * thickness).max(-30.0).exp()
+            if curved {
+                (-outgoing * thickness).max(-30.0).exp()
+            } else {
+                (-outgoing * thickness).exp()
+            }
         }))
     } else if kind == "cbn" {
         let diam = n("diamond_thickness");
