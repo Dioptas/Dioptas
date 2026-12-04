@@ -591,8 +591,9 @@ try {
       await plot().click();
       await preview.waitFor();
       await page
-        .getByRole("combobox", { name: "Active configuration", exact: true })
-        .selectOption("0");
+        .getByRole("group", { name: "Active configuration", exact: true })
+        .getByRole("button", { name: "Configuration 1", exact: true })
+        .click();
       await ready();
       assert.equal(await preview.count(), 0);
       await preloadReady();
