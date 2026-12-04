@@ -1745,6 +1745,10 @@ async fn run_euxfel_step(
         }
     };
 
+    if !euxfel::packet_committed_replacement(&packet) {
+        return (packet, None);
+    }
+
     if !euxfel_bridge.set_config_if_generation(
         expected_gen,
         active_cfg,

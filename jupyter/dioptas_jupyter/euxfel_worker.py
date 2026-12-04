@@ -1298,10 +1298,18 @@ class EuxfelSession:
         self.total_shots = 0
 
     def _find_frame_for_train(
-        self, target_tid: int, target_shot: int | None, fallback_frame: int
+        self,
+        target_tid: int,
+        target_shot: int | None,
+        fallback_frame: int,
+        target_pulse: int | None = None,
     ) -> int:
         if not self.frame_entries:
             return 0
+        if target_pulse is not None:
+            for i, entry in enumerate(self.frame_entries):
+                if entry[0] == target_tid and entry[1] == target_pulse:
+                    return i
         for i, entry in enumerate(self.frame_entries):
             if entry[0] == target_tid:
                 return i
@@ -1325,6 +1333,7 @@ class EuxfelSession:
         fallback_frame: int,
         *,
         require_same_run: bool,
+        target_pulse: int | None = None,
     ) -> tuple[list[dict[str, Any]], list[str]]:
         self._save_active_config()
         other_indices = [
@@ -1407,7 +1416,10 @@ class EuxfelSession:
                             )
                         continue
                     matched_idx = self._find_frame_for_train(
-                        target_tid, target_shot, fallback_frame
+                        target_tid,
+                        target_shot,
+                        fallback_frame,
+                        target_pulse=target_pulse,
                     )
                     comp_reply = self._read_frame(matched_idx)
                     comp_reply["configIndex"] = cfg_idx
@@ -1550,7 +1562,8 @@ class EuxfelSession:
         out_path = self.tmp_dir / f"frame_{self.frame_counter}.npy"
         np.save(out_path, arr)
         self._temp_files.append(out_path)
-        while len(self._temp_files) > _MAX_TEMP_FILES:
+        max_keep = max(_MAX_TEMP_FILES, len(self.config_states) + 4)
+        while len(self._temp_files) > max_keep:
             old = self._temp_files.pop(0)
             if old != out_path:
                 try:
@@ -1775,7 +1788,11 @@ class EuxfelSession:
         # When more edges exist, the detector lag shift, open/close parity, and
         # open-shutter behavior learned from the probed edges are applied to the rest.
         center_indices: list[tuple[int, int]] = []
+        first_valid_tid = valid_tids[0]
+        last_valid_tid = valid_tids[-1]
         for tid, _ in raw_centers:
+            if tid < first_valid_tid or tid > last_valid_tid:
+                continue
             idx = tid_to_idx.get(tid)
             if idx is None:
                 idx = next(
@@ -1783,6 +1800,8 @@ class EuxfelSession:
                     len(valid_tids) - 1,
                 )
             center_indices.append((tid, idx))
+        if not center_indices:
+            return []
 
         n_edges = len(center_indices)
         probe_deltas = (-1, 0, 1, 2)
@@ -1819,14 +1838,18 @@ class EuxfelSession:
                     if hasattr(sub, "train_id_coordinates")
                     else sorted_needed
                 )
+                tid_counts: dict[int, int] = {}
                 for i, tid in enumerate(sub_tids):
                     if i >= arr.shape[0]:
                         break
+                    tid_counts[tid] = tid_counts.get(tid, 0) + 1
                     f = self._subsample_2d(arr[i])
                     if f is not None:
                         frames_by_tid[tid] = f
-                        if arr[i].ndim == 2:
+                        if arr[i].ndim == 2 and tid_counts[tid] == 1:
                             full_by_tid[tid] = arr[i]
+                        else:
+                            full_by_tid.pop(tid, None)
                 return True
             except Exception:
                 return False
@@ -2214,7 +2237,7 @@ class EuxfelSession:
             elif arr.ndim == 4:
                 if arr.shape[0] == 0 or arr.shape[1] == 0:
                     raise ValueError(f"Train {tid} contains 0 frames.")
-                block = arr[0]
+                block = arr.reshape(-1, arr.shape[-2], arr.shape[-1])
                 if pulse_idx is None:
                     if self.pulse_mode == "sum":
                         frame2d = np.sum(block, axis=0, dtype=np.float32)
@@ -2859,6 +2882,7 @@ class EuxfelSession:
                 ex_meta.get("shotIndex"),
                 int(reply.get("frame", 0)),
                 require_same_run=False,
+                target_pulse=ex_meta.get("pulseIndex"),
             )
             if companions:
                 reply["companionFrames"] = companions
@@ -2951,6 +2975,17 @@ class EuxfelSession:
         if op == "get_frame":
             if not self.run_obj:
                 return {"ok": False, "error": "No EuXFEL run is open."}
+            cfg = self.config_states.get(self.active_config)
+            if cfg is not None and not self._config_matches_loaded_run(cfg):
+                reopened = self._reopen_saved_config_run(
+                    cfg,
+                    root=root,
+                    frame=int(req.get("frame", self.current_frame)),
+                )
+                if reopened is not None and not req.get("source"):
+                    return reopened
+                if reopened is not None and not reopened.get("ok"):
+                    return reopened
             source = req.get("source")
             if source and source != self.selected_source:
                 src_meta = next(
@@ -3027,15 +3062,6 @@ class EuxfelSession:
                 except Exception:
                     self._restore_state(snap)
                     raise
-            cfg = self.config_states.get(self.active_config)
-            if cfg is not None and not self._config_matches_loaded_run(cfg):
-                reopened = self._reopen_saved_config_run(
-                    cfg,
-                    root=root,
-                    frame=int(req.get("frame", self.current_frame)),
-                )
-                if reopened is not None:
-                    return reopened
             if not any(s["dataset"] == self.selected_source for s in self.sources):
                 return {
                     "ok": False,
@@ -3049,6 +3075,7 @@ class EuxfelSession:
                 ex_meta.get("shotIndex"),
                 int(reply.get("frame", 0)),
                 require_same_run=True,
+                target_pulse=ex_meta.get("pulseIndex"),
             )
             if companions:
                 reply["companionFrames"] = companions
@@ -3081,6 +3108,8 @@ class EuxfelSession:
                         detector_lock=self.detector_lock,
                     )
                     if reopened is not None:
+                        if not reopened.get("ok"):
+                            self._restore_state(snap)
                         return reopened
                 if index_changed:
                     self._rebuild_frame_index()
@@ -3093,6 +3122,11 @@ class EuxfelSession:
                 self._restore_state(snap)
                 raise
         if op == "step_run":
+            cfg = self.config_states.get(self.active_config)
+            if cfg is not None and not self._config_matches_loaded_run(cfg):
+                reopened = self._reopen_saved_config_run(cfg, root=root)
+                if reopened is not None and not reopened.get("ok"):
+                    return reopened
             if not self.run_obj or not self.sibling_runs or self.run_number is None:
                 return {"ok": False, "error": "No adjacent runs available."}
             direction = 1 if int(req.get("direction", 1)) >= 0 else -1
@@ -3122,6 +3156,11 @@ class EuxfelSession:
         return {"ok": False, "error": f"Unknown op: {op}"}
 
     def _open_latest_run(self, req: dict[str, Any]) -> dict[str, Any]:
+        cfg = self.config_states.get(self.active_config)
+        if cfg is not None and not self._config_matches_loaded_run(cfg):
+            reopened = self._reopen_saved_config_run(cfg, root=req.get("root"))
+            if reopened is not None and not reopened.get("ok"):
+                return reopened
         if not self.run_obj:
             return {"ok": False, "error": "No EuXFEL run is open."}
 
