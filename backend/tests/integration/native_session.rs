@@ -479,7 +479,7 @@ fn mask_edits_are_original_resolution_and_undo_restores_content_identity() {
     assert_eq!(masked.result["state"]["maskedPixels"], 5);
     let failed = session.invoke(&request(
         "mask_stroke",
-        json!({"points":[[0,0],[99,0]],"radius":1}),
+        json!({"points":[[0,0],[1e12,0]],"radius":1}),
     ));
     assert_eq!(failed.result["ok"], false);
     assert_eq!(
