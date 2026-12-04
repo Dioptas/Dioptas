@@ -113,7 +113,8 @@ jobs:
             const m = process.argv[1].match(/^(\d+\.\d+\.\d+)(?:-(alpha|beta|rc)\.(\d+))?$/);
             if (!m) process.exit(1);
             const [, base, pre, num] = m;
-            console.log(pre ? `${base}${{alpha:"a",beta:"b",rc:"rc"}[pre]}${num}` : base);
+            const tags = { alpha: "a", beta: "b", rc: "rc" };
+            console.log(pre ? base + tags[pre] + num : base);
           ' "$version")"
           wheels=(candidates/jupyter-wheel/dioptas_jupyter-"${pep440}"-*.whl)
           [ -f "${wheels[0]}" ] || { echo "::error::Expected dioptas_jupyter-${pep440}-*.whl in jupyter-wheel artifact"; exit 1; }
