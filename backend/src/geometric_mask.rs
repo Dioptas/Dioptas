@@ -148,8 +148,8 @@ impl Session {
                     .filter(|a| a.len() == 2)
                     .ok_or("Each point needs x and y coordinates.")?;
                 vertices.push([
-                    finite(&p[0], "x", 0., w as f64 - 1e-6)?,
-                    finite(&p[1], "y", 0., h as f64 - 1e-6)?,
+                    finite(&p[0], "x", -1e7, 1e7)?,
+                    finite(&p[1], "y", -1e7, 1e7)?,
                 ]);
             }
         }
@@ -159,28 +159,37 @@ impl Session {
         match operation {
             "rectangle" => {
                 let [[x0, y0], [x1, y1]] = [vertices[0], vertices[1]];
-                for r in (y0.min(y1).round_ties_even() as usize)
-                    ..(y0.max(y1).round_ties_even() as usize).min(h)
-                {
-                    self.control.check()?;
-                    mask[r * w + x0.min(x1).round_ties_even() as usize
-                        ..r * w + (x0.max(x1).round_ties_even() as usize).min(w)]
-                        .fill(value);
+                let r0 = (y0.min(y1).round_ties_even().max(0.) as usize).min(h);
+                let r1 = (y0.max(y1).round_ties_even().max(0.) as usize).min(h);
+                let c0 = (x0.min(x1).round_ties_even().max(0.) as usize).min(w);
+                let c1 = (x0.max(x1).round_ties_even().max(0.) as usize).min(w);
+                if r0 < r1 && c0 < c1 {
+                    for r in r0..r1 {
+                        self.control.check()?;
+                        mask[r * w + c0..r * w + c1].fill(value);
+                    }
                 }
             }
             "circle" => {
-                let [cx, cy] = vertices[0].map(|v| v as usize);
+                let cx = vertices[0][0].trunc();
+                let cy = vertices[0][1].trunc();
                 let radius = (vertices[1][0] - vertices[0][0])
                     .hypot(vertices[1][1] - vertices[0][1]) as usize;
                 if radius > 0 {
-                    for r in cy.saturating_sub(radius)..=(cy + radius).min(h - 1) {
-                        self.control.check()?;
-                        for c in cx.saturating_sub(radius)..=(cx + radius).min(w - 1) {
-                            if ((r as f64 - cy as f64) / radius as f64).powi(2)
-                                + ((c as f64 - cx as f64) / radius as f64).powi(2)
-                                < 1.
-                            {
-                                mask[r * w + c] = value;
+                    let r_f = radius as f64;
+                    let r0 = (cy - r_f).max(0.) as usize;
+                    let r1 = (cy + r_f).min((h - 1) as f64);
+                    let c0 = (cx - r_f).max(0.) as usize;
+                    let c1 = (cx + r_f).min((w - 1) as f64);
+                    if r1 >= r0 as f64 && c1 >= c0 as f64 {
+                        for r in r0..=r1 as usize {
+                            self.control.check()?;
+                            for c in c0..=c1 as usize {
+                                if ((r as f64 - cy) / r_f).powi(2) + ((c as f64 - cx) / r_f).powi(2)
+                                    < 1.
+                                {
+                                    mask[r * w + c] = value;
+                                }
                             }
                         }
                     }

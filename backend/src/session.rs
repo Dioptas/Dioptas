@@ -1626,21 +1626,18 @@ impl Session {
                         .as_array()
                         .filter(|p| p.len() == 2)
                         .ok_or("A brush point needs x and y.")?;
-                    let x = finite(&point[0], "x", 0.0, image.shape[1] as f64)?;
-                    let y = finite(&point[1], "y", 0.0, image.shape[0] as f64)?;
-                    if x >= image.shape[1] as f64 || y >= image.shape[0] as f64 {
-                        return Err("Brush point is outside the detector.".into());
-                    }
+                    let x = finite(&point[0], "x", -1e7, 1e7)?;
+                    let y = finite(&point[1], "y", -1e7, 1e7)?;
                     parsed.push((x, y));
                 }
                 let mut mask = self.mask.as_ref().clone();
                 for (x, y) in parsed {
-                    for row in ((y - radius).max(0.0) as usize)
-                        ..((y + radius + 1.0).ceil() as usize).min(image.shape[0])
-                    {
-                        for col in ((x - radius).max(0.0) as usize)
-                            ..((x + radius + 1.0).ceil() as usize).min(image.shape[1])
-                        {
+                    let r0 = ((y - radius).max(0.0) as usize).min(image.shape[0]);
+                    let r1 = ((y + radius + 1.0).ceil().max(0.0) as usize).min(image.shape[0]);
+                    let c0 = ((x - radius).max(0.0) as usize).min(image.shape[1]);
+                    let c1 = ((x + radius + 1.0).ceil().max(0.0) as usize).min(image.shape[1]);
+                    for row in r0..r1 {
+                        for col in c0..c1 {
                             if (col as f64 - x).powi(2) + (row as f64 - y).powi(2)
                                 <= radius * radius
                             {
