@@ -32,6 +32,11 @@ on:
         description: Run of "Native Linux artifacts" (deb and AppImage)
         required: true
         type: string
+      jupyter_wheel_run_id:
+        description: Optional run of "JupyterLab Linux wheel (manylinux_2_28 x86_64)" to attach to the release
+        required: false
+        type: string
+        default: ""
       publish:
         description: Publish immediately instead of leaving a draft for review
         type: boolean
@@ -88,6 +93,26 @@ jobs:
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
         run: node scripts/updater_release.mjs --candidates candidates --output release
+      - name: Attach optional JupyterLab Linux wheel
+        if: ${{ inputs.jupyter_wheel_run_id != '' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          JUPYTER_WHEEL_RUN: ${{ inputs.jupyter_wheel_run_id }}
+        run: |
+          [[ "$JUPYTER_WHEEL_RUN" =~ ^[0-9]+$ ]] || { echo "::error::jupyter_wheel_run_id must be a number"; exit 1; }
+          gh run download "$JUPYTER_WHEEL_RUN" --name dioptas-jupyter-manylinux_2_28_x86_64 --dir candidates/jupyter-wheel
+          (cd candidates/jupyter-wheel && sha256sum -c SHA256SUMS)
+          version="$(jq -r .version release/release.json)"
+          pep440="$(node -e '
+            const m = process.argv[1].match(/^(\d+\.\d+\.\d+)(?:-(alpha|beta|rc)\.(\d+))?$/);
+            if (!m) process.exit(1);
+            const [, base, pre, num] = m;
+            console.log(pre ? `${base}${{alpha:"a",beta:"b",rc:"rc"}[pre]}${num}` : base);
+          ' "$version")"
+          wheels=(candidates/jupyter-wheel/dioptas_jupyter-"${pep440}"-*.whl)
+          [ -f "${wheels[0]}" ] || { echo "::error::Expected dioptas_jupyter-${pep440}-*.whl in jupyter-wheel artifact"; exit 1; }
+          cp "${wheels[@]}" release/
+          cat candidates/jupyter-wheel/SHA256SUMS >> release/SHA256SUMS
       - name: Create the GitHub release
         env:
           GH_TOKEN: ${{ github.token }}

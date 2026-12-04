@@ -17,12 +17,15 @@ for the previous candidate.
   integration (via `jupyter-server-proxy`), one-command source installer
   (`python3 jupyter/install.py`), `manylinux_2_28` x86_64 Linux wheel workflow,
   Server File Dialog (search, sorting, mkdir, bookmarks, upload/download,
-  overwrite confirmation), pooled multi-tab sessions with automatic `.dio`
-  checkpoints, and progressive `bf16` WebSocket raster streaming.
+  overwrite confirmation), pooled multi-tab sessions with idle sweeping and
+  per-key locked/pruned `.dio` checkpoints, progressive `bf16` WebSocket raster
+  streaming, and Unix-socket / tokenized-TCP auth, Origin/`X-Forwarded-Host`,
+  and `--root` filesystem jail security.
 - **EuXFEL / Maxwell EXtra-data integration.** Added proposal and run browsing,
-  **Auto-latest** settled-run polling, multi-pulse handling (`step`, `mean`,
-  `sum`), HED pulse-picker transition filtering, and synchronized
-  multi-configuration detector stepping across runs and shots.
+  **Auto-latest** settled-run polling, multi-pulse/4D extraction (`step`,
+  `mean`, `sum`), HED pulse-picker transition filtering, and synchronized
+  multi-configuration detector stepping across runs and shots with serialized
+  step locking and stale-generation guards.
 - **Glassure live data bridge.** Added Float64 pattern and Batch series
   streaming from Web/JupyterLab sessions to a sibling JupyterLab Glassure
   instance or Glassure Web, with optional Auto-sync and multi-detector combined
@@ -51,12 +54,6 @@ for the previous candidate.
   checkpointing, Windows update close handling, and single-line detached map
   footers; removed bundled `--example` assets in favor of unified empty plot
   states.
-- **Web, JupyterHub & EuXFEL hardening:** Hardened `dioptas-web` Unix-socket
-  and tokenized-TCP auth/Origin/`X-Forwarded-Host`/`--root` jail enforcement,
-  added idle-session sweeping, per-key checkpoint locking/pruning, and
-  in-flight request permits; hardened EuXFEL multi-pulse/4D extraction,
-  companion pulse matching, kept-previous-image config state, stale async
-  generation guards, and `step_lock` serialization.
 - **Published crate dependencies & documentation:** Switched `dioptrin`
   (`0.20.3`), `phasesmith` (`0.9.0`), and `peritheos` (`0.18.0`) to crates.io,
   and updated the user manual and READMEs for `0.14.0`, curved-window
