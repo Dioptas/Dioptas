@@ -1418,7 +1418,6 @@ mod tests {
                 true
             )
             .is_err());
-
         // 5. Deserializing legacy Processing without "window" backfills defaults cleanly.
         let mut legacy = serde_json::to_value(Processing::default()).unwrap();
         legacy["corrections"]

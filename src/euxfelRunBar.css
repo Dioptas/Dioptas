@@ -4,18 +4,58 @@
   width: 100%;
   display: flex;
   align-items: center;
-  gap: 8px;
+  gap: 6px;
   padding: 5px 12px;
   border-bottom: 1px solid var(--border);
   background: var(--surface);
   font-size: var(--text-small);
-  flex-wrap: wrap;
+  flex-wrap: nowrap;
+  overflow-x: auto;
+}
+
+.euxfel-run-bar .ui-button {
+  min-height: 30px;
+  padding: 4px 10px;
+  line-height: 1.1;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.euxfel-run-bar .ui-select {
+  min-height: 30px;
+  padding: 4px 8px;
+  line-height: 1.1;
+  flex-shrink: 0;
+}
+
+.euxfel-run-browse {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
 }
 
 .euxfel-run-badge {
   font-weight: 600;
   color: var(--accent);
   white-space: nowrap;
+}
+
+.euxfel-run-select {
+  width: 82px;
+  font-variant-numeric: tabular-nums;
+}
+
+.euxfel-run-detector {
+  max-width: 210px;
+}
+
+.euxfel-run-bar .euxfel-run-icon-btn {
+  min-width: 30px;
+  min-height: 30px;
+  padding: 4px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
 }
 
 .euxfel-run-meta {
@@ -28,29 +68,81 @@
   width: 1px;
   height: 18px;
   background: var(--border);
-}
-
-.euxfel-run-field {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-  white-space: nowrap;
-}
-
-.euxfel-run-field label {
-  color: var(--muted);
-  font-size: var(--text-meta);
-}
-
-.euxfel-run-channel {
-  max-width: 240px;
+  flex-shrink: 0;
 }
 
 .euxfel-run-num {
-  width: 54px;
+  width: 56px;
 }
 
-.euxfel-run-error {
-  color: var(--ui-danger, #ff6b6b);
+.euxfel-shot-check-badge {
+  color: var(--accent);
+  font-weight: 600;
+}
+
+.euxfel-shot-stepper {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+
+.euxfel-shot-stepper-label {
+  color: var(--text);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  padding: 0 4px;
+  min-width: 58px;
+  text-align: center;
+}
+
+.euxfel-settings-popover {
+  position: fixed;
+  z-index: 40;
+  width: 320px;
+  padding: 10px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  font-size: var(--text-small);
+}
+
+.euxfel-settings-heading {
   font-size: var(--text-meta);
+  font-weight: 600;
+  color: var(--muted);
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+}
+
+.euxfel-settings-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.euxfel-settings-row > label {
+  color: var(--muted);
+  font-size: var(--text-meta);
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.euxfel-settings-channel {
+  flex: 1;
+  min-width: 0;
+  max-width: 220px;
+}
+
+.euxfel-settings-inline {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.euxfel-settings-divider {
+  height: 1px;
+  background: var(--border);
+  margin: 2px 0;
 }

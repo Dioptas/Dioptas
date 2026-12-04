@@ -2,9 +2,10 @@
 """Optional EXtra-data stdio worker for Dioptas Web / JupyterLab on EuXFEL.
 
 Reads JSON-line requests on stdin and replies with JSON lines on stdout.
-Extracts single-module 2D primary-detector frames (single-pulse or multi-pulse,
-multi-train) and supports HED pulse-picker transition filtering with
-configurable train offset and neighbor window.
+Supports proposal discovery, fast run listing with detector summaries,
+EXtra-data run inspection, single-module 2D primary-detector frame extraction
+(Jungfrau, Varex, and other cameras, single- or multi-pulse), and HED
+pulse-picker transition filtering with configurable train offset and window.
 """
 
 from __future__ import annotations
@@ -13,6 +14,7 @@ import json
 import os
 import re
 import shutil
+import signal
 import sys
 import tempfile
 import time
@@ -41,14 +43,151 @@ else:
     extra_data = None  # type: ignore[assignment]
 
 _PP_RE = re.compile(
-    r"(?:^|[_/\-:.])(pp|ppl|pulse_?picker|picker|shot)(?:$|[_/\-:.0-9])",
+    r"(?:^|[_/\-:.])(pp|ppl|ppu|pulse_?picker|picker|shot)(?:$|[_/\-:.0-9])",
     re.IGNORECASE,
 )
+_PP_IGNORED_KEY_PREFIXES = (
+    "alarmcondition",
+    "availablescenes",
+    "classid",
+    "classversion",
+    "connected",
+    "deviceid",
+    "hostname",
+    "interfaces",
+    "isreadonly",
+    "karaboversion",
+    "lastcommand",
+    "lockedby",
+    "acquisitiontime",
+    "visibility",
+)
+_PP_PREFERRED_KEYS = (
+    "rotor.targetposition.value",
+    "traintrigger.sequencestart.value",
+    "rotor.actualposition.value",
+    "actualposition.value",
+    "actualpulseevent.value",
+)
 _RUN_RE = re.compile(r"^r(\d+)$", re.IGNORECASE)
+_PROPOSAL_PATH_RE = re.compile(r"(?:^|/)p(\d{4,6})(?:/|$)")
+_EXP_CYCLE_RE = re.compile(r"/exp/([^/]+)/([^/]+)/p(\d{4,6})(?:/|$)")
+_JF_SRC_RE = re.compile(r"(?:^|[_/\-])(JF\w*|JNGFR\d*|JUNGFRAU\w*)(?:$|[_/\-:])", re.IGNORECASE)
+_VAREX_NUM_RE = re.compile(r"/(?:CAM|DET)/([^/:]+)", re.IGNORECASE)
 _IMAGE_KEY_HINTS = ("image.data", "data.image.pixels", "data.adc", "image.pixels", "data")
-_ALLOWED_DATA_TYPES = ("proc", "raw")
+_NON_IMAGE_KEY_PARTS = frozenset(
+    {
+        "gain",
+        "mask",
+        "gainmap",
+        "pixel_mask",
+        "offset",
+        "noise",
+        "cellid",
+        "status",
+        "timestamp",
+        "trainid",
+        "train_id",
+        "bunchid",
+        "framenumber",
+        "memorycell",
+        "binning",
+        "bitsperpixel",
+        "dims",
+        "encoding",
+        "flipx",
+        "flipy",
+        "roioffsets",
+        "rotation",
+        "length",
+        "index",
+    }
+)
+_XRD_OTHER_KEYWORDS = ("EPIX", "AGIPD", "LPD", "DSSC", "EIGER", "PILATUS", "PERKIN")
+_NON_DETECTOR_INSTR_RE = re.compile(
+    r"(?::channel_\d+\.output$|/(?:ADC|XGM|TIMING|DOOCS|MDL|PROC|CTRL|DIGITIZER|MCP|MOTOR)/)",
+    re.IGNORECASE,
+)
+_ALLOWED_DATA_TYPES = ("all", "proc", "raw")
 _MAX_PP_WINDOW = 50
 _MAX_PP_OFFSET = 1000
+_MAX_DARK_FRAMES = 100
+_DARK_CHUNK_TRAINS = 8
+_DARK_CACHE_MAX = 4
+_MAX_SHOT_CHECK_PROBED_EDGES = 2
+_FRAME_CACHE_MAX = 8
+_MAX_TEMP_FILES = 16
+_SIBLING_RUNS_TTL_SEC = 15.0
+_INSPECT_CACHE_TTL_SEC = 5.0
+_PREFER_RAW_FAST_PROC_H5_THRESHOLD = 8
+
+
+def _close_run_obj(obj: Any) -> None:
+    for fa in getattr(obj, "files", ()):
+        try:
+            fa.close()
+        except Exception:
+            pass
+
+
+def _validate_within_root(path: Path | str, root: str | None) -> bool:
+    """Enforce optional --root filesystem jail using canonical realpaths."""
+    if not root:
+        return True
+    try:
+        real_root = os.path.realpath(root)
+        real_path = os.path.realpath(path)
+        return os.path.commonpath([real_root, real_path]) == real_root
+    except (OSError, ValueError):
+        return False
+
+
+def _forbidden_reply() -> dict[str, Any]:
+    return {
+        "ok": False,
+        "forbidden": True,
+        "error": "Path is outside the allowed root directory.",
+    }
+
+
+def _count_h5_files_fast(run_dir: Path) -> int:
+    """Count `.h5` filenames in a live directory without per-file `stat()`."""
+    if not run_dir.is_dir() or _is_archived_path(run_dir):
+        return 0
+    count = 0
+    try:
+        with os.scandir(run_dir) as it:
+            for entry in it:
+                if entry.name.endswith(".h5"):
+                    count += 1
+    except OSError:
+        return 0
+    return count
+
+
+def _open_extra_data_run(
+    prop_int: int, run_int: int, data_type: str, prop_dir: Path | None
+) -> Any:
+    """Open an EXtra-data run, handling processed-only or raw-only runs when data='all'."""
+    if data_type != "all":
+        return extra_data.open_run(proposal=prop_int, run=run_int, data=data_type)
+    if prop_dir is not None:
+        rname = f"r{run_int:04d}"
+        raw_exists = (prop_dir / "raw" / rname).is_dir()
+        proc_exists = (prop_dir / "proc" / rname).is_dir()
+        if proc_exists and not raw_exists:
+            return extra_data.open_run(proposal=prop_int, run=run_int, data="proc")
+        if raw_exists and not proc_exists:
+            return extra_data.open_run(proposal=prop_int, run=run_int, data="raw")
+    try:
+        return extra_data.open_run(proposal=prop_int, run=run_int, data="all")
+    except FileNotFoundError as first_err:
+        for fallback in ("proc", "raw"):
+            try:
+                return extra_data.open_run(proposal=prop_int, run=run_int, data=fallback)
+            except FileNotFoundError:
+                continue
+        raise first_err
 
 
 def _run_dir_snapshot(run_dir: Path) -> tuple[int, int, float] | None:
@@ -93,6 +232,24 @@ def _run_dir_ready(run_dir: Path, settle_seconds: float = 2.0) -> bool:
     return True
 
 
+def _combined_run_snapshot(run_dirs: list[Path]) -> tuple[int, int, float] | None:
+    count = 0
+    total_bytes = 0
+    newest_mtime: float | None = None
+    for d in run_dirs:
+        snap = _run_dir_snapshot(d)
+        if snap is None:
+            continue
+        c, b, mt = snap
+        count += c
+        total_bytes += b
+        if newest_mtime is None or mt > newest_mtime:
+            newest_mtime = mt
+    if count == 0 or newest_mtime is None:
+        return None
+    return (count, total_bytes, newest_mtime)
+
+
 def _clamp_settle(value: Any, default: float = 2.0) -> float:
     try:
         v = float(value)
@@ -103,10 +260,12 @@ def _clamp_settle(value: Any, default: float = 2.0) -> float:
     return max(0.0, min(v, 60.0))
 
 
-def _validate_data_type(value: Any) -> str:
-    data = str(value or "proc").strip().lower()
+def _validate_data_type(value: Any, default: str = "all") -> str:
+    data = str(value or default).strip().lower()
     if data not in _ALLOWED_DATA_TYPES:
-        raise ValueError(f"Invalid EuXFEL data type '{data}'. Expected 'proc' or 'raw'.")
+        raise ValueError(
+            f"Invalid EuXFEL data type '{data}'. Expected 'all', 'proc', or 'raw'."
+        )
     return data
 
 
@@ -118,9 +277,86 @@ def _clamp_int(value: Any, lo: int, hi: int, default: int = 0) -> int:
     return max(lo, min(v, hi))
 
 
+def _extract_proposal_from_path(path_str: str | None) -> int | None:
+    if not path_str:
+        return None
+    m = _PROPOSAL_PATH_RE.search(path_str.replace("\\", "/"))
+    if not m:
+        return None
+    try:
+        num = int(m.group(1))
+        return num if num > 0 else None
+    except ValueError:
+        return None
+
+
+def _is_non_image_key(key: str) -> bool:
+    low = key.lower()
+    tail = low.rsplit(".", 1)[-1]
+    if tail in _NON_IMAGE_KEY_PARTS:
+        return True
+    if any(
+        token in low
+        for token in (".gain", ".mask", ".timestamp", ".trainid", ".bunchid")
+    ):
+        return True
+    return False
+
+
+def _classify_detector_source(src: str, key: str) -> tuple[str, str, str]:
+    """Return `(detector_kind, category, friendly_label)` for an instrument source."""
+    upper = src.upper()
+    if "VAREX" in upper:
+        m = _VAREX_NUM_RE.search(src)
+        unit = m.group(1) if m else ""
+        label = f"Varex {unit}".strip() if unit else "Varex"
+        return ("varex", "xrd", label)
+
+    if "JNGFR" in upper or "JUNGFRAU" in upper or _JF_SRC_RE.search(src):
+        parts = src.split("/")
+        # Prefer JF500K1 / JF4M style token if present, plus module id if useful.
+        jf_part = ""
+        det_part = ""
+        for part in parts:
+            p_clean = part.split(":")[0]
+            if re.search(r"JF\d", p_clean, re.IGNORECASE):
+                m = re.search(r"(JF[0-9A-Za-z]+)", p_clean, re.IGNORECASE)
+                if m:
+                    jf_part = m.group(1).upper()
+            if re.search(r"JNGFR\d*", p_clean, re.IGNORECASE):
+                det_part = p_clean.upper()
+        if jf_part and det_part and det_part != jf_part:
+            label = f"Jungfrau {jf_part} ({det_part})"
+        elif jf_part:
+            label = f"Jungfrau {jf_part}"
+        elif det_part:
+            label = f"Jungfrau {det_part}"
+        else:
+            label = f"Jungfrau {parts[-1].split(':')[0]}"
+        return ("jungfrau", "xrd", label)
+
+    for kw in _XRD_OTHER_KEYWORDS:
+        if kw in upper:
+            short = src.split(":")[0]
+            pieces = [p for p in short.split("/") if p]
+            tail = "/".join(pieces[-2:]) if len(pieces) >= 2 else short
+            return ("xrd", "xrd", tail)
+
+    # Other 2D cameras (VISAR, SOP, laser diagnostics, IPM screens, etc.)
+    short = src.split(":")[0]
+    pieces = [p for p in short.split("/") if p]
+    if len(pieces) >= 3:
+        area = pieces[0].replace("HED_EXP_", "").replace("HED_", "")
+        cam = pieces[-1]
+        label = f"{area} {cam}".strip()
+    else:
+        label = short
+    return ("other", "other", label)
+
+
 def detect_pulse_picker_transitions(
     train_ids: list[int] | np.ndarray,
-    values: list[float] | np.ndarray,
+    values: list[Any] | np.ndarray,
     offset: int = 0,
     window: int = 0,
 ) -> list[tuple[int, int]]:
@@ -130,25 +366,38 @@ def detect_pulse_picker_transitions(
     (1-based shot number) shifted by `offset` and expanded by `±window` trains.
     """
     tids = np.asarray(train_ids, dtype=np.int64)
-    vals = np.asarray(values, dtype=np.float64)
-    n = min(len(tids), len(vals))
+    raw_vals = np.asarray(values)
+    if tids.ndim != 1 or raw_vals.ndim != 1:
+        return []
+    n = min(len(tids), len(raw_vals))
     if n < 2:
         return []
 
     tids = tids[:n]
-    vals = vals[:n]
+    raw_vals = raw_vals[:n]
     window = _clamp_int(window, 0, _MAX_PP_WINDOW, 0)
     offset = _clamp_int(offset, -_MAX_PP_OFFSET, _MAX_PP_OFFSET, 0)
 
     transition_indices: list[int] = []
-    prev_val: float | None = None
-    for i in range(n):
-        v = vals[i]
-        if np.isnan(v):
-            continue
-        if prev_val is not None and v != prev_val:
-            transition_indices.append(i)
-        prev_val = v
+    try:
+        vals = raw_vals.astype(np.float64)
+        prev_val: float | None = None
+        for i in range(n):
+            v = float(vals[i])
+            if np.isnan(v):
+                continue
+            if prev_val is not None and v != prev_val:
+                transition_indices.append(i)
+            prev_val = v
+    except (TypeError, ValueError):
+        prev_obj: Any = None
+        for i in range(n):
+            v_obj = raw_vals[i]
+            if v_obj is None:
+                continue
+            if prev_obj is not None and v_obj != prev_obj:
+                transition_indices.append(i)
+            prev_obj = v_obj
 
     selected: dict[int, int] = {}
     for shot_num, idx in enumerate(transition_indices, start=1):
@@ -165,6 +414,22 @@ def detect_pulse_picker_transitions(
 
 def _is_pulse_picker_candidate(name: str) -> bool:
     return bool(_PP_RE.search(name))
+
+
+def _is_pp_ignored_key(key: str) -> bool:
+    low = key.lower()
+    if low.endswith(".timestamp"):
+        return True
+    head = low.split(".", 1)[0]
+    return head in _PP_IGNORED_KEY_PREFIXES
+
+
+def _pp_channel_rank(chan: str) -> tuple[int, str]:
+    key = chan.split("::", 1)[-1].lower()
+    for idx, pref in enumerate(_PP_PREFERRED_KEYS):
+        if key == pref or key.endswith(pref):
+            return (idx, chan)
+    return (len(_PP_PREFERRED_KEYS), chan)
 
 
 def _create_private_temp_dir() -> Path:
@@ -193,24 +458,655 @@ def _find_proposal_dir(proposal: int) -> Path | None:
     return None
 
 
+def _is_archived_path(path: Path) -> bool:
+    """Return True when `path` resolves to EuXFEL's dCache/PNFS tape archive."""
+    try:
+        real = os.path.realpath(path)
+    except OSError:
+        return False
+    return "/pnfs/" in real
+
+
+def _discover_proposals(
+    start_dir: str | None = None, root: str | None = None
+) -> dict[str, Any]:
+    """Discover accessible EuXFEL proposals from start_dir, cwd, and ~/beamtimes."""
+    proposals_by_num: dict[int, dict[str, Any]] = {}
+    default_proposal: int | None = None
+
+    def _record(num: int, path: Path | None) -> None:
+        if num <= 0:
+            return
+        try:
+            resolved = path
+            if resolved is None:
+                resolved = _find_proposal_dir(num)
+            else:
+                resolved = Path(os.path.realpath(resolved))
+                if (
+                    not os.path.lexists(resolved / "raw")
+                    and not os.path.lexists(resolved / "proc")
+                ):
+                    found = _find_proposal_dir(num)
+                    if found is not None:
+                        resolved = found
+            if resolved is None or not resolved.is_dir():
+                return
+            if not _validate_within_root(resolved, root):
+                return
+            if not os.access(resolved, os.R_OK | os.X_OK):
+                return
+            instrument = ""
+            cycle = ""
+            m = _EXP_CYCLE_RE.search(str(resolved).replace("\\", "/"))
+            if m:
+                instrument = m.group(1)
+                cycle = m.group(2)
+            raw_archived = _is_archived_path(resolved / "raw")
+            proc_archived = _is_archived_path(resolved / "proc")
+            if num not in proposals_by_num:
+                proposals_by_num[num] = {
+                    "proposal": num,
+                    "name": f"p{num:06d}",
+                    "instrument": instrument,
+                    "cycle": cycle,
+                    "path": str(resolved),
+                    "archived": raw_archived and proc_archived,
+                    "rawArchived": raw_archived,
+                }
+        except OSError:
+            return
+
+    for candidate_path in (start_dir, os.getcwd()):
+        if not candidate_path:
+            continue
+        for variant in (candidate_path, os.path.realpath(candidate_path)):
+            num = _extract_proposal_from_path(variant)
+            if num is not None:
+                _record(num, None)
+                if default_proposal is None and num in proposals_by_num:
+                    default_proposal = num
+
+    beamtimes_dir = Path.home() / "beamtimes"
+    if beamtimes_dir.is_dir():
+        try:
+            with os.scandir(beamtimes_dir) as it:
+                entries = list(it)
+        except OSError:
+            entries = []
+        for entry in entries:
+            m = re.match(r"^p(\d{4,6})$", entry.name, re.IGNORECASE)
+            if not m:
+                continue
+            try:
+                p = Path(os.path.realpath(entry.path))
+                if "/pnfs/" in str(p):
+                    continue
+                if p.is_dir():
+                    _record(int(m.group(1)), p)
+            except OSError:
+                continue
+
+    # Also scan recent cycles of the detected instrument (e.g. HED) on GPFS so
+    # proposals not symlinked in ~/beamtimes are still discovered quickly.
+    detected_instruments = {
+        item["instrument"]
+        for item in proposals_by_num.values()
+        if item.get("instrument")
+    }
+    for inst in sorted(detected_instruments):
+        inst_dir = _EUXFEL_EXP_ROOT / inst
+        if not inst_dir.is_dir():
+            continue
+        try:
+            cycles = sorted(
+                (Path(e.path) for e in os.scandir(inst_dir) if e.is_dir()),
+                key=lambda c: c.name,
+                reverse=True,
+            )[:4]
+        except OSError:
+            continue
+        for cycle_dir in cycles:
+            try:
+                with os.scandir(cycle_dir) as it:
+                    for entry in it:
+                        m = re.match(r"^p(\d{4,6})$", entry.name, re.IGNORECASE)
+                        if not m:
+                            continue
+                        num = int(m.group(1))
+                        if num in proposals_by_num:
+                            continue
+                        if os.access(entry.path, os.R_OK | os.X_OK):
+                            _record(num, Path(entry.path))
+            except OSError:
+                continue
+
+    items = sorted(
+        proposals_by_num.values(),
+        key=lambda item: (
+            0 if item["proposal"] == default_proposal else 1,
+            1 if item.get("rawArchived") else 0,
+            -item["proposal"],
+        ),
+    )
+    if default_proposal is None and items:
+        default_proposal = items[0]["proposal"]
+
+    return {
+        "ok": True,
+        "defaultProposal": default_proposal,
+        "proposals": items,
+    }
+
+
+def _scan_run_dir_filenames(run_dir: Path) -> dict[str, Any]:
+    """Fast filename-only scan of a live GPFS run directory (zero per-file stat())."""
+    h5_count = 0
+    varex_units: set[str] = set()
+    jf_units: set[str] = set()
+    dir_mtime: float | None = None
+    try:
+        dir_mtime = run_dir.stat().st_mtime
+    except OSError:
+        pass
+    try:
+        with os.scandir(run_dir) as it:
+            for entry in it:
+                name = entry.name
+                if not name.endswith(".h5"):
+                    continue
+                h5_count += 1
+                parts = name.split("-")
+                if len(parts) >= 3:
+                    agg = parts[2].upper()
+                    if "VAREX" in agg:
+                        varex_units.add(agg)
+                    elif ("JNGFR" in agg and "CTRL" not in agg) or (
+                        agg.startswith("JF") and "CTRL" not in agg
+                    ):
+                        jf_units.add(agg)
+    except OSError:
+        pass
+    return {
+        "h5Count": h5_count,
+        "newestMtime": dir_mtime,
+        "varexUnits": varex_units,
+        "jfUnits": jf_units,
+    }
+
+
 def _list_runs_in_dir(data_dir: Path) -> list[dict[str, Any]]:
     runs: list[dict[str, Any]] = []
     if not data_dir.is_dir():
         return runs
-    for child in data_dir.iterdir():
-        if not child.is_dir():
-            continue
-        m = _RUN_RE.match(child.name)
-        if m:
+    archived = _is_archived_path(data_dir)
+    entries: list[tuple[int, str, Path]] = []
+    try:
+        with os.scandir(data_dir) as it:
+            for entry in it:
+                m = _RUN_RE.match(entry.name)
+                if not m:
+                    continue
+                if not archived and not entry.is_dir():
+                    continue
+                entries.append((int(m.group(1)), entry.name, Path(entry.path)))
+    except OSError:
+        return runs
+    entries.sort(key=lambda item: item[0])
+    scan_threshold = max(0, len(entries) - 150)
+    is_proc = data_dir.name == "proc"
+    for idx, (num, name, run_path) in enumerate(entries):
+        if archived or idx < scan_threshold:
             runs.append(
                 {
-                    "run": int(m.group(1)),
-                    "name": child.name,
-                    "path": str(child),
+                    "run": num,
+                    "name": name,
+                    "path": str(run_path),
+                    "hasProc": is_proc,
+                    "hasRaw": not is_proc,
+                    "archived": archived,
+                    "modifiedMs": None,
+                    "hasVarex": False,
+                    "hasJungfrau": False,
+                    "jungfrauCount": 0,
+                    "jungfrauCalibrated": False,
+                    "detectors": [],
                 }
             )
-    runs.sort(key=lambda r: r["run"])
+            continue
+        meta = _scan_run_dir_filenames(run_path)
+        detectors: list[str] = []
+        if meta["varexUnits"]:
+            detectors.append("Varex")
+        if meta["jfUnits"]:
+            n_jf = len(meta["jfUnits"])
+            detectors.append(f"Jungfrau ×{n_jf}" if n_jf > 1 else "Jungfrau")
+        runs.append(
+            {
+                "run": num,
+                "name": name,
+                "path": str(run_path),
+                "hasProc": is_proc and meta["h5Count"] > 0,
+                "hasRaw": (not is_proc) and meta["h5Count"] > 0,
+                "archived": False,
+                "modifiedMs": (
+                    int(meta["newestMtime"] * 1000)
+                    if meta["newestMtime"] is not None
+                    else None
+                ),
+                "hasVarex": bool(meta["varexUnits"]),
+                "hasJungfrau": bool(meta["jfUnits"]),
+                "jungfrauCount": len(meta["jfUnits"]),
+                "jungfrauCalibrated": is_proc and bool(meta["jfUnits"]),
+                "detectors": detectors,
+            }
+        )
     return runs
+
+
+def _list_proposal_runs(prop_dir: Path, data_type: str = "all") -> list[dict[str, Any]]:
+    """List runs in a proposal across raw and/or proc with fast detector tags.
+
+    Avoids per-file `stat()` syscalls and never descends into archived `/pnfs/`
+    dCache subdirectories so both live GPFS and archived proposals return in ms.
+    """
+    raw_dir = prop_dir / "raw"
+    proc_dir = prop_dir / "proc"
+
+    raw_archived = _is_archived_path(raw_dir)
+    proc_archived = _is_archived_path(proc_dir)
+
+    raw_paths: dict[int, Path] = {}
+    proc_paths: dict[int, Path] = {}
+
+    if raw_dir.is_dir():
+        try:
+            with os.scandir(raw_dir) as it:
+                for entry in it:
+                    m = _RUN_RE.match(entry.name)
+                    if not m:
+                        continue
+                    if not raw_archived and not entry.is_dir():
+                        continue
+                    raw_paths[int(m.group(1))] = Path(entry.path)
+        except OSError:
+            pass
+
+    if proc_dir.is_dir():
+        try:
+            with os.scandir(proc_dir) as it:
+                for entry in it:
+                    m = _RUN_RE.match(entry.name)
+                    if not m:
+                        continue
+                    if not proc_archived and not entry.is_dir():
+                        continue
+                    proc_paths[int(m.group(1))] = Path(entry.path)
+        except OSError:
+            pass
+
+    if data_type == "proc":
+        run_nums = sorted(proc_paths.keys())
+    elif data_type == "raw":
+        run_nums = sorted(raw_paths.keys())
+    else:
+        run_nums = sorted(set(raw_paths.keys()) | set(proc_paths.keys()))
+
+    # Only scan inner .h5 filenames for the newest 150 live GPFS runs so large
+    # multi-hundred-run proposals stay instantaneous.
+    scan_cutoff = run_nums[-150] if len(run_nums) > 150 else -1
+
+    runs: list[dict[str, Any]] = []
+    for num in run_nums:
+        r_path = raw_paths.get(num)
+        p_path = proc_paths.get(num)
+        should_scan = num >= scan_cutoff
+
+        r_meta = (
+            _scan_run_dir_filenames(r_path)
+            if (r_path is not None and not raw_archived and should_scan)
+            else None
+        )
+        p_meta = (
+            _scan_run_dir_filenames(p_path)
+            if (p_path is not None and not proc_archived and should_scan)
+            else None
+        )
+
+        has_raw = bool(
+            r_path is not None
+            and (raw_archived or not should_scan or (r_meta and r_meta["h5Count"] > 0))
+        )
+        has_proc = bool(
+            p_path is not None
+            and (proc_archived or not should_scan or (p_meta and p_meta["h5Count"] > 0))
+        )
+
+        mtimes = [
+            m["newestMtime"]
+            for m in (r_meta, p_meta)
+            if m is not None and m["newestMtime"] is not None
+        ]
+        newest_mtime = max(mtimes) if mtimes else None
+
+        varex_units: set[str] = set()
+        jf_units: set[str] = set()
+        if data_type != "proc" and r_meta:
+            varex_units |= r_meta["varexUnits"]
+            jf_units |= r_meta["jfUnits"]
+        if data_type != "raw" and p_meta:
+            varex_units |= p_meta["varexUnits"]
+            jf_units |= p_meta["jfUnits"]
+        jf_calibrated = bool(p_meta and p_meta["jfUnits"])
+
+        detectors: list[str] = []
+        if varex_units:
+            detectors.append("Varex")
+        if jf_units:
+            n_jf = len(jf_units)
+            base = f"Jungfrau ×{n_jf}" if n_jf > 1 else "Jungfrau"
+            if jf_calibrated:
+                base += " (proc)"
+            detectors.append(base)
+
+        if data_type == "proc" and p_path is not None:
+            preferred_path = str(p_path)
+        elif data_type == "raw" and r_path is not None:
+            preferred_path = str(r_path)
+        elif p_path is not None and has_proc and not proc_archived:
+            preferred_path = str(p_path)
+        elif r_path is not None:
+            preferred_path = str(r_path)
+        elif p_path is not None:
+            preferred_path = str(p_path)
+        else:
+            continue
+
+        raw_used = (data_type != "proc") and (r_path is not None)
+        proc_used = (data_type != "raw") and (p_path is not None)
+        run_archived = bool(
+            (raw_used and raw_archived) or (proc_used and proc_archived)
+        )
+
+        runs.append(
+            {
+                "run": num,
+                "name": f"r{num:04d}",
+                "path": preferred_path,
+                "hasProc": has_proc,
+                "hasRaw": has_raw,
+                "archived": run_archived,
+                "modifiedMs": int(newest_mtime * 1000) if newest_mtime is not None else None,
+                "hasVarex": bool(varex_units),
+                "hasJungfrau": bool(jf_units),
+                "jungfrauCount": len(jf_units),
+                "jungfrauCalibrated": jf_calibrated,
+                "detectors": detectors,
+            }
+        )
+    return runs
+
+
+def _fast_data_counts(kd: Any, source_tids: list[int]) -> dict[int, int]:
+    """Return `{train_id: count}` for non-empty trains without slow pandas Series overhead."""
+    counts = getattr(kd, "data_counts", None)
+    if not callable(counts):
+        return {}
+    # EXtra-data `data_counts(labelled=False)` returns a raw numpy array (~0.7 ms)
+    # whereas `labelled=True` builds a pandas Series (~285 ms on GPFS/dCache).
+    try:
+        raw_counts = counts(labelled=False)
+        if not isinstance(raw_counts, dict):
+            arr = np.asarray(raw_counts)
+            if arr.ndim == 1 and len(arr) == len(source_tids):
+                nz = np.flatnonzero(arr > 0)
+                return {int(source_tids[i]): int(arr[i]) for i in nz}
+    except TypeError:
+        pass
+    except Exception:
+        pass
+    try:
+        s_counts = counts(labelled=True)
+        return {int(tid): int(cnt) for tid, cnt in s_counts.items() if int(cnt) > 0}
+    except Exception:
+        return {}
+
+
+def _find_fast_pp_summary(run: Any) -> dict[str, Any]:
+    """Fast (<5 ms) PPU transition summary for run inspection (no image reads)."""
+    control_srcs = sorted(getattr(run, "control_sources", ()))
+    pp_srcs = [s for s in control_srcs if _is_pulse_picker_candidate(s)]
+    candidates: list[tuple[str, str, str]] = []
+    for src in pp_srcs:
+        try:
+            keys = sorted(run.keys_for_source(src))
+        except Exception:
+            continue
+        for key in keys:
+            if _is_pp_ignored_key(key):
+                continue
+            chan = f"{src}::{key}"
+            low = key.lower()
+            if any(low == pref or low.endswith(pref) for pref in _PP_PREFERRED_KEYS):
+                candidates.append((chan, src, key))
+    if not candidates:
+        return {"ppEdges": 0, "hasShots": None, "firstShotFrame": None, "ppChannel": None}
+    candidates.sort(key=lambda item: _pp_channel_rank(item[0]))
+    chan, src, key = candidates[0]
+    try:
+        kd = run[src, key]
+        pp_tids = kd.train_id_coordinates()
+        pp_vals = kd.ndarray()
+        transitions = detect_pulse_picker_transitions(pp_tids, pp_vals, offset=0, window=0)
+        first_idx: int | None = None
+        if transitions:
+            first_tid = transitions[0][0]
+            tids_arr = np.asarray(pp_tids, dtype=np.int64)
+            matches = np.flatnonzero(tids_arr >= first_tid)
+            if len(matches) > 0:
+                first_idx = int(matches[0])
+        return {
+            "ppEdges": len(transitions),
+            "hasShots": len(transitions) > 0,
+            "firstShotFrame": first_idx,
+            "ppChannel": chan,
+        }
+    except Exception:
+        return {"ppEdges": 0, "hasShots": None, "firstShotFrame": None, "ppChannel": chan}
+
+
+def _discover_sources_from_run(
+    run: Any,
+    *,
+    data_type: str = "all",
+    include_pp: bool = True,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[str], list[str]]:
+    """Fast EXtra-data source & pulse-picker discovery.
+
+    Returns `(active_sources, empty_xrd_sources, pp_priority, pp_other)`.
+    """
+    active_sources: list[dict[str, Any]] = []
+    empty_xrd_sources: list[dict[str, Any]] = []
+    pp_priority: list[str] = []
+    pp_other: list[str] = []
+
+    all_instr = sorted(getattr(run, "instrument_sources", ()))
+    primary_instr: list[str] = []
+    deferred_instr: list[str] = []
+    for src in all_instr:
+        if _NON_DETECTOR_INSTR_RE.search(src) and not (
+            include_pp and _is_pulse_picker_candidate(src)
+        ):
+            deferred_instr.append(src)
+        else:
+            primary_instr.append(src)
+
+    def _scan_instrument_list(src_list: list[str]) -> None:
+        for src in src_list:
+            try:
+                keys = sorted(run.keys_for_source(src))
+            except Exception:
+                continue
+            detector_kind, category, friendly_label = _classify_detector_source(src, "")
+            for key in keys:
+                chan = f"{src}::{key}"
+                is_non_image = _is_non_image_key(key)
+                if is_non_image:
+                    if include_pp and _is_pulse_picker_candidate(chan):
+                        try:
+                            kd = run[src, key]
+                            entry_shape = getattr(kd, "entry_shape", None)
+                            if entry_shape is not None and len(entry_shape) == 0:
+                                pp_priority.append(chan)
+                        except Exception:
+                            pass
+                    continue
+
+                try:
+                    kd = run[src, key]
+                    entry_shape = getattr(kd, "entry_shape", None)
+                except Exception:
+                    continue
+
+                # Avoid reading `.shape` / `.train_ids` on 0D/1D diagnostic channels.
+                if entry_shape is not None and len(entry_shape) < 2:
+                    if include_pp and len(entry_shape) == 0:
+                        if _is_pulse_picker_candidate(chan):
+                            pp_priority.append(chan)
+                        elif len(pp_other) < 40:
+                            pp_other.append(chan)
+                    continue
+
+                try:
+                    shape = getattr(kd, "shape", None)
+                    n_trains = len(getattr(kd, "train_ids", ()))
+                except Exception:
+                    continue
+
+                img_shape: tuple[int, int] | None = None
+                pulses_per_entry = 1
+                n_entries = n_trains
+                if entry_shape is not None and len(entry_shape) == 2:
+                    if entry_shape[0] >= 16 and entry_shape[1] >= 16:
+                        img_shape = (int(entry_shape[0]), int(entry_shape[1]))
+                        pulses_per_entry = 1
+                        if shape is not None and len(shape) >= 1:
+                            n_entries = int(shape[0])
+                elif entry_shape is not None and len(entry_shape) == 3:
+                    if entry_shape[1] >= 16 and entry_shape[2] >= 16:
+                        img_shape = (int(entry_shape[1]), int(entry_shape[2]))
+                        pulses_per_entry = max(1, int(entry_shape[0]))
+                        if shape is not None and len(shape) >= 1:
+                            n_entries = int(shape[0])
+                elif shape is not None and len(shape) == 3:
+                    if shape[1] >= 16 and shape[2] >= 16:
+                        img_shape = (int(shape[1]), int(shape[2]))
+                        pulses_per_entry = 1
+                        n_entries = int(shape[0])
+                elif shape is not None and len(shape) == 4:
+                    if shape[2] >= 16 and shape[3] >= 16:
+                        img_shape = (int(shape[2]), int(shape[3]))
+                        pulses_per_entry = max(1, int(shape[1]))
+                        n_entries = int(shape[0])
+
+                if img_shape is not None:
+                    dtype_obj = getattr(kd, "dtype", None)
+                    dtype_str = str(dtype_obj) if dtype_obj is not None else ""
+                    calibrated = (
+                        data_type == "proc"
+                        or key == "image.data"
+                        or ("float" in dtype_str.lower())
+                    )
+                    frames = max(0, n_entries) * pulses_per_entry
+                    info = {
+                        "dataset": chan,
+                        "source": src,
+                        "key": key,
+                        "label": friendly_label,
+                        "detector": detector_kind,
+                        "category": category,
+                        "shape": [img_shape[0], img_shape[1]],
+                        "pulsesPerEntry": pulses_per_entry,
+                        "frames": frames,
+                        "dtype": dtype_str,
+                        "calibrated": calibrated,
+                    }
+                    if frames > 0:
+                        active_sources.append(info)
+                    elif category == "xrd":
+                        empty_xrd_sources.append(info)
+
+    _scan_instrument_list(primary_instr)
+    if not active_sources and not empty_xrd_sources and deferred_instr:
+        # Fallback if a custom 2D camera matched the non-detector regex.
+        _scan_instrument_list(deferred_instr)
+
+    if include_pp:
+        control_srcs = sorted(getattr(run, "control_sources", ()))
+        pp_control_srcs = [s for s in control_srcs if _is_pulse_picker_candidate(s)]
+        # Avoid calling keys_for_source() across hundreds of unrelated motors/gauges
+        # on GPFS; only sample non-matching control sources if no PP source matched.
+        probe_srcs = pp_control_srcs if pp_control_srcs else control_srcs[:25]
+        for src in probe_srcs:
+            try:
+                keys = sorted(run.keys_for_source(src))
+            except Exception:
+                continue
+            src_matches_pp = _is_pulse_picker_candidate(src)
+            for key in keys:
+                if _is_pp_ignored_key(key):
+                    continue
+                chan = f"{src}::{key}"
+                key_matches_pp = src_matches_pp or _is_pulse_picker_candidate(key)
+                if not key_matches_pp and len(pp_other) >= 40:
+                    continue
+                try:
+                    kd = run[src, key]
+                    entry_shape = getattr(kd, "entry_shape", None)
+                except Exception:
+                    continue
+                if entry_shape is not None and len(entry_shape) == 0:
+                    if key_matches_pp:
+                        pp_priority.append(chan)
+                    elif len(pp_other) < 40:
+                        pp_other.append(chan)
+
+    pp_priority.sort(key=_pp_channel_rank)
+
+    def _source_rank(s: dict[str, Any]) -> tuple[int, int, str]:
+        # Prioritize Jungfrau and Varex (both XRD) above other XRD and diagnostic cameras.
+        det = s.get("detector", "other")
+        if det in ("varex", "jungfrau"):
+            det_rank = 0
+        elif det == "xrd":
+            det_rank = 1
+        else:
+            det_rank = 2
+        key = s["key"]
+        key_rank = len(_IMAGE_KEY_HINTS)
+        for idx, hint in enumerate(_IMAGE_KEY_HINTS):
+            if key == hint or key.endswith(hint):
+                key_rank = idx
+                break
+        return (det_rank, key_rank, s["dataset"])
+
+    active_sources.sort(key=_source_rank)
+    empty_xrd_sources.sort(key=_source_rank)
+
+    # Disambiguate identical friendly labels (e.g. .../CORR/JNGFR03 vs .../DET/JNGFR03).
+    for group in (active_sources, empty_xrd_sources):
+        counts: dict[str, int] = {}
+        for item in group:
+            lbl = item["label"]
+            counts[lbl] = counts.get(lbl, 0) + 1
+        for item in group:
+            lbl = item["label"]
+            if counts.get(lbl, 0) > 1:
+                parts = item["source"].split("/")
+                if len(parts) >= 2 and parts[1]:
+                    item["label"] = f"{lbl} [{parts[1]}]"
+
+    return active_sources, empty_xrd_sources, pp_priority, pp_other
 
 
 class EuxfelSession:
@@ -218,20 +1114,29 @@ class EuxfelSession:
         self.tmp_dir: Path | None = None
         self.frame_counter = 0
         self.last_temp_file: Path | None = None
+        self._temp_files: list[Path] = []
+        self.active_config: int = 0
+        self.config_states: dict[int, dict[str, Any]] = {}
 
         self.run_obj: Any = None
         self.run_dir: Path | None = None
+        self.proposal_dir: Path | None = None
         self.proposal: int | None = None
         self.run_number: int | None = None
         self.latest_seen_run: int | None = None
         self._latest_scope: tuple[int | None, str, str | None] | None = None
         self._pending_snapshots: dict[int, tuple[int, int]] = {}
         self._failed_runs: dict[int, tuple[tuple[int, int], int, str]] = {}
-        self.data_type: str = "proc"
+        self.data_type: str = "all"
+        self._loaded_data_type: str = "all"
         self.display_label: str = ""
 
         self.sources: list[dict[str, Any]] = []
+        self.empty_sources: list[dict[str, Any]] = []
         self.selected_source: str = ""
+        self.detector_lock: bool = True
+        self.locked_label: str = ""
+        self.locked_calibrated: bool = False
 
         self.pp_channels: list[str] = []
         self.pp_config: dict[str, Any] = {
@@ -239,7 +1144,18 @@ class EuxfelSession:
             "channel": "",
             "offset": 0,
             "window": 0,
+            "check": True,
         }
+        self.auto_dark: dict[str, Any] = {
+            "enabled": False,
+            "frames": 10,
+        }
+        self._dark_cache: dict[tuple[Any, ...], tuple[np.ndarray, int, str]] = {}
+        self._shot_check_cache: dict[tuple[Any, ...], list[dict[str, Any]]] = {}
+        self._frame_cache: dict[tuple[Any, ...], tuple[np.ndarray, int]] = {}
+        self._sibling_runs_cache: tuple[tuple[str, str], float, list[dict[str, Any]]] | None = None
+        self.shot_checks_by_tid: dict[int, dict[str, Any]] = {}
+        self.pp_no_shots: bool = False
         self.pulse_mode: str = "step"  # "step" | "mean" | "sum"
 
         # (train_id, pulse_idx_or_None, pulses_in_train, shot_num_or_None)
@@ -247,12 +1163,380 @@ class EuxfelSession:
         self.total_shots: int = 0
         self.current_frame: int = 0
         self.sibling_runs: list[dict[str, Any]] = []
+        self._inspect_cache: tuple[tuple[Any, ...], float, dict[str, Any]] | None = None
+
+    def _snapshot_state(self) -> dict[str, Any]:
+        return {
+            "run_obj": self.run_obj,
+            "run_dir": self.run_dir,
+            "proposal_dir": self.proposal_dir,
+            "proposal": self.proposal,
+            "run_number": self.run_number,
+            "latest_seen_run": self.latest_seen_run,
+            "data_type": self.data_type,
+            "_loaded_data_type": self._loaded_data_type,
+            "display_label": self.display_label,
+            "sources": [dict(s) for s in self.sources],
+            "empty_sources": [dict(s) for s in self.empty_sources],
+            "selected_source": self.selected_source,
+            "detector_lock": self.detector_lock,
+            "locked_label": self.locked_label,
+            "locked_calibrated": self.locked_calibrated,
+            "pp_channels": list(self.pp_channels),
+            "pp_config": dict(self.pp_config),
+            "auto_dark": dict(self.auto_dark),
+            "pulse_mode": self.pulse_mode,
+            "frame_entries": list(self.frame_entries),
+            "total_shots": self.total_shots,
+            "pp_no_shots": self.pp_no_shots,
+            "shot_checks_by_tid": dict(self.shot_checks_by_tid),
+            "current_frame": self.current_frame,
+            "sibling_runs": [dict(r) for r in self.sibling_runs],
+            "_dark_cache": dict(self._dark_cache),
+            "_shot_check_cache": dict(self._shot_check_cache),
+            "_frame_cache": dict(self._frame_cache),
+            "active_config": self.active_config,
+            "config_states": {
+                k: {
+                    **v,
+                    "auto_dark": dict(v.get("auto_dark", {})),
+                    "pp_config": dict(v.get("pp_config", {})),
+                }
+                for k, v in self.config_states.items()
+            },
+        }
+
+    def _restore_state(self, snap: dict[str, Any]) -> None:
+        self.run_obj = snap["run_obj"]
+        self.run_dir = snap["run_dir"]
+        self.proposal_dir = snap["proposal_dir"]
+        self.proposal = snap["proposal"]
+        self.run_number = snap["run_number"]
+        self.latest_seen_run = snap["latest_seen_run"]
+        self.data_type = snap["data_type"]
+        self._loaded_data_type = snap["_loaded_data_type"]
+        self.display_label = snap["display_label"]
+        self.sources = snap["sources"]
+        self.empty_sources = snap["empty_sources"]
+        self.selected_source = snap["selected_source"]
+        self.detector_lock = snap["detector_lock"]
+        self.locked_label = snap["locked_label"]
+        self.locked_calibrated = snap["locked_calibrated"]
+        self.pp_channels = snap["pp_channels"]
+        self.pp_config = snap["pp_config"]
+        self.auto_dark = snap["auto_dark"]
+        self.pulse_mode = snap["pulse_mode"]
+        self.frame_entries = snap["frame_entries"]
+        self.total_shots = snap["total_shots"]
+        self.pp_no_shots = snap["pp_no_shots"]
+        self.shot_checks_by_tid = snap["shot_checks_by_tid"]
+        self.current_frame = snap["current_frame"]
+        self.sibling_runs = snap["sibling_runs"]
+        self._dark_cache = snap["_dark_cache"]
+        self._shot_check_cache = snap["_shot_check_cache"]
+        self._frame_cache = snap["_frame_cache"]
+        self.active_config = snap["active_config"]
+        self.config_states = snap["config_states"]
+
+    def _save_active_config(self) -> None:
+        if not self.run_obj or not self.selected_source:
+            return
+        self.config_states[self.active_config] = {
+            "selected_source": self.selected_source,
+            "detector_lock": self.detector_lock,
+            "locked_label": self.locked_label,
+            "locked_calibrated": self.locked_calibrated,
+            "auto_dark": dict(self.auto_dark),
+            "pulse_mode": self.pulse_mode,
+            "pp_config": dict(self.pp_config),
+            "current_frame": self.current_frame,
+            "proposal": self.proposal,
+            "run_number": self.run_number,
+            "data_type": self.data_type,
+            "run_dir": str(self.run_dir) if self.run_dir else None,
+        }
+
+    def _apply_saved_config_fields(self, cfg: dict[str, Any]) -> None:
+        self.selected_source = str(cfg.get("selected_source") or "")
+        self.detector_lock = bool(cfg.get("detector_lock", True))
+        self.locked_label = str(cfg.get("locked_label") or self.selected_source)
+        self.locked_calibrated = bool(cfg.get("locked_calibrated", False))
+        self.auto_dark = dict(cfg.get("auto_dark") or {"enabled": False, "frames": 10})
+        self.pulse_mode = str(cfg.get("pulse_mode") or "step")
+        self.pp_config = dict(
+            cfg.get("pp_config")
+            or {"enabled": False, "channel": "", "offset": 0, "window": 0, "check": True}
+        )
+        self.current_frame = int(cfg.get("current_frame", 0))
+
+    def _any_companion_needs_proc(self) -> bool:
+        for idx, cfg in self.config_states.items():
+            if idx == self.active_config:
+                continue
+            if cfg.get("locked_calibrated"):
+                return True
+            src = str(cfg.get("selected_source") or "").upper()
+            if "CORR" in src or "JNGFR" in src or "__LAZY_PROC__" in src:
+                return True
+        return False
+
+    def _config_matches_loaded_run(self, cfg: dict[str, Any]) -> bool:
+        if self.run_obj is None:
+            return False
+        if self.proposal is not None:
+            return (
+                cfg.get("proposal") == self.proposal
+                and cfg.get("run_number") == self.run_number
+            )
+        return self.run_dir is not None and cfg.get("run_dir") == str(self.run_dir)
+
+    def _clear_active_detector_fields(self) -> None:
+        self.selected_source = ""
+        self.locked_label = ""
+        self.locked_calibrated = False
+        self.frame_entries = []
+        self.total_shots = 0
+
+    def _find_frame_for_train(
+        self, target_tid: int, target_shot: int | None, fallback_frame: int
+    ) -> int:
+        if not self.frame_entries:
+            return 0
+        for i, entry in enumerate(self.frame_entries):
+            if entry[0] == target_tid:
+                return i
+        if target_shot is not None:
+            for i, entry in enumerate(self.frame_entries):
+                if entry[3] == target_shot:
+                    return i
+        best_i = 0
+        best_dist = abs(self.frame_entries[0][0] - target_tid)
+        for i, entry in enumerate(self.frame_entries):
+            dist = abs(entry[0] - target_tid)
+            if dist < best_dist:
+                best_dist = dist
+                best_i = i
+        return best_i
+
+    def _sync_companion_configs(
+        self,
+        target_tid: int,
+        target_shot: int | None,
+        fallback_frame: int,
+        *,
+        require_same_run: bool,
+    ) -> tuple[list[dict[str, Any]], list[str]]:
+        self._save_active_config()
+        other_indices = [
+            idx for idx in sorted(self.config_states.keys()) if idx != self.active_config
+        ]
+        if not other_indices or not self.run_obj:
+            return [], []
+
+        saved_active = {
+            "selected_source": self.selected_source,
+            "detector_lock": self.detector_lock,
+            "locked_label": self.locked_label,
+            "locked_calibrated": self.locked_calibrated,
+            "auto_dark": dict(self.auto_dark),
+            "pulse_mode": self.pulse_mode,
+            "pp_config": dict(self.pp_config),
+            "frame_entries": list(self.frame_entries),
+            "total_shots": self.total_shots,
+            "pp_no_shots": self.pp_no_shots,
+            "shot_checks_by_tid": dict(self.shot_checks_by_tid),
+            "current_frame": self.current_frame,
+        }
+        real_active = [s for s in self.sources if not s.get("lazyProc")]
+        companions: list[dict[str, Any]] = []
+        warnings: list[str] = []
+        cur_run_dir = str(self.run_dir) if self.run_dir else None
+
+        try:
+            for cfg_idx in other_indices:
+                cfg = self.config_states.get(cfg_idx)
+                if not cfg:
+                    continue
+                cfg_src = str(cfg.get("selected_source") or "")
+                if not cfg_src:
+                    continue
+                if require_same_run:
+                    same_prop_run = (
+                        self.proposal is not None
+                        and cfg.get("proposal") == self.proposal
+                        and cfg.get("run_number") == self.run_number
+                    )
+                    same_dir = (
+                        self.proposal is None
+                        and cur_run_dir is not None
+                        and cfg.get("run_dir") == cur_run_dir
+                    )
+                    if not (same_prop_run or same_dir):
+                        continue
+
+                src_meta = next((s for s in real_active if s["dataset"] == cfg_src), None)
+                if src_meta is None:
+                    if not cfg.get("detector_lock", True) and real_active:
+                        src_meta = real_active[0]
+                    else:
+                        if not require_same_run:
+                            lbl = str(cfg.get("locked_label") or cfg_src)
+                            warnings.append(
+                                f"Config {cfg_idx + 1} ({lbl}): not in {self.display_label} (kept previous image)"
+                            )
+                        continue
+
+                try:
+                    self._apply_saved_config_fields(cfg)
+                    self.selected_source = src_meta["dataset"]
+                    self.locked_label = str(src_meta.get("label") or self.selected_source)
+                    self.locked_calibrated = bool(src_meta.get("calibrated", False))
+                    ch = str(self.pp_config.get("channel") or "")
+                    if ch and ch not in self.pp_channels:
+                        self.pp_config["enabled"] = False
+                        self.pp_config["channel"] = (
+                            self.pp_channels[0] if self.pp_channels else ""
+                        )
+                    elif not ch and self.pp_channels:
+                        self.pp_config["channel"] = self.pp_channels[0]
+                    self._rebuild_frame_index()
+                    if not self.frame_entries:
+                        if not require_same_run:
+                            warnings.append(
+                                f"Config {cfg_idx + 1} ({self.locked_label}): 0 frames in {self.display_label}"
+                            )
+                        continue
+                    matched_idx = self._find_frame_for_train(
+                        target_tid, target_shot, fallback_frame
+                    )
+                    comp_reply = self._read_frame(matched_idx)
+                    comp_reply["configIndex"] = cfg_idx
+                    companions.append(comp_reply)
+                    self.config_states[cfg_idx] = {
+                        "selected_source": self.selected_source,
+                        "detector_lock": self.detector_lock,
+                        "locked_label": self.locked_label,
+                        "locked_calibrated": self.locked_calibrated,
+                        "auto_dark": dict(self.auto_dark),
+                        "pulse_mode": self.pulse_mode,
+                        "pp_config": dict(self.pp_config),
+                        "current_frame": self.current_frame,
+                        "proposal": self.proposal,
+                        "run_number": self.run_number,
+                        "data_type": self.data_type,
+                        "run_dir": cur_run_dir,
+                    }
+                except Exception as exc:
+                    if not require_same_run:
+                        lbl = str(cfg.get("locked_label") or cfg_src)
+                        warnings.append(f"Config {cfg_idx + 1} ({lbl}): {exc}")
+        finally:
+            self.selected_source = saved_active["selected_source"]
+            self.detector_lock = saved_active["detector_lock"]
+            self.locked_label = saved_active["locked_label"]
+            self.locked_calibrated = saved_active["locked_calibrated"]
+            self.auto_dark = saved_active["auto_dark"]
+            self.pulse_mode = saved_active["pulse_mode"]
+            self.pp_config = saved_active["pp_config"]
+            self.frame_entries = saved_active["frame_entries"]
+            self.total_shots = saved_active["total_shots"]
+            self.pp_no_shots = saved_active["pp_no_shots"]
+            self.shot_checks_by_tid = saved_active["shot_checks_by_tid"]
+            self.current_frame = saved_active["current_frame"]
+
+        return companions, warnings
+
+    def _handle_sync_config(self, req: dict[str, Any]) -> dict[str, Any]:
+        action = str(req.get("action") or "")
+        if action == "select":
+            new_idx = int(req.get("index", 0))
+            self._save_active_config()
+            self.active_config = new_idx
+            cfg = self.config_states.get(new_idx)
+            if cfg is not None:
+                self._apply_saved_config_fields(cfg)
+                if self._config_matches_loaded_run(cfg):
+                    try:
+                        self._rebuild_frame_index()
+                        if self.frame_entries:
+                            self.current_frame = max(
+                                0, min(self.current_frame, len(self.frame_entries) - 1)
+                            )
+                    except Exception:
+                        pass
+                else:
+                    self.frame_entries = []
+                    self.total_shots = 0
+            else:
+                self._clear_active_detector_fields()
+            return {"ok": True, "activeConfig": self.active_config}
+        if action in ("add", "duplicate"):
+            from_idx = int(req.get("fromIndex", self.active_config))
+            new_idx = int(req.get("newIndex", from_idx + 1))
+            self._save_active_config()
+            src_cfg = self.config_states.get(from_idx)
+            if src_cfg is not None:
+                cloned = {
+                    **src_cfg,
+                    "auto_dark": dict(src_cfg.get("auto_dark", {})),
+                    "pp_config": dict(src_cfg.get("pp_config", {})),
+                }
+                self.config_states[new_idx] = cloned
+                self._apply_saved_config_fields(cloned)
+            else:
+                self._clear_active_detector_fields()
+            self.active_config = new_idx
+            return {"ok": True, "activeConfig": self.active_config}
+        if action == "remove":
+            rem_idx = int(req.get("removedIndex", self.active_config))
+            new_idx = int(req.get("newIndex", 0))
+            self._save_active_config()
+            self.config_states.pop(rem_idx, None)
+            shifted: dict[int, dict[str, Any]] = {}
+            for k, v in self.config_states.items():
+                shifted[k - 1 if k > rem_idx else k] = v
+            self.config_states = shifted
+            self.active_config = new_idx
+            cfg = self.config_states.get(new_idx)
+            if cfg is not None:
+                self._apply_saved_config_fields(cfg)
+                if self._config_matches_loaded_run(cfg):
+                    try:
+                        self._rebuild_frame_index()
+                        if self.frame_entries:
+                            self.current_frame = max(
+                                0, min(self.current_frame, len(self.frame_entries) - 1)
+                            )
+                    except Exception:
+                        pass
+                else:
+                    self.frame_entries = []
+                    self.total_shots = 0
+            else:
+                self._clear_active_detector_fields()
+            return {"ok": True, "activeConfig": self.active_config}
+        if action == "clear_config":
+            idx = int(req.get("index", self.active_config))
+            self.config_states.pop(idx, None)
+            if idx == self.active_config:
+                self._clear_active_detector_fields()
+            return {"ok": True, "activeConfig": self.active_config}
+        if action == "clear_all":
+            self.config_states.clear()
+            self.active_config = int(req.get("activeConfig", 0))
+            self._clear_active_detector_fields()
+            return {"ok": True, "activeConfig": self.active_config}
+        return {"ok": False, "error": f"Unknown sync_config action: {action}"}
 
     def cleanup(self) -> None:
+        if self.run_obj is not None:
+            _close_run_obj(self.run_obj)
+            self.run_obj = None
         if self.tmp_dir and self.tmp_dir.exists():
             shutil.rmtree(self.tmp_dir, ignore_errors=True)
         self.tmp_dir = None
         self.last_temp_file = None
+        self._temp_files.clear()
 
     def _write_frame_npy(self, arr: np.ndarray) -> str:
         arr = np.ascontiguousarray(arr)
@@ -265,102 +1549,23 @@ class EuxfelSession:
         self.frame_counter += 1
         out_path = self.tmp_dir / f"frame_{self.frame_counter}.npy"
         np.save(out_path, arr)
-        if self.last_temp_file and self.last_temp_file != out_path:
-            try:
-                self.last_temp_file.unlink()
-            except OSError:
-                pass
+        self._temp_files.append(out_path)
+        while len(self._temp_files) > _MAX_TEMP_FILES:
+            old = self._temp_files.pop(0)
+            if old != out_path:
+                try:
+                    old.unlink()
+                except OSError:
+                    pass
         self.last_temp_file = out_path
         return str(out_path)
 
     def _discover_sources_and_channels(self, run: Any) -> None:
-        sources: list[dict[str, Any]] = []
-        pp_priority: list[str] = []
-        pp_other: list[str] = []
-
-        for src in sorted(getattr(run, "instrument_sources", ())):
-            try:
-                keys = sorted(run.keys_for_source(src))
-            except Exception:
-                continue
-            for key in keys:
-                try:
-                    kd = run[src, key]
-                    entry_shape = getattr(kd, "entry_shape", None)
-                    shape = getattr(kd, "shape", None)
-                    n_trains = len(getattr(kd, "train_ids", ()))
-                except Exception:
-                    continue
-                if n_trains == 0:
-                    continue
-
-                img_shape: tuple[int, int] | None = None
-                pulses_per_entry = 1
-                if entry_shape is not None and len(entry_shape) == 2:
-                    if entry_shape[0] >= 16 and entry_shape[1] >= 16:
-                        img_shape = (int(entry_shape[0]), int(entry_shape[1]))
-                        pulses_per_entry = 1
-                elif entry_shape is not None and len(entry_shape) == 3:
-                    if entry_shape[1] >= 16 and entry_shape[2] >= 16:
-                        img_shape = (int(entry_shape[1]), int(entry_shape[2]))
-                        pulses_per_entry = max(1, int(entry_shape[0]))
-                elif shape is not None and len(shape) == 3:
-                    if shape[1] >= 16 and shape[2] >= 16:
-                        img_shape = (int(shape[1]), int(shape[2]))
-                        pulses_per_entry = 1
-                elif shape is not None and len(shape) == 4:
-                    if shape[2] >= 16 and shape[3] >= 16:
-                        img_shape = (int(shape[2]), int(shape[3]))
-                        pulses_per_entry = max(1, int(shape[1]))
-
-                if img_shape is not None:
-                    dataset = f"{src}::{key}"
-                    sources.append(
-                        {
-                            "dataset": dataset,
-                            "source": src,
-                            "key": key,
-                            "shape": [img_shape[0], img_shape[1]],
-                            "pulsesPerEntry": pulses_per_entry,
-                            "frames": n_trains * pulses_per_entry,
-                        }
-                    )
-                elif entry_shape is not None and len(entry_shape) == 0:
-                    chan = f"{src}::{key}"
-                    if _is_pulse_picker_candidate(chan):
-                        pp_priority.append(chan)
-                    else:
-                        pp_other.append(chan)
-
-        for src in sorted(getattr(run, "control_sources", ())):
-            try:
-                keys = sorted(run.keys_for_source(src))
-            except Exception:
-                continue
-            for key in keys:
-                if key.endswith(".timestamp"):
-                    continue
-                try:
-                    kd = run[src, key]
-                    entry_shape = getattr(kd, "entry_shape", None)
-                except Exception:
-                    continue
-                if entry_shape is not None and len(entry_shape) == 0:
-                    chan = f"{src}::{key}"
-                    if _is_pulse_picker_candidate(chan):
-                        pp_priority.append(chan)
-                    else:
-                        pp_other.append(chan)
-
-        def _source_rank(s: dict[str, Any]) -> tuple[int, str]:
-            key = s["key"]
-            for idx, hint in enumerate(_IMAGE_KEY_HINTS):
-                if key == hint or key.endswith(hint):
-                    return (idx, s["dataset"])
-            return (len(_IMAGE_KEY_HINTS), s["dataset"])
-
-        sources.sort(key=_source_rank)
-        self.sources = sources
+        active, empty_xrd, pp_priority, pp_other = _discover_sources_from_run(
+            run, data_type=self.data_type, include_pp=True
+        )
+        self.sources = active
+        self.empty_sources = empty_xrd
         self.pp_channels = pp_priority + pp_other[:120]
 
         current_channel = str(self.pp_config.get("channel") or "")
@@ -389,24 +1594,21 @@ class EuxfelSession:
         source_tids = [int(t) for t in kd.train_ids]
         pulses_per_entry = int(src_meta.get("pulsesPerEntry", 1))
 
-        counts = getattr(kd, "data_counts", None)
-        train_counts: dict[int, int] = {}
-        if callable(counts):
-            try:
-                s_counts = counts(labelled=True)
-                for tid, cnt in s_counts.items():
-                    c = int(cnt)
-                    if c > 0:
-                        # For 4D (trains, pulses, y, x), data_counts returns 1 entry/train
-                        # while pulses_per_entry holds the pulse dimension.
-                        train_counts[int(tid)] = c * pulses_per_entry
-            except Exception:
-                pass
+        raw_counts = _fast_data_counts(kd, source_tids)
+        train_counts: dict[int, int] = {
+            tid: c * pulses_per_entry for tid, c in raw_counts.items()
+        }
         if not train_counts:
-            for tid in source_tids:
-                train_counts[tid] = pulses_per_entry
+            shape = getattr(kd, "shape", None)
+            if shape is not None and len(shape) >= 1 and int(shape[0]) == 0:
+                train_counts = {}
+            else:
+                for tid in source_tids:
+                    train_counts[tid] = pulses_per_entry
 
         shot_map: dict[int, int] | None = None
+        self.shot_checks_by_tid = {}
+        self.pp_no_shots = False
         self.total_shots = 0
         if self.pp_config.get("enabled") and self.pp_config.get("channel"):
             ch = str(self.pp_config["channel"])
@@ -417,35 +1619,561 @@ class EuxfelSession:
                 pp_kd = self.run_obj[pp_src, pp_key]
                 pp_tids = pp_kd.train_id_coordinates()
                 pp_vals = pp_kd.ndarray()
-                transitions = detect_pulse_picker_transitions(
-                    pp_tids,
-                    pp_vals,
-                    offset=_clamp_int(self.pp_config.get("offset", 0), -_MAX_PP_OFFSET, _MAX_PP_OFFSET, 0),
-                    window=_clamp_int(self.pp_config.get("window", 0), 0, _MAX_PP_WINDOW, 0),
+                offset = _clamp_int(
+                    self.pp_config.get("offset", 0),
+                    -_MAX_PP_OFFSET,
+                    _MAX_PP_OFFSET,
+                    0,
                 )
-                shot_map = dict(transitions)
-                self.total_shots = max((s for _, s in transitions), default=0)
+                window = _clamp_int(
+                    self.pp_config.get("window", 0), 0, _MAX_PP_WINDOW, 0
+                )
+                if self.pp_config.get("check", True):
+                    raw_centers = detect_pulse_picker_transitions(
+                        pp_tids, pp_vals, offset=offset, window=0
+                    )
+                    verified_shots = self._verify_shot_centers(
+                        kd, source_tids, train_counts, raw_centers, ch, offset
+                    )
+                    shot_map = {}
+                    tid_to_idx = {t: i for i, t in enumerate(source_tids)}
+                    for shot_num, info in enumerate(verified_shots, start=1):
+                        center_tid = info["tid"]
+                        end_tid = info.get("endTid")
+                        cidx = tid_to_idx.get(center_tid)
+                        if cidx is None:
+                            shot_map[center_tid] = shot_num
+                            self.shot_checks_by_tid[center_tid] = info
+                            continue
+                        end_idx = (
+                            tid_to_idx.get(int(end_tid), cidx)
+                            if end_tid is not None
+                            else cidx
+                        )
+                        if end_idx < cidx:
+                            end_idx = cidx
+                        lo = max(0, cidx - window)
+                        hi = min(len(source_tids) - 1, end_idx + window)
+                        for j in range(lo, hi + 1):
+                            t = source_tids[j]
+                            if t not in shot_map:
+                                shot_map[t] = shot_num
+                                self.shot_checks_by_tid[t] = info
+                    self.total_shots = len(verified_shots)
+                else:
+                    transitions = detect_pulse_picker_transitions(
+                        pp_tids, pp_vals, offset=offset, window=window
+                    )
+                    shot_map = dict(transitions)
+                    self.total_shots = max((s for _, s in transitions), default=0)
 
-        entries: list[tuple[int, int | None, int, int | None]] = []
-        for tid in source_tids:
-            n_pulses = train_counts.get(tid, 0)
-            if n_pulses <= 0:
-                continue
-            shot_num: int | None = None
-            if shot_map is not None:
-                if tid not in shot_map:
+        def _collect_entries(
+            active_shot_map: dict[int, int] | None,
+        ) -> list[tuple[int, int | None, int, int | None]]:
+            out: list[tuple[int, int | None, int, int | None]] = []
+            for tid in source_tids:
+                n_pulses = train_counts.get(tid, 0)
+                if n_pulses <= 0:
                     continue
-                shot_num = shot_map[tid]
-            if self.pulse_mode == "step" and n_pulses > 1:
-                for p in range(n_pulses):
-                    entries.append((tid, p, n_pulses, shot_num))
-            else:
-                entries.append(
-                    (tid, 0 if self.pulse_mode == "step" else None, n_pulses, shot_num)
-                )
+                shot_num: int | None = None
+                if active_shot_map is not None:
+                    if tid not in active_shot_map:
+                        continue
+                    shot_num = active_shot_map[tid]
+                if self.pulse_mode == "step" and n_pulses > 1:
+                    for p in range(n_pulses):
+                        out.append((tid, p, n_pulses, shot_num))
+                else:
+                    out.append(
+                        (
+                            tid,
+                            0 if self.pulse_mode == "step" else None,
+                            n_pulses,
+                            shot_num,
+                        )
+                    )
+            return out
+
+        entries = _collect_entries(shot_map)
+        if not entries and shot_map is not None:
+            # Dark / static run with 0 PPU transitions: fall back cleanly to all
+            # frames and flag `pulsePickerNoShots` instead of failing to open.
+            self.pp_no_shots = True
+            self.total_shots = 0
+            entries = _collect_entries(None)
 
         self.frame_entries = entries
-        src_meta["frames"] = max(len(entries), 1)
+
+    def _subsample_2d(self, arr: np.ndarray) -> np.ndarray | None:
+        if arr.ndim == 2:
+            frame = arr
+        elif arr.ndim == 3:
+            if arr.shape[0] == 0:
+                return None
+            frame = arr[0]
+        elif arr.ndim == 4:
+            if arr.shape[0] == 0 or arr.shape[1] == 0:
+                return None
+            frame = arr[0, 0]
+        else:
+            return None
+        # Keep up to ~720x720 (4x4 stride on 2880x2880 Varex) so sharp Bragg
+        # spots are not stepped over while staying ~1 ms per frame in NumPy.
+        step_y = max(1, frame.shape[0] // 720)
+        step_x = max(1, frame.shape[1] // 720)
+        return frame[::step_y, ::step_x].astype(np.float32)
+
+    def _verify_shot_centers(
+        self,
+        kd: Any,
+        source_tids: list[int],
+        train_counts: dict[int, int],
+        raw_centers: list[tuple[int, int]],
+        pp_channel: str,
+        pp_offset: int,
+    ) -> list[dict[str, Any]]:
+        """Check actual detector signal around each PPU transition.
+
+        Uses a 3-way metric against pre-shot dark noise (whole-frame std excess,
+        whole-frame mean shift for weak DAC/powder, and 20th-brightest pixel
+        for sharp single-crystal Bragg spots). Snaps +1/+2 when detector readout
+        lags the PPU command, skips shutter-closing edges, and expands verified
+        continuous open-shutter intervals (>=4 trains) so all exposed frames are
+        included while dark pre-roll and post-roll are skipped.
+        """
+        if not raw_centers:
+            return []
+        cache_key = (self.selected_source, pp_channel, pp_offset)
+        cached = self._shot_check_cache.get(cache_key)
+        if cached is not None:
+            return cached
+
+        valid_tids = [t for t in source_tids if train_counts.get(t, 0) > 0]
+        if len(valid_tids) < 2:
+            return [
+                {"tid": tid, "verified": False, "shift": 0, "snr": 0.0}
+                for tid, _ in raw_centers
+            ]
+        tid_to_idx = {t: i for i, t in enumerate(valid_tids)}
+
+        # Pick 2 pre-shot dark reference frames to measure baseline dark noise.
+        first_tid = raw_centers[0][0]
+        first_idx = next(
+            (i for i, t in enumerate(valid_tids) if t >= first_tid), len(valid_tids)
+        )
+        if first_idx >= 4:
+            ref_tids = [valid_tids[first_idx - 4], valid_tids[first_idx - 3]]
+        elif first_idx >= 2:
+            ref_tids = [valid_tids[0], valid_tids[1]]
+        elif len(valid_tids) >= 4:
+            ref_tids = [valid_tids[-2], valid_tids[-1]]
+        else:
+            ref_tids = [valid_tids[0], valid_tids[1]]
+
+        # Collect candidate train IDs for at most _MAX_SHOT_CHECK_PROBED_EDGES edges
+        # (never read hundreds of full 2880x2880 frames on 50-100+ shot runs like r0314!).
+        # When more edges exist, the detector lag shift, open/close parity, and
+        # open-shutter behavior learned from the probed edges are applied to the rest.
+        center_indices: list[tuple[int, int]] = []
+        for tid, _ in raw_centers:
+            idx = tid_to_idx.get(tid)
+            if idx is None:
+                idx = next(
+                    (i for i, t in enumerate(valid_tids) if t >= tid),
+                    len(valid_tids) - 1,
+                )
+            center_indices.append((tid, idx))
+
+        n_edges = len(center_indices)
+        probe_deltas = (-1, 0, 1, 2)
+        interval_mid_by_edge: dict[int, tuple[int, int]] = {}
+        frames_by_tid: dict[int, np.ndarray] = {}
+        full_by_tid: dict[int, np.ndarray] = {}
+
+        def _tids_for_edges(edge_indices: list[int], extra_tids: list[int] | None = None) -> list[int]:
+            want: set[int] = set(extra_tids or ())
+            for k in edge_indices:
+                _, cidx = center_indices[k]
+                for delta in probe_deltas:
+                    j = cidx + delta
+                    if 0 <= j < len(valid_tids):
+                        want.add(valid_tids[j])
+                next_edge_idx = (
+                    center_indices[k + 1][1] if k + 1 < n_edges else len(valid_tids)
+                )
+                if next_edge_idx - cidx >= 4:
+                    mid_idx = (cidx + next_edge_idx) // 2
+                    if 0 <= mid_idx < len(valid_tids):
+                        want.add(valid_tids[mid_idx])
+                        interval_mid_by_edge[k] = (mid_idx, next_edge_idx)
+            return sorted(t for t in want if t not in frames_by_tid)
+
+        def _load_tids(sorted_needed: list[int]) -> bool:
+            if not sorted_needed:
+                return True
+            try:
+                sub = kd.select_trains(extra_data.by_id[sorted_needed])
+                arr = np.asarray(sub.ndarray())
+                sub_tids = (
+                    [int(t) for t in sub.train_id_coordinates()]
+                    if hasattr(sub, "train_id_coordinates")
+                    else sorted_needed
+                )
+                for i, tid in enumerate(sub_tids):
+                    if i >= arr.shape[0]:
+                        break
+                    f = self._subsample_2d(arr[i])
+                    if f is not None:
+                        frames_by_tid[tid] = f
+                        if arr[i].ndim == 2:
+                            full_by_tid[tid] = arr[i]
+                return True
+            except Exception:
+                return False
+
+        initial_edges = list(range(min(n_edges, _MAX_SHOT_CHECK_PROBED_EDGES)))
+        probed_edge_set: set[int] = set(initial_edges)
+        if not _load_tids(_tids_for_edges(initial_edges, ref_tids)):
+            return [
+                {"tid": tid, "verified": False, "inferred": False, "shift": 0, "snr": 0.0}
+                for tid, _ in raw_centers
+            ]
+
+        ref0 = frames_by_tid.get(ref_tids[0])
+        ref1 = frames_by_tid.get(ref_tids[1])
+        if ref0 is None:
+            return [
+                {"tid": tid, "verified": False, "inferred": False, "shift": 0, "snr": 0.0}
+                for tid, _ in raw_centers
+            ]
+        dark_diff = (ref1 - ref0) if ref1 is not None else np.zeros_like(ref0)
+        noise_std = float(np.std(dark_diff))
+        dark_mean_abs = abs(float(np.mean(dark_diff)))
+        dark_p999 = float(np.percentile(np.abs(dark_diff), 99.9)) if dark_diff.size >= 16 else 0.0
+        eps = max(noise_std, 1e-3)
+        mean_floor = max(
+            dark_mean_abs * 3.0,
+            noise_std / max(float(np.sqrt(ref0.size)), 1.0) * 5.0,
+            2.5,
+        )
+        peak_floor = max(dark_p999 * 1.5, noise_std * 5.0, 50.0)
+
+        def _score_at(idx: int) -> tuple[int | None, float]:
+            if idx < 0 or idx >= len(valid_tids):
+                return (None, 0.0)
+            t = valid_tids[idx]
+            f = frames_by_tid.get(t)
+            if f is None:
+                return (t, 0.0)
+            diff = f - ref0
+            diff_std = float(np.std(diff))
+            diff_mean = abs(float(np.mean(diff)))
+            if noise_std < 1e-3:
+                metric = max(diff_std, diff_mean)
+                return (t, metric / eps if metric > 1.0 else 0.0)
+            snr_std = max(0.0, (diff_std / eps - 1.0) / 0.10)
+            snr_mean = diff_mean / mean_floor
+            flat = diff.ravel()
+            if flat.size >= 256:
+                kth = max(0, flat.size - 20)
+                p_spot = float(np.partition(flat, kth)[kth])
+                snr_spot = max(0.0, p_spot / peak_floor)
+            else:
+                snr_spot = 0.0
+            return (t, max(snr_std, snr_mean, snr_spot))
+
+        hit_ratio = 1.5
+        verified_pairs: list[tuple[int, dict[str, Any]]] = []
+        fallback_pairs: list[tuple[int, dict[str, Any]]] = []
+        probed_hit_parities: set[int] = set()
+        probed_close_parities: set[int] = set()
+        probed_shifts: list[int] = []
+        probed_open_shutter = False
+
+        def _evaluate_edges(edge_list: list[int]) -> None:
+            nonlocal probed_open_shutter
+            for k in edge_list:
+                orig_tid, cidx = center_indices[k]
+                _, s_prev = _score_at(cidx - 1)
+                t0, s0 = _score_at(cidx)
+                t1, s1 = _score_at(cidx + 1)
+                t2, s2 = _score_at(cidx + 2)
+
+                # Skip shutter-closing transitions (bright right before, dark at/after).
+                if s_prev >= hit_ratio and s0 < s_prev * 0.35 and s1 < s_prev * 0.35:
+                    probed_close_parities.add(k & 1)
+                    continue
+
+                chosen_tid = t0 if t0 is not None else orig_tid
+                chosen_idx = cidx
+                chosen_shift = 0
+                chosen_snr = s0
+                is_hit = False
+
+                if s0 >= hit_ratio and s1 >= hit_ratio:
+                    if t1 is not None and s1 > s0 * 2.0:
+                        chosen_tid, chosen_idx, chosen_shift, chosen_snr = t1, cidx + 1, 1, s1
+                    is_hit = True
+                elif s0 >= hit_ratio:
+                    is_hit = True
+                elif s1 >= hit_ratio and t1 is not None:
+                    chosen_tid, chosen_idx, chosen_shift, chosen_snr = t1, cidx + 1, 1, s1
+                    is_hit = True
+                elif s2 >= hit_ratio and t2 is not None:
+                    chosen_tid, chosen_idx, chosen_shift, chosen_snr = t2, cidx + 2, 2, s2
+                    is_hit = True
+                else:
+                    chosen_snr = max(s0, s1, s2)
+
+                # If shutter stayed open across a multi-train interval (>=4 trains),
+                # include all exposed frames up to the closing edge.
+                end_tid: int | None = None
+                span_frames = 1
+                if is_hit and k in interval_mid_by_edge:
+                    mid_idx, next_edge_idx = interval_mid_by_edge[k]
+                    _, s_mid = _score_at(mid_idx)
+                    end_idx = next_edge_idx - 1
+                    if (
+                        s_mid >= hit_ratio
+                        and end_idx > chosen_idx
+                        and (end_idx - chosen_idx + 1) >= 4
+                    ):
+                        end_tid = int(valid_tids[end_idx])
+                        span_frames = end_idx - chosen_idx + 1
+                        probed_open_shutter = True
+
+                if is_hit:
+                    probed_hit_parities.add(k & 1)
+                    probed_shifts.append(chosen_shift)
+
+                entry: dict[str, Any] = {
+                    "tid": int(chosen_tid),
+                    "verified": is_hit,
+                    "inferred": False,
+                    "shift": int(chosen_shift),
+                    "snr": round(float(chosen_snr), 2),
+                    "spanFrames": int(span_frames),
+                }
+                if end_tid is not None:
+                    entry["endTid"] = end_tid
+                if is_hit:
+                    verified_pairs.append((k, entry))
+                else:
+                    fallback_pairs.append((k, entry))
+
+        _evaluate_edges(initial_edges)
+
+        # If the first two edges missed beam (e.g. warmup/empty leading PPU edges),
+        # probe two middle edges before falling back.
+        if not verified_pairs and n_edges > len(probed_edge_set):
+            mid = n_edges // 2
+            extra_edges = [
+                k for k in (mid, mid + 1) if 0 <= k < n_edges and k not in probed_edge_set
+            ]
+            if extra_edges and _load_tids(_tids_for_edges(extra_edges)):
+                probed_edge_set.update(extra_edges)
+                _evaluate_edges(extra_edges)
+
+        # Propagate the learned shift, open/close parity, and open-shutter behavior
+        # to remaining unprobed edges in large multi-shot runs (0 extra HDF5 reads).
+        # Unprobed edges are explicitly marked inferred=True, verified=False, snr=None.
+        if n_edges > len(probed_edge_set):
+            learned_shift = (
+                max(set(probed_shifts), key=probed_shifts.count)
+                if probed_shifts
+                else 0
+            )
+            skip_closing_parity = (
+                probed_close_parities - probed_hit_parities
+                if probed_hit_parities
+                else set()
+            )
+            has_verified_hits = bool(verified_pairs)
+            for k in range(n_edges):
+                if k in probed_edge_set:
+                    continue
+                if has_verified_hits and (k & 1) in skip_closing_parity:
+                    continue
+                _, cidx = center_indices[k]
+                chosen_idx = min(max(0, cidx + learned_shift), len(valid_tids) - 1)
+                chosen_tid = int(valid_tids[chosen_idx])
+                end_tid = None
+                span_frames = 1
+                if has_verified_hits and probed_open_shutter:
+                    next_edge_idx = (
+                        center_indices[k + 1][1] if k + 1 < n_edges else len(valid_tids)
+                    )
+                    end_idx = next_edge_idx - 1
+                    if end_idx > chosen_idx and (end_idx - chosen_idx + 1) >= 4:
+                        end_tid = int(valid_tids[end_idx])
+                        span_frames = end_idx - chosen_idx + 1
+                entry = {
+                    "tid": chosen_tid,
+                    "verified": False,
+                    "inferred": has_verified_hits,
+                    "shift": int(learned_shift if has_verified_hits else 0),
+                    "snr": None,
+                    "spanFrames": int(span_frames),
+                }
+                if end_tid is not None:
+                    entry["endTid"] = end_tid
+                if has_verified_hits:
+                    verified_pairs.append((k, entry))
+                else:
+                    fallback_pairs.append((k, entry))
+
+        if verified_pairs:
+            verified_pairs.sort(key=lambda item: item[0])
+            result = [item[1] for item in verified_pairs]
+        elif fallback_pairs:
+            fallback_pairs.sort(key=lambda item: item[0])
+            result = [item[1] for item in fallback_pairs]
+        else:
+            result = [
+                {
+                    "tid": tid,
+                    "verified": False,
+                    "inferred": False,
+                    "shift": 0,
+                    "snr": None,
+                    "spanFrames": 1,
+                }
+                for tid, _ in raw_centers
+            ]
+        # Seed `_frame_cache` with an owned copy of the first shot frame if we read it at full res.
+        if result:
+            first_tid = int(result[0]["tid"])
+            cached_full = full_by_tid.get(first_tid)
+            if cached_full is not None:
+                pulse_key = 0 if self.pulse_mode == "step" else None
+                fkey = (self.selected_source, first_tid, pulse_key, self.pulse_mode)
+                if len(self._frame_cache) >= _FRAME_CACHE_MAX:
+                    oldest = next(iter(self._frame_cache))
+                    del self._frame_cache[oldest]
+                owned_full = cached_full.copy() if cached_full.base is not None else cached_full
+                self._frame_cache[fkey] = (owned_full, 1)
+        self._shot_check_cache[cache_key] = result
+        return result
+
+    def _apply_auto_dark_patch(self, patch: dict[str, Any]) -> None:
+        if "enabled" in patch:
+            self.auto_dark["enabled"] = bool(patch["enabled"])
+        if "frames" in patch:
+            self.auto_dark["frames"] = _clamp_int(
+                patch["frames"], 1, _MAX_DARK_FRAMES, 10
+            )
+
+    def _first_shot_train_id(self) -> int | None:
+        ch = str(self.pp_config.get("channel") or "")
+        if not ch or "::" not in ch or ch not in self.pp_channels or not self.run_obj:
+            return None
+        try:
+            pp_src, pp_key = ch.split("::", 1)
+            pp_kd = self.run_obj[pp_src, pp_key]
+            pp_tids = pp_kd.train_id_coordinates()
+            pp_vals = pp_kd.ndarray()
+            transitions = detect_pulse_picker_transitions(
+                pp_tids,
+                pp_vals,
+                offset=_clamp_int(
+                    self.pp_config.get("offset", 0),
+                    -_MAX_PP_OFFSET,
+                    _MAX_PP_OFFSET,
+                    0,
+                ),
+                window=0,
+            )
+            if transitions:
+                return int(transitions[0][0])
+        except Exception:
+            return None
+        return None
+
+    def _get_dark_frame(
+        self, src_meta: dict[str, Any]
+    ) -> tuple[np.ndarray, int, str] | None:
+        if not self.run_obj:
+            return None
+        n_dark = _clamp_int(self.auto_dark.get("frames", 10), 1, _MAX_DARK_FRAMES, 10)
+        pp_ch = str(self.pp_config.get("channel") or "")
+        pp_off = _clamp_int(
+            self.pp_config.get("offset", 0), -_MAX_PP_OFFSET, _MAX_PP_OFFSET, 0
+        )
+        cache_key = (self.selected_source, n_dark, pp_ch, pp_off)
+        cached = self._dark_cache.get(cache_key)
+        if cached is not None:
+            return cached
+
+        kd = self.run_obj[src_meta["source"], src_meta["key"]]
+        source_tids = [int(t) for t in kd.train_ids]
+        raw_counts = _fast_data_counts(kd, source_tids)
+        if raw_counts:
+            source_tids = [tid for tid in source_tids if tid in raw_counts]
+        if not source_tids:
+            return None
+
+        first_shot_tid = self._first_shot_train_id()
+        basis = "first"
+        selected_tids: list[int] = []
+        if first_shot_tid is not None:
+            cut = next(
+                (i for i, tid in enumerate(source_tids) if tid >= first_shot_tid),
+                len(source_tids),
+            )
+            if cut == 0:
+                # No pre-shot dark trains exist; never subtract a known shot frame.
+                return None
+            basis = "pre-shot"
+            # Leave a 2-train guard right before the shot when enough pre-shot trains exist.
+            end = cut - 2 if cut > 2 else cut
+            start = max(0, end - n_dark)
+            selected_tids = source_tids[start:end]
+        else:
+            basis = "first"
+            selected_tids = source_tids[: min(n_dark, len(source_tids))]
+
+        if not selected_tids:
+            return None
+
+        # Accumulate dark mean in bounded chunks so large 100-frame Varex darks
+        # never allocate gigabytes of temporary memory at once.
+        acc: np.ndarray | None = None
+        used = 0
+        for start_i in range(0, len(selected_tids), _DARK_CHUNK_TRAINS):
+            chunk_tids = selected_tids[start_i : start_i + _DARK_CHUNK_TRAINS]
+            sub = kd.select_trains(extra_data.by_id[chunk_tids])
+            arr = np.asarray(sub.ndarray())
+            if arr.size == 0:
+                continue
+            if arr.ndim == 2:
+                chunk_sum = arr.astype(np.float64, copy=False)
+                chunk_n = 1
+            elif arr.ndim == 3:
+                chunk_sum = np.sum(arr, axis=0, dtype=np.float64)
+                chunk_n = int(arr.shape[0])
+            elif arr.ndim == 4:
+                chunk_sum = np.sum(arr, axis=(0, 1), dtype=np.float64)
+                chunk_n = int(arr.shape[0] * arr.shape[1])
+            else:
+                return None
+            if acc is None:
+                acc = np.array(chunk_sum, dtype=np.float64, copy=True)
+            else:
+                if acc.shape != chunk_sum.shape:
+                    return None
+                acc += chunk_sum
+            used += chunk_n
+
+        if acc is None or used <= 0:
+            return None
+
+        dark2d = (acc / float(used)).astype(np.float32)
+        result = (dark2d, used, basis)
+        if len(self._dark_cache) >= _DARK_CACHE_MAX:
+            oldest = next(iter(self._dark_cache))
+            del self._dark_cache[oldest]
+        self._dark_cache[cache_key] = result
+        return result
 
     def _read_frame(self, frame_index: int) -> dict[str, Any]:
         if not self.frame_entries:
@@ -459,44 +2187,80 @@ class EuxfelSession:
         src_meta = next(
             s for s in self.sources if s["dataset"] == self.selected_source
         )
-        kd = self.run_obj[src_meta["source"], src_meta["key"]]
-        sub = kd.select_trains(extra_data.by_id[[tid]])
-        arr = np.asarray(sub.ndarray())
-
-        if arr.ndim == 2:
-            frame2d = arr
-        elif arr.ndim == 3:
-            if arr.shape[0] == 0:
-                raise ValueError(f"Train {tid} contains 0 frames.")
-            if pulse_idx is None:
-                if self.pulse_mode == "sum":
-                    frame2d = np.sum(arr, axis=0, dtype=np.float64).astype(np.float32)
-                else:
-                    frame2d = np.mean(arr, axis=0, dtype=np.float64).astype(np.float32)
-            else:
-                p = min(max(0, pulse_idx), arr.shape[0] - 1)
-                frame2d = arr[p]
-        elif arr.ndim == 4:
-            if arr.shape[0] == 0 or arr.shape[1] == 0:
-                raise ValueError(f"Train {tid} contains 0 frames.")
-            block = arr[0]
-            if pulse_idx is None:
-                if self.pulse_mode == "sum":
-                    frame2d = np.sum(block, axis=0, dtype=np.float64).astype(np.float32)
-                else:
-                    frame2d = np.mean(block, axis=0, dtype=np.float64).astype(np.float32)
-            else:
-                p = min(max(0, pulse_idx), block.shape[0] - 1)
-                frame2d = block[p]
+        frame_key = (self.selected_source, tid, pulse_idx, self.pulse_mode)
+        cached_entry = self._frame_cache.get(frame_key)
+        if cached_entry is not None:
+            frame2d, summed_pulses = cached_entry
         else:
-            raise ValueError(f"Unsupported detector array shape {arr.shape}")
+            kd = self.run_obj[src_meta["source"], src_meta["key"]]
+            sub = kd.select_trains(extra_data.by_id[[tid]])
+            arr = np.asarray(sub.ndarray())
+            summed_pulses = 1
+
+            if arr.ndim == 2:
+                frame2d = arr
+            elif arr.ndim == 3:
+                if arr.shape[0] == 0:
+                    raise ValueError(f"Train {tid} contains 0 frames.")
+                if pulse_idx is None:
+                    if self.pulse_mode == "sum":
+                        frame2d = np.sum(arr, axis=0, dtype=np.float32)
+                        summed_pulses = int(arr.shape[0])
+                    else:
+                        frame2d = np.mean(arr, axis=0, dtype=np.float32)
+                else:
+                    p = min(max(0, pulse_idx), arr.shape[0] - 1)
+                    frame2d = arr[p]
+            elif arr.ndim == 4:
+                if arr.shape[0] == 0 or arr.shape[1] == 0:
+                    raise ValueError(f"Train {tid} contains 0 frames.")
+                block = arr[0]
+                if pulse_idx is None:
+                    if self.pulse_mode == "sum":
+                        frame2d = np.sum(block, axis=0, dtype=np.float32)
+                        summed_pulses = int(block.shape[0])
+                    else:
+                        frame2d = np.mean(block, axis=0, dtype=np.float32)
+                else:
+                    p = min(max(0, pulse_idx), block.shape[0] - 1)
+                    frame2d = block[p]
+            else:
+                raise ValueError(f"Unsupported detector array shape {arr.shape}")
+
+            # Cache up to _FRAME_CACHE_MAX owned 2D planes (never retain views
+            # into multi-pulse train blocks) so toggling Auto Dark or stepping
+            # back doesn't re-read 16+ MB from GPFS/dCache.
+            owned_frame = frame2d.copy() if frame2d.base is not None else frame2d
+            if len(self._frame_cache) >= _FRAME_CACHE_MAX:
+                oldest = next(iter(self._frame_cache))
+                del self._frame_cache[oldest]
+            self._frame_cache[frame_key] = (owned_frame, summed_pulses)
+            frame2d = owned_frame
+
+        dark_used = 0
+        dark_basis = ""
+        if self.auto_dark.get("enabled"):
+            dark_info = self._get_dark_frame(src_meta)
+            if dark_info is not None:
+                dark2d, dark_used, dark_basis = dark_info
+                if dark2d.shape == frame2d.shape:
+                    if summed_pulses > 1:
+                        frame2d = frame2d.astype(np.float32, copy=False) - (
+                            dark2d * float(summed_pulses)
+                        )
+                    else:
+                        frame2d = frame2d.astype(np.float32, copy=False) - dark2d
 
         data_path = self._write_frame_npy(frame2d)
         run_idx = next(
             (i for i, r in enumerate(self.sibling_runs) if r["run"] == self.run_number),
             -1,
         )
-        file_info_parts = [self.display_label, f"Train {tid}"]
+        file_info_parts = [
+            self.display_label,
+            src_meta.get("label") or self.selected_source,
+            f"Train {tid}",
+        ]
         if pulses_in_train > 1:
             if pulse_idx is not None:
                 file_info_parts.append(f"Pulse {pulse_idx}/{pulses_in_train}")
@@ -504,6 +2268,26 @@ class EuxfelSession:
                 file_info_parts.append(f"{self.pulse_mode}({pulses_in_train} pulses)")
         if shot_num is not None:
             file_info_parts.append(f"Shot {shot_num}/{self.total_shots}")
+        if self.auto_dark.get("enabled") and dark_used > 0:
+            file_info_parts.append(f"Dark −{dark_used} ({dark_basis})")
+
+        prev_shot_frame: int | None = None
+        next_shot_frame: int | None = None
+        if shot_num is not None and self.total_shots > 1:
+            prev_best_shot: int | None = None
+            next_best_shot: int | None = None
+            for i, entry in enumerate(self.frame_entries):
+                es = entry[3]
+                if es is None:
+                    continue
+                if es < shot_num:
+                    if prev_best_shot is None or es > prev_best_shot:
+                        prev_best_shot = es
+                        prev_shot_frame = i
+                elif es > shot_num:
+                    if next_best_shot is None or es < next_best_shot:
+                        next_best_shot = es
+                        next_shot_frame = i
 
         return {
             "ok": True,
@@ -531,11 +2315,45 @@ class EuxfelSession:
                 "pulsesInTrain": pulses_in_train,
                 "shotIndex": shot_num,
                 "totalShots": self.total_shots,
+                "prevShotFrame": prev_shot_frame,
+                "nextShotFrame": next_shot_frame,
                 "frame": idx,
                 "frames": len(self.frame_entries),
                 "pulseMode": self.pulse_mode,
                 "pulsePicker": dict(self.pp_config),
                 "pulsePickerChannels": self.pp_channels,
+                "pulsePickerNoShots": self.pp_no_shots,
+                "shotCheck": self.shot_checks_by_tid.get(tid),
+                "autoDark": {
+                    "enabled": bool(self.auto_dark.get("enabled", False)),
+                    "frames": int(self.auto_dark.get("frames", 10)),
+                    "usedFrames": dark_used,
+                    "basis": dark_basis,
+                },
+                "selectedSource": self.selected_source,
+                "detectorLock": self.detector_lock,
+                "lockedLabel": self.locked_label,
+                "sources": [
+                    {
+                        "dataset": s["dataset"],
+                        "label": s.get("label") or s["dataset"],
+                        "detector": s.get("detector") or "other",
+                        "category": s.get("category") or "other",
+                        "frames": s["frames"],
+                        "shape": s["shape"],
+                        "calibrated": bool(s.get("calibrated", False)),
+                    }
+                    for s in self.sources
+                ],
+                "siblingRuns": [
+                    {
+                        "run": r["run"],
+                        "name": r["name"],
+                        "hasVarex": bool(r.get("hasVarex", False)),
+                        "hasJungfrau": bool(r.get("hasJungfrau", False)),
+                    }
+                    for r in self.sibling_runs
+                ],
                 "hasPrevRun": run_idx > 0,
                 "hasNextRun": run_idx >= 0 and run_idx + 1 < len(self.sibling_runs),
             },
@@ -554,6 +2372,144 @@ class EuxfelSession:
             self.pp_config["window"] = _clamp_int(
                 patch["window"], 0, _MAX_PP_WINDOW, 0
             )
+        if "check" in patch:
+            self.pp_config["check"] = bool(patch["check"])
+
+    def _run_dirs_for_run(self, run_num: int, fallback_path: Path | None) -> list[Path]:
+        if self.proposal_dir is not None:
+            rname = f"r{run_num:04d}"
+            if self.data_type == "proc":
+                return [self.proposal_dir / "proc" / rname]
+            if self.data_type == "raw":
+                return [self.proposal_dir / "raw" / rname]
+            return [
+                d
+                for d in (
+                    self.proposal_dir / "proc" / rname,
+                    self.proposal_dir / "raw" / rname,
+                )
+                if d.is_dir()
+            ]
+        return [fallback_path] if fallback_path is not None else []
+
+    def inspect_run(self, req: dict[str, Any]) -> dict[str, Any]:
+        if extra_data is None:
+            return {
+                "ok": False,
+                "error": "EXtra-data is not installed in this Python environment.",
+            }
+        path = req.get("path")
+        proposal = req.get("proposal")
+        run_num = req.get("run")
+        root = req.get("root")
+        data_type = _validate_data_type(req.get("data"), default="all")
+
+        # Validate --root jail BEFORE consulting cache or opening any files.
+        prop_dir: Path | None = None
+        if proposal is not None and run_num is not None:
+            prop_int = int(proposal)
+            run_int = int(run_num)
+            prop_dir = _find_proposal_dir(prop_int)
+            if root:
+                if prop_dir is None or not _validate_within_root(prop_dir, root):
+                    return _forbidden_reply()
+                for sub_name in (("raw",) if data_type == "raw" else ("proc",) if data_type == "proc" else ("proc", "raw")):
+                    cand = prop_dir / sub_name / f"r{run_int:04d}"
+                    if os.path.lexists(cand) and not _validate_within_root(cand, root):
+                        return _forbidden_reply()
+        elif path:
+            if not _validate_within_root(Path(path), root):
+                return _forbidden_reply()
+        else:
+            return {
+                "ok": False,
+                "error": "Provide proposal+run or a run directory path to inspect.",
+            }
+
+        cache_key = (proposal, run_num, data_type, path, root)
+        now = time.monotonic()
+        if (
+            self._inspect_cache is not None
+            and self._inspect_cache[0] == cache_key
+            and (now - self._inspect_cache[1]) < _INSPECT_CACHE_TTL_SEC
+        ):
+            return self._inspect_cache[2]
+
+        if proposal is not None and run_num is not None:
+            prop_int = int(proposal)
+            run_int = int(run_num)
+            run_obj = _open_extra_data_run(prop_int, run_int, data_type, prop_dir)
+            label = f"p{prop_int:06d} / r{run_int:04d} ({data_type})"
+            resolved_path = None
+            if prop_dir:
+                sub = "raw" if data_type == "raw" else "proc"
+                cand = prop_dir / sub / f"r{run_int:04d}"
+                if not cand.is_dir() and data_type == "all":
+                    cand = prop_dir / "raw" / f"r{run_int:04d}"
+                resolved_path = str(cand)
+        else:
+            run_path = Path(path)
+            run_obj = extra_data.RunDirectory(str(run_path))
+            m = _RUN_RE.match(run_path.name)
+            run_int = int(m.group(1)) if m else None
+            prop_int = (
+                int(proposal)
+                if proposal is not None
+                else _extract_proposal_from_path(str(run_path))
+            )
+            label = f"{run_path.parent.parent.name}/{run_path.name}"
+            resolved_path = str(run_path)
+
+        try:
+            active, empty_xrd, _, _ = _discover_sources_from_run(
+                run_obj, data_type=data_type, include_pp=False
+            )
+            pp_summary = _find_fast_pp_summary(run_obj)
+            train_count = len(getattr(run_obj, "train_ids", ()))
+            creation_date = None
+            if hasattr(run_obj, "run_metadata"):
+                try:
+                    meta = run_obj.run_metadata()
+                    if isinstance(meta, dict) and meta.get("creationDate"):
+                        creation_date = str(meta["creationDate"])
+                except Exception:
+                    pass
+        finally:
+            _close_run_obj(run_obj)
+
+        reply = {
+            "ok": True,
+            "proposal": prop_int,
+            "run": run_int,
+            "data": data_type,
+            "label": label,
+            "path": resolved_path,
+            "trainCount": train_count,
+            "creationDate": creation_date,
+            "ppEdges": pp_summary["ppEdges"],
+            "hasShots": pp_summary["hasShots"],
+            "firstShotFrame": pp_summary["firstShotFrame"],
+            "sources": active,
+            "emptySources": empty_xrd,
+        }
+        self._inspect_cache = (cache_key, time.monotonic(), reply)
+        return reply
+
+    def _get_cached_proposal_runs(
+        self, prop_dir: Path, data_type: str, force_refresh: bool = False
+    ) -> list[dict[str, Any]]:
+        key = (str(prop_dir), data_type)
+        now = time.monotonic()
+        if (
+            not force_refresh
+            and self._sibling_runs_cache is not None
+            and self._sibling_runs_cache[0] == key
+            and (now - self._sibling_runs_cache[1]) < _SIBLING_RUNS_TTL_SEC
+        ):
+            return self._sibling_runs_cache[2]
+        runs = _list_proposal_runs(prop_dir, data_type)
+        self._sibling_runs_cache = (key, now, runs)
+        return runs
 
     def open_run(self, req: dict[str, Any]) -> dict[str, Any]:
         if extra_data is None:
@@ -564,87 +2520,319 @@ class EuxfelSession:
         path = req.get("path")
         proposal = req.get("proposal")
         run_num = req.get("run")
-        data_type = _validate_data_type(req.get("data"))
+        root = req.get("root")
+        data_type = _validate_data_type(req.get("data"), default="all")
+        disable_raw_fast = bool(req.get("_disableRawFast", False))
 
-        if path:
-            run_path = Path(path)
-            run_obj = extra_data.RunDirectory(str(run_path))
-            self.run_dir = run_path
-            m = _RUN_RE.match(run_path.name)
-            self.run_number = int(m.group(1)) if m else None
-            self.data_type = (
-                run_path.parent.name
-                if run_path.parent.name in _ALLOWED_DATA_TYPES
-                else data_type
-            )
-            self.proposal = int(proposal) if proposal is not None else None
-            self.sibling_runs = _list_runs_in_dir(run_path.parent)
-            self.display_label = f"{run_path.parent.parent.name}/{run_path.name} ({self.data_type})"
-        elif proposal is not None:
+        # When both proposal and run are explicitly provided, prefer extra_data.open_run
+        # so data="all" cleanly merges proc + raw (calibrated Jungfrau + raw Varex + PP).
+        proc_run_dir: Path | None = None
+        if proposal is not None and (run_num is not None or not path):
             prop_int = int(proposal)
             prop_dir = _find_proposal_dir(prop_int)
+            if root and (prop_dir is None or not _validate_within_root(prop_dir, root)):
+                return _forbidden_reply()
             if run_num is None:
                 if not prop_dir:
                     return {
                         "ok": False,
                         "error": f"Cannot locate proposal p{prop_int:06d} on GPFS.",
                     }
-                runs = _list_runs_in_dir(prop_dir / data_type)
+                runs = _list_proposal_runs(prop_dir, data_type)
                 if not runs:
                     return {
                         "ok": False,
                         "error": f"No {data_type} runs found in proposal p{prop_int:06d}.",
                     }
-                # Prefer the newest run that already has settled HDF5 files so
-                # "Open Latest" during beamtime doesn't land on an empty dir.
                 ready_target = next(
-                    (r for r in reversed(runs) if _run_dir_ready(Path(r["path"]), settle_seconds=2.0)),
+                    (
+                        r
+                        for r in reversed(runs)
+                        if r.get("archived")
+                        or _is_archived_path(Path(r["path"]))
+                        or _run_dir_ready(Path(r["path"]), settle_seconds=2.0)
+                    ),
                     runs[-1],
                 )
                 run_int = int(ready_target["run"])
             else:
                 run_int = int(run_num)
-            run_obj = extra_data.open_run(proposal=prop_int, run=run_int, data=data_type)
-            self.proposal = prop_int
-            self.run_number = run_int
-            self.data_type = data_type
-            if prop_dir:
-                self.run_dir = prop_dir / data_type / f"r{run_int:04d}"
-                self.sibling_runs = _list_runs_in_dir(prop_dir / data_type)
+            if root and prop_dir is not None:
+                for sub_name in (("raw",) if data_type == "raw" else ("proc",) if data_type == "proc" else ("proc", "raw")):
+                    cand = prop_dir / sub_name / f"r{run_int:04d}"
+                    if os.path.lexists(cand) and not _validate_within_root(cand, root):
+                        return _forbidden_reply()
+            requested_source_early = req.get("source")
+            requested_detector_early = str(req.get("detector") or "").strip().lower()
+            effective_lock_early = (
+                bool(req["detectorLock"])
+                if "detectorLock" in req
+                else self.detector_lock
+            )
+            if prop_dir is not None:
+                cand_proc = prop_dir / "proc" / f"r{run_int:04d}"
+                if cand_proc.is_dir():
+                    proc_run_dir = cand_proc
+            # Fast-path: when locked onto a raw-only detector (e.g. Varex) under
+            # data="all" AND proc/rXXXX has many (>8) .h5 files (like r0313 with 42
+            # proc files), open only "raw" first (~35x faster!). Calibrated proc
+            # detectors remain selectable via lazy upgrade placeholders.
+            prefer_raw_fast = (
+                not disable_raw_fast
+                and not self._any_companion_needs_proc()
+                and data_type == "all"
+                and effective_lock_early
+                and proc_run_dir is not None
+                and _count_h5_files_fast(proc_run_dir) > _PREFER_RAW_FAST_PROC_H5_THRESHOLD
+                and (
+                    requested_detector_early == "varex"
+                    or (
+                        not requested_detector_early
+                        and (
+                            (requested_source_early and "VAREX" in str(requested_source_early).upper())
+                            or (
+                                not requested_source_early
+                                and self.selected_source
+                                and not self.locked_calibrated
+                                and "CORR" not in self.selected_source.upper()
+                            )
+                        )
+                    )
+                )
+            )
+            opened_fast_raw = False
+            if prefer_raw_fast:
+                try:
+                    run_obj = extra_data.open_run(proposal=prop_int, run=run_int, data="raw")
+                    opened_fast_raw = True
+                except Exception:
+                    run_obj = _open_extra_data_run(prop_int, run_int, data_type, prop_dir)
             else:
-                self.run_dir = None
-                self.sibling_runs = []
-            self.display_label = f"p{prop_int:06d} / r{run_int:04d} ({data_type})"
+                run_obj = _open_extra_data_run(prop_int, run_int, data_type, prop_dir)
+            new_proposal: int | None = prop_int
+            new_proposal_dir: Path | None = prop_dir
+            new_run_number: int | None = run_int
+            new_data_type = data_type
+            if prop_dir:
+                sub = "raw" if data_type == "raw" else "proc"
+                cand = prop_dir / sub / f"r{run_int:04d}"
+                if not cand.is_dir() and data_type == "all":
+                    cand = prop_dir / "raw" / f"r{run_int:04d}"
+                new_run_dir: Path | None = cand
+                new_sibling_runs = self._get_cached_proposal_runs(prop_dir, data_type)
+            else:
+                new_run_dir = None
+                new_sibling_runs = []
+            new_display_label = f"p{prop_int:06d} / r{run_int:04d} ({data_type})"
+        elif path:
+            opened_fast_raw = False
+            run_path = Path(path)
+            if not _validate_within_root(run_path, root):
+                return _forbidden_reply()
+            run_obj = extra_data.RunDirectory(str(run_path))
+            new_run_dir = run_path
+            m = _RUN_RE.match(run_path.name)
+            new_run_number = int(m.group(1)) if m else None
+            new_data_type = (
+                run_path.parent.name
+                if run_path.parent.name in ("proc", "raw")
+                else data_type
+            )
+            inferred_prop = (
+                int(proposal)
+                if proposal is not None
+                else _extract_proposal_from_path(str(run_path))
+            )
+            new_proposal = inferred_prop
+            new_proposal_dir = (
+                run_path.parent.parent
+                if run_path.parent.name in ("proc", "raw")
+                else None
+            )
+            new_sibling_runs = _list_runs_in_dir(run_path.parent)
+            new_display_label = (
+                f"{run_path.parent.parent.name}/{run_path.name} ({new_data_type})"
+            )
         else:
             return {
                 "ok": False,
                 "error": "Provide either a proposal (with optional run) or a run directory path.",
             }
 
-        self.run_obj = run_obj
-        if isinstance(req.get("pulsePicker"), dict):
-            self._apply_pp_patch(req["pulsePicker"])
-        if req.get("pulseMode") in ("step", "mean", "sum"):
-            self.pulse_mode = req["pulseMode"]
+        # Discover sources on the candidate run BEFORE mutating active session state
+        # so a missing locked detector never corrupts or clears the currently open run.
+        loaded_data_type = "raw" if opened_fast_raw else new_data_type
+        try:
+            active, empty_xrd, pp_priority, pp_other = _discover_sources_from_run(
+                run_obj, data_type=loaded_data_type, include_pp=True
+            )
+            # If the raw-only fast-path didn't contain the target source/detector,
+            # transparently fall back to opening the full data="all" collection.
+            if opened_fast_raw and new_proposal is not None and new_run_number is not None:
+                want_src = req.get("source") or self.selected_source
+                want_det = str(req.get("detector") or "").strip().lower()
+                found_in_raw = bool(
+                    (want_src and any(s["dataset"] == want_src for s in active))
+                    or (want_det and any(s.get("detector") == want_det for s in active))
+                )
+                if not found_in_raw:
+                    _close_run_obj(run_obj)
+                    run_obj = _open_extra_data_run(
+                        new_proposal, new_run_number, new_data_type, new_proposal_dir
+                    )
+                    opened_fast_raw = False
+                    loaded_data_type = new_data_type
+                    active, empty_xrd, pp_priority, pp_other = _discover_sources_from_run(
+                        run_obj, data_type=new_data_type, include_pp=True
+                    )
+                elif proc_run_dir is not None:
+                    # Keep processed detectors visible in the dropdown as lazy entries
+                    # so switching to calibrated Jungfrau upgrades transparently.
+                    proc_meta = _scan_run_dir_filenames(proc_run_dir)
+                    for unit in sorted(proc_meta["jfUnits"]):
+                        active.append(
+                            {
+                                "dataset": f"__lazy_proc__::{unit}",
+                                "source": unit,
+                                "key": "",
+                                "label": f"Jungfrau {unit} (proc)",
+                                "detector": "jungfrau",
+                                "category": "xrd",
+                                "shape": [0, 0],
+                                "pulsesPerEntry": 1,
+                                "frames": 1,
+                                "dtype": "float32",
+                                "calibrated": True,
+                                "lazyProc": True,
+                            }
+                        )
+        except Exception:
+            _close_run_obj(run_obj)
+            raise
 
-        self._discover_sources_and_channels(run_obj)
-        if not self.sources:
+        if not active:
+            _close_run_obj(run_obj)
+            extra_hint = ""
+            if new_data_type == "proc":
+                extra_hint = " Try switching data mode to 'all' or 'raw' (e.g. Varex lives in raw)."
             return {
                 "ok": False,
-                "error": f"No 2D detector image sources found in {self.display_label}.",
+                "error": f"No 2D detector frames found in {new_display_label}.{extra_hint}",
             }
 
         requested_source = req.get("source")
-        if requested_source and any(s["dataset"] == requested_source for s in self.sources):
-            self.selected_source = requested_source
-        elif self.selected_source and any(
-            s["dataset"] == self.selected_source for s in self.sources
-        ):
-            pass
-        else:
-            self.selected_source = self.sources[0]["dataset"]
+        requested_detector = str(req.get("detector") or "").strip().lower()
+        effective_lock = (
+            bool(req["detectorLock"])
+            if "detectorLock" in req
+            else self.detector_lock
+        )
+        strict_source = bool(req.get("strictSource", effective_lock))
+        real_active = [s for s in active if not s.get("lazyProc")]
 
-        self._rebuild_frame_index()
+        chosen_source: str | None = None
+        if requested_source and any(
+            s["dataset"] == requested_source
+            and (not requested_detector or s.get("detector") == requested_detector)
+            for s in real_active
+        ):
+            chosen_source = str(requested_source)
+        elif requested_detector:
+            match = next(
+                (s for s in real_active if s.get("detector") == requested_detector),
+                None,
+            )
+            if match is None:
+                _close_run_obj(run_obj)
+                avail = ", ".join(s["label"] for s in active[:4])
+                return {
+                    "ok": False,
+                    "error": (
+                        f"No active {requested_detector.capitalize()} frames found in "
+                        f"{new_display_label} (available: {avail})."
+                    ),
+                }
+            chosen_source = match["dataset"]
+        elif requested_source and strict_source:
+            _close_run_obj(run_obj)
+            missing_label = self.locked_label or str(requested_source)
+            avail = ", ".join(s["label"] for s in active[:4])
+            return {
+                "ok": False,
+                "error": (
+                    f"{new_display_label} has no {missing_label} frames "
+                    f"(detector locked; available: {avail})."
+                ),
+            }
+        elif self.selected_source and any(
+            s["dataset"] == self.selected_source for s in real_active
+        ):
+            chosen_source = self.selected_source
+        elif self.selected_source and effective_lock:
+            _close_run_obj(run_obj)
+            missing_label = self.locked_label or self.selected_source
+            avail = ", ".join(s["label"] for s in active[:4])
+            return {
+                "ok": False,
+                "error": (
+                    f"{new_display_label} has no {missing_label} frames "
+                    f"(detector locked; available: {avail})."
+                ),
+            }
+        else:
+            chosen_source = real_active[0]["dataset"] if real_active else active[0]["dataset"]
+
+        # Snapshot active session BEFORE mutating so any failure in _rebuild_frame_index
+        # or _read_frame rolls back cleanly with old_run still open and intact.
+        snap = self._snapshot_state()
+        old_run = self.run_obj
+        try:
+            self.proposal = new_proposal
+            self.proposal_dir = new_proposal_dir
+            self.run_number = new_run_number
+            self.data_type = new_data_type
+            self._loaded_data_type = loaded_data_type
+            self.run_dir = new_run_dir
+            self.sibling_runs = new_sibling_runs
+            self.display_label = new_display_label
+            self.run_obj = run_obj
+            self.detector_lock = effective_lock
+            self._dark_cache.clear()
+            self._shot_check_cache.clear()
+            self._frame_cache.clear()
+            if isinstance(req.get("pulsePicker"), dict):
+                self._apply_pp_patch(req["pulsePicker"])
+            if isinstance(req.get("autoDark"), dict):
+                self._apply_auto_dark_patch(req["autoDark"])
+            if req.get("pulseMode") in ("step", "mean", "sum"):
+                self.pulse_mode = req["pulseMode"]
+
+            self.sources = active
+            self.empty_sources = empty_xrd
+            self.pp_channels = pp_priority + pp_other[:120]
+            current_channel = str(self.pp_config.get("channel") or "")
+            if current_channel and current_channel not in self.pp_channels:
+                self.pp_config["enabled"] = False
+                self.pp_config["channel"] = pp_priority[0] if pp_priority else ""
+            elif not current_channel and pp_priority:
+                self.pp_config["channel"] = pp_priority[0]
+
+            self.selected_source = chosen_source
+            chosen_meta = next((s for s in self.sources if s["dataset"] == chosen_source), None)
+            self.locked_label = (
+                str(chosen_meta["label"]) if chosen_meta and chosen_meta.get("label") else chosen_source
+            )
+            self.locked_calibrated = bool(chosen_meta.get("calibrated", False)) if chosen_meta else False
+
+            self._rebuild_frame_index()
+            reply = self._read_frame(int(req.get("frame", 0)))
+        except Exception:
+            if run_obj is not old_run:
+                _close_run_obj(run_obj)
+            self._restore_state(snap)
+            raise
+
+        # Commit succeeded: now advance latest_seen_run (resetting on scope change) and close previous run.
         scope = (
             self.proposal,
             self.data_type,
@@ -660,28 +2848,93 @@ class EuxfelSession:
                 self.latest_seen_run = self.run_number
             self._failed_runs.pop(self.run_number, None)
             self._pending_snapshots.pop(self.run_number, None)
-        return self._read_frame(int(req.get("frame", 0)))
+        if old_run is not None and old_run is not run_obj:
+            _close_run_obj(old_run)
+        self._save_active_config()
+
+        if req.get("_syncCompanions", True):
+            ex_meta = reply.get("euxfel") or {}
+            companions, warnings = self._sync_companion_configs(
+                int(ex_meta.get("trainId", 0)),
+                ex_meta.get("shotIndex"),
+                int(reply.get("frame", 0)),
+                require_same_run=False,
+            )
+            if companions:
+                reply["companionFrames"] = companions
+            if warnings:
+                reply["companionWarnings"] = warnings
+                if isinstance(reply.get("euxfel"), dict):
+                    reply["euxfel"]["companionWarnings"] = warnings
+        return reply
+
+    def _reopen_saved_config_run(
+        self,
+        cfg: dict[str, Any],
+        *,
+        root: Any,
+        frame: int,
+        detector_lock: bool | None = None,
+    ) -> dict[str, Any] | None:
+        if cfg.get("proposal") is not None and cfg.get("run_number") is not None:
+            open_req: dict[str, Any] = {
+                "proposal": cfg["proposal"],
+                "run": cfg["run_number"],
+                "data": cfg.get("data_type") or self.data_type,
+                "root": root,
+                "source": self.selected_source,
+                "frame": frame,
+                "pulsePicker": dict(self.pp_config),
+                "autoDark": dict(self.auto_dark),
+                "pulseMode": self.pulse_mode,
+                "_syncCompanions": False,
+            }
+        elif cfg.get("run_dir"):
+            open_req = {
+                "path": cfg["run_dir"],
+                "root": root,
+                "source": self.selected_source,
+                "frame": frame,
+                "pulsePicker": dict(self.pp_config),
+                "autoDark": dict(self.auto_dark),
+                "pulseMode": self.pulse_mode,
+                "_syncCompanions": False,
+            }
+        else:
+            return None
+        if detector_lock is not None:
+            open_req["detectorLock"] = detector_lock
+        return self.open_run(open_req)
 
     def handle(self, req: dict[str, Any]) -> dict[str, Any]:
         op = req.get("op")
+        root = req.get("root")
+        if op != "sync_config" and "activeConfig" in req and req["activeConfig"] is not None:
+            req_cfg = int(req["activeConfig"])
+            if req_cfg != self.active_config:
+                self._handle_sync_config({"action": "select", "index": req_cfg})
         if op == "probe":
             return {
                 "ok": True,
                 "available": extra_data is not None and _is_euxfel_environment(),
                 "extraDataVersion": getattr(extra_data, "__version__", None),
             }
+        if op == "list_proposals":
+            return _discover_proposals(req.get("startDir"), root=root)
         if op == "list_runs":
             proposal = req.get("proposal")
-            data_type = _validate_data_type(req.get("data"))
+            data_type = _validate_data_type(req.get("data"), default="all")
             if proposal is None:
                 return {"ok": False, "error": "Proposal number is required."}
             prop_dir = _find_proposal_dir(int(proposal))
+            if root and (prop_dir is None or not _validate_within_root(prop_dir, root)):
+                return _forbidden_reply()
             if not prop_dir:
                 return {
                     "ok": False,
                     "error": f"Cannot locate proposal p{int(proposal):06d} on GPFS.",
                 }
-            runs = _list_runs_in_dir(prop_dir / data_type)
+            runs = _list_proposal_runs(prop_dir, data_type)
             return {
                 "ok": True,
                 "proposal": int(proposal),
@@ -689,27 +2942,156 @@ class EuxfelSession:
                 "proposalDir": str(prop_dir),
                 "runs": runs,
             }
+        if op == "inspect_run":
+            return self.inspect_run(req)
         if op == "open_run":
             return self.open_run(req)
+        if op == "sync_config":
+            return self._handle_sync_config(req)
         if op == "get_frame":
             if not self.run_obj:
                 return {"ok": False, "error": "No EuXFEL run is open."}
             source = req.get("source")
             if source and source != self.selected_source:
-                if not any(s["dataset"] == source for s in self.sources):
+                src_meta = next(
+                    (s for s in self.sources if s["dataset"] == source), None
+                )
+                # Transparently upgrade from raw-only fast-path when user selects
+                # a calibrated proc detector in data="all".
+                if (
+                    (src_meta is not None and src_meta.get("lazyProc"))
+                    or (src_meta is None and self._loaded_data_type != self.data_type)
+                ) and self.proposal is not None and self.run_number is not None:
+                    prev_calibrated = self.locked_calibrated
+                    next_auto_dark = dict(self.auto_dark)
+                    if (
+                        src_meta is not None
+                        and src_meta.get("calibrated")
+                        and not prev_calibrated
+                        and next_auto_dark.get("enabled")
+                    ):
+                        next_auto_dark["enabled"] = False
+                    upgrade_req: dict[str, Any] = {
+                        "proposal": self.proposal,
+                        "run": self.run_number,
+                        "data": self.data_type,
+                        "root": root,
+                        "frame": int(req.get("frame", 0)),
+                        "pulsePicker": dict(self.pp_config),
+                        "autoDark": next_auto_dark,
+                        "pulseMode": self.pulse_mode,
+                        "strictSource": False,
+                        "_disableRawFast": True,
+                        "_syncCompanions": False,
+                    }
+                    if src_meta is not None and src_meta.get("lazyProc"):
+                        upgrade_req["detector"] = src_meta.get("detector") or "jungfrau"
+                        target_unit = str(src_meta.get("source") or "").upper()
+                    else:
+                        upgrade_req["source"] = source
+                        target_unit = ""
+                    reply = self.open_run(upgrade_req)
+                    if reply.get("ok") and target_unit:
+                        # Prefer the specific calibrated unit if multiple modules exist.
+                        exact = next(
+                            (
+                                s["dataset"]
+                                for s in self.sources
+                                if target_unit in s["source"].upper() and s.get("calibrated")
+                            ),
+                            None,
+                        )
+                        if exact and exact != self.selected_source:
+                            return self.handle(
+                                {"op": "get_frame", "source": exact, "frame": int(req.get("frame", 0)), "root": root}
+                            )
+                    return reply
+                if src_meta is None:
                     return {"ok": False, "error": f"Unknown source: {source}"}
-                self.selected_source = source
-                self._rebuild_frame_index()
-            return self._read_frame(int(req.get("frame", self.current_frame)))
+                snap = self._snapshot_state()
+                try:
+                    prev_calibrated = self.locked_calibrated
+                    self.selected_source = source
+                    self.locked_label = str(src_meta.get("label") or source)
+                    self.locked_calibrated = bool(src_meta.get("calibrated", False))
+                    if (
+                        self.locked_calibrated
+                        and not prev_calibrated
+                        and self.auto_dark.get("enabled")
+                    ):
+                        self.auto_dark["enabled"] = False
+                    self._rebuild_frame_index()
+                    reply = self._read_frame(int(req.get("frame", self.current_frame)))
+                    self._save_active_config()
+                    return reply
+                except Exception:
+                    self._restore_state(snap)
+                    raise
+            cfg = self.config_states.get(self.active_config)
+            if cfg is not None and not self._config_matches_loaded_run(cfg):
+                reopened = self._reopen_saved_config_run(
+                    cfg,
+                    root=root,
+                    frame=int(req.get("frame", self.current_frame)),
+                )
+                if reopened is not None:
+                    return reopened
+            if not any(s["dataset"] == self.selected_source for s in self.sources):
+                return {
+                    "ok": False,
+                    "error": f"{self.locked_label or self.selected_source} is not present in {self.display_label}.",
+                }
+            reply = self._read_frame(int(req.get("frame", self.current_frame)))
+            self._save_active_config()
+            ex_meta = reply.get("euxfel") or {}
+            companions, _ = self._sync_companion_configs(
+                int(ex_meta.get("trainId", 0)),
+                ex_meta.get("shotIndex"),
+                int(reply.get("frame", 0)),
+                require_same_run=True,
+            )
+            if companions:
+                reply["companionFrames"] = companions
+            return reply
         if op == "configure":
             if not self.run_obj:
                 return {"ok": False, "error": "No EuXFEL run is open."}
-            if isinstance(req.get("pulsePicker"), dict):
-                self._apply_pp_patch(req["pulsePicker"])
-            if req.get("pulseMode") in ("step", "mean", "sum"):
-                self.pulse_mode = req["pulseMode"]
-            self._rebuild_frame_index()
-            return self._read_frame(0)
+            snap = self._snapshot_state()
+            try:
+                index_changed = False
+                if "detectorLock" in req:
+                    self.detector_lock = bool(req["detectorLock"])
+                if isinstance(req.get("pulsePicker"), dict):
+                    prev_pp = dict(self.pp_config)
+                    self._apply_pp_patch(req["pulsePicker"])
+                    if self.pp_config != prev_pp:
+                        index_changed = True
+                if req.get("pulseMode") in ("step", "mean", "sum"):
+                    if req["pulseMode"] != self.pulse_mode:
+                        self.pulse_mode = req["pulseMode"]
+                        index_changed = True
+                if isinstance(req.get("autoDark"), dict):
+                    self._apply_auto_dark_patch(req["autoDark"])
+                cfg = self.config_states.get(self.active_config)
+                if cfg is not None and not self._config_matches_loaded_run(cfg):
+                    reopened = self._reopen_saved_config_run(
+                        cfg,
+                        root=root,
+                        frame=0 if index_changed else self.current_frame,
+                        detector_lock=self.detector_lock,
+                    )
+                    if reopened is not None:
+                        return reopened
+                if index_changed:
+                    self._rebuild_frame_index()
+                    reply = self._read_frame(0)
+                else:
+                    reply = self._read_frame(self.current_frame)
+                self._save_active_config()
+                return reply
+            except Exception:
+                self._restore_state(snap)
+                raise
         if op == "step_run":
             if not self.run_obj or not self.sibling_runs or self.run_number is None:
                 return {"ok": False, "error": "No adjacent runs available."}
@@ -728,6 +3110,7 @@ class EuxfelSession:
                     "run": target["run"],
                     "data": self.data_type,
                     "path": target["path"] if self.proposal is None else None,
+                    "root": root,
                     "source": self.selected_source,
                     "pulsePicker": self.pp_config,
                     "pulseMode": self.pulse_mode,
@@ -741,19 +3124,25 @@ class EuxfelSession:
     def _open_latest_run(self, req: dict[str, Any]) -> dict[str, Any]:
         if not self.run_obj:
             return {"ok": False, "error": "No EuXFEL run is open."}
-        # Prefer the already-resolved run parent directory to avoid repeated
-        # GPFS proposal globs on every poll.
-        parent_dir: Path | None = None
-        if self.run_dir is not None and self.run_dir.parent.is_dir():
-            parent_dir = self.run_dir.parent
-        if parent_dir is None and self.proposal is not None:
-            prop_dir = _find_proposal_dir(self.proposal)
-            if prop_dir is not None:
-                parent_dir = prop_dir / self.data_type
-        if parent_dir is None or not parent_dir.is_dir():
-            return {"ok": False, "error": "Cannot locate run directory for latest run."}
 
-        runs = _list_runs_in_dir(parent_dir)
+        runs: list[dict[str, Any]] = []
+        if self.proposal is not None:
+            prop_dir = self.proposal_dir or _find_proposal_dir(self.proposal)
+            if prop_dir is not None:
+                self.proposal_dir = prop_dir
+                runs = _list_proposal_runs(prop_dir, self.data_type)
+
+        if not runs:
+            parent_dir: Path | None = None
+            if self.run_dir is not None and self.run_dir.parent.is_dir():
+                parent_dir = self.run_dir.parent
+            if parent_dir is None or not parent_dir.is_dir():
+                return {
+                    "ok": False,
+                    "error": "Cannot locate run directory for latest run.",
+                }
+            runs = _list_runs_in_dir(parent_dir)
+
         if not runs:
             return {"ok": False, "error": "No runs found in proposal directory."}
         self.sibling_runs = runs
@@ -771,48 +3160,37 @@ class EuxfelSession:
             return {"ok": True, "unchanged": True, "latestRun": self.run_number}
 
         target_path = Path(target["path"])
+        target_dirs = self._run_dirs_for_run(target_run, target_path)
         sig: tuple[int, int] | None = None
         if only_if_newer:
-            settle = _clamp_settle(req.get("settleSeconds", 2.0))
-            snap = _run_dir_snapshot(target_path)
-            if snap is None:
-                return {"ok": True, "unchanged": True, "pendingRun": target_run}
-            count, total_bytes, newest_mtime = snap
-            sig = (count, total_bytes)
-            if settle > 0:
-                prev_sig = self._pending_snapshots.get(target_run)
-                self._pending_snapshots[target_run] = sig
-                # Require both mtime settle and stable (file_count, total_bytes)
-                # across two consecutive polls so bursty GPFS writes finish.
-                if (time.time() - newest_mtime) < settle or prev_sig != sig:
+            live_dirs = [d for d in target_dirs if not _is_archived_path(d)]
+            if not target.get("archived") and live_dirs:
+                settle = _clamp_settle(req.get("settleSeconds", 2.0))
+                snap = _combined_run_snapshot(live_dirs)
+                if snap is None:
                     return {"ok": True, "unchanged": True, "pendingRun": target_run}
-            # Back off permanently failing runs until their files change on disk.
-            failed = self._failed_runs.get(target_run)
-            if failed is not None and failed[0] == sig and failed[1] >= 3:
-                return {
-                    "ok": True,
-                    "unchanged": True,
-                    "pendingRun": target_run,
-                    "pendingError": failed[2],
-                }
+                count, total_bytes, newest_mtime = snap
+                sig = (count, total_bytes)
+                if settle > 0:
+                    prev_sig = self._pending_snapshots.get(target_run)
+                    self._pending_snapshots[target_run] = sig
+                    # Require both mtime settle and stable (file_count, total_bytes)
+                    # across two consecutive polls so bursty GPFS writes finish.
+                    if (time.time() - newest_mtime) < settle or prev_sig != sig:
+                        return {"ok": True, "unchanged": True, "pendingRun": target_run}
+                # Back off permanently failing runs until their files change on disk.
+                failed = self._failed_runs.get(target_run)
+                if failed is not None and failed[0] == sig and failed[1] >= 3:
+                    return {
+                        "ok": True,
+                        "unchanged": True,
+                        "pendingRun": target_run,
+                        "pendingError": failed[2],
+                    }
 
         # Snapshot active session state so a failed or half-written run restores
         # cleanly without corrupting the currently displayed run.
-        prev = (
-            self.run_obj,
-            self.run_dir,
-            self.proposal,
-            self.run_number,
-            self.data_type,
-            self.display_label,
-            list(self.sources),
-            self.selected_source,
-            list(self.pp_channels),
-            dict(self.pp_config),
-            list(self.frame_entries),
-            self.total_shots,
-            self.current_frame,
-        )
+        snap_state = self._snapshot_state()
         try:
             reply = self.open_run(
                 {
@@ -820,6 +3198,7 @@ class EuxfelSession:
                     "run": target_run,
                     "data": self.data_type,
                     "path": target["path"] if self.proposal is None else None,
+                    "root": req.get("root"),
                     "source": self.selected_source,
                     "pulsePicker": self.pp_config,
                     "pulseMode": self.pulse_mode,
@@ -830,26 +3209,16 @@ class EuxfelSession:
             reply = {"ok": False, "error": str(exc)}
 
         if not reply.get("ok"):
-            (
-                self.run_obj,
-                self.run_dir,
-                self.proposal,
-                self.run_number,
-                self.data_type,
-                self.display_label,
-                self.sources,
-                self.selected_source,
-                self.pp_channels,
-                self.pp_config,
-                self.frame_entries,
-                self.total_shots,
-                self.current_frame,
-            ) = prev
+            self._restore_state(snap_state)
             if only_if_newer:
                 err_msg = str(reply.get("error") or "Run not readable yet.")
                 if sig is not None:
                     prev_fail = self._failed_runs.get(target_run)
-                    attempts = (prev_fail[1] + 1) if (prev_fail and prev_fail[0] == sig) else 1
+                    attempts = (
+                        (prev_fail[1] + 1)
+                        if (prev_fail and prev_fail[0] == sig)
+                        else 1
+                    )
                     self._failed_runs[target_run] = (sig, attempts, err_msg)
                 return {
                     "ok": True,
@@ -861,6 +3230,8 @@ class EuxfelSession:
 
 
 def main() -> None:
+    if hasattr(signal, "SIGTERM"):
+        signal.signal(signal.SIGTERM, lambda _sig, _frame: sys.exit(0))
     session = EuxfelSession()
     try:
         for line in sys.stdin:

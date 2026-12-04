@@ -17,6 +17,7 @@ import {
 import type { ScheduledRun, ScheduledRunInvocation } from "./workspaceCommands";
 import { forwardInvoke } from "./commandDispatch";
 import { handleCommandResponse } from "./commandResponse";
+import { prepareDetectorImage } from "./prepareDetectorImage";
 import { useResponseSnapshot } from "./useResponseSnapshot";
 import { clickContext } from "./responseSnapshot";
 import { applyWorkspaceResponse } from "./workspaceResponse";
@@ -116,7 +117,13 @@ import { isMacPlatform, shortcutKeyLabel } from "./shortcutKeys";
 import { isTauri } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { connect, updateWindowTitle } from "./bridge";
-import { isEuxfelEnabled, registerEuxfelRefresh } from "./webTransport";
+import {
+  isEuxfelEnabled,
+  registerEuxfelErrorReporter,
+  registerEuxfelExecutor,
+  registerEuxfelLocalFileOpener,
+  registerEuxfelRefresh,
+} from "./webTransport";
 import { recordAction } from "./errorReporting";
 import { SettingsWorkspace } from "./SettingsWorkspace";
 import { AppUpdateNotice } from "./AppUpdateNotice";
@@ -1069,8 +1076,123 @@ export default function App() {
   useEffect(() => {
     if (!isEuxfelEnabled()) return;
     registerEuxfelRefresh(() => run("state", {}, "Updating EuXFEL run…"));
-    return () => registerEuxfelRefresh(null);
-  }, [run]);
+    registerEuxfelLocalFileOpener((path) =>
+      run("open_image", { path }, "Opening image…"),
+    );
+    registerEuxfelErrorReporter((message) => setError(message));
+    registerEuxfelExecutor(async (action, payload) => {
+      const invoke = bridge.current;
+      if (!invoke) {
+        const msg = "Web transport is not connected.";
+        if (action !== "euxfel_poll_latest") setError(msg);
+        return { ok: false, error: msg };
+      }
+      if (action !== "euxfel_poll_latest") setError(null);
+      let raw: Record<string, unknown> | undefined;
+      try {
+        raw = (await (
+          invoke as unknown as (
+            act: string,
+            args: Record<string, unknown>,
+          ) => Promise<Record<string, unknown>>
+        )(action, payload)) as Record<string, unknown> | undefined;
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        if (action !== "euxfel_poll_latest") setError(msg);
+        return { ok: false, error: msg };
+      }
+      if (!raw || raw.ok === false) {
+        const msg =
+          typeof raw?.error === "string"
+            ? raw.error
+            : "EuXFEL command failed.";
+        if (action !== "euxfel_poll_latest") setError(msg);
+        return { ok: false, error: msg };
+      }
+      if (raw.unchanged === true) {
+        return {
+          ok: true,
+          unchanged: true,
+          pendingRun:
+            typeof raw.pendingRun === "number" ? raw.pendingRun : undefined,
+          pendingError:
+            typeof raw.pendingError === "string" ? raw.pendingError : undefined,
+        };
+      }
+      if (raw.cancelled === true) {
+        return { ok: true, unchanged: true };
+      }
+      const nextRev = (raw.state as { revision?: number } | undefined)?.revision;
+      const curRev = currentState.current?.revision;
+      if (
+        typeof nextRev === "number" &&
+        typeof curRev === "number" &&
+        nextRev < curRev
+      ) {
+        return { ok: true, unchanged: true };
+      }
+      let prepared = raw as unknown as Response;
+      const useRaw =
+        activeMode.current === "integration" && !correctedImageRef.current;
+      const prevRaster = useRaw
+        ? rawImageSource.current
+        : imageSource.current;
+      if (detectorAutoActive.current) {
+        try {
+          const display = detectorDisplay.current;
+          prepared = await prepareDetectorImage(
+            invoke,
+            prepared,
+            prevRaster,
+            readImageAutoLevels(display.name, display.filterGaps),
+            useRaw,
+          );
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          setError(msg);
+          return { ok: false, error: msg };
+        }
+      }
+      const nextRaster = useRaw ? prepared.rawImage : prepared.image;
+      const sizeChanged = Boolean(
+        prevRaster &&
+          nextRaster &&
+          (prevRaster.width !== nextRaster.width ||
+            prevRaster.height !== nextRaster.height),
+      );
+      const isFileOpen =
+        action === "open_image" &&
+        typeof payload.path === "string" &&
+        payload.path.length > 0;
+      if (
+        isFileOpen ||
+        action === "euxfel_open_run" ||
+        action === "euxfel_step_run" ||
+        action === "euxfel_open_latest" ||
+        action === "select_image_source"
+      ) {
+        setSelectedPicks((previous) => (previous.length ? [] : previous));
+      }
+      const companionWarnings = (
+        raw.euxfel as { companionWarnings?: unknown } | undefined
+      )?.companionWarnings;
+      if (Array.isArray(companionWarnings) && companionWarnings.length > 0) {
+        setNotice(
+          companionWarnings
+            .filter((w): w is string => typeof w === "string" && w.length > 0)
+            .join(" · "),
+        );
+      }
+      apply(prepared, isFileOpen || sizeChanged, false);
+      return { ok: true };
+    });
+    return () => {
+      registerEuxfelExecutor(null);
+      registerEuxfelLocalFileOpener(null);
+      registerEuxfelErrorReporter(null);
+      registerEuxfelRefresh(null);
+    };
+  }, [run, apply]);
   useEffect(() => {
     if (state?.combination?.patterns || state?.combination?.cakes)
       setShowConfigurationControls(true);

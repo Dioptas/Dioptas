@@ -307,6 +307,1021 @@ class TestEuxfelWorker(unittest.TestCase):
                 session.cleanup()
                 ew.extra_data = orig_ed
 
+    def test_detector_classification_filters_gain_mask_and_zero_frames(self) -> None:
+        tids = [1000, 1001, 1002]
+        varex = np.ones((3, 32, 32), dtype=np.uint16)
+        visar = np.ones((3, 32, 32), dtype=np.uint16)
+        jf_active = np.ones((3, 1, 32, 64), dtype=np.float32)
+        jf_gain = np.ones((3, 1, 32, 64), dtype=np.uint8)
+        jf_mask = np.zeros((3, 1, 32, 64), dtype=np.uint32)
+        jf_empty = np.zeros((0, 1, 32, 64), dtype=np.uint16)
+
+        fake_run = _FakeRun(
+            instrument={
+                "HED_EXP_VISAR/CAM/ARM_1_INTERF:daqOutput": {
+                    "data.image.pixels": _FakeKeyData(tids, visar, (32, 32)),
+                },
+                "HED_EXP_VAREX/CAM/1:daqOutput": {
+                    "data.image.pixels": _FakeKeyData(tids, varex, (32, 32)),
+                },
+                "HED_IA1_JF500K1/DET/JNGFR01:daqOutput": {
+                    "data.adc": _FakeKeyData(tids, jf_active, (1, 32, 64)),
+                    "data.gain": _FakeKeyData(tids, jf_gain, (1, 32, 64)),
+                    "data.mask": _FakeKeyData(tids, jf_mask, (1, 32, 64)),
+                },
+                "HED_IA1_JF500K2/DET/JNGFR02:daqOutput": {
+                    "data.adc": _FakeKeyData(tids, jf_empty, (1, 32, 64)),
+                },
+            },
+            control={},
+        )
+        # Attach dtype to fake keydata so calibrated detection is exercised.
+        fake_run["HED_IA1_JF500K1/DET/JNGFR01:daqOutput", "data.adc"].dtype = np.float32
+        fake_run["HED_EXP_VAREX/CAM/1:daqOutput", "data.image.pixels"].dtype = np.uint16
+
+        orig_ed = ew.extra_data
+        fake_ed = types.SimpleNamespace(
+            __version__="test",
+            by_id=type("_ById", (), {"__getitem__": staticmethod(lambda ids: ids)})(),
+            open_run=lambda proposal, run, data="all": fake_run,
+            RunDirectory=lambda path: fake_run,
+        )
+        ew.extra_data = fake_ed
+        session = ew.EuxfelSession()
+        try:
+            insp = session.handle(
+                {"op": "inspect_run", "proposal": 11658, "run": 51, "data": "all"}
+            )
+            self.assertTrue(insp["ok"])
+            datasets = [s["dataset"] for s in insp["sources"]]
+            # Varex and active JF500K1 come before VISAR; gain, mask, and 0-frame JF500K2 excluded.
+            self.assertEqual(len(datasets), 3)
+            self.assertEqual(insp["sources"][0]["detector"], "varex")
+            self.assertEqual(insp["sources"][0]["label"], "Varex 1")
+            self.assertEqual(insp["sources"][1]["detector"], "jungfrau")
+            self.assertEqual(insp["sources"][1]["label"], "Jungfrau JF500K1 (JNGFR01)")
+            self.assertTrue(insp["sources"][1]["calibrated"])
+            self.assertEqual(insp["sources"][2]["category"], "other")
+            self.assertFalse(any("gain" in d or "mask" in d for d in datasets))
+
+            # Empty JF500K2 is reported in emptySources rather than active sources.
+            self.assertEqual(len(insp["emptySources"]), 1)
+            self.assertEqual(
+                insp["emptySources"][0]["label"], "Jungfrau JF500K2 (JNGFR02)"
+            )
+            self.assertEqual(insp["emptySources"][0]["frames"], 0)
+        finally:
+            session.cleanup()
+            ew.extra_data = orig_ed
+
+    def test_list_proposal_runs_all_merges_raw_and_proc_detector_tags(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            prop_dir = Path(tmp) / "p011658"
+            (prop_dir / "raw" / "r0001").mkdir(parents=True)
+            (prop_dir / "raw" / "r0001" / "RAW-R0001-VAREX01-S00000.h5").write_bytes(b"v")
+            (prop_dir / "raw" / "r0002").mkdir(parents=True)
+            (prop_dir / "raw" / "r0002" / "RAW-R0002-VAREX01-S00000.h5").write_bytes(b"v")
+            (prop_dir / "raw" / "r0002" / "RAW-R0002-JNGFR01-S00000.h5").write_bytes(b"j1")
+            (prop_dir / "raw" / "r0002" / "RAW-R0002-JNGFR02-S00000.h5").write_bytes(b"j2")
+            (prop_dir / "proc" / "r0002").mkdir(parents=True)
+            (prop_dir / "proc" / "r0002" / "CORR-R0002-JNGFR01-S00000.h5").write_bytes(b"c1")
+
+            runs_all = ew._list_proposal_runs(prop_dir, "all")
+            self.assertEqual([r["run"] for r in runs_all], [1, 2])
+            self.assertTrue(runs_all[0]["hasRaw"])
+            self.assertFalse(runs_all[0]["hasProc"])
+            self.assertTrue(runs_all[0]["hasVarex"])
+            self.assertFalse(runs_all[0]["hasJungfrau"])
+
+            self.assertTrue(runs_all[1]["hasRaw"])
+            self.assertTrue(runs_all[1]["hasProc"])
+            self.assertTrue(runs_all[1]["hasVarex"])
+            self.assertTrue(runs_all[1]["hasJungfrau"])
+            self.assertTrue(runs_all[1]["jungfrauCalibrated"])
+            self.assertEqual(runs_all[1]["jungfrauCount"], 2)
+            self.assertEqual(runs_all[1]["detectors"], ["Varex", "Jungfrau ×2 (proc)"])
+
+            runs_proc = ew._list_proposal_runs(prop_dir, "proc")
+            self.assertEqual([r["run"] for r in runs_proc], [2])
+
+    def test_auto_dark_averages_preshot_frames_and_preserves_current_frame(self) -> None:
+        # 12 trains: trains 0..7 are dark (pedestal 26000), trains 8..11 have shot signal (+500).
+        tids = list(range(2000, 2012))
+        frames = np.full((12, 16, 16), 26000, dtype=np.uint16)
+        frames[8:] = 26500
+        # PPU rotor transitions at idx 8 (tid 2008).
+        ppu_vals = [150.0] * 8 + [180.0] * 4
+
+        fake_run = _FakeRun(
+            instrument={
+                "HED_EXP_VAREX/CAM/1:daqOutput": {
+                    "data.image.pixels": _FakeKeyData(tids, frames, (16, 16)),
+                }
+            },
+            control={
+                "HED_XTD6_PPU/MDL/PPU_TRIGGER": {
+                    "rotor.targetPosition.value": _FakeKeyData(tids, ppu_vals, ()),
+                }
+            },
+        )
+
+        orig_ed = ew.extra_data
+        fake_ed = types.SimpleNamespace(
+            __version__="test",
+            by_id=type("_ById", (), {"__getitem__": staticmethod(lambda ids: ids)})(),
+            open_run=lambda proposal, run, data="all": fake_run,
+            RunDirectory=lambda path: fake_run,
+        )
+        ew.extra_data = fake_ed
+        session = ew.EuxfelSession()
+        try:
+            res = session.handle(
+                {"op": "open_run", "proposal": 7316, "run": 500, "data": "all"}
+            )
+            self.assertTrue(res["ok"])
+            self.assertEqual(
+                res["euxfel"]["pulsePicker"]["channel"],
+                "HED_XTD6_PPU/MDL/PPU_TRIGGER::rotor.targetPosition.value",
+            )
+
+            # Jump to shot frame idx=8 (tid 2008) before enabling auto dark.
+            shot = session.handle({"op": "get_frame", "frame": 8})
+            self.assertEqual(shot["euxfel"]["trainId"], 2008)
+            self.assertAlmostEqual(float(np.load(shot["dataPath"])[0, 0]), 26500.0)
+
+            # Enable auto dark (avg 5 pre-shot frames) -> stays on frame 8 and subtracts 26000!
+            sub = session.handle(
+                {"op": "configure", "autoDark": {"enabled": True, "frames": 5}}
+            )
+            self.assertTrue(sub["ok"])
+            self.assertEqual(sub["frame"], 8)
+            self.assertEqual(sub["euxfel"]["trainId"], 2008)
+            self.assertTrue(sub["euxfel"]["autoDark"]["enabled"])
+            self.assertEqual(sub["euxfel"]["autoDark"]["usedFrames"], 5)
+            self.assertEqual(sub["euxfel"]["autoDark"]["basis"], "pre-shot")
+            arr = np.load(sub["dataPath"])
+            self.assertEqual(arr.dtype, np.float32)
+            self.assertAlmostEqual(float(arr[0, 0]), 500.0, places=3)
+
+            # Checking dark frame idx=0 gives 0.0 (not uint16 underflow!).
+            dark_check = session.handle({"op": "get_frame", "frame": 0})
+            self.assertAlmostEqual(float(np.load(dark_check["dataPath"])[0, 0]), 0.0, places=3)
+        finally:
+            session.cleanup()
+            ew.extra_data = orig_ed
+
+    def test_shot_check_snaps_lagged_shot_and_skips_closing_edge(self) -> None:
+        # Trains 0..5 dark, PPU opens at idx=6 (tid 3006) but detector sees beam at idx=7..9,
+        # then PPU closes at idx=10 (tid 3010) and trains 10..12 are dark again.
+        rng = np.random.default_rng(42)
+        tids = list(range(3000, 3013))
+        frames = 26000.0 + rng.normal(0, 10.0, size=(13, 32, 32))
+        frames[7:10] += 500.0  # signal lagged +1 from PPU open at idx 6, ends before close at idx 10
+        ppu_vals = [150.0] * 6 + [180.0] * 4 + [210.0] * 3
+
+        fake_run = _FakeRun(
+            instrument={
+                "HED_EXP_VAREX/CAM/1:daqOutput": {
+                    "data.image.pixels": _FakeKeyData(tids, frames.astype(np.float32), (32, 32)),
+                }
+            },
+            control={
+                "HED_XTD6_PPU/MDL/PPU_TRIGGER": {
+                    "rotor.targetPosition.value": _FakeKeyData(tids, ppu_vals, ()),
+                }
+            },
+        )
+        orig_ed = ew.extra_data
+        fake_ed = types.SimpleNamespace(
+            __version__="test",
+            by_id=type("_ById", (), {"__getitem__": staticmethod(lambda ids: ids)})(),
+            open_run=lambda proposal, run, data="all": fake_run,
+            RunDirectory=lambda path: fake_run,
+        )
+        ew.extra_data = fake_ed
+        session = ew.EuxfelSession()
+        try:
+            res = session.handle(
+                {"op": "open_run", "proposal": 7316, "run": 505, "data": "all"}
+            )
+            self.assertTrue(res["ok"])
+            res_pp = session.handle(
+                {"op": "configure", "pulsePicker": {"enabled": True, "check": True}}
+            )
+            self.assertTrue(res_pp["ok"])
+            # Closing edge at tid 3010 skipped; opening shot snapped +1 from 3006 -> 3007!
+            self.assertEqual(res_pp["frames"], 1)
+            self.assertEqual(res_pp["euxfel"]["trainId"], 3007)
+            self.assertTrue(res_pp["euxfel"]["shotCheck"]["verified"])
+            self.assertEqual(res_pp["euxfel"]["shotCheck"]["shift"], 1)
+            self.assertGreater(res_pp["euxfel"]["shotCheck"]["snr"], 5.0)
+        finally:
+            session.cleanup()
+            ew.extra_data = orig_ed
+
+    def test_open_run_honors_requested_detector_preference(self) -> None:
+        tids = [4000, 4001]
+        varex = np.ones((2, 32, 32), dtype=np.uint16)
+        jf = np.ones((2, 1, 32, 64), dtype=np.float32) * 5.0
+        fake_run = _FakeRun(
+            instrument={
+                "HED_EXP_VAREX/CAM/1:daqOutput": {
+                    "data.image.pixels": _FakeKeyData(tids, varex, (32, 32)),
+                },
+                "HED_IA1_JF500K3/DET/JNGFR03:daqOutput": {
+                    "data.adc": _FakeKeyData(tids, jf, (1, 32, 64)),
+                },
+                "HED_IA1_JF500K3/CORR/JNGFR03:daqOutput": {
+                    "data.adc": _FakeKeyData(tids, jf, (1, 32, 64)),
+                },
+            },
+            control={},
+        )
+        orig_ed = ew.extra_data
+        fake_ed = types.SimpleNamespace(
+            __version__="test",
+            by_id=type("_ById", (), {"__getitem__": staticmethod(lambda ids: ids)})(),
+            open_run=lambda proposal, run, data="all": fake_run,
+            RunDirectory=lambda path: fake_run,
+        )
+        ew.extra_data = fake_ed
+        session = ew.EuxfelSession()
+        try:
+            # Requesting detector="jungfrau" opens Jungfrau even though Varex ranks first.
+            r_jf = session.handle(
+                {"op": "open_run", "proposal": 7316, "run": 500, "data": "all", "detector": "jungfrau"}
+            )
+            self.assertTrue(r_jf["ok"])
+            self.assertIn("JNGFR03", r_jf["selectedSource"])
+            # Duplicate CORR/DET labels are disambiguated.
+            labels = [s["label"] for s in r_jf["euxfel"]["sources"]]
+            self.assertEqual(len(labels), len(set(labels)))
+
+            # Requesting detector="varex" switches back to Varex even if Jungfrau was previously selected.
+            r_vx = session.handle(
+                {"op": "open_run", "proposal": 7316, "run": 500, "data": "all", "detector": "varex"}
+            )
+            self.assertTrue(r_vx["ok"])
+            self.assertIn("VAREX", r_vx["selectedSource"])
+        finally:
+            session.cleanup()
+            ew.extra_data = orig_ed
+
+    def test_shot_check_expands_open_shutter_detects_weak_dac_and_bragg_spots(self) -> None:
+        rng = np.random.default_rng(7)
+        # 20 trains: 0..4 dark, PPU opens at idx=5, stays open 5..14 (10 trains) with weak +12 signal,
+        # closes at idx=15, trains 15..19 dark.
+        tids = list(range(5000, 5020))
+        frames = 26000.0 + rng.normal(0, 50.0, size=(20, 64, 64))
+        frames[6:15] += 12.0  # lagged +1, weak diffuse DAC scattering (+12 on std=50 noise!)
+        ppu_vals = [150.0] * 5 + [180.0] * 10 + [210.0] * 5
+
+        fake_run = _FakeRun(
+            instrument={
+                "HED_EXP_VAREX/CAM/1:daqOutput": {
+                    "data.image.pixels": _FakeKeyData(tids, frames.astype(np.float32), (64, 64)),
+                }
+            },
+            control={
+                "HED_XTD6_PPU/MDL/PPU_TRIGGER": {
+                    "rotor.targetPosition.value": _FakeKeyData(tids, ppu_vals, ()),
+                }
+            },
+        )
+        orig_ed = ew.extra_data
+        fake_ed = types.SimpleNamespace(
+            __version__="test",
+            by_id=type("_ById", (), {"__getitem__": staticmethod(lambda ids: ids)})(),
+            open_run=lambda proposal, run, data="all": fake_run,
+            RunDirectory=lambda path: fake_run,
+        )
+        ew.extra_data = fake_ed
+        session = ew.EuxfelSession()
+        try:
+            insp = session.handle({"op": "inspect_run", "proposal": 7316, "run": 520, "data": "all"})
+            self.assertTrue(insp["ok"])
+            self.assertEqual(insp["ppEdges"], 2)
+            self.assertTrue(insp["hasShots"])
+            self.assertEqual(insp["firstShotFrame"], 5)
+
+            res = session.handle(
+                {
+                    "op": "open_run",
+                    "proposal": 7316,
+                    "run": 520,
+                    "data": "all",
+                    "pulsePicker": {"enabled": True, "check": True},
+                }
+            )
+            self.assertTrue(res["ok"])
+            # Opening snapped +1 (5006) and expanded through 5014 (9 exposed frames, skipping darks).
+            self.assertEqual(res["frames"], 9)
+            self.assertEqual(res["euxfel"]["trainId"], 5006)
+            self.assertTrue(res["euxfel"]["shotCheck"]["verified"])
+            self.assertEqual(res["euxfel"]["shotCheck"]["shift"], 1)
+            self.assertEqual(res["euxfel"]["shotCheck"]["spanFrames"], 9)
+            self.assertFalse(res["euxfel"]["pulsePickerNoShots"])
+        finally:
+            session.cleanup()
+            ew.extra_data = orig_ed
+
+    def test_dark_run_with_shots_only_falls_back_cleanly(self) -> None:
+        tids = list(range(6000, 6008))
+        frames = np.full((8, 16, 16), 26000, dtype=np.uint16)
+        ppu_vals = [90.0] * 8  # No PPU transitions (dark run)
+
+        fake_run = _FakeRun(
+            instrument={
+                "HED_EXP_VAREX/CAM/1:daqOutput": {
+                    "data.image.pixels": _FakeKeyData(tids, frames, (16, 16)),
+                }
+            },
+            control={
+                "HED_XTD6_PPU/MDL/PPU_TRIGGER": {
+                    "rotor.targetPosition.value": _FakeKeyData(tids, ppu_vals, ()),
+                }
+            },
+        )
+        orig_ed = ew.extra_data
+        fake_ed = types.SimpleNamespace(
+            __version__="test",
+            by_id=type("_ById", (), {"__getitem__": staticmethod(lambda ids: ids)})(),
+            open_run=lambda proposal, run, data="all": fake_run,
+            RunDirectory=lambda path: fake_run,
+        )
+        ew.extra_data = fake_ed
+        session = ew.EuxfelSession()
+        try:
+            res = session.handle(
+                {
+                    "op": "open_run",
+                    "proposal": 7316,
+                    "run": 528,
+                    "data": "all",
+                    "pulsePicker": {"enabled": True, "check": True},
+                }
+            )
+            self.assertTrue(res["ok"])
+            self.assertEqual(res["frames"], 8)
+            self.assertTrue(res["euxfel"]["pulsePickerNoShots"])
+        finally:
+            session.cleanup()
+            ew.extra_data = orig_ed
+
+    def test_shot_check_bounds_hdf5_reads_on_many_edge_runs(self) -> None:
+        # 200 trains with 20 open/close cycles (40 PPU edges), 1-train lag (+1), 5-train open spans.
+        rng = np.random.default_rng(123)
+        n_trains = 220
+        tids = list(range(7000, 7000 + n_trains))
+        frames = 26000.0 + rng.normal(0, 10.0, size=(n_trains, 32, 32))
+        ppu_vals = [0.0] * n_trains
+        angle = 0.0
+        for s in range(20):
+            open_i = 10 + s * 10
+            close_i = open_i + 5
+            angle += 30.0
+            for j in range(open_i, close_i):
+                ppu_vals[j] = angle
+            angle += 30.0
+            for j in range(close_i, n_trains if s == 19 else min(n_trains, open_i + 10)):
+                ppu_vals[j] = angle
+            # Signal lagged +1 during open window.
+            frames[open_i + 1 : close_i] += 200.0
+
+        read_counts: list[int] = []
+
+        class _CountingKeyData(_FakeKeyData):
+            def select_trains(self, selector):
+                read_counts.append(len(selector))
+                return super().select_trains(selector)
+
+        fake_run = _FakeRun(
+            instrument={
+                "HED_EXP_VAREX/CAM/1:daqOutput": {
+                    "data.image.pixels": _CountingKeyData(tids, frames.astype(np.float32), (32, 32)),
+                }
+            },
+            control={
+                "HED_XTD6_PPU/MDL/PPU_TRIGGER": {
+                    "rotor.targetPosition.value": _FakeKeyData(tids, ppu_vals, ()),
+                }
+            },
+        )
+        orig_ed = ew.extra_data
+        fake_ed = types.SimpleNamespace(
+            __version__="test",
+            by_id=type("_ById", (), {"__getitem__": staticmethod(lambda ids: ids)})(),
+            open_run=lambda proposal, run, data="all": fake_run,
+            RunDirectory=lambda path: fake_run,
+        )
+        ew.extra_data = fake_ed
+        session = ew.EuxfelSession()
+        try:
+            res = session.handle(
+                {
+                    "op": "open_run",
+                    "proposal": 7316,
+                    "run": 314,
+                    "data": "all",
+                    "pulsePicker": {"enabled": True, "check": True},
+                }
+            )
+            self.assertTrue(res["ok"])
+            # All 20 open intervals kept, 20 closing edges skipped; each has 4 frames (open+1..close-1).
+            self.assertEqual(res["euxfel"]["totalShots"], 20)
+            self.assertEqual(res["frames"], 80)
+            self.assertEqual(res["euxfel"]["trainId"], 7011)  # open_i=10, snapped +1 -> 11
+            self.assertIsNone(res["euxfel"]["prevShotFrame"])
+            self.assertEqual(res["euxfel"]["nextShotFrame"], 4)
+            # Bounded probe: shot check read <= 18 frames (NOT 40*5=200!) and frame 0 came from cache!
+            self.assertEqual(len(read_counts), 1)
+            self.assertLessEqual(read_counts[0], 18)
+
+            # Stepping to shot 2 via nextShotFrame lands on shot 2 with prevShotFrame=0, nextShotFrame=8.
+            shot2 = session.handle({"op": "get_frame", "frame": 4})
+            self.assertTrue(shot2["ok"])
+            self.assertEqual(shot2["euxfel"]["shotIndex"], 2)
+            self.assertEqual(shot2["euxfel"]["prevShotFrame"], 0)
+            self.assertEqual(shot2["euxfel"]["nextShotFrame"], 8)
+        finally:
+            session.cleanup()
+            ew.extra_data = orig_ed
+
+    def test_detector_lock_prevents_auto_switch_and_preserves_current_run(self) -> None:
+        tids = [8000, 8001]
+        varex = np.ones((2, 16, 16), dtype=np.uint16) * 100
+        jf = np.ones((2, 1, 16, 32), dtype=np.float32) * 5.0
+
+        run_with_varex = _FakeRun(
+            instrument={
+                "HED_EXP_VAREX/CAM/1:daqOutput": {
+                    "data.image.pixels": _FakeKeyData(tids, varex, (16, 16)),
+                },
+                "HED_IA1_JF500K3/CORR/JNGFR03:daqOutput": {
+                    "data.adc": _FakeKeyData(tids, jf, (1, 16, 32)),
+                },
+            },
+            control={},
+        )
+        run_without_varex = _FakeRun(
+            instrument={
+                "HED_IA1_JF500K3/CORR/JNGFR03:daqOutput": {
+                    "data.adc": _FakeKeyData(tids, jf, (1, 16, 32)),
+                },
+            },
+            control={},
+        )
+
+        orig_ed = ew.extra_data
+        fake_ed = types.SimpleNamespace(
+            __version__="test",
+            by_id=type("_ById", (), {"__getitem__": staticmethod(lambda ids: ids)})(),
+            open_run=lambda proposal, run, data="all": (
+                run_with_varex if run == 10 else run_without_varex
+            ),
+            RunDirectory=lambda path: run_with_varex,
+        )
+        ew.extra_data = fake_ed
+        session = ew.EuxfelSession()
+        try:
+            r10 = session.handle(
+                {"op": "open_run", "proposal": 7316, "run": 10, "data": "all", "detector": "varex"}
+            )
+            self.assertTrue(r10["ok"])
+            self.assertTrue(r10["euxfel"]["detectorLock"])
+            self.assertEqual(r10["euxfel"]["lockedLabel"], "Varex 1")
+            self.assertIn("VAREX", r10["selectedSource"])
+
+            # Opening run 11 (which has no Varex) must NOT auto-switch to Jungfrau,
+            # and must keep run 10 intact!
+            r11 = session.handle(
+                {
+                    "op": "open_run",
+                    "proposal": 7316,
+                    "run": 11,
+                    "data": "all",
+                    "source": r10["selectedSource"],
+                }
+            )
+            self.assertFalse(r11["ok"])
+            self.assertIn("Varex 1", r11["error"])
+            self.assertEqual(session.run_number, 10)
+            self.assertIn("VAREX", session.selected_source)
+
+            # Unlocking detector allows auto-switching to Jungfrau on run 11.
+            unlocked = session.handle({"op": "configure", "detectorLock": False})
+            self.assertTrue(unlocked["ok"])
+            self.assertFalse(unlocked["euxfel"]["detectorLock"])
+
+            r11_unlocked = session.handle(
+                {
+                    "op": "open_run",
+                    "proposal": 7316,
+                    "run": 11,
+                    "data": "all",
+                    "source": r10["selectedSource"],
+                }
+            )
+            self.assertTrue(r11_unlocked["ok"])
+            self.assertEqual(session.run_number, 11)
+            self.assertIn("JNGFR03", r11_unlocked["selectedSource"])
+        finally:
+            session.cleanup()
+            ew.extra_data = orig_ed
+
+    def test_root_jail_blocks_paths_and_proposals_outside_root(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            allowed = base / "allowed"
+            outside = base / "outside" / "raw" / "r0001"
+            allowed.mkdir(parents=True)
+            outside.mkdir(parents=True)
+
+            orig_ed = ew.extra_data
+            fake_ed = types.SimpleNamespace(
+                __version__="test",
+                by_id=type("_ById", (), {"__getitem__": staticmethod(lambda ids: ids)})(),
+                open_run=lambda proposal, run, data="all": None,
+                RunDirectory=lambda path: None,
+            )
+            ew.extra_data = fake_ed
+            session = ew.EuxfelSession()
+            try:
+                insp = session.handle(
+                    {"op": "inspect_run", "path": str(outside), "root": str(allowed)}
+                )
+                self.assertFalse(insp["ok"])
+                self.assertTrue(insp.get("forbidden"))
+
+                opn = session.handle(
+                    {"op": "open_run", "path": str(outside), "root": str(allowed)}
+                )
+                self.assertFalse(opn["ok"])
+                self.assertTrue(opn.get("forbidden"))
+
+                runs = session.handle(
+                    {"op": "list_runs", "proposal": 999999, "data": "all", "root": str(allowed)}
+                )
+                self.assertFalse(runs["ok"])
+                self.assertTrue(runs.get("forbidden"))
+            finally:
+                session.cleanup()
+                ew.extra_data = orig_ed
+
+    def test_auto_dark_scales_for_train_sum_and_never_subtracts_shot_frames(self) -> None:
+        # 6 trains × 2 pulses: trains 0..3 dark (100/pulse), trains 4..5 shot (110/pulse -> sum=220).
+        tids = list(range(9000, 9006))
+        jf = np.full((6, 2, 16, 16), 100.0, dtype=np.float32)
+        jf[4:] = 110.0
+        ppu_vals = [10.0, 10.0, 10.0, 10.0, 20.0, 20.0]
+
+        fake_run = _FakeRun(
+            instrument={
+                "HED_IA1_JF500K1/DET/JNGFR01:daqOutput": {
+                    "data.adc": _FakeKeyData(tids, jf, (2, 16, 16)),
+                }
+            },
+            control={
+                "HED_XTD6_PPU/MDL/PPU_TRIGGER": {
+                    "rotor.targetPosition.value": _FakeKeyData(tids, ppu_vals, ()),
+                }
+            },
+        )
+        orig_ed = ew.extra_data
+        fake_ed = types.SimpleNamespace(
+            __version__="test",
+            by_id=type("_ById", (), {"__getitem__": staticmethod(lambda ids: ids)})(),
+            open_run=lambda proposal, run, data="all": fake_run,
+            RunDirectory=lambda path: fake_run,
+        )
+        ew.extra_data = fake_ed
+        session = ew.EuxfelSession()
+        try:
+            r = session.handle(
+                {
+                    "op": "open_run",
+                    "proposal": 7316,
+                    "run": 600,
+                    "data": "all",
+                    "pulseMode": "sum",
+                    "autoDark": {"enabled": True, "frames": 4},
+                    "frame": 4,
+                }
+            )
+            self.assertTrue(r["ok"])
+            self.assertEqual(r["euxfel"]["autoDark"]["usedFrames"], 4)
+            # Sum of 2 pulses (220) - 2 * dark (200) == 20.0!
+            self.assertAlmostEqual(float(np.load(r["dataPath"])[0, 0]), 20.0, places=3)
+
+            # Also verify cached single-pulse plane is an owned copy (not a view into train block).
+            step_r = session.handle({"op": "configure", "pulseMode": "step"})
+            self.assertTrue(step_r["ok"])
+            for cached_arr, _ in session._frame_cache.values():
+                self.assertIsNone(cached_arr.base)
+        finally:
+            session.cleanup()
+            ew.extra_data = orig_ed
+
+        # Case 2: first shot occurs BEFORE detector's first train (cut == 0) -> no dark subtraction.
+        ppu_tids = [8998, 8999, 9000, 9001]
+        ppu_early = [10.0, 20.0, 20.0, 20.0]  # transition at 8999 <= source_tids[0]=9000
+        det_tids = [9000, 9001]
+        det_frames = np.full((2, 16, 16), 500.0, dtype=np.float32)
+        run_no_preshot = _FakeRun(
+            instrument={
+                "HED_EXP_VAREX/CAM/1:daqOutput": {
+                    "data.image.pixels": _FakeKeyData(det_tids, det_frames, (16, 16)),
+                }
+            },
+            control={
+                "HED_XTD6_PPU/MDL/PPU_TRIGGER": {
+                    "rotor.targetPosition.value": _FakeKeyData(ppu_tids, ppu_early, ()),
+                }
+            },
+        )
+        fake_ed.open_run = lambda proposal, run, data="all": run_no_preshot
+        ew.extra_data = fake_ed
+        session2 = ew.EuxfelSession()
+        try:
+            r2 = session2.handle(
+                {
+                    "op": "open_run",
+                    "proposal": 7316,
+                    "run": 601,
+                    "data": "all",
+                    "autoDark": {"enabled": True, "frames": 5},
+                }
+            )
+            self.assertTrue(r2["ok"])
+            self.assertEqual(r2["euxfel"]["autoDark"]["usedFrames"], 0)
+            self.assertAlmostEqual(float(np.load(r2["dataPath"])[0, 0]), 500.0, places=3)
+        finally:
+            session2.cleanup()
+            ew.extra_data = orig_ed
+
+    def test_unprobed_shots_marked_inferred_and_gapped_shot_navigation(self) -> None:
+        # 120 trains, 10 open/close cycles (20 edges); probed edges 0..1 verified, later inferred.
+        rng = np.random.default_rng(99)
+        n_trains = 120
+        tids = list(range(10000, 10000 + n_trains))
+        frames = 26000.0 + rng.normal(0, 10.0, size=(n_trains, 32, 32))
+        ppu_vals = [0.0] * n_trains
+        angle = 0.0
+        for s in range(10):
+            open_i = 10 + s * 10
+            close_i = open_i + 5
+            angle += 30.0
+            for j in range(open_i, close_i):
+                ppu_vals[j] = angle
+            angle += 30.0
+            for j in range(close_i, n_trains if s == 9 else min(n_trains, open_i + 10)):
+                ppu_vals[j] = angle
+            frames[open_i + 1 : close_i] += 200.0
+
+        fake_run = _FakeRun(
+            instrument={
+                "HED_EXP_VAREX/CAM/1:daqOutput": {
+                    "data.image.pixels": _FakeKeyData(tids, frames.astype(np.float32), (32, 32)),
+                }
+            },
+            control={
+                "HED_XTD6_PPU/MDL/PPU_TRIGGER": {
+                    "rotor.targetPosition.value": _FakeKeyData(tids, ppu_vals, ()),
+                }
+            },
+        )
+        orig_ed = ew.extra_data
+        fake_ed = types.SimpleNamespace(
+            __version__="test",
+            by_id=type("_ById", (), {"__getitem__": staticmethod(lambda ids: ids)})(),
+            open_run=lambda proposal, run, data="all": fake_run,
+            RunDirectory=lambda path: fake_run,
+        )
+        ew.extra_data = fake_ed
+        session = ew.EuxfelSession()
+        try:
+            r = session.handle(
+                {
+                    "op": "open_run",
+                    "proposal": 7316,
+                    "run": 602,
+                    "data": "all",
+                    "pulsePicker": {"enabled": True, "check": True},
+                }
+            )
+            self.assertTrue(r["ok"])
+            # Shot 1 (probed edge 0) is verified with measured SNR.
+            self.assertTrue(r["euxfel"]["shotCheck"]["verified"])
+            self.assertFalse(r["euxfel"]["shotCheck"]["inferred"])
+            self.assertIsNotNone(r["euxfel"]["shotCheck"]["snr"])
+
+            # Shot 2 (edge 2, unprobed) must be inferred=True, verified=False, snr=None!
+            s2 = session.handle({"op": "get_frame", "frame": r["euxfel"]["nextShotFrame"]})
+            self.assertTrue(s2["ok"])
+            self.assertFalse(s2["euxfel"]["shotCheck"]["verified"])
+            self.assertTrue(s2["euxfel"]["shotCheck"]["inferred"])
+            self.assertIsNone(s2["euxfel"]["shotCheck"]["snr"])
+
+            # Gapped shot numbers (e.g. shot 1 then shot 3) still navigate smoothly.
+            session.frame_entries = [
+                (tids[11], 0, 1, 1),
+                (tids[12], 0, 1, 1),
+                (tids[31], 0, 1, 3),
+                (tids[32], 0, 1, 3),
+            ]
+            session.total_shots = 3
+            g1 = session._read_frame(0)
+            self.assertEqual(g1["euxfel"]["nextShotFrame"], 2)
+            self.assertIsNone(g1["euxfel"]["prevShotFrame"])
+            g3 = session._read_frame(2)
+            self.assertEqual(g3["euxfel"]["prevShotFrame"], 0)
+            self.assertIsNone(g3["euxfel"]["nextShotFrame"])
+        finally:
+            session.cleanup()
+            ew.extra_data = orig_ed
+
+    def test_non_numeric_pp_transitions_and_atomic_open_rollback_and_proc_only(self) -> None:
+        # String/non-numeric PPU values do not raise.
+        self.assertEqual(
+            ew.detect_pulse_picker_transitions([1, 2, 3, 4], ["CLOSED", "CLOSED", "OPEN", "OPEN"]),
+            [(3, 1)],
+        )
+
+        # Processed-only run under data="all" retries "proc" cleanly on FileNotFoundError.
+        calls: list[str] = []
+        tids = [11000, 11001]
+        arr = np.ones((2, 16, 16), dtype=np.float32)
+
+        class _ClosableFile:
+            def __init__(self) -> None:
+                self.closed = False
+
+            def close(self) -> None:
+                self.closed = True
+
+        f1 = _ClosableFile()
+        good_run = _FakeRun(
+            instrument={
+                "HED_EXP_VAREX/CAM/1:daqOutput": {
+                    "data.image.pixels": _FakeKeyData(tids, arr, (16, 16)),
+                }
+            },
+            control={},
+        )
+        good_run.files = [f1]
+
+        class _BoomKeyData(_FakeKeyData):
+            def select_trains(self, selector):
+                raise RuntimeError("corrupt frame read")
+
+        f2 = _ClosableFile()
+        bad_read_run = _FakeRun(
+            instrument={
+                "HED_EXP_VAREX/CAM/1:daqOutput": {
+                    "data.image.pixels": _BoomKeyData(tids, arr, (16, 16)),
+                }
+            },
+            control={},
+        )
+        bad_read_run.files = [f2]
+
+        def fake_open_run(proposal, run, data="all"):
+            calls.append(f"{run}:{data}")
+            if run == 20:
+                if data == "all":
+                    raise FileNotFoundError("no raw dir")
+                return good_run
+            return bad_read_run
+
+        orig_ed = ew.extra_data
+        fake_ed = types.SimpleNamespace(
+            __version__="test",
+            by_id=type("_ById", (), {"__getitem__": staticmethod(lambda ids: ids)})(),
+            open_run=fake_open_run,
+            RunDirectory=lambda path: good_run,
+        )
+        ew.extra_data = fake_ed
+        session = ew.EuxfelSession()
+        try:
+            r20 = session.handle({"op": "open_run", "proposal": 7316, "run": 20, "data": "all"})
+            self.assertTrue(r20["ok"])
+            self.assertIn("20:all", calls)
+            self.assertIn("20:proc", calls)
+            self.assertEqual(session.latest_seen_run, 20)
+
+            # Opening run 21 whose _read_frame fails must roll back completely:
+            # old_run stays open (f1.closed == False), new run closed (f2.closed == True),
+            # run_number and latest_seen_run remain 20!
+            with self.assertRaises(RuntimeError):
+                session.handle({"op": "open_run", "proposal": 7316, "run": 21, "data": "all"})
+            self.assertFalse(f1.closed)
+            self.assertTrue(f2.closed)
+            self.assertEqual(session.run_number, 20)
+            self.assertEqual(session.latest_seen_run, 20)
+        finally:
+            session.cleanup()
+            ew.extra_data = orig_ed
+            self.assertTrue(f1.closed)
+
+    def test_multi_configuration_per_config_detector_sync_across_runs_and_shots(self) -> None:
+        # Run 500: Varex (16x16, raw uint16 pedestal 1000 + shot) + Jungfrau (16x32, proc float32).
+        tids_500 = list(range(12000, 12008))
+        varex_500 = np.full((8, 16, 16), 1000, dtype=np.uint16)
+        varex_500[4] = 1200
+        varex_500[6] = 1400
+        jf_500 = np.zeros((8, 1, 16, 32), dtype=np.float32)
+        for i in range(8):
+            jf_500[i] = float(500 + i)
+        pp_500 = [10.0, 10.0, 10.0, 10.0, 20.0, 20.0, 30.0, 30.0]
+
+        # Run 520: Both Varex and Jungfrau with distinct values + 2 shots (idx 4, idx 6).
+        tids_520 = list(range(13000, 13008))
+        varex_520 = np.full((8, 16, 16), 2000, dtype=np.uint16)
+        varex_520[4] = 2500
+        varex_520[6] = 2900
+        jf_520 = np.zeros((8, 1, 16, 32), dtype=np.float32)
+        for i in range(8):
+            jf_520[i] = float(520 + i)
+        pp_520 = [10.0, 10.0, 10.0, 10.0, 20.0, 20.0, 30.0, 30.0]
+
+        # Run 525: ONLY Varex (no Jungfrau!).
+        tids_525 = list(range(14000, 14004))
+        varex_525 = np.full((4, 16, 16), 3000, dtype=np.uint16)
+        pp_525 = [10.0, 10.0, 20.0, 20.0]
+
+        def _make_run(tids, vx, jf, pp):
+            instr = {
+                "HED_EXP_VAREX/CAM/1:daqOutput": {
+                    "data.image.pixels": _FakeKeyData(tids, vx, (16, 16)),
+                }
+            }
+            instr["HED_EXP_VAREX/CAM/1:daqOutput"]["data.image.pixels"].dtype = np.uint16
+            if jf is not None:
+                instr["HED_IA1_JF500K3/CORR/JNGFR03:daqOutput"] = {
+                    "data.adc": _FakeKeyData(tids, jf, (1, 16, 32)),
+                }
+                instr["HED_IA1_JF500K3/CORR/JNGFR03:daqOutput"]["data.adc"].dtype = np.float32
+            return _FakeRun(
+                instrument=instr,
+                control={
+                    "HED_XTD6_PPU/MDL/PPU_TRIGGER": {
+                        "rotor.targetPosition.value": _FakeKeyData(tids, pp, ()),
+                    }
+                },
+            )
+
+        runs = {
+            500: _make_run(tids_500, varex_500, jf_500, pp_500),
+            520: _make_run(tids_520, varex_520, jf_520, pp_520),
+            525: _make_run(tids_525, varex_525, None, pp_525),
+        }
+        orig_ed = ew.extra_data
+        fake_ed = types.SimpleNamespace(
+            __version__="test",
+            by_id=type("_ById", (), {"__getitem__": staticmethod(lambda ids: ids)})(),
+            open_run=lambda proposal, run, data="all": runs[run],
+            RunDirectory=lambda path: runs[500],
+        )
+        ew.extra_data = fake_ed
+        session = ew.EuxfelSession()
+        try:
+            # 1. Config 0 opens run 500 on Varex 1 with Shots + Auto Dark ON.
+            r0 = session.handle(
+                {
+                    "op": "open_run",
+                    "proposal": 7316,
+                    "run": 500,
+                    "data": "all",
+                    "detector": "varex",
+                    "pulsePicker": {"enabled": True, "check": False},
+                    "autoDark": {"enabled": True, "frames": 2},
+                }
+            )
+            self.assertTrue(r0["ok"])
+            self.assertIn("VAREX", r0["selectedSource"])
+            self.assertTrue(r0["euxfel"]["autoDark"]["enabled"])
+            self.assertEqual(r0["euxfel"]["trainId"], 12004)
+            self.assertAlmostEqual(float(np.load(r0["dataPath"])[0, 0]), 200.0, places=2)
+
+            # 2. Add Config 1 and switch Config 1 to calibrated Jungfrau (proc).
+            session.handle({"op": "sync_config", "action": "add", "fromIndex": 0, "newIndex": 1})
+            r1 = session.handle(
+                {
+                    "op": "get_frame",
+                    "source": "HED_IA1_JF500K3/CORR/JNGFR03:daqOutput::data.adc",
+                    "frame": 0,
+                }
+            )
+            self.assertTrue(r1["ok"])
+            self.assertIn("JNGFR03", r1["selectedSource"])
+            # Auto dark automatically disabled when switching from raw Varex to calibrated proc Jungfrau.
+            self.assertFalse(r1["euxfel"]["autoDark"]["enabled"])
+            self.assertEqual(np.load(r1["dataPath"]).shape, (16, 32))
+            self.assertAlmostEqual(float(np.load(r1["dataPath"])[0, 0]), 504.0, places=2)
+
+            # 3. Switch back to Config 0 (Varex) and open Run 520:
+            # BOTH Config 0 (Varex) AND Config 1 (Jungfrau) update to Run 520 with their own detectors!
+            session.handle({"op": "sync_config", "action": "select", "index": 0})
+            r520 = session.handle(
+                {
+                    "op": "open_run",
+                    "proposal": 7316,
+                    "run": 520,
+                    "data": "all",
+                    "source": r0["selectedSource"],
+                }
+            )
+            self.assertTrue(r520["ok"])
+            self.assertIn("VAREX", r520["selectedSource"])
+            self.assertEqual(r520["euxfel"]["trainId"], 13004)
+            self.assertAlmostEqual(float(np.load(r520["dataPath"])[0, 0]), 500.0, places=2)
+            # Companion frame for Config 1 must be Jungfrau at the EXACT SAME trainId (13004)!
+            companions = r520.get("companionFrames", [])
+            self.assertEqual(len(companions), 1)
+            c1 = companions[0]
+            self.assertEqual(c1["configIndex"], 1)
+            self.assertIn("JNGFR03", c1["selectedSource"])
+            self.assertEqual(c1["euxfel"]["trainId"], 13004)
+            # Both .npy files must coexist on disk!
+            self.assertTrue(Path(r520["dataPath"]).is_file())
+            self.assertTrue(Path(c1["dataPath"]).is_file())
+            self.assertEqual(np.load(c1["dataPath"]).shape, (16, 32))
+            self.assertAlmostEqual(float(np.load(c1["dataPath"])[0, 0]), 524.0, places=2)
+
+            # 4. Stepping to Shot 2 (frame 1 -> trainId 13006) on Config 0 also syncs Config 1 to trainId 13006!
+            shot2 = session.handle({"op": "get_frame", "frame": 1})
+            self.assertTrue(shot2["ok"])
+            self.assertEqual(shot2["euxfel"]["trainId"], 13006)
+            self.assertAlmostEqual(float(np.load(shot2["dataPath"])[0, 0]), 900.0, places=2)
+            c1_shot2 = shot2["companionFrames"][0]
+            self.assertEqual(c1_shot2["configIndex"], 1)
+            self.assertEqual(c1_shot2["euxfel"]["trainId"], 13006)
+            self.assertAlmostEqual(float(np.load(c1_shot2["dataPath"])[0, 0]), 526.0, places=2)
+
+            # 5. Opening Run 525 (Varex only, no Jungfrau): Config 0 updates cleanly,
+            # Config 1 stays locked to Jungfrau (no auto-switch) and reports a warning!
+            r525 = session.handle(
+                {
+                    "op": "open_run",
+                    "proposal": 7316,
+                    "run": 525,
+                    "data": "all",
+                    "source": r0["selectedSource"],
+                }
+            )
+            self.assertTrue(r525["ok"])
+            self.assertEqual(r525["euxfel"]["run"], 525)
+            self.assertEqual(r525.get("companionFrames", []), [])
+            self.assertEqual(len(r525.get("companionWarnings", [])), 1)
+            self.assertIn("Config 2", r525["companionWarnings"][0])
+            self.assertEqual(session.config_states[1]["run_number"], 520)
+            self.assertIn("JNGFR03", session.config_states[1]["selected_source"])
+
+            # 5b. Selecting Config 1 (still on Run 520) and stepping/configuring reopens Run 520 cleanly.
+            session.handle({"op": "sync_config", "action": "select", "index": 1})
+            self.assertEqual(session.frame_entries, [])
+            r1_reopen = session.handle({"op": "get_frame", "frame": 1, "activeConfig": 1})
+            self.assertTrue(r1_reopen["ok"])
+            self.assertEqual(r1_reopen["euxfel"]["run"], 520)
+            self.assertEqual(r1_reopen["euxfel"]["trainId"], 13006)
+            self.assertIn("JNGFR03", r1_reopen["selectedSource"])
+
+            # 5c. Switching to a cleared/local config and back must NOT leak detector state into it.
+            session.handle({"op": "sync_config", "action": "clear_config", "index": 0})
+            session.handle({"op": "sync_config", "action": "select", "index": 0})
+            self.assertEqual(session.selected_source, "")
+            session.handle({"op": "sync_config", "action": "select", "index": 1})
+            self.assertNotIn(0, session.config_states)
+            self.assertIn("JNGFR03", session.selected_source)
+
+            # 6. Removing Config 0 shifts Config 1 down to index 0.
+            session.handle({"op": "sync_config", "action": "remove", "removedIndex": 0, "newIndex": 0})
+            self.assertEqual(session.active_config, 0)
+            self.assertIn("JNGFR03", session.selected_source)
+            self.assertEqual(list(session.config_states.keys()), [0])
+
+            # 7. Opening a run with activeConfig=1 on a fresh session registers under Config 1, not 0.
+            fresh = ew.EuxfelSession()
+            try:
+                rf = fresh.handle(
+                    {
+                        "op": "open_run",
+                        "proposal": 7316,
+                        "run": 500,
+                        "data": "all",
+                        "detector": "varex",
+                        "activeConfig": 1,
+                    }
+                )
+                self.assertTrue(rf["ok"])
+                self.assertEqual(fresh.active_config, 1)
+                self.assertEqual(list(fresh.config_states.keys()), [1])
+            finally:
+                fresh.cleanup()
+        finally:
+            session.cleanup()
+            ew.extra_data = orig_ed
+
 
 if __name__ == "__main__":
     unittest.main()

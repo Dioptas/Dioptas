@@ -8,6 +8,7 @@ export interface DioptasWebBootstrap {
   startDir?: string;
   rootDir?: string | null;
   euxfel?: boolean;
+  glassureUrl?: string | null;
 }
 
 export interface EuxfelPulsePickerConfig {
@@ -15,6 +16,42 @@ export interface EuxfelPulsePickerConfig {
   channel: string;
   offset: number;
   window: number;
+  check?: boolean;
+}
+
+export interface EuxfelShotCheckInfo {
+  tid: number;
+  verified: boolean;
+  inferred?: boolean;
+  shift: number;
+  snr: number | null;
+  spanFrames?: number;
+}
+
+export interface EuxfelAutoDarkConfig {
+  enabled: boolean;
+  frames: number;
+  usedFrames?: number;
+  basis?: string;
+}
+
+export interface EuxfelSourceInfo {
+  dataset: string;
+  label: string;
+  detector: "varex" | "jungfrau" | "xrd" | "other" | string;
+  category: "xrd" | "other" | string;
+  frames: number;
+  shape: [number, number];
+  pulsesPerEntry?: number;
+  dtype?: string;
+  calibrated?: boolean;
+}
+
+export interface EuxfelSiblingRun {
+  run: number;
+  name: string;
+  hasVarex?: boolean;
+  hasJungfrau?: boolean;
 }
 
 export interface EuxfelRunState {
@@ -27,13 +64,24 @@ export interface EuxfelRunState {
   pulsesInTrain: number;
   shotIndex: number | null;
   totalShots: number;
+  prevShotFrame?: number | null;
+  nextShotFrame?: number | null;
   frame: number;
   frames: number;
   pulseMode: "step" | "mean" | "sum";
   pulsePicker: EuxfelPulsePickerConfig;
   pulsePickerChannels: string[];
+  pulsePickerNoShots?: boolean;
+  shotCheck?: EuxfelShotCheckInfo | null;
+  autoDark?: EuxfelAutoDarkConfig;
+  selectedSource?: string;
+  detectorLock?: boolean;
+  lockedLabel?: string;
+  sources?: EuxfelSourceInfo[];
+  siblingRuns?: EuxfelSiblingRun[];
   hasPrevRun: boolean;
   hasNextRun: boolean;
+  companionWarnings?: string[];
 }
 
 export interface EuxfelOpenRequest {
@@ -41,6 +89,10 @@ export interface EuxfelOpenRequest {
   run?: number;
   data?: string;
   path?: string;
+  source?: string;
+  detector?: "varex" | "jungfrau";
+  pulsePicker?: Partial<EuxfelPulsePickerConfig>;
+  autoDark?: Partial<{ enabled: boolean; frames: number }>;
 }
 
 export type WebChooserResult =
@@ -60,6 +112,7 @@ export interface WebChooserRequest {
   targetField: string;
   directReturn: boolean;
   allowEuxfel: boolean;
+  initialTab?: "files" | "euxfel";
   directory?: string | null;
   defaultName?: string | null;
   filters: WebFileFilter[];
@@ -105,8 +158,33 @@ function publishEuxfelState(next: EuxfelRunState | null) {
   for (const listener of euxfelListeners) listener(next);
 }
 
+export type EuxfelActionName =
+  | "euxfel_open_run"
+  | "euxfel_configure"
+  | "euxfel_step_run"
+  | "euxfel_open_latest"
+  | "euxfel_poll_latest"
+  | "select_image_source"
+  | "open_image";
+
+export interface EuxfelActionResult {
+  ok: boolean;
+  unchanged?: boolean;
+  pendingRun?: number;
+  pendingError?: string;
+  error?: string;
+}
+
+type EuxfelExecutor = (
+  action: EuxfelActionName,
+  payload: Record<string, unknown>,
+) => Promise<EuxfelActionResult>;
+
 let activeWebTransport: WebSocketTransport | null = null;
 let euxfelWorkspaceRefresh: (() => Promise<void>) | null = null;
+let euxfelCommandExecutor: EuxfelExecutor | null = null;
+let euxfelLocalFileOpener: ((path: string) => Promise<void>) | null = null;
+let euxfelErrorReporter: ((message: string | null) => void) | null = null;
 
 export function setActiveWebTransport(transport: WebSocketTransport | null) {
   activeWebTransport = transport;
@@ -116,20 +194,36 @@ export function registerEuxfelRefresh(refresh: (() => Promise<void>) | null) {
   euxfelWorkspaceRefresh = refresh;
 }
 
+export function registerEuxfelExecutor(executor: EuxfelExecutor | null) {
+  euxfelCommandExecutor = executor;
+}
+
+export function registerEuxfelLocalFileOpener(
+  opener: ((path: string) => Promise<void>) | null,
+) {
+  euxfelLocalFileOpener = opener;
+}
+
+export function registerEuxfelErrorReporter(
+  reporter: ((message: string | null) => void) | null,
+) {
+  euxfelErrorReporter = reporter;
+}
+
+export function reportEuxfelError(message: string | null) {
+  euxfelErrorReporter?.(message);
+}
+
 export async function runEuxfelAction(
-  action:
-    | "euxfel_configure"
-    | "euxfel_step_run"
-    | "euxfel_open_latest"
-    | "euxfel_poll_latest",
+  action: EuxfelActionName,
   payload: Record<string, unknown>,
-): Promise<{
-  ok: boolean;
-  unchanged?: boolean;
-  pendingRun?: number;
-  pendingError?: string;
-  error?: string;
-}> {
+): Promise<EuxfelActionResult> {
+  // Fast path: execute directly through App's RasterTransfer bridge so the
+  // single progressive reply updates workspace state with cachedBuffers and
+  // zero duplicate `state` round-trip.
+  if (euxfelCommandExecutor) {
+    return euxfelCommandExecutor(action, payload);
+  }
   if (!activeWebTransport) {
     return { ok: false, error: "Web transport is not connected." };
   }
@@ -160,6 +254,39 @@ export async function runEuxfelAction(
     await euxfelWorkspaceRefresh();
   }
   return { ok: true };
+}
+
+export async function openEuxfelRunBrowser(): Promise<{
+  ok: boolean;
+  cancelled?: boolean;
+  error?: string;
+}> {
+  if (!isEuxfelEnabled() || !chooserHandler) {
+    return { ok: false, error: "EuXFEL run browser is not available." };
+  }
+  const selection = await chooserHandler({
+    action: "open_image",
+    kind: "openFile",
+    title: "Open EuXFEL Run (EXtra-data)",
+    targetField: "path",
+    directReturn: false,
+    allowEuxfel: true,
+    initialTab: "euxfel",
+    filters: [],
+    stripFields: [],
+  });
+  if (!selection) return { ok: true, cancelled: true };
+  if (!Array.isArray(selection) && "euxfelRun" in selection) {
+    return runEuxfelAction("euxfel_open_run", { ...selection.euxfelRun });
+  }
+  if (Array.isArray(selection) && selection.length > 0) {
+    if (euxfelLocalFileOpener) {
+      await euxfelLocalFileOpener(selection[0]);
+      return { ok: true };
+    }
+    return runEuxfelAction("open_image", { path: selection[0] });
+  }
+  return { ok: true, cancelled: true };
 }
 
 /** Resolve a relative API/WS path cleanly under any JupyterHub subpath. */
@@ -518,6 +645,22 @@ function expandBf16Packet(packet: ArrayBuffer): ArrayBuffer {
       const width = Number(b.width ?? 0);
       const height = Number(b.height ?? 0);
       const fullBytes = width * height * 4;
+      // If a progressive buffer for this exact bufferId is already live (e.g.
+      // a secondary reply arrived while Pass 2/3 was refining), keep its more
+      // complete pixels instead of flashing back to blocky Pass 1.
+      const existing =
+        typeof b.id === "string" ? progressiveBuffers.get(b.id) : undefined;
+      if (
+        existing &&
+        existing.width === width &&
+        existing.height === height &&
+        existing.bytes.byteLength === fullBytes
+      ) {
+        outBytes.set(existing.bytes, dstOffset);
+        srcOffset += len;
+        dstOffset += fullBytes;
+        continue;
+      }
       const srcView = new DataView(packet, srcOffset, len);
       // Allocate a standalone 4-byte-aligned ArrayBuffer so RasterTransfer
       // never slices/detaches it, never hits odd-mask alignment copies, and
