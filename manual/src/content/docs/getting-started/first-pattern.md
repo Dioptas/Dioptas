@@ -14,37 +14,29 @@ The values needed for this image are:
 | Pixel size | 172 × 172 µm (Pilatus 1M) |
 | Starting distance | about 200 mm |
 
-## 1. Open the image and set the detector
+## 1. Open the image and check the setup
 
-In **Calibration → Image**, press **Open image** and choose the file. Then set **Pixel width** and **Pixel height** to 172 µm, or choose the detector from the **Detector** list. A wrong pixel size still gives a fit, but with a wrong distance, so check it before picking peaks.
+In **Calibration → Calibrate**, press **Open image** and choose the file. Dioptas auto-detects known calibrants from the filename when possible (otherwise select **CeO2** under **Calibrant**). Set **Pixel width** and **Pixel height** to 172 µm (or choose **Pilatus 1M** from **Detector**), and enter the **Wavelength** (`0.4066 Å`) and approximate **Distance** (`200 mm`). A wrong pixel size still gives a fit, but with a wrong distance, so check it before calibrating.
 
-![Calibration mode, Image tab, with the CeO2 image and 172 µm pixel size.](../../../assets/screenshots/calibration-image.jpg)
+![Calibration mode with the CeO2 image and 172 µm pixel size.](../../../assets/screenshots/calibration-image.jpg)
 
 *The calibrant image with the pixel size entered. Edits apply when you press Enter or leave the field.*
 
-## 2. Enter the start values
+## 2. Auto calibrate (or pick rings manually)
 
-Open the **Fit** tab. Select **CeO2** under **Calibrant**, enter the **Wavelength** and an approximate **Distance**. By default the geometry parameters are refined and the wavelength is fixed.
+Press **Auto calibrate** in the **Calibrate** tab. Dioptas automatically finds the rings, identifies their indices, and refines the full detector geometry across all visible detector rings in one step.
 
-## 3. Pick a few rings
+If you prefer manual picking (or for difficult/partial patterns), open the **Manual** tab, switch **Pick peaks** on (or press **P**), and click once on the innermost ring. With **Auto** peak search and **Auto advance** on, click the next few rings in order and press **Calibrate**.
 
-Open the **Peaks** tab. With **Pick peaks** switched on in the strip above the tabs, click once on the innermost ring. **Automatic peak search** follows the ring from your click and marks the peaks it finds. With **Auto advance** on, the ring number then increases by itself, so click the second ring, then the third and fourth.
+![Calibration mode with rings picked and listed in the table.](../../../assets/screenshots/calibration-peaks.jpg)
 
-![Calibration mode, Peaks tab, with four rings picked and listed in the table.](../../../assets/screenshots/calibration-peaks.jpg)
+*Manual picking: four rings picked with one click each. The table lists the ring number, the number of peaks and the position of each selection.*
 
-*Four rings picked with one click each. The table lists the ring number, the number of peaks and the position of each selection.*
+![Calibration mode after calibration, with ring overlays on the image.](../../../assets/screenshots/calibration-fit.jpg)
 
-The ring number must match the ring you click. If you skip a ring on the detector, set the number with the arrows or the ring menu before clicking.
+*After calibration: calibrant rings are drawn over the image and the fitted values replace the start values.*
 
-## 4. Calibrate
-
-Go back to **Fit** and press **Calibrate**. With **Automatic refinement** enabled, Dioptas fits the picked peaks, then searches further rings itself and refines again.
-
-![Calibration mode, Fit tab after calibration, with ring overlays on the image.](../../../assets/screenshots/calibration-fit.jpg)
-
-*After **Calibrate**: calibrant rings are drawn over the image and the fitted values replace the start values.*
-
-## 5. Validate
+## 3. Validate
 
 Open **Validate**. The image, the cake and the pattern are shown together with the calibrant positions. In a good calibration the rings lie on the calibrant lines, and the lines in the cake are straight and vertical.
 
@@ -54,7 +46,7 @@ Open **Validate**. The image, the cake and the pattern are shown together with t
 
 Press **Save .poni** to keep the calibration as a file.
 
-## 6. Integrate
+## 4. Integrate
 
 Switch to **Integration**. The image is integrated with the new calibration and the pattern appears below the task tabs.
 

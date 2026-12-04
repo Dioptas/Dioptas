@@ -581,6 +581,7 @@ function ServerFileDialogModal({
     if (isSaveMode && !entry.isDir) {
       setSaveName(entry.name);
       setSelectedPaths([entry.path]);
+      setOverwriteTarget(null);
       lastClickIndexRef.current = index;
       return;
     }

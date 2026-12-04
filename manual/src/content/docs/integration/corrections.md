@@ -1,6 +1,6 @@
 ---
 title: Corrections
-description: Flat field, transfer, absorption by plates, slabs, cylinders and spheres, the cBN seat and detector absorption.
+description: Flat field, transfer, absorption by plates, curved windows, slabs, cylinders and spheres, the cBN seat and detector absorption.
 ---
 
 The **Corrections** tab collects intensity corrections that are applied to the image before integration. Choose a correction from the list at the left of the tab; a dot beside each name shows whether it is applied.
@@ -16,6 +16,7 @@ Every correction has an **Apply** checkbox and a **Plot** button. **Plot** shows
 | **Flat field** | Pixel sensitivity, using a mean-normalized flat-field image | A flat-field image |
 | **Transfer** | Detector response, multiplying counts by original / response | Two images: the original and the response |
 | **Plate** | Absorption by a plate in the diffracted beam | Thickness, absorption coefficient, tilt and rotation |
+| **Window** | Absorption by a flat or spherical-cap vacuum window with a circular or rounded-rectangular aperture | Thickness, absorption coefficient, sample-to-window distance, aperture width/height, corner radius, center bulge, tilt and rotation |
 | **Slab** | Self-absorption in a uniformly scattering slab | The same quantities as for a plate |
 | **Cylinder** | Absorption in a cylindrical sample, optionally with a capillary wall | Radius, absorption coefficient, beam width, axis tilt and rotation |
 | **Sphere** | Absorption in a spherical sample | Radius, absorption coefficient and beam width |
@@ -26,7 +27,7 @@ Every correction has an **Apply** checkbox and a **Plot** button. **Plot** shows
 
 **Flat field and transfer** images must have the dimensions of the detector image. A reference with other dimensions is dropped when you change detectors.
 
-**Plate, slab, cylinder and sphere** offer an **Attenuation source**: enter the absorption coefficient directly, or let Dioptas calculate it from a material at the calibration wavelength. For the round samples, a beam width of 0 means a pencil beam, and a width of at least twice the radius illuminates the whole sample. For the cylinder, tick **Correct capillary wall** to include the capillary.
+**Plate, window, slab, cylinder and sphere** offer an **Attenuation source**: enter the absorption coefficient directly, or let Dioptas calculate it from a material at the calibration wavelength. For **Window**, a **Center bulge** of 0 reduces to a flat plate, positive values bow the spherical cap toward the sample, and negative values bow it away; setting **Corner radius** equal to half of a square aperture gives a circular window, while smaller values give a rounded-rectangular aperture. For the round samples, a beam width of 0 means a pencil beam, and a width of at least twice the radius illuminates the whole sample. For the cylinder, tick **Correct capillary wall** to include the capillary.
 
 **cBN seat** has three groups. *Geometry*: diamond thickness, seat thickness, and the small and large seat radius. *Alignment*: tilt, tilt rotation, center offset and offset angle. *Absorption*: the absorption lengths of diamond and cBN at your energy.
 

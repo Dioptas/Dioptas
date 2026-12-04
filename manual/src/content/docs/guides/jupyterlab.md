@@ -88,6 +88,20 @@ When running on EuXFEL Maxwell (with `/gpfs/exfel/exp` mounted) and `extra-data`
 - **Opening runs**: in the Server File Dialog, switch to the EuXFEL run picker to list runs for a proposal (`proc` or `raw`), open a run directory directly, or click **Open Latest**.
 - **`EuxfelRunBar`**: once a run is open, a compact in-flow top bar lets you step runs, jump to or poll for the latest settled run (**Auto-latest**, waiting for HDF5 writes to settle before loading), switch multi-pulse handling (`step`, `mean`, or `sum`), and filter trains using HED pulse-picker transitions (channel, train offset, and neighbor window).
 
+## Glassure live data bridge
+
+When running in Web or JupyterLab mode, Dioptas can stream integrated patterns and Batch series directly into [Glassure](https://github.com/CPrescher/Glassure) in full 64-bit precision without writing intermediate files:
+
+- **Toolbar controls**: use **Glassure** (or **Glassure · Live** when connected) above the Pattern plot to **Send to Glassure (Sample)**, **Send as Background**, **Send Sample + Background (Unsubtracted)**, or toggle **Auto-sync** so Glassure updates automatically as you step frames or adjust calibration/mask/integration settings. In the Batch view, **Send batch to Glassure** transfers the active series.
+- **Target configuration**: configure the Glassure target in **Settings → General → Glassure**:
+  - **Auto (JupyterLab)**: checks for a sibling same-origin Glassure instance (`../glassure/api/health`) and communicates via `BroadcastChannel`, falling back to Glassure Web if unavailable.
+  - **Glassure Web (`glassure.vercel.app`)** or **Custom URL**: opens Glassure in a linked browser tab and streams Float64 arrays via `window.postMessage`.
+  - **Disabled**: hides the Glassure toolbar controls.
+
+## JupyterLab Launcher extension
+
+The `dioptas-jupyter` package ships a prebuilt JupyterLab extension (`dioptas-jupyter-labextension`) that registers **Dioptas** in the Launcher, **File → New**, and the Command Palette under **X-ray Analysis**. Set `DIOPTAS_SERVER_PROXY_LAUNCHER=1` in the Jupyter server environment to fall back to `jupyter-server-proxy`'s built-in launcher tile instead.
+
 ## Standalone web mode
 
 You can run `dioptas-web` directly without JupyterLab from a source checkout:
@@ -134,6 +148,7 @@ cargo run --release -p dioptas-web -- --port 8080
 | `DIOPTAS_EUXFEL_ENABLE` | `--euxfel` | Force-enable EuXFEL EXtra-data integration outside `/gpfs/exfel/exp`. |
 | `DIOPTAS_EUXFEL_PYTHON` | `--euxfel-python <PATH>` | Python interpreter with `extra_data` installed. |
 | `DIOPTAS_EUXFEL_WORKER` | `--euxfel-worker <PATH>` | Explicit path to `euxfel_worker.py`. |
+| `DIOPTAS_SERVER_PROXY_LAUNCHER` | — | Set to `1` to use `jupyter-server-proxy`'s launcher tile instead of `dioptas-jupyter-labextension`. |
 | `DIOPTAS_WEB_TRACE` | — | When set, logs per-action processing, encoding, and transfer timings to stderr. |
 
 ## Troubleshooting

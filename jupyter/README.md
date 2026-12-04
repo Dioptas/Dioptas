@@ -58,6 +58,9 @@ Open the tokenized URL printed by `dioptas-web` (for example `http://127.0.0.1:8
 
 - **Sessions**: `?session=<id>` (defaults to `default`) reconnects tab reloads to the live `dioptas-processor` in an 8-session pool (30-minute idle TTL) and writes automatic `.dio` recovery checkpoints to `$XDG_CACHE_HOME/dioptas-web/` (or `~/.cache/dioptas-web/`) on disconnect, eviction, and `SIGTERM`/`SIGINT`.
 - **Wire transport**: Binary WebSocket frames use `bf16` display raster encoding, 3-pass progressive streaming for primary detector images, automatic `deflate-raw` compression above 64 KiB, and 2 MiB chunking.
+- **JupyterLab Launcher extension**: Ships `dioptas-jupyter-labextension` (Launcher tile, File → New, and Command Palette under *X-ray Analysis*). Set `DIOPTAS_SERVER_PROXY_LAUNCHER=1` to fall back to `jupyter-server-proxy`'s launcher entry.
+- **EuXFEL / Maxwell integration**: Automatically enabled when `/gpfs/exfel/exp` is mounted and `extra_data` is importable (or forced via `DIOPTAS_EUXFEL_ENABLE=1`), providing proposal/run browsing, **Auto-latest** settled-run polling, multi-pulse handling, and HED pulse-picker filtering.
+- **Glassure live data bridge**: Stream full-precision Float64 patterns and Batch series directly to a sibling JupyterLab Glassure instance (`../glassure/api/health`) or Glassure Web (`glassure.vercel.app`) with optional live Auto-sync, configured under **Settings → General → Glassure**.
 - **Security**: Under `jupyter-server-proxy` on Linux/macOS, `dioptas-web` listens on a private `0600` Unix domain socket by default (set `DIOPTAS_WEB_TCP=1` to force TCP). In TCP mode (standalone or Windows), `dioptas-web` requires a per-launch random token and enforces a `Host` and WebSocket `Origin` allowlist (`127.0.0.1`, `localhost`, `[::1]`, plus `DIOPTAS_WEB_ALLOWED_HOSTS`). `custom_command` `save`/`run`/`delete` operations are disabled unless `--allow-custom-commands` is passed.
 
 ## Environment variables and CLI flags
@@ -78,4 +81,5 @@ Open the tokenized URL printed by `dioptas-web` (for example `http://127.0.0.1:8
 | `DIOPTAS_EUXFEL_ENABLE` | `--euxfel` | Force-enable EuXFEL EXtra-data integration outside `/gpfs/exfel/exp` |
 | `DIOPTAS_EUXFEL_PYTHON` | `--euxfel-python <PATH>` | Python interpreter with `extra_data` installed (auto-detects current env or `xfel_anaconda3`) |
 | `DIOPTAS_EUXFEL_WORKER` | `--euxfel-worker <PATH>` | Explicit path to `euxfel_worker.py` |
+| `DIOPTAS_SERVER_PROXY_LAUNCHER` | — | Set to `1` to use `jupyter-server-proxy`'s launcher entry instead of `dioptas-jupyter-labextension` |
 | `DIOPTAS_WEB_TRACE` | — | Log per-action processing and transfer timings to stderr |

@@ -76,18 +76,33 @@ fn probe_extra_data(python: &Path, script: &Path) -> bool {
     if let Some(mut stdin) = child.stdin.take() {
         let _ = writeln!(stdin, r#"{{"op":"probe"}}"#);
     }
-    let available = child
-        .stdout
-        .take()
-        .and_then(|stdout| {
-            let mut line = String::new();
-            BufReader::new(stdout).read_line(&mut line).ok()?;
-            let val: Value = serde_json::from_str(&line).ok()?;
-            val["available"].as_bool()
-        })
-        .unwrap_or(false);
-    let _ = child.wait();
-    available
+    let Some(stdout) = child.stdout.take() else {
+        let _ = child.kill();
+        let _ = child.wait();
+        return false;
+    };
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut line = String::new();
+        let available = BufReader::new(stdout)
+            .read_line(&mut line)
+            .ok()
+            .and_then(|_| serde_json::from_str::<Value>(&line).ok())
+            .and_then(|val| val["available"].as_bool())
+            .unwrap_or(false);
+        let _ = tx.send(available);
+    });
+    match rx.recv_timeout(std::time::Duration::from_secs(5)) {
+        Ok(available) => {
+            let _ = child.wait();
+            available
+        }
+        Err(_) => {
+            let _ = child.kill();
+            let _ = child.wait();
+            false
+        }
+    }
 }
 
 pub struct EuxfelWorker {

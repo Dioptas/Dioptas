@@ -19,11 +19,26 @@ import time
 from pathlib import Path
 from typing import Any
 
-import numpy as np
+_EUXFEL_EXP_ROOT = Path("/gpfs/exfel/exp")
 
-try:
-    import extra_data
-except ImportError:
+
+def _is_euxfel_environment() -> bool:
+    """Only expose EuXFEL EXtra-data UI when running on EuXFEL Maxwell (GPFS
+    mounted at /gpfs/exfel/exp) or explicitly enabled via DIOPTAS_EUXFEL_ENABLE=1."""
+    if os.environ.get("DIOPTAS_EUXFEL_ENABLE") == "1":
+        return True
+    return _EUXFEL_EXP_ROOT.is_dir()
+
+
+if _is_euxfel_environment():
+    import numpy as np
+
+    try:
+        import extra_data
+    except ImportError:
+        extra_data = None  # type: ignore[assignment]
+else:
+    np = None  # type: ignore[assignment]
     extra_data = None  # type: ignore[assignment]
 
 _PP_RE = re.compile(
@@ -35,15 +50,6 @@ _IMAGE_KEY_HINTS = ("image.data", "data.image.pixels", "data.adc", "image.pixels
 _ALLOWED_DATA_TYPES = ("proc", "raw")
 _MAX_PP_WINDOW = 50
 _MAX_PP_OFFSET = 1000
-_EUXFEL_EXP_ROOT = Path("/gpfs/exfel/exp")
-
-
-def _is_euxfel_environment() -> bool:
-    """Only expose EuXFEL EXtra-data UI when running on EuXFEL Maxwell (GPFS
-    mounted at /gpfs/exfel/exp) or explicitly enabled via DIOPTAS_EUXFEL_ENABLE=1."""
-    if os.environ.get("DIOPTAS_EUXFEL_ENABLE") == "1":
-        return True
-    return _EUXFEL_EXP_ROOT.is_dir()
 
 
 def _run_dir_snapshot(run_dir: Path) -> tuple[int, int, float] | None:
@@ -219,6 +225,7 @@ class EuxfelSession:
         self.proposal: int | None = None
         self.run_number: int | None = None
         self.latest_seen_run: int | None = None
+        self._latest_scope: tuple[int | None, str, str | None] | None = None
         self._pending_snapshots: dict[int, tuple[int, int]] = {}
         self._failed_runs: dict[int, tuple[tuple[int, int], int, str]] = {}
         self.data_type: str = "proc"
@@ -639,7 +646,17 @@ class EuxfelSession:
             self.selected_source = self.sources[0]["dataset"]
 
         self._rebuild_frame_index()
-        if self.run_number is not None:
+        scope = (
+            self.proposal,
+            self.data_type,
+            str(self.run_dir.parent) if self.run_dir is not None else None,
+        )
+        if scope != self._latest_scope:
+            self._latest_scope = scope
+            self.latest_seen_run = self.run_number
+            self._pending_snapshots.clear()
+            self._failed_runs.clear()
+        elif self.run_number is not None:
             if self.latest_seen_run is None or self.run_number > self.latest_seen_run:
                 self.latest_seen_run = self.run_number
             self._failed_runs.pop(self.run_number, None)
@@ -792,7 +809,9 @@ class EuxfelSession:
             list(self.sources),
             self.selected_source,
             list(self.pp_channels),
+            dict(self.pp_config),
             list(self.frame_entries),
+            self.total_shots,
             self.current_frame,
         )
         try:
@@ -822,7 +841,9 @@ class EuxfelSession:
                 self.sources,
                 self.selected_source,
                 self.pp_channels,
+                self.pp_config,
                 self.frame_entries,
+                self.total_shots,
                 self.current_frame,
             ) = prev
             if only_if_newer:

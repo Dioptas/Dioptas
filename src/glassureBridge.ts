@@ -1209,25 +1209,28 @@ export class GlassureBridgeClient {
       this.ackWaiters.set(message.requestId, waiter);
     });
 
-    if (transport === "same-origin") {
-      if (!this.channel) {
-        this.ackWaiters.get(message.requestId)?.cleanup();
-        throw new Error("BroadcastChannel is unavailable in this browser.");
+    try {
+      if (transport === "same-origin") {
+        if (!this.channel) {
+          throw new Error("BroadcastChannel is unavailable in this browser.");
+        }
+        this.channel.postMessage(message);
+      } else {
+        if (
+          !this.crossOriginWindow ||
+          this.crossOriginWindow.closed ||
+          !targetOrigin
+        ) {
+          this.resetCrossOriginState();
+          this.emit();
+          this.emitDisconnected();
+          throw new Error("Glassure window was closed before receiving data.");
+        }
+        this.crossOriginWindow.postMessage(message, targetOrigin);
       }
-      this.channel.postMessage(message);
-    } else {
-      if (
-        !this.crossOriginWindow ||
-        this.crossOriginWindow.closed ||
-        !targetOrigin
-      ) {
-        this.ackWaiters.get(message.requestId)?.cleanup();
-        this.resetCrossOriginState();
-        this.emit();
-        this.emitDisconnected();
-        throw new Error("Glassure window was closed before receiving data.");
-      }
-      this.crossOriginWindow.postMessage(message, targetOrigin);
+    } catch (err) {
+      this.ackWaiters.get(message.requestId)?.cleanup();
+      throw err;
     }
 
     const ack = await ackPromise;

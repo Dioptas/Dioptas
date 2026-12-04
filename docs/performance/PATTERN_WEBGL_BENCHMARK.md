@@ -132,7 +132,7 @@ return it to the application:
 
 ```sh
 npm run tauri:build -- --debug
-src-tauri/target/debug/dioptas-desktop --example
+src-tauri/target/debug/dioptas-desktop
 ```
 
 Browser diagnostics are available through `npm run benchmark:pattern -- --webgl

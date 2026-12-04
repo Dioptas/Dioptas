@@ -370,15 +370,18 @@ async function applyProgressivePass(
 
   let srcByte = 0;
   if (pass === 2) {
+    // If pass 3 already filled odd pixels, only update the (r, c) samples so
+    // an out-of-order pass 2 can never overwrite full-resolution pixels with 2x2 blocks.
+    const singlePixelOnly = entry.pass3Done;
     for (let r = 0; r < height; r += 2) {
       const rMod4 = r & 3;
-      const rEnd = Math.min(r + 2, height);
+      const rEnd = singlePixelOnly ? r + 1 : Math.min(r + 2, height);
       for (let c = 0; c < width; c += 2) {
         if (rMod4 === 0 && (c & 3) === 0) continue;
         if (srcByte + 2 > srcLen) break;
         const val = srcView.getUint16(srcByte, true) << 16;
         srcByte += 2;
-        const cEnd = Math.min(c + 2, width);
+        const cEnd = singlePixelOnly ? c + 1 : Math.min(c + 2, width);
         if (dstU32) {
           for (let rr = r; rr < rEnd; rr++) {
             const rowOff = rr * width;

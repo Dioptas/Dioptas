@@ -26,6 +26,7 @@ This manual describes the current Rust desktop edition (version 0.14). If you us
 | Integrate many images at once | [Batch](/Dioptas/manual/guides/batch/) |
 | Turn a scan into a map | [Map](/Dioptas/manual/guides/map/) |
 | Process a single-crystal rotation scan | [Single Crystal XRD](/Dioptas/manual/guides/single-crystal/) |
+| Run Dioptas in a browser or JupyterLab (including EuXFEL runs and Glassure bridge) | [JupyterLab and Web](/Dioptas/manual/guides/jupyterlab/) |
 | Save your work or use several detectors | [Projects and configurations](/Dioptas/manual/guides/projects-and-configurations/) |
 | Add a button for your own script | [Custom actions](/Dioptas/manual/guides/custom-actions/) |
 | Look up a preference or a key | [Settings](/Dioptas/manual/reference/settings/) and [Shortcuts](/Dioptas/manual/reference/shortcuts/) |
@@ -44,7 +45,7 @@ Calibration, Mask, Integration and Map work on the same image, calibration and m
 
 ## About the screenshots
 
-Every screenshot shows the real application, driven through its own controls. Most use the CeO₂ calibrant image recorded on a Pilatus 1M detector that ships with Dioptas as its example. The Batch and Map pages use nine images from a small Fe₃O₄ scan, and the Single Crystal XRD page uses a synthetic rotation scan. Captions say which. Dioptas has one dark appearance, so the screenshots are the same in the manual's light and dark themes. Click a screenshot to enlarge it.
+Every screenshot shows the real application, driven through its own controls. Most use the CeO₂ calibrant image recorded on a Pilatus 1M detector (`tests/data/CeO2_Pilatus1M.tif` in the source repository). The Batch and Map pages use nine images from a small Fe₃O₄ scan, and the Single Crystal XRD page uses a synthetic rotation scan. Captions say which. Dioptas has one dark appearance, so the screenshots are the same in the manual's light and dark themes. Click a screenshot to enlarge it.
 
 ## Scope of this edition
 

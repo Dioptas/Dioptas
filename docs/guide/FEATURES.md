@@ -32,7 +32,7 @@ documents the corrected profile/scaling reduction and its supported scope. See t
 [consolidation record](../history/RUST_DESKTOP_CONSOLIDATION.md) for branch history and
 verification.
 
-The desktop uses Dioptrin **0.20.2** and `dioptrin-io` **0.4.4**, locked in `Cargo.lock`. It includes native
+The desktop uses Dioptrin **0.20.3**, `phasesmith` **0.9.0**, `peritheos` **0.18.0**, and `dioptrin-io` **0.4.4**, locked in `Cargo.lock`. It includes native
 pyFAI-compatible full pixel splitting for both 1D patterns and cakes, zero-interaction automatic calibration, single- and multi-configuration detector distortion correction, automatic tiled-detector gap masking, and optional Metal/CUDA GPU integration. Massif
 picking retains full-resolution samples and reuses preprocessing across clicks;
 see [Massif performance and numerical checks](../performance/MASSIF_PERFORMANCE.md) and
@@ -95,7 +95,7 @@ through the existing controls, including per-configuration persistence and histo
 The separate [LA Cosmic action](../parity/NATIVE_LACOSMIC_PARITY.md) is now native as well,
 with Cosmic Removal in the Mask panel, two passes, Undo/Redo and cancellation.
 
-HDF5 files expose an **Image source** selector in Calibration → Image and
+HDF5 files expose an **Image source** selector in Calibration → Calibrate and
 Integration → Image. It lists supported scalar planes/stacks with frame counts
 and dimensions. Switching retains the current frame, clamped to a shorter source,
 and updates the image and integrated results together. Recognized Eiger/LImA/Lambda

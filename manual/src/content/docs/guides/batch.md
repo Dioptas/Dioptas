@@ -24,6 +24,7 @@ Top row, from the left: load raw or processed data, step to the previous or next
 | **3D** | The same data as a surface |
 | Phases icon | Show the loaded [phases](/Dioptas/manual/integration/phases/) on the overview |
 | **Waterfall** | Send the frames to the pattern plot as stacked overlays |
+| **Send batch to Glassure** *(Web / JupyterLab)* | Transfer the integrated series directly to Glassure — see [JupyterLab and Web](/Dioptas/manual/guides/jupyterlab/#glassure-live-data-bridge) |
 | Options icon | Normalization and range settings |
 | Dock icon | Dock Batch below the image in the main window |
 

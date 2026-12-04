@@ -17,6 +17,7 @@ Open Settings with the gear at the bottom of the left sidebar, or Ctrl/⌘ + , a
 | **Processing workers** | Number of CPU workers shared by integration, background processing and image preparation. **Automatic** is the default; the line below shows how many cores are used |
 | **Check for updates automatically** | Installed releases look for a new version shortly after start and a few times a day. Switch it off on computers without internet access or with managed installations |
 | **Check for updates** | Look now |
+| **Glassure** *(Web / JupyterLab)* | Choose how the [Glassure live data bridge](/Dioptas/manual/guides/jupyterlab/#glassure-live-data-bridge) connects (**Auto (JupyterLab)**, **Glassure Web**, **Custom URL**, or **Disabled**) |
 
 A new version is downloaded only when you choose to, and installed when you restart. When one is available, a download button appears above the Settings gear. Development and preview builds do not update themselves; the page says so.
 

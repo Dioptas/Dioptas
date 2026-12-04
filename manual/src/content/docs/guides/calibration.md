@@ -23,7 +23,7 @@ Open a calibrant image in the **Calibrate** tab. Dioptas auto-detects known cali
 | **Calibrant**, folder button | Select a built-in calibrant or load a custom `.D` or `.cif` file |
 | **Detector**, **Pixel width / height** | Choose a known detector or **Custom** pixel size in µm |
 | **Wavelength / Energy**, **Distance** | Set the X-ray wavelength (or energy in keV) and approximate starting distance |
-| **Auto calibrate** | Automatically find rings, identify indices and refine the full geometry in one step |
+| **Auto calibrate** | Automatically find rings, identify indices and refine the full geometry across all visible detector rings in one step |
 
 Check the pixel size and wavelength before running **Auto calibrate**. A wrong pixel size does not stop the fit; it gives a wrong distance. If the wavelength is off, Dioptas reports a wavelength-mismatch diagnostic after calibration.
 
@@ -35,7 +35,7 @@ The readout and the peak table count image rows downward from the top.
 
 *Validation of the CeO₂ fit. The numbered lines are the calibrant reflections.*
 
-**Validate** shows the image with the ring overlay, the cake and the integrated pattern together. Look for:
+**Validate** shows the image with the ring overlay, the cake and the integrated pattern together, with a draggable divider between the validation images and the pattern. Look for:
 
 - rings that lie on the calibrant lines all the way around the image;
 - straight, vertical lines in the cake. Wavy lines mean the center, tilt or detector distortion is off;
