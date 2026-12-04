@@ -415,6 +415,14 @@
   padding-bottom: 0;
   white-space: nowrap;
 }
+.configuration-controls .configuration-action-icon {
+  width: 30px;
+  min-width: 30px;
+  padding: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
 .configuration-controls input {
   width: 180px;
 }

@@ -1,5 +1,6 @@
 import { operationPayload, type OperationCall } from "./commandDispatch";
 import type { CommandPayload } from "./commandContracts";
+import { Copy, Pencil, Plus, Trash2 } from "lucide-react";
 import { Button, Input, Select } from "./ui";
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import type { State } from "./types";
@@ -226,34 +227,43 @@ export function ConfigurationControls({
         ) : (
           <>
             <Button
+              className="configuration-action-icon"
+              aria-label="Add"
               disabled={!ready}
               onClick={() => action("add")}
-              title="Start with the current processed image and calibration, using default settings"
+              title="Add configuration (starts with current processed image and calibration, default settings)"
             >
-              Add
+              <Plus size={16} />
             </Button>
             <Button
+              className="configuration-action-icon"
+              aria-label="Duplicate"
               disabled={!ready}
               onClick={() => action("duplicate")}
-              title="Copy this configuration, including its masks and processing settings"
+              title="Duplicate configuration (copies masks and processing settings)"
             >
-              Duplicate
+              <Copy size={15} />
             </Button>
             <Button
+              className="configuration-action-icon"
+              aria-label="Rename"
               disabled={!ready}
               onClick={() => {
                 setName(label);
                 setEditing(true);
               }}
+              title="Rename configuration"
             >
-              Rename
+              <Pencil size={15} />
             </Button>
             <Button
+              className="configuration-action-icon"
+              aria-label="Remove"
               disabled={!ready || labels.length < 2}
               onClick={() => setConfirmRemove(true)}
               title="Remove the selected configuration"
             >
-              Remove
+              <Trash2 size={15} />
             </Button>
           </>
         )}
