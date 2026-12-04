@@ -183,13 +183,24 @@ fn out_of_bounds_mask_shapes_and_strokes_clip_to_detector() {
     assert_eq!(off.result["state"]["maskedPixels"], 4);
 
     call(&mut s, "clear_mask", json!({}));
-    // Circle centered outside (-1, 1) with radius 2.5 overlaps detector column 0..=1.
+    // Circle centered outside (-1.5, 1.0) -> floor (-2, 1), radius floor(2.5) = 2:
+    // distance^2 < 4 for col >= 0 requires (c + 2)^2 + (r - 1)^2 < 4, which has no c >= 0 pixels
+    // (whereas trunc() would wrongly place center at -1 and mask col 0!).
+    let circ_miss = call(
+        &mut s,
+        "mask_edit",
+        json!({"operation":"circle","points":[[-1.5,1.0],[1.0,1.0]]}),
+    );
+    assert_eq!(circ_miss.result["state"]["maskedPixels"], 0);
+
+    // Circle centered at (-0.5, 1.0) -> floor (-1, 1), radius 2:
+    // (c + 1)^2 + (r - 1)^2 < 4 masks col 0 for r in {0, 1, 2} (exact count = 3).
     let circ = call(
         &mut s,
         "mask_edit",
-        json!({"operation":"circle","points":[[-1,1],[1.5,1]]}),
+        json!({"operation":"circle","points":[[-0.5,1.0],[1.5,1.0]]}),
     );
-    assert!(circ.result["state"]["maskedPixels"].as_u64().unwrap() > 0);
+    assert_eq!(circ.result["state"]["maskedPixels"], 3);
 
     call(&mut s, "clear_mask", json!({}));
     // Polygon with all vertices outside the detector covers the entire 5x8 detector.
@@ -201,13 +212,14 @@ fn out_of_bounds_mask_shapes_and_strokes_clip_to_detector() {
     assert_eq!(poly.result["state"]["maskedPixels"], 40);
 
     call(&mut s, "clear_mask", json!({}));
-    // Brush stroke centered outside (-1, 1) with radius 2.0 paints pixels inside the detector.
+    // Brush stroke centered outside (-1.0, 1.0) with radius 2.0:
+    // (c + 1)^2 + (r - 1)^2 <= 4 masks (r, c) in {(0,0),(1,0),(2,0),(1,1)} -> exact count = 4.
     let stroke = call(
         &mut s,
         "mask_stroke",
         json!({"points":[[-1.0,1.0]],"radius":2.0,"erase":false}),
     );
-    assert!(stroke.result["state"]["maskedPixels"].as_u64().unwrap() > 0);
+    assert_eq!(stroke.result["state"]["maskedPixels"], 4);
 }
 
 #[test]

@@ -420,3 +420,82 @@ fn individual_and_combined_cake_clicks_respect_radial_units_and_preserve_inspect
         }
     }
 }
+
+#[test]
+fn combined_pattern_and_cake_caches_invalidate_on_mask_errors_and_geometry_changes() {
+    for method in ["pyfai", "polygon"] {
+        let temp = tempfile::tempdir().unwrap();
+        let source_a = temp.path().join("det_a.tif");
+        let source_b = temp.path().join("det_b.tif");
+        image(&source_a, [24, 32], 10);
+        image(&source_b, [24, 32], 500);
+        let mut s = Session::new(root());
+        call(&mut s, "open_image", json!({"path": source_a}));
+        call(
+            &mut s,
+            "manual_geometry",
+            json!({"convention":"pyfai","values":{
+                "dist":0.15,"poni1":0.0012,"poni2":0.0016,"rot1":0.,"rot2":0.,"rot3":0.,
+                "wavelength":4e-11,"pixel1":0.0001,"pixel2":0.0001,"polarization_factor":0.99
+            }}),
+        );
+        call(
+            &mut s,
+            "integration_settings",
+            json!({"bins":24,"cake_bins":12,"method":method,"poisson_errors":false}),
+        );
+        call(&mut s, "configuration", json!({"operation":"duplicate"}));
+        call(&mut s, "open_image", json!({"path": source_b}));
+        let combined = call(
+            &mut s,
+            "combination_settings",
+            json!({"patterns":true,"cakes":true}),
+        );
+        let base_y = combined.result["pattern"]["y"].clone();
+        let base_cake_id = combined.result["cake"]["bufferId"].clone();
+        assert!(combined.result["pattern"]["sigma"].is_null());
+
+        // Switching configurations with unchanged inputs hits the pattern cache and keeps y identical.
+        let switched = call(
+            &mut s,
+            "configuration",
+            json!({"operation":"select","index":0}),
+        );
+        assert_eq!(switched.result["pattern"]["y"], base_y);
+        assert_eq!(switched.result["cake"]["bufferId"], base_cake_id);
+
+        // Masking detector 1 must invalidate both combined pattern and combined cake caches.
+        let masked = call(
+            &mut s,
+            "mask_edit",
+            json!({"operation":"rectangle","points":[[0,0],[32,24]]}),
+        );
+        assert_ne!(masked.result["pattern"]["y"], base_y);
+        assert_ne!(masked.result["cake"]["bufferId"], base_cake_id);
+
+        // Enabling poisson_errors after a cached errors-off combined pattern must produce sigma.
+        let with_errors = call(
+            &mut s,
+            "integration_settings",
+            json!({"poisson_errors":true}),
+        );
+        let sigma = with_errors.result["pattern"]["sigma"].as_array().unwrap();
+        assert_eq!(
+            sigma.len(),
+            with_errors.result["pattern"]["y"].as_array().unwrap().len()
+        );
+        assert!(sigma.iter().any(|v| v.as_f64().unwrap_or(0.0) > 0.0));
+
+        // Changing detector geometry must recompute cached radial coverage.
+        let before_x = with_errors.result["pattern"]["x"].clone();
+        let moved_geom = call(
+            &mut s,
+            "manual_geometry",
+            json!({"convention":"pyfai","values":{
+                "dist":0.08,"poni1":0.0012,"poni2":0.0016,"rot1":0.,"rot2":0.,"rot3":0.,
+                "wavelength":4e-11,"pixel1":0.0001,"pixel2":0.0001,"polarization_factor":0.99
+            }}),
+        );
+        assert_ne!(moved_geom.result["pattern"]["x"], before_x);
+    }
+}
