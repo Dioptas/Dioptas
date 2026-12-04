@@ -70,7 +70,7 @@ fn kernel(kind: &str, p: &Value) -> Result<Kernel, String> {
             let d_azi = azi - rotation;
             let c0 = tilt_cos * tth_cos + tilt_sin * tth_sin * d_azi.cos();
             let flat_cos = c0.abs().max(1e-10);
-            let cosine = if !curved {
+            let cosine = if !curved || c0 <= 0.0 {
                 flat_cos
             } else {
                 let sin_sq = (1.0 - c0 * c0).max(0.0);
@@ -105,7 +105,8 @@ fn kernel(kind: &str, p: &Value) -> Result<Kernel, String> {
                     }
                 }
             };
-            (-mu * thickness / cosine).exp()
+            let outgoing = mu / cosine;
+            (-outgoing * thickness).max(-30.0).exp()
         }))
     } else if kind == "cbn" {
         let diam = n("diamond_thickness");

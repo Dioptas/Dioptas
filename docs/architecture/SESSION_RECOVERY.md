@@ -19,8 +19,7 @@ view parameters (`img_mode`, docking/layout and calibration convention).
 The native checkpoint is **`recovery/native-session-v1.dio` under Tauri's
 application-data directory**, resolved through the application's identifier.
 `DIOPTAS_RECOVERY_DIRECTORY` overrides the containing directory for isolated
-testing. Smoke/example modes and the explicit Python comparison backend disable
-native recovery. This implementation never probes, overwrites, migrates or
+testing. Smoke-test mode disables native recovery. This implementation never probes, overwrites, migrates or
 consumes Qt's `~/.Dioptas/config.dio` or `working_directories.json`.
 
 The checkpoint uses the existing owned-data native format-2 project writer.

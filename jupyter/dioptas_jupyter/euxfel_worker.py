@@ -23,9 +23,23 @@ from typing import Any
 
 import numpy as np
 
-try:
-    import extra_data
-except ImportError:
+_EUXFEL_EXP_ROOT = Path("/gpfs/exfel/exp")
+
+
+def _is_euxfel_environment() -> bool:
+    """Only expose EuXFEL EXtra-data UI when running on EuXFEL Maxwell (GPFS
+    mounted at /gpfs/exfel/exp) or explicitly enabled via DIOPTAS_EUXFEL_ENABLE=1."""
+    if os.environ.get("DIOPTAS_EUXFEL_ENABLE") == "1":
+        return True
+    return _EUXFEL_EXP_ROOT.is_dir()
+
+
+if _is_euxfel_environment():
+    try:
+        import extra_data
+    except ImportError:
+        extra_data = None  # type: ignore[assignment]
+else:
     extra_data = None  # type: ignore[assignment]
 
 _PP_RE = re.compile(
@@ -106,7 +120,6 @@ _MAX_TEMP_FILES = 16
 _SIBLING_RUNS_TTL_SEC = 15.0
 _INSPECT_CACHE_TTL_SEC = 5.0
 _PREFER_RAW_FAST_PROC_H5_THRESHOLD = 8
-_EUXFEL_EXP_ROOT = Path("/gpfs/exfel/exp")
 
 
 def _close_run_obj(obj: Any) -> None:
@@ -175,14 +188,6 @@ def _open_extra_data_run(
             except FileNotFoundError:
                 continue
         raise first_err
-
-
-def _is_euxfel_environment() -> bool:
-    """Only expose EuXFEL EXtra-data UI when running on EuXFEL Maxwell (GPFS
-    mounted at /gpfs/exfel/exp) or explicitly enabled via DIOPTAS_EUXFEL_ENABLE=1."""
-    if os.environ.get("DIOPTAS_EUXFEL_ENABLE") == "1":
-        return True
-    return _EUXFEL_EXP_ROOT.is_dir()
 
 
 def _run_dir_snapshot(run_dir: Path) -> tuple[int, int, float] | None:
@@ -1119,6 +1124,7 @@ class EuxfelSession:
         self.proposal: int | None = None
         self.run_number: int | None = None
         self.latest_seen_run: int | None = None
+        self._latest_scope: tuple[int | None, str, str | None] | None = None
         self._pending_snapshots: dict[int, tuple[int, int]] = {}
         self._failed_runs: dict[int, tuple[tuple[int, int], int, str]] = {}
         self.data_type: str = "all"
@@ -2826,8 +2832,18 @@ class EuxfelSession:
             self._restore_state(snap)
             raise
 
-        # Commit succeeded: now advance latest_seen_run and close the previous run.
-        if self.run_number is not None:
+        # Commit succeeded: now advance latest_seen_run (resetting on scope change) and close previous run.
+        scope = (
+            self.proposal,
+            self.data_type,
+            str(self.run_dir.parent) if self.run_dir is not None else None,
+        )
+        if scope != self._latest_scope:
+            self._latest_scope = scope
+            self.latest_seen_run = self.run_number
+            self._pending_snapshots.clear()
+            self._failed_runs.clear()
+        elif self.run_number is not None:
             if self.latest_seen_run is None or self.run_number > self.latest_seen_run:
                 self.latest_seen_run = self.run_number
             self._failed_runs.pop(self.run_number, None)

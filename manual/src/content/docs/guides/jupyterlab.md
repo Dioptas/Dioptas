@@ -76,7 +76,7 @@ In browser mode, native OS file pickers are replaced by the **Server File Dialog
 Each browser tab connects to a pooled `dioptas-processor` session identified by the `?session=<id>` URL query parameter (alphanumeric, `-`, and `_`, up to 64 characters; defaults to `default`):
 
 - **Instant tab reloads**: reloading a tab reconnects to its live `dioptas-processor` in memory without losing calibration, mask, overlays, or loaded images. Use different `?session=...` values in separate tabs to keep independent workspaces.
-- **Automatic recovery checkpoints**: when a tab disconnects, when an idle session is evicted, or when `dioptas-web` receives `SIGTERM`/`SIGINT` (for example during a JupyterHub server restart), `dioptas-web` writes a `.dio` recovery checkpoint to `$XDG_CACHE_HOME/dioptas-web/session_<id>.dio` (defaulting to `~/.cache/dioptas-web/`, with owner-only `0700`/`0600` permissions) and restores it automatically on the next connect.
+- **Automatic recovery checkpoints**: when a tab disconnects, when an idle session is evicted, or when `dioptas-web` receives `SIGTERM`/`SIGINT` (for example during a JupyterHub server restart), `dioptas-web` writes a `.dio` recovery checkpoint to `$XDG_CACHE_HOME/dioptas-web/session_<id>.dio` (defaulting to `~/.cache/dioptas-web/`, with owner-only `0700`/`0600` permissions) and restores it automatically on the next connect. Up to 24 recent checkpoints (within 7 days) are retained; older files are pruned automatically.
 - **Session pool limits**: up to **8** concurrent sessions are kept in memory. Disconnected sessions are evicted after **30 minutes** of inactivity, or least-recently-used when the pool is full.
 
 ## EuXFEL / Maxwell integration
@@ -87,6 +87,20 @@ When running on EuXFEL Maxwell (with `/gpfs/exfel/exp` mounted) and `extra-data`
 - **Testing outside Maxwell**: set `DIOPTAS_EUXFEL_ENABLE=1` (or pass `--euxfel` to `dioptas-web`) to enable the EuXFEL UI when `/gpfs/exfel/exp` is not present.
 - **Opening runs**: in the Server File Dialog, switch to the EuXFEL run picker to list runs for a proposal (`proc` or `raw`), open a run directory directly, or click **Open Latest**.
 - **`EuxfelRunBar`**: once a run is open, a compact in-flow top bar lets you step runs, jump to or poll for the latest settled run (**Auto-latest**, waiting for HDF5 writes to settle before loading), switch multi-pulse handling (`step`, `mean`, or `sum`), and filter trains using HED pulse-picker transitions (channel, train offset, and neighbor window).
+
+## Glassure live data bridge
+
+When running in Web or JupyterLab mode, Dioptas can stream integrated patterns and Batch series directly into [Glassure](https://github.com/CPrescher/Glassure) in full 64-bit precision without writing intermediate files:
+
+- **Toolbar controls**: use **Glassure** (or **Glassure · Live** when connected) above the Pattern plot to **Send to Glassure (Sample)**, **Send as Background**, **Send Sample + Background (Unsubtracted)**, or toggle **Auto-sync** so Glassure updates automatically as you step frames or adjust calibration/mask/integration settings. In the Batch view, **Send batch to Glassure** transfers the active series.
+- **Target configuration**: configure the Glassure target in **Settings → General → Glassure**:
+  - **Auto (JupyterLab)**: checks for a sibling same-origin Glassure instance (`../glassure/api/health`) and communicates via `BroadcastChannel`, falling back to Glassure Web if unavailable.
+  - **Glassure Web (`glassure.vercel.app`)** or **Custom URL**: opens Glassure in a linked browser tab and streams Float64 arrays via `window.postMessage`.
+  - **Disabled**: hides the Glassure toolbar controls.
+
+## JupyterLab Launcher extension
+
+The `dioptas-jupyter` package ships a prebuilt JupyterLab extension (`dioptas-jupyter-labextension`) that registers **Dioptas** in the Launcher, **File → New**, and the Command Palette under **X-ray Analysis**. Set `DIOPTAS_SERVER_PROXY_LAUNCHER=1` in the Jupyter server environment to fall back to `jupyter-server-proxy`'s built-in launcher tile instead.
 
 ## Standalone web mode
 
@@ -134,6 +148,7 @@ cargo run --release -p dioptas-web -- --port 8080
 | `DIOPTAS_EUXFEL_ENABLE` | `--euxfel` | Force-enable EuXFEL EXtra-data integration outside `/gpfs/exfel/exp`. |
 | `DIOPTAS_EUXFEL_PYTHON` | `--euxfel-python <PATH>` | Python interpreter with `extra_data` installed. |
 | `DIOPTAS_EUXFEL_WORKER` | `--euxfel-worker <PATH>` | Explicit path to `euxfel_worker.py`. |
+| `DIOPTAS_SERVER_PROXY_LAUNCHER` | — | Set to `1` to use `jupyter-server-proxy`'s launcher tile instead of `dioptas-jupyter-labextension`. |
 | `DIOPTAS_WEB_TRACE` | — | When set, logs per-action processing, encoding, and transfer timings to stderr. |
 
 ## Troubleshooting

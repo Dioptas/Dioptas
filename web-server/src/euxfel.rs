@@ -119,11 +119,15 @@ impl EuxfelWorker {
             .worker_script
             .as_ref()
             .ok_or("EuXFEL worker script is not configured.")?;
-        let mut child = Command::new(python)
-            .arg(script)
+        let mut cmd = Command::new(python);
+        cmd.arg(script)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::inherit())
+            .stderr(Stdio::inherit());
+        if config.enabled {
+            cmd.env("DIOPTAS_EUXFEL_ENABLE", "1");
+        }
+        let mut child = cmd
             .spawn()
             .map_err(|e| format!("Cannot start EXtra-data worker: {e}"))?;
         let stdin = child.stdin.take().ok_or("Missing worker stdin")?;

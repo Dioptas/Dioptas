@@ -13,6 +13,7 @@ The pattern plot shows the integration of the current image. Its controls are in
 | Figure icon | Open **Export pattern figure** |
 | **As Overlay** | Keep the current pattern as an [overlay](/Dioptas/manual/integration/overlays/) |
 | Background icon | Use the current pattern as the background (**As Bkg**) |
+| **Glassure** *(Web / JupyterLab)* | Send the pattern (sample, background, or unsubtracted sample + background) to Glassure, or toggle live **Auto-sync** — see [JupyterLab and Web](/Dioptas/manual/guides/jupyterlab/#glassure-live-data-bridge) |
 | Calibration name, right | The loaded calibration. Click it to load another `.poni` |
 
 ## Beside the plot

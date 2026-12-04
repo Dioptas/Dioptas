@@ -59,6 +59,16 @@ fn deserialize_corrections<'de, D: serde::Deserializer<'de>>(
     deserializer: D,
 ) -> Result<Value, D::Error> {
     let mut corrections = <Value as serde::Deserialize>::deserialize(deserializer)?;
+    if let (Some(map), Ok(Value::Object(defaults))) = (
+        corrections.as_object_mut(),
+        serde_json::from_str::<Value>(include_str!("correction_defaults.json")),
+    ) {
+        for (kind, default_entry) in defaults {
+            if map.get(&kind).is_none_or(Value::is_null) {
+                map.insert(kind, default_entry);
+            }
+        }
+    }
     for section in ["parameters", "fields"] {
         if let Some(values) = corrections["oiadac"][section].as_object_mut() {
             values.remove("tilt");
@@ -635,7 +645,7 @@ impl Processing {
         if enabled && !calibrated {
             return Err("Load an image and calibration first.".into());
         }
-        let entry = &mut self.corrections[kind];
+        let mut entry = self.corrections[kind].clone();
         if let Some(values) = args.get("parameters") {
             for (key, value) in values
                 .as_object()
@@ -725,14 +735,14 @@ impl Processing {
             let min_half = 0.5 * width.min(height);
             if corner_r > min_half {
                 return Err(
-                    "Corner radius must not exceed half of the smaller aperture dimension.".into(),
+                    "Corner radius must not exceed half of the smaller aperture dimension (reduce corner radius first).".into(),
                 );
             }
             let area = width * height - (4.0 - std::f64::consts::PI) * corner_r * corner_r;
             let eq_radius = (area / std::f64::consts::PI).sqrt();
             if bulge.abs() > eq_radius {
                 return Err(
-                    "Center bulge magnitude must not exceed the equivalent aperture radius.".into(),
+                    "Center bulge magnitude must not exceed the equivalent aperture radius (reduce bulge first).".into(),
                 );
             }
             if bulge >= distance {
@@ -746,6 +756,7 @@ impl Processing {
             );
         }
         entry["enabled"] = json!(enabled);
+        self.corrections[kind] = entry;
         self.cache = None;
         Ok(())
     }
@@ -1382,14 +1393,17 @@ mod tests {
             assert!((v - expected_normal).abs() < 1e-12);
         }
 
-        // 4. Parameter validation rejects impossible apertures and spherical caps.
+        // 4. Parameter validation rejects impossible apertures and spherical caps
+        //    without mutating existing correction state.
         let mut proc = Processing::default();
+        let before = proc.corrections["window"].clone();
         assert!(proc
             .correction(
                 &json!({"kind":"window","enabled":true,"parameters":{"aperture_width":200.0,"aperture_height":200.0,"corner_radius":120.0}}),
                 true
             )
             .is_err());
+        assert_eq!(proc.corrections["window"], before);
         let mut proc = Processing::default();
         assert!(proc
             .correction(
@@ -1404,5 +1418,54 @@ mod tests {
                 true
             )
             .is_err());
+        // 5. Deserializing legacy Processing without "window" backfills defaults cleanly.
+        let mut legacy = serde_json::to_value(Processing::default()).unwrap();
+        legacy["corrections"]
+            .as_object_mut()
+            .unwrap()
+            .remove("window");
+        let mut restored: Processing = serde_json::from_value(legacy).unwrap();
+        assert!(restored.corrections["window"].is_object());
+        assert!(
+            restored
+                .correction(&json!({"kind": "window", "enabled": true}), true)
+                .is_ok()
+        );
+
+        // 6. Negative-bulge backscattering rays (c0 <= 0) fall back to flat_cos instead of
+        //    intersecting the imaginary back hemisphere behind the sample.
+        let back_win = json!({
+            "thickness": 0.5, "absorption_coefficient": 1.28,
+            "distance": 250.0, "aperture_width": 430.0, "aperture_height": 430.0,
+            "corner_radius": 50.0, "bulge": -100.0,
+            "window_tilt": 0.0, "window_rotation": 0.0
+        });
+        let back_tth = 160.0_f64.to_radians();
+        let t_back =
+            crate::analytical_absorption::build("window", &back_win, &[back_tth], &[0.0], &control)
+                .unwrap()[0];
+        let expected_flat_back = (-1.28 * 0.5 / back_tth.cos().abs()).exp();
+        assert!((t_back - expected_flat_back).abs() < 1e-12);
+
+        // 7. Grazing incidence inside a strongly curved window remains finite and strictly positive.
+        let grazing_win = json!({
+            "thickness": 0.5, "absorption_coefficient": 1.28,
+            "distance": 250.0, "aperture_width": 430.0, "aperture_height": 430.0,
+            "corner_radius": 0.0, "bulge": 240.0,
+            "window_tilt": 0.0, "window_rotation": 0.0
+        });
+        let radius = (430.0_f64 * 430.0 / std::f64::consts::PI).sqrt();
+        let rc = (radius * radius + 240.0 * 240.0) / 480.0;
+        let dc = 250.0 + (radius * radius - 240.0 * 240.0) / 480.0;
+        let tangent_tth = (rc / dc).asin() - 1e-7;
+        let t_grazing = crate::analytical_absorption::build(
+            "window",
+            &grazing_win,
+            &[tangent_tth],
+            &[0.0],
+            &control,
+        )
+        .unwrap()[0];
+        assert!(t_grazing.is_finite() && t_grazing > 0.0 && (t_grazing * t_grazing) > 0.0);
     }
 }

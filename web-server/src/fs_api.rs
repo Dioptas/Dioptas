@@ -199,11 +199,12 @@ fn validate_path_within_root_with_base(
         return Ok(resolved);
     }
 
-    // Target does not exist yet: walk up to the deepest existing ancestor,
-    // rejecting any `..` components in the non-existent tail.
+    // Target does not exist yet: walk up to the deepest existing ancestor (using
+    // symlink_metadata so dangling symlinks are not skipped), rejecting any `..`
+    // components in the non-existent tail.
     let mut existing = abs_target.as_path();
     let mut tail = Vec::new();
-    while !existing.exists() {
+    while existing.symlink_metadata().is_err() {
         let Some(name) = existing.file_name() else {
             return Err((
                 StatusCode::FORBIDDEN,
@@ -296,13 +297,18 @@ pub fn validate_ws_payload_paths(payload: &serde_json::Value, root: &Path) -> Re
                         }
                         serde_json::Value::Array(arr) => {
                             for item in arr {
-                                if let Some(s) = item.as_str()
-                                    && !s.trim().is_empty()
-                                {
-                                    validate_path_within_root_with_base(s.trim(), base, root)
-                                        .map_err(|(_, msg)| msg)?;
+                                if let Some(s) = item.as_str() {
+                                    if !s.trim().is_empty() {
+                                        validate_path_within_root_with_base(s.trim(), base, root)
+                                            .map_err(|(_, msg)| msg)?;
+                                    }
+                                } else {
+                                    validate_ws_payload_paths(item, root)?;
                                 }
                             }
+                        }
+                        serde_json::Value::Object(_) => {
+                            validate_ws_payload_paths(value, root)?;
                         }
                         _ => {}
                     }
@@ -809,6 +815,24 @@ mod tests {
         assert!(!missing_stat.exists && !missing_stat.is_file && !missing_stat.is_dir);
         let outside_err = stat_path_blocking(&cfg, outside_file.to_str().unwrap());
         assert_eq!(outside_err.unwrap_err().0, StatusCode::FORBIDDEN);
+
+        // Nested objects/arrays inside a WS_PATH_KEYS entry still enforce root jail.
+        let nested_bad = serde_json::json!({
+            "mask": { "path": outside_file.to_str().unwrap() }
+        });
+        assert!(validate_ws_payload_paths(&nested_bad, &root).is_err());
+
+        // Dangling symlinks inside root pointing outside must be rejected.
+        #[cfg(unix)]
+        {
+            let dangling = root.join("dangling_out");
+            std::os::unix::fs::symlink(outside.join("missing_dir"), &dangling).unwrap();
+            let via_dangling = dangling.join("escape.txt");
+            assert!(
+                validate_path_within_root(via_dangling.to_str().unwrap(), &root).is_err(),
+                "dangling symlink pointing outside root must not bypass jail"
+            );
+        }
 
         let _ = fs::remove_dir_all(&base);
     }

@@ -618,6 +618,7 @@ export function useGlassureBridge({
         autoSyncRef.current &&
         epoch === syncEpochRef.current &&
         desiredSignatureRef.current &&
+        desiredSignatureRef.current !== signature &&
         desiredSignatureRef.current !== lastSyncedSignatureRef.current
       ) {
         if (debounceTimerRef.current) {

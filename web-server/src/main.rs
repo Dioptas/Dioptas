@@ -42,12 +42,17 @@ use tokio::sync::mpsc;
 
 const MAX_SESSIONS: usize = 8;
 const SESSION_IDLE_TTL: Duration = Duration::from_secs(30 * 60);
+const SESSION_SWEEP_INTERVAL: Duration = Duration::from_secs(60);
+const CHECKPOINT_MAX_FILES: usize = 24;
+const CHECKPOINT_MAX_AGE: Duration = Duration::from_secs(7 * 24 * 60 * 60);
+const WS_MAX_INFLIGHT_REQUESTS: usize = 16;
 const SESSION_COOKIE_NAME: &str = "dioptas_web_token";
 
 struct LiveSession {
     processor: Arc<ProcessorSession>,
     euxfel: Arc<euxfel::EuxfelSessionBridge>,
     checkpoint_path: Option<PathBuf>,
+    checkpoint_lock: Arc<tokio::sync::Mutex<()>>,
     active_connections: AtomicUsize,
     last_activity: Mutex<Instant>,
 }
@@ -94,14 +99,69 @@ impl Drop for SessionLease {
 
 struct SessionPool {
     sessions: Mutex<HashMap<String, Arc<LiveSession>>>,
+    checkpoint_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     checkpoint_dir: Option<PathBuf>,
 }
 
 impl SessionPool {
     fn new(checkpoint_dir: Option<PathBuf>) -> Self {
+        if let Some(dir) = &checkpoint_dir {
+            Self::prune_checkpoints(dir);
+        }
         Self {
             sessions: Mutex::new(HashMap::new()),
+            checkpoint_locks: Mutex::new(HashMap::new()),
             checkpoint_dir,
+        }
+    }
+
+    fn checkpoint_lock_for(&self, key: &str) -> Arc<tokio::sync::Mutex<()>> {
+        let mut locks = self.checkpoint_locks.lock().unwrap();
+        locks
+            .entry(key.to_owned())
+            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+            .clone()
+    }
+
+    fn sweep_idle(&self) {
+        let evicted = {
+            let mut map = self.sessions.lock().unwrap();
+            Self::sweep_map(&mut map, SESSION_IDLE_TTL)
+        };
+        Self::close_evicted_async(evicted, true);
+        if let Ok(mut locks) = self.checkpoint_locks.lock() {
+            locks.retain(|_, lock| Arc::strong_count(lock) > 1);
+        }
+    }
+
+    fn prune_checkpoints(dir: &Path) {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return;
+        };
+        let now = std::time::SystemTime::now();
+        let mut files: Vec<(PathBuf, std::time::SystemTime)> = entries
+            .filter_map(|e| e.ok())
+            .filter_map(|e| {
+                let path = e.path();
+                let name = path.file_name()?.to_str()?;
+                if !(name.starts_with("session_") && name.ends_with(".dio")) {
+                    return None;
+                }
+                let modified = e.metadata().ok()?.modified().unwrap_or(now);
+                Some((path, modified))
+            })
+            .collect();
+        files.sort_by_key(|a| std::cmp::Reverse(a.1));
+        for (idx, (path, modified)) in files.into_iter().enumerate() {
+            let too_old = now
+                .duration_since(modified)
+                .map(|age| age > CHECKPOINT_MAX_AGE)
+                .unwrap_or(false);
+            if idx >= CHECKPOINT_MAX_FILES || too_old {
+                let _ = std::fs::remove_file(&path);
+                let history = path.with_extension("dio.history");
+                let _ = std::fs::remove_file(history);
+            }
         }
     }
 
@@ -186,24 +246,27 @@ impl SessionPool {
         Self::close_evicted_async(evicted, true);
 
         let checkpoint_path = self.checkpoint_path_for(key);
+        let checkpoint_lock = self.checkpoint_lock_for(key);
         let cfg = processor_cfg.clone();
         let processor = tokio::task::spawn_blocking(move || ProcessorSession::spawn(&cfg))
             .await
             .map_err(|e| e.to_string())??;
         let processor = Arc::new(processor);
 
-        // Restore persisted recovery checkpoint if present.
-        if let Some(path) = &checkpoint_path
-            && path.is_file()
-        {
-            let _ = processor
-                .call(
-                    "recovery_restore",
-                    json!({ "path": path.to_string_lossy() }),
-                    Vec::new(),
-                    None,
-                )
-                .await;
+        // Restore persisted recovery checkpoint if present, serialized against any
+        // in-flight eviction or disconnect checkpoint for the same session key.
+        if let Some(path) = &checkpoint_path {
+            let _guard = checkpoint_lock.lock().await;
+            if path.is_file() {
+                let _ = processor
+                    .call(
+                        "recovery_restore",
+                        json!({ "path": path.to_string_lossy() }),
+                        Vec::new(),
+                        None,
+                    )
+                    .await;
+            }
         }
 
         let euxfel = Arc::new(euxfel::EuxfelSessionBridge::new(euxfel_cfg.clone(), root));
@@ -211,6 +274,7 @@ impl SessionPool {
             processor,
             euxfel,
             checkpoint_path,
+            checkpoint_lock,
             active_connections: AtomicUsize::new(0),
             last_activity: Mutex::new(Instant::now()),
         });
@@ -266,6 +330,7 @@ impl SessionPool {
         let Some(path) = &live.checkpoint_path else {
             return;
         };
+        let _guard = live.checkpoint_lock.lock().await;
         if let Some(parent) = path.parent() {
             let _ = tokio::fs::create_dir_all(parent).await;
             #[cfg(unix)]
@@ -288,6 +353,9 @@ impl SessionPool {
             {
                 use std::os::unix::fs::PermissionsExt;
                 let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+            }
+            if let Some(parent) = path.parent() {
+                Self::prune_checkpoints(parent);
             }
         }
     }
@@ -761,7 +829,6 @@ fn action_supersedes_progressive(action: &str) -> bool {
             | "integration_correction_preload"
             | "integration_glassure_patterns"
             | "batch_glassure_profiles"
-            | "display_products"
     )
 }
 
@@ -1111,6 +1178,22 @@ fn check_ws_origin(
     };
 
     if auth.tcp_mode {
+        // Server-to-server proxies (such as `jupyter-server-proxy` over TCP on Windows
+        // or with DIOPTAS_WEB_TCP=1) authenticate with an explicit header token
+        // (`X-Dioptas-Token` / `Authorization: Bearer`) and forward the browser's
+        // Origin alongside X-Forwarded-Host.
+        let header_forwarded_matches = auth_source == AuthSource::Header
+            && headers
+                .get("x-forwarded-host")
+                .and_then(|v| v.to_str().ok())
+                .is_some_and(|raw| {
+                    raw.split(',').any(|h| {
+                        normalize_authority(h, default_port).is_some_and(|norm| norm == origin_host)
+                    })
+                });
+        if header_forwarded_matches {
+            return Ok(());
+        }
         if !is_host_allowed(&origin_host, &auth.allowed_hosts) {
             return Err((
                 StatusCode::FORBIDDEN,
@@ -1674,6 +1757,7 @@ async fn handle_socket(
     let progressive_gen = Arc::new(std::sync::atomic::AtomicU64::new(0));
     let progressive_msg_id = Arc::new(std::sync::atomic::AtomicU64::new(0x4000_0000));
     let progressive_send_lock = Arc::new(tokio::sync::Mutex::new(()));
+    let inflight_permits = Arc::new(tokio::sync::Semaphore::new(WS_MAX_INFLIGHT_REQUESTS));
 
     let writer = tokio::spawn(async move {
         while let Some(msg) = out_rx.recv().await {
@@ -1865,7 +1949,11 @@ async fn handle_socket(
                     let out_tx = out_tx.clone();
                     let action_name = req.action.clone();
                     let trace = std::env::var_os("DIOPTAS_WEB_TRACE").is_some();
+                    let Ok(permit) = inflight_permits.clone().acquire_owned().await else {
+                        break;
+                    };
                     tokio::spawn(async move {
+                        let _permit = permit;
                         let t_start = std::time::Instant::now();
                         let (packet, pass_gen) = run_euxfel_step(
                             euxfel_bridge,
@@ -1948,7 +2036,18 @@ async fn handle_socket(
                         "progress" | "integrate" | "display_products"
                     );
                 let trace = std::env::var_os("DIOPTAS_WEB_TRACE").is_some();
+                // Exempt out-of-band progress/cancel control requests from the in-flight
+                // permit semaphore so progress polling and cancellation can never stall.
+                let permit = if matches!(req.action.as_str(), "progress" | "cancel_refinement") {
+                    None
+                } else {
+                    match inflight_permits.clone().acquire_owned().await {
+                        Ok(p) => Some(p),
+                        Err(_) => break,
+                    }
+                };
                 tokio::spawn(async move {
+                    let _permit = permit;
                     let t_start = std::time::Instant::now();
                     let _step_guard = if needs_step_lock {
                         Some(euxfel_bridge_for_task.step_lock.lock().await)
@@ -2341,6 +2440,15 @@ async fn main() {
         .or_else(|| home_dir.as_ref().map(|h| h.join(".cache")))
         .map(|base| base.join("dioptas-web"));
     let sessions = Arc::new(SessionPool::new(checkpoint_dir));
+    let sweeper_sessions = sessions.clone();
+    tokio::spawn(async move {
+        let mut interval = tokio::time::interval(SESSION_SWEEP_INTERVAL);
+        interval.tick().await;
+        loop {
+            interval.tick().await;
+            sweeper_sessions.sweep_idle();
+        }
+    });
     let shutdown_sessions = sessions.clone();
 
     #[cfg(unix)]
@@ -2971,5 +3079,30 @@ mod tests {
         assert_eq!(f64_enc_len, f64_bytes.len());
         let body = &encoded[4 + enc_hdr_len..];
         assert_eq!(&body[f32_enc_len..f32_enc_len + f64_enc_len], f64_bytes);
+    }
+
+    #[test]
+    fn display_products_supersedes_progressive_and_header_proxy_allows_forwarded_origin() {
+        assert!(
+            action_supersedes_progressive("display_products"),
+            "snapshot-returning display_products must supersede in-flight progressive passes"
+        );
+        let auth = AuthConfig {
+            tcp_mode: true,
+            token: Some("secret".into()),
+            allowed_hosts: Vec::new(),
+        };
+        let mut headers = HeaderMap::new();
+        headers.insert(header::HOST, "127.0.0.1:8080".parse().unwrap());
+        headers.insert("x-forwarded-host", "hub.example.org".parse().unwrap());
+        headers.insert(header::ORIGIN, "https://hub.example.org".parse().unwrap());
+        assert!(
+            check_ws_origin(&headers, &auth, AuthSource::Header).is_ok(),
+            "TCP proxy with header token and matching X-Forwarded-Host should be allowed"
+        );
+        assert!(
+            check_ws_origin(&headers, &auth, AuthSource::Cookie).is_err(),
+            "Cookie auth in TCP mode must still reject non-allowlisted external origins"
+        );
     }
 }
