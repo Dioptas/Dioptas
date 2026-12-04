@@ -2252,7 +2252,7 @@ impl Session {
         #[cfg(feature = "dioptrin")]
         {
             if self.combination.cakes {
-                if self.combination.cake.is_none() {
+                if self.combination.cake.is_none() && self.combination_state()["ready"] == true {
                     self.refresh_combination()?;
                 }
                 return Ok(());

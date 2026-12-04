@@ -1238,8 +1238,28 @@ class EuxfelSession:
         self.active_config = snap["active_config"]
         self.config_states = snap["config_states"]
 
-    def _save_active_config(self) -> None:
+    def _save_active_config(self, *, force_run: bool = False) -> None:
         if not self.run_obj or not self.selected_source:
+            return
+        existing = self.config_states.get(self.active_config)
+        if not force_run and existing is not None and not self._config_matches_loaded_run(existing):
+            # Active config is currently showing a kept-previous-image run that does
+            # not match `self.run_obj`; preserve its saved run identity instead of
+            # overwriting it with the other configuration's loaded run.
+            updated = dict(existing)
+            updated.update(
+                {
+                    "selected_source": self.selected_source,
+                    "detector_lock": self.detector_lock,
+                    "locked_label": self.locked_label,
+                    "locked_calibrated": self.locked_calibrated,
+                    "auto_dark": dict(self.auto_dark),
+                    "pulse_mode": self.pulse_mode,
+                    "pp_config": dict(self.pp_config),
+                    "current_frame": self.current_frame,
+                }
+            )
+            self.config_states[self.active_config] = updated
             return
         self.config_states[self.active_config] = {
             "selected_source": self.selected_source,
@@ -2873,7 +2893,7 @@ class EuxfelSession:
             self._pending_snapshots.pop(self.run_number, None)
         if old_run is not None and old_run is not run_obj:
             _close_run_obj(old_run)
-        self._save_active_config()
+        self._save_active_config(force_run=True)
 
         if req.get("_syncCompanions", True):
             ex_meta = reply.get("euxfel") or {}
@@ -2897,9 +2917,10 @@ class EuxfelSession:
         cfg: dict[str, Any],
         *,
         root: Any,
-        frame: int,
+        frame: int | None = None,
         detector_lock: bool | None = None,
     ) -> dict[str, Any] | None:
+        target_frame = int(cfg.get("current_frame", 0)) if frame is None else int(frame)
         if cfg.get("proposal") is not None and cfg.get("run_number") is not None:
             open_req: dict[str, Any] = {
                 "proposal": cfg["proposal"],
@@ -2907,7 +2928,7 @@ class EuxfelSession:
                 "data": cfg.get("data_type") or self.data_type,
                 "root": root,
                 "source": self.selected_source,
-                "frame": frame,
+                "frame": target_frame,
                 "pulsePicker": dict(self.pp_config),
                 "autoDark": dict(self.auto_dark),
                 "pulseMode": self.pulse_mode,
@@ -2918,7 +2939,7 @@ class EuxfelSession:
                 "path": cfg["run_dir"],
                 "root": root,
                 "source": self.selected_source,
-                "frame": frame,
+                "frame": target_frame,
                 "pulsePicker": dict(self.pp_config),
                 "autoDark": dict(self.auto_dark),
                 "pulseMode": self.pulse_mode,

@@ -109,7 +109,9 @@ export function useConfigurationImageDisplays(input: Displays) {
         (previousState.configurationContext ??
           previousState.configurationIndex);
     const cakeDisplayKey = (s: State) =>
-      `${s.configurationContext ?? s.configurationIndex}:${!!s.combination?.cakes}`;
+      s.combination?.cakes
+        ? "combined"
+        : `${s.configurationContext ?? s.configurationIndex}:false`;
     const cakeDisplayChanged =
       !!nextState &&
       !!previousState &&
@@ -161,7 +163,9 @@ export function useConfigurationImageDisplays(input: Displays) {
           const display = configurationDisplays.current.get(
             nextState.configurationContext ?? nextState.configurationIndex,
           );
-          if (display) setLimits(display.limits);
+          if (display && (!display.autoActive || !result.image)) {
+            setLimits(display.limits);
+          }
           detectorAutoActive.current = display?.autoActive ?? true;
           setLogImage(display?.log ?? false);
           setPalette(display?.palette ?? "grey");
@@ -178,7 +182,9 @@ export function useConfigurationImageDisplays(input: Displays) {
           const display = configurationCakeDisplays.current.get(
             cakeDisplayKey(nextState),
           );
-          if (display) setCakeLimits(display.limits);
+          if (display && (!display.autoActive || !result.cake)) {
+            setCakeLimits(display.limits);
+          }
           cakeAutoActive.current = display?.autoActive ?? true;
           setCakeLog(display?.log ?? false);
           setCakePalette(display?.palette ?? "grey");

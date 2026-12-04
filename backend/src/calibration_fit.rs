@@ -1690,16 +1690,17 @@ impl Session {
         self.control.check()?;
 
         let dist_res = &result.distortion;
+        let base_detector = if owned[0].config_index == self.project.selected {
+            self.settings.geometry.detector.as_deref()
+        } else {
+            self.project.configurations[owned[0].config_index]
+                .as_ref()
+                .and_then(|c| c.state.settings.geometry.detector.as_deref())
+        };
         let detector = Arc::new(
             dist_res
                 .field
-                .to_detector(
-                    shape[0],
-                    shape[1],
-                    pixel1,
-                    pixel2,
-                    self.settings.geometry.detector.as_deref(),
-                )
+                .to_detector(shape[0], shape[1], pixel1, pixel2, base_detector)
                 .map_err(|e| format!("Could not build distortion detector: {e}"))?,
         );
         let spline_text = dist_res
@@ -1868,17 +1869,23 @@ impl Session {
                         self.refresh_masks(&crate::control::Control::default())?;
                     }
                     let after_other = self.calibration_snapshot();
+                    self.revision += 1;
                     self.calibration_history.record(
                         "apply_distortion",
                         before_other,
                         after_other,
-                        self.revision + 1,
+                        self.revision,
                     );
+                    self.integration_history.clear_redo();
+                    self.patterns.raw = None;
                     self.pattern = None;
                     self.cake = None;
                     self.cake_values = None;
                     self.prepared = None;
                     *self.ring_cache.borrow_mut() = None;
+                    if !defer {
+                        self.calculate(false)?;
+                    }
                     Ok(())
                 })();
                 let restore = self.select_configuration(original_selected);

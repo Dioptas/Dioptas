@@ -1153,6 +1153,16 @@ export default function App() {
           return { ok: false, error: msg };
         }
       }
+      // Re-check revision and configuration after awaiting prepareDetectorImage so
+      // a concurrent configuration switch is never overwritten by a stale EuXFEL reply.
+      const latestCurRev = currentState.current?.revision;
+      if (
+        typeof nextRev === "number" &&
+        typeof latestCurRev === "number" &&
+        nextRev < latestCurRev
+      ) {
+        return { ok: true, unchanged: true };
+      }
       const nextRaster = useRaw ? prepared.rawImage : prepared.image;
       const sizeChanged = Boolean(
         prevRaster &&
@@ -3277,13 +3287,15 @@ export default function App() {
                                 resetKey={resetKey}
                               />
                               <ImageIntensity
-                                key={`cake-${state?.configurationContext ?? state?.configurationIndex}-${!!state?.combination?.cakes}`}
+                                key={`cake-${state?.combination?.cakes ? "combined" : `${state?.configurationContext ?? state?.configurationIndex}:false`}`}
                                 initialAutoActive={cakeAutoActive.current}
                                 onAutoActiveChange={(active) => {
                                   cakeAutoActive.current = active;
                                 }}
                                 initialLevelsReady={configurationCakeDisplays.current.has(
-                                  `${state?.configurationContext ?? state?.configurationIndex}:${!!state?.combination?.cakes}`,
+                                  state?.combination?.cakes
+                                    ? "combined"
+                                    : `${state?.configurationContext ?? state?.configurationIndex}:false`,
                                 )}
                                 preferences={cakePreferences}
                                 onPreferences={setCakePreferences}

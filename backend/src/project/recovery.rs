@@ -69,8 +69,12 @@ impl Session {
         self.control.check()?;
         std::mem::swap(&mut self.project, &mut candidate.project);
         self.restore_checkpoint(candidate.checkpoint());
+        self.pending_distortion = None;
         #[cfg(feature = "dioptrin")]
-        std::mem::swap(&mut self.engine, &mut candidate.engine);
+        {
+            std::mem::swap(&mut self.engine, &mut candidate.engine);
+            self.combination_plans = None;
+        }
         let mut reply = self.configuration_reply();
         reply.result["recoveryUi"] = metadata["ui"].clone();
         reply.result["missingSources"] = json!(missing);

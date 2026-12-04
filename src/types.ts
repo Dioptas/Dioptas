@@ -192,6 +192,7 @@ export interface State {
     ready: boolean;
     reason: string | null;
     factor: number;
+    anyImageBackground?: boolean;
     configurations: {
       index: number;
       imageName: string;

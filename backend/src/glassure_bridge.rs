@@ -785,8 +785,16 @@ impl Session {
         let mut sub_2d_pixels = image.values.as_ref().clone();
         snapshot.apply(&mut sub_2d_pixels, None, &self.control)?;
 
+        let bg_scale = self.processing.scale;
+        let bg_offset = self.processing.offset;
+        let preapply_bg = bg_offset != 0.0;
         let bkg_pixels = if include_background {
             let mut plane = snapshot.background_plane().unwrap().as_ref().clone();
+            if preapply_bg {
+                for v in &mut plane {
+                    *v = bg_scale * *v + bg_offset;
+                }
+            }
             without_bg.apply(&mut plane, None, &self.control)?;
             Some(plane)
         } else {
@@ -868,7 +876,11 @@ impl Session {
         });
         let image_2d_info = Some((
             bg_2d_name.unwrap_or_else(|| "Background".into()),
-            self.processing.scale,
+            if preapply_bg {
+                1.0
+            } else {
+                self.processing.scale
+            },
             bkg_trimmed,
         ));
         self.finish_single_image_reply(
@@ -973,8 +985,8 @@ impl Session {
         let empty_var = Arc::new(Vec::<f64>::new());
         let mut sub_images = Vec::with_capacity(states.len());
         let mut unsub_images = Vec::with_capacity(states.len());
-        let mut per_det_bkg: Vec<Option<Arc<Vec<f64>>>> = Vec::with_capacity(states.len());
-        let mut bkg_entries: Vec<(String, f64)> = Vec::new();
+        let mut raw_det_bkg = Vec::with_capacity(states.len());
+        let mut bkg_entries: Vec<(String, f64, f64)> = Vec::new();
 
         for state in &states {
             self.control.check()?;
@@ -1007,20 +1019,43 @@ impl Session {
                     .project_background()
                     .map(|(p, _, _)| display_file_name(p))
                     .unwrap_or_else(|| "Background".into());
-                bkg_entries.push((bg_name, state.checkpoint.processing.scale));
+                let bg_scale = state.checkpoint.processing.scale;
+                let bg_offset = state.checkpoint.processing.offset;
+                bkg_entries.push((bg_name, bg_scale, bg_offset));
 
                 if include_background {
-                    let mut plane = snapshot.background_plane().unwrap().as_ref().clone();
-                    without_bg.apply(&mut plane, None, &self.control)?;
-                    per_det_bkg.push(Some(Arc::new(plane)));
+                    let plane = snapshot.background_plane().unwrap().as_ref().clone();
+                    raw_det_bkg.push(Some((plane, bg_scale, bg_offset, without_bg)));
                 } else {
-                    per_det_bkg.push(None);
+                    raw_det_bkg.push(None);
                 }
             } else {
                 unsub_images.push((state.sub_values.clone(), state.shape, empty_var.clone()));
-                per_det_bkg.push(None);
+                raw_det_bkg.push(None);
             }
         }
+
+        let uniform_scale_no_offset = bkg_entries.first().and_then(|&(_, s0, _)| {
+            bkg_entries
+                .iter()
+                .all(|&(_, s, o)| s == s0 && o == 0.0)
+                .then_some(s0)
+        });
+        let per_det_bkg: Vec<Option<Arc<Vec<f64>>>> = raw_det_bkg
+            .into_iter()
+            .map(|entry| -> Result<Option<Arc<Vec<f64>>>, String> {
+                let Some((mut plane, bg_scale, bg_offset, without_bg)) = entry else {
+                    return Ok(None);
+                };
+                if uniform_scale_no_offset.is_none() {
+                    for v in &mut plane {
+                        *v = bg_scale * *v + bg_offset;
+                    }
+                }
+                without_bg.apply(&mut plane, None, &self.control)?;
+                Ok(Some(Arc::new(plane)))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
 
         let sub_res = plans.integrate(&sub_images, true, false)?;
         let (unsub_intensity, bkg_intensity) = if bkg_entries.is_empty() {
@@ -1080,17 +1115,17 @@ impl Session {
                 (
                     "image2d",
                     Some(bkg_entries[0].0.clone()),
-                    Some(bkg_entries[0].1),
+                    Some(uniform_scale_no_offset.unwrap_or(1.0)),
                     false,
                 )
             } else {
-                let first_scale = bkg_entries[0].1;
-                let uniform_scale = bkg_entries
-                    .iter()
-                    .all(|(_, s)| *s == first_scale)
-                    .then_some(first_scale);
-                let names: Vec<String> = bkg_entries.into_iter().map(|(n, _)| n).collect();
-                ("image2d", Some(names.join(" + ")), uniform_scale, true)
+                let names: Vec<String> = bkg_entries.into_iter().map(|(n, _, _)| n).collect();
+                (
+                    "image2d",
+                    Some(names.join(" + ")),
+                    Some(uniform_scale_no_offset.unwrap_or(1.0)),
+                    true,
+                )
             };
 
         let common_wavelength = wavelengths
@@ -1099,7 +1134,17 @@ impl Session {
             .filter(|&w0| wavelengths.iter().all(|&w| (w - w0).abs() <= 1e-18));
         let max_q = unsubtracted.q.last().copied().unwrap_or(0.0);
         let image = self.image.as_ref().ok_or("Open an image first.")?;
-        let (name, source_path, frame_index) = self.glassure_image_metadata(image);
+        let (_, _, frame_index) = self.glassure_image_metadata(image);
+        let name = format!("Combined ({} detectors)", states.len());
+        let source_path = Some(format!(
+            "combined:{}",
+            states
+                .iter()
+                .filter_map(|s| s.checkpoint.image.as_ref())
+                .map(|img| img.path.to_string_lossy().into_owned())
+                .collect::<Vec<_>>()
+                .join("|")
+        ));
 
         GlassurePatternReply {
             sample,

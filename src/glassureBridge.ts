@@ -556,6 +556,11 @@ export function canSendPatternToGlassure(
 
 export function hasActiveGlassureBackground(state: State | null): boolean {
   if (!state) return false;
+  if (state.combination?.patterns) {
+    return state.combination.anyImageBackground !== undefined
+      ? Boolean(state.combination.anyImageBackground)
+      : Boolean(state.integration.imageBackground.filename);
+  }
   const isImportedPattern = Boolean(state.integration.patternPath);
   const has2dBackground =
     !isImportedPattern && Boolean(state.integration.imageBackground.filename);

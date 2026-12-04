@@ -339,6 +339,36 @@ fn generic_folder_rules_select_number_and_independent_filename_step() {
 }
 
 #[test]
+fn unpadded_folder_stepping_crosses_power_of_ten_backward() {
+    let t = tempfile::tempdir().unwrap();
+    let a9 = t.path().join("detA/run_9/img_001.tif");
+    let a10 = t.path().join("detA/run_10/img_001.tif");
+    let b9 = t.path().join("detB/run_9/img_001.tif");
+    let b10 = t.path().join("detB/run_10/img_001.tif");
+    image(&a9, [24, 32], 10);
+    image(&a10, [24, 32], 15);
+    image(&b9, [24, 32], 20);
+    image(&b10, [24, 32], 25);
+    let mut s = setup(&a10, &b10);
+    let r = call(
+        &mut s,
+        "configuration_navigation",
+        json!({"target": "folder", "scope": "all", "direction": -1}),
+    );
+    assert_eq!(
+        r.result["configurationNavigation"]["advanced"],
+        json!([0, 1])
+    );
+    assert!(
+        r.result["state"]["imagePath"]
+            .as_str()
+            .unwrap()
+            .replace('\\', "/")
+            .contains("detB/run_9/img_001.tif")
+    );
+}
+
+#[test]
 fn invalid_generic_rules_preserve_the_session() {
     let t = tempfile::tempdir().unwrap();
     let a = t.path().join("a_001.tif");

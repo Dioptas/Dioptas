@@ -309,6 +309,9 @@ impl EuxfelSessionBridge {
 
     pub fn on_config_selected(&self, new_index: usize, new_count: usize) -> Option<Value> {
         let mut guard = self.state.lock().unwrap();
+        if guard.selected_config != new_index || guard.config_count != new_count.max(1) {
+            guard.generation = guard.generation.wrapping_add(1);
+        }
         guard.selected_config = new_index;
         guard.config_count = new_count.max(1);
         guard.configs.get(&new_index).map(|c| c.meta.clone())
@@ -321,6 +324,7 @@ impl EuxfelSessionBridge {
         new_count: usize,
     ) -> Option<Value> {
         let mut guard = self.state.lock().unwrap();
+        guard.generation = guard.generation.wrapping_add(1);
         if new_count > guard.config_count
             && let Some(cloned) = guard.configs.get(&from_index).cloned()
         {
@@ -338,6 +342,7 @@ impl EuxfelSessionBridge {
         new_count: usize,
     ) -> (Option<Value>, bool) {
         let mut guard = self.state.lock().unwrap();
+        guard.generation = guard.generation.wrapping_add(1);
         let actually_removed = new_count < guard.config_count;
         if actually_removed {
             guard.configs.remove(&removed_index);
@@ -766,12 +771,14 @@ mod tests {
             json!({ "run": 500, "selectedSource": "VAREX::image" }),
         ));
 
-        // Add Config 1 -> clones Config 0 initially, then selects Jungfrau on Config 1.
+        // Add Config 1 -> clones Config 0 initially, bumps generation, then selects Jungfrau on Config 1.
         let cloned = bridge.on_config_added(0, 1, 2);
         assert_eq!(bridge.selected_config(), 1);
         assert_eq!(cloned.unwrap()["selectedSource"], json!("VAREX::image"));
+        let gen1 = bridge.generation();
+        assert_ne!(gen1, gen0);
         assert!(bridge.set_config_if_generation(
-            gen0,
+            gen1,
             1,
             ActiveEuxfel {
                 display_path: "/gpfs/r0500".into(),
@@ -782,8 +789,11 @@ mod tests {
             json!({ "run": 500, "selectedSource": "JNGFR::adc" }),
         ));
 
-        // Switch back to Config 0 -> sees Varex; Config 1 still remembers Jungfrau.
+        // Switch back to Config 0 -> sees Varex; Config 1 still remembers Jungfrau,
+        // and generation advances so queued actions for Config 1 are cancelled.
+        let gen_before_select = bridge.generation();
         let m0 = bridge.on_config_selected(0, 2).unwrap();
+        assert_ne!(bridge.generation(), gen_before_select);
         assert_eq!(m0["selectedSource"], json!("VAREX::image"));
         assert_eq!(bridge.active().unwrap().selected_source, "VAREX::image");
         assert_eq!(

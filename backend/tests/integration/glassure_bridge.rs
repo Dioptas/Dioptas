@@ -763,6 +763,13 @@ fn integration_glassure_patterns_handles_combined_detectors_with_2d_background()
     assert_eq!(threshold_reply.result["backgroundKind"], "image2d");
     assert_eq!(threshold_reply.result["backgroundName"], "bkg_a.npy");
     assert_eq!(threshold_reply.result["backgroundScale"], 1.5);
+    assert_eq!(threshold_reply.result["name"], "Combined (2 detectors)");
+    assert!(
+        threshold_reply.result["sourcePath"]
+            .as_str()
+            .unwrap()
+            .starts_with("combined:")
+    );
     assert_eq!(threshold_reply.result["hasMultipleBackgrounds"], false);
     let t_sq = f64_vec(&threshold_reply.result["sample"]["q"]);
     let t_sy = f64_vec(&threshold_reply.result["sample"]["intensity"]);
@@ -801,4 +808,29 @@ fn integration_glassure_patterns_handles_combined_detectors_with_2d_background()
         precedent_reply.result["sample"],
         threshold_reply.result["sample"]
     );
+
+    // Differing 2D background scales + non-zero offset across configs must pre-apply
+    // scale * B + offset and return backgroundScale == 1.0 so unsub - 1.0 * bkg == sample.
+    let bkg_b = temp.path().join("bkg_b.npy");
+    write_npy_f64(&bkg_b, shape, &vec![40.0; n]);
+    call(
+        &mut session,
+        "integration_image_background",
+        json!({"path": bkg_b, "scale": 0.5, "offset": 12.0}),
+    );
+    let mixed_reply = call(&mut session, "integration_glassure_patterns", json!({}));
+    assert_eq!(mixed_reply.result["backgroundKind"], "image2d");
+    assert_eq!(mixed_reply.result["backgroundScale"], 1.0);
+    assert_eq!(mixed_reply.result["hasMultipleBackgrounds"], true);
+    let m_sy = f64_vec(&mixed_reply.result["sample"]["intensity"]);
+    let m_uy = f64_vec(&mixed_reply.result["unsubtractedSample"]["intensity"]);
+    let m_by = f64_vec(&mixed_reply.result["background"]["intensity"]);
+    for i in 0..m_sy.len() {
+        let expected = m_uy[i] - m_by[i];
+        assert!(
+            (m_sy[i] - expected).abs() < 1e-8 * (1.0 + expected.abs()),
+            "mixed combined bkg bin {i}: {} vs {expected}",
+            m_sy[i]
+        );
+    }
 }

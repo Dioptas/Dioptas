@@ -25,6 +25,7 @@ export function ConfigurationControls({
     `Configuration ${state.configurationIndex + 1}`;
   useEffect(() => {
     setEditing(false);
+    setConfirmRemove(false);
     setName(label);
   }, [state.configurationIndex, state.configurationContext, label]);
   const action = (...call: OperationCall<CommandPayload<"configuration">>) =>
@@ -43,7 +44,7 @@ export function ConfigurationControls({
         Configuration{" "}
         <Select
           aria-label="Active configuration"
-          disabled={!ready || editing}
+          disabled={!ready || editing || confirmRemove}
           value={state.configurationIndex}
           onChange={(e) => action("select", { index: Number(e.target.value) })}
         >
