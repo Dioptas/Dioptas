@@ -35,6 +35,7 @@ Setup and running instructions are in the
 - [Linux installer candidates](release/NATIVE_LINUX_RELEASE.md)
 - [Native installer candidates](release/NATIVE_RELEASE.md)
 - [Windows installer candidates](release/NATIVE_WINDOWS_RELEASE.md)
+- [Dioptas 0.14.0 — Rust desktop & JupyterLab/Web](release/RELEASE_0.14.0.md)
 - [Dioptas 0.14.0-rc.6 — Rust desktop](release/RELEASE_0.14.0-rc.6.md)
 - [Dioptas 0.14.0-rc.5 — Rust desktop](release/RELEASE_0.14.0-rc.5.md)
 - [Dioptas 0.14.0-rc.4 — Rust desktop](release/RELEASE_0.14.0-rc.4.md)

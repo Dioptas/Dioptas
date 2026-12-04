@@ -42,9 +42,17 @@ The AppImage needs FUSE 2. Where FUSE is unavailable, add `--appimage-extract-an
 
 `pip install dioptas` installs the legacy Qt/Python application. It does not install the desktop edition described here, and updating it does not update an installed desktop application. The two editions keep separate settings.
 
-## JupyterLab and Web
+## JupyterLab and JupyterHub
 
-To run Dioptas in a browser tab on a remote server or JupyterHub (launched from JupyterLab's **`+` Launcher** via `jupyter-server-proxy`), install `dioptas-jupyter` instead. See [JupyterLab and Web](/Dioptas/manual/guides/jupyterlab/) for prebuilt wheels, one-command source builds, server file browsing, and security options.
+To run Dioptas in a browser tab on a remote server, **JupyterLab**, or a shared **JupyterHub** (launched from JupyterLab's **`+` Launcher** via `jupyter-server-proxy`), install the self-contained `dioptas_jupyter` Linux wheel (`manylinux_2_28_x86_64`) from the [Dioptas releases page](https://github.com/Dioptas/Dioptas/releases):
+
+```sh
+pip install dioptas_jupyter-*.whl
+# or on a shared JupyterHub without write access to system site-packages:
+pip install --user dioptas_jupyter-*.whl
+```
+
+Restart your JupyterLab or JupyterHub server (**File → Hub Control Panel → Stop My Server → Start My Server** on JupyterHub), then open the **`+` Launcher** and click **Dioptas**. See [JupyterLab and Web](/Dioptas/manual/guides/jupyterlab/) for hub-wide administrator installs, one-command source builds (`python3 jupyter/install.py`), server file browsing, EuXFEL/Maxwell integration, and security options.
 
 ## First start
 

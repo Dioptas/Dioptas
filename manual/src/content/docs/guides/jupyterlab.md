@@ -62,6 +62,21 @@ Useful options:
 
 After installing or upgrading, **restart your JupyterLab or JupyterHub server**, open the **`+` Launcher**, and click **Dioptas** (under **Other**).
 
+### Deploying on JupyterHub (users & administrators)
+
+Dioptas works on multi-user **JupyterHub** deployments (such as facility hubs, The Littlest JupyterHub, DockerSpawner, or Zero-to-JupyterHub on Kubernetes) without requiring any hub-wide reverse-proxy rules beyond `jupyter-server-proxy`:
+
+- **Single-user install on a shared JupyterHub:** if you do not have write access to the hub's system Python environment, install the prebuilt Linux wheel (or run `python3 jupyter/install.py --user`) into your user site-packages:
+
+  ```sh
+  pip install --user dioptas_jupyter-*.whl
+  ```
+
+  Then restart your single-user server from **File → Hub Control Panel → Stop My Server → Start My Server** so JupyterLab reloads the `jupyter-server-proxy` entry point and the `dioptas-jupyter-labextension` Launcher tile. (Refreshing the browser tab alone is not enough.)
+- **Hub-wide administrator install:** install `dioptas_jupyter-*.whl` directly into the single-user server image, Conda environment, or HPC software module alongside `jupyterlab>=4` and `jupyter-server-proxy>=4.1`. Because the wheel bundles `dioptas-web`, `dioptas-processor`, the frontend, and scientific resources, no Node.js or Rust toolchain is needed in the runtime image.
+- **Reverse-proxy & socket transport:** `jupyter-server-proxy` automatically exposes each user's instance under `/user/<username>/dioptas/` and connects to `dioptas-web` over a private `0600` Unix domain socket by default on Linux and macOS. If a spawner or container setup disallows Unix sockets, set `DIOPTAS_WEB_TCP=1` (and `DIOPTAS_WEB_ALLOWED_HOSTS` if your proxy rewrites `Host`) in `c.Spawner.environment`.
+- **Filesystem jailing & per-user state:** to restrict the Server File Dialog and processor file access to a shared data mount, set `DIOPTAS_WEB_ROOT=/path/to/data` in `c.Spawner.environment`. Per-user recovery checkpoints are written with `0700`/`0600` permissions under `$XDG_CACHE_HOME/dioptas-web/` (defaulting to `~/.cache/dioptas-web/`).
+
 ## Server File Dialog
 
 In browser mode, native OS file pickers are replaced by the **Server File Dialog**, which browses the filesystem where `dioptas-web` is running:

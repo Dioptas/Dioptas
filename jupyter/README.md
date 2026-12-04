@@ -16,6 +16,11 @@ pip install --user dioptas_jupyter-*.whl
 
 Restart your JupyterLab/JupyterHub server, click **`+`** to open the Launcher, and click **Dioptas** (under **Other**).
 
+### JupyterHub deployment notes
+
+- **End users on a shared JupyterHub:** after `pip install --user dioptas_jupyter-*.whl` (or `python3 jupyter/install.py --user`), restart your single-user server via **File → Hub Control Panel → Stop My Server → Start My Server** so JupyterLab picks up the `jupyter-server-proxy` entry point and the prebuilt labextension.
+- **Hub administrators (Docker / Kubernetes / TLJH / HPC modules):** install `dioptas_jupyter-*.whl` into the single-user server environment (requires `jupyterlab>=4` and `jupyter-server-proxy>=4.1`; no Node.js or Rust needed). `jupyter-server-proxy` serves each user under `/user/<username>/dioptas/` over a private `0600` Unix socket by default; configure optional `DIOPTAS_WEB_ROOT`, `DIOPTAS_WEB_TCP=1`, or `DIOPTAS_EUXFEL_PYTHON` via `c.Spawner.environment`.
+
 ## One-command build and install from source
 
 From a Dioptas checkout (requires Node.js/npm, Rust/cargo, and Python with `pip` in the active Jupyter environment):
