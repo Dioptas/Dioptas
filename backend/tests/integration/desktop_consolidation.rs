@@ -362,11 +362,12 @@ fn individual_and_combined_cake_clicks_respect_radial_units_and_preserve_inspect
                 json!({"cakes":true,"patterns":true}),
             );
         }
+        let expected_cake_unit = if combined { "q_A^-1" } else { "2th_deg" };
         for display_unit in ["2th_deg", "q_A^-1", "d_A"] {
             let state = call(&mut s, "settings", json!({"unit":display_unit}));
             assert_eq!(
                 state.result["cake"]["unit"],
-                "2th_deg" // This cake was created on the angular grid; display units do not rebin it.
+                expected_cake_unit // Individual cake starts on 2th_deg; combined cake starts in d_A (Q grid); display units do not rebin it.
             );
             for (unit, x) in [("2th_deg", theta), ("q_A^-1", q), ("d_A", spacing)] {
                 let selected = call(
