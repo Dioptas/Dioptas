@@ -171,8 +171,8 @@ impl Session {
                 }
             }
             "circle" => {
-                let cx = vertices[0][0].trunc();
-                let cy = vertices[0][1].trunc();
+                let cx = vertices[0][0].floor();
+                let cy = vertices[0][1].floor();
                 let radius = (vertices[1][0] - vertices[0][0])
                     .hypot(vertices[1][1] - vertices[0][1]) as usize;
                 if radius > 0 {
