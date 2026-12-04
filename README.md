@@ -15,26 +15,37 @@ desktop.** Choose the macOS DMG for Apple Silicon or Intel, the Windows x64
 setup executable, or a Linux x64 Debian package or AppImage. See the
 [installation guide](manual/src/content/docs/getting-started/installation.md) for requirements and steps.
 
-The current Rust desktop prerelease is
-[Dioptas 0.14.0-rc.6](https://github.com/Dioptas/Dioptas/releases/tag/0.14.0-rc.6),
-with macOS, Windows and Linux installers for testing. Windows is currently
-unsigned. The latest stable 0.13.x releases remain the legacy Qt edition.
-See the [candidate release notes](docs/release/RELEASE_0.14.0-rc.6.md) and
-[native installer guide](docs/release/NATIVE_RELEASE.md) for tested scope and limits.
+The current Rust desktop release is
+[Dioptas 0.14.0](https://github.com/Dioptas/Dioptas/releases/tag/0.14.0),
+with macOS (Developer ID signed and notarized), Windows (Authenticode-signed
+via SignPath Foundation), and Linux installers. The 0.13.x releases remain
+available for the legacy Qt edition.
+See the [0.14.0 release notes](docs/release/RELEASE_0.14.0.md) and
+[native installer guide](docs/release/NATIVE_RELEASE.md) for downloads,
+requirements, and packaging details.
 
 **`pip install dioptas` installs the legacy Qt/Python edition.** It does not
 install the Rust desktop. Existing Python package versions remain available for
 legacy workflows and reproducibility; pip distribution of the Rust desktop is
 deferred.
 
-### JupyterLab & Web
+### JupyterLab, JupyterHub & Web
 
-Dioptas can also run in a browser tab from JupyterLab/JupyterHub (via
-`jupyter-server-proxy`) or standalone with `dioptas-web`, backed by the native
-Rust/Dioptrin processor on the server. Install a prebuilt `dioptas_jupyter`
-wheel or build from source in one command with `python3 jupyter/install.py` —
-see [`jupyter/README.md`](jupyter/README.md) and the
-[JupyterLab and Web guide](manual/src/content/docs/guides/jupyterlab.md).
+Dioptas can also run in a browser tab from **JupyterLab** or **JupyterHub**
+(via `jupyter-server-proxy`) or standalone with `dioptas-web`, backed by the
+native Rust/Dioptrin processor on the server.
+
+- **Prebuilt Linux wheel (`manylinux_2_28_x86_64`):** download
+  `dioptas_jupyter-0.14.0-py3-none-manylinux_2_28_x86_64.whl` from the
+  [releases page](https://github.com/Dioptas/Dioptas/releases/tag/0.14.0) and
+  run `pip install dioptas_jupyter-*.whl` (or `pip install --user` on a shared
+  JupyterHub), then restart your Jupyter server.
+- **From source:** run `python3 jupyter/install.py` (add `--user` on a shared
+  JupyterHub).
+
+See [`jupyter/README.md`](jupyter/README.md) and the
+[JupyterLab and Web guide](manual/src/content/docs/guides/jupyterlab.md) for
+JupyterHub user and administrator deployment instructions.
 
 ## Run the development application
 
