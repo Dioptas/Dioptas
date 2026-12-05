@@ -762,9 +762,9 @@ export function EuxfelRunBar() {
             </>
           ) : (
             <>
-              Train {state.trainId}
+              {state.trainId != null ? `Train ${state.trainId}` : null}
               {state.pulsesInTrain > 1 && state.pulseIndex !== null
-                ? ` · Pulse ${state.pulseIndex}/${state.pulsesInTrain}`
+                ? `${state.trainId != null ? " · " : ""}Pulse ${state.pulseIndex}/${state.pulsesInTrain}`
                 : ""}
               {state.pulsePicker.enabled && state.pulsePickerNoShots ? (
                 <span

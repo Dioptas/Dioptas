@@ -2140,6 +2140,214 @@ class TestEuxfelWorker(unittest.TestCase):
                 ew.extra_data = orig_ed
                 ew._find_proposal_dir = orig_find
 
+    def test_restore_session_hydrates_multi_config_without_rendering_and_enables_stepping(self) -> None:
+        tids = [1000, 1001, 1002]
+        varex_ds = "HED_EXP_VAREX/CAM/1:daqOutput::data.image.pixels"
+        jf_ds = "HED_IA1_JF500K3/CORR/JNGFR03:daqOutput::data.adc"
+
+        read_pixels = {"vx": 0, "jf": 0}
+
+        class _CountingKeyData(_FakeKeyData):
+            def __init__(self, tids, arr, shape, counter_key):
+                super().__init__(tids, arr, shape)
+                self._counter_key = counter_key
+
+            def select_trains(self, sel):
+                read_pixels[self._counter_key] += 1
+                return super().select_trains(sel)
+
+            def ndarray(self):
+                read_pixels[self._counter_key] += 1
+                return super().ndarray()
+
+        def _make_raw():
+            arr = np.full((len(tids), 16, 16), 42, dtype=np.uint16)
+            kd = _CountingKeyData(tids, arr, (16, 16), "vx")
+            kd.dtype = np.uint16
+            return _FakeRun(
+                instrument={"HED_EXP_VAREX/CAM/1:daqOutput": {"data.image.pixels": kd}},
+                control={},
+            )
+
+        def _make_proc():
+            arr = np.full((len(tids), 1, 16, 32), 7.5, dtype=np.float32)
+            kd = _CountingKeyData(tids, arr, (1, 16, 32), "jf")
+            kd.dtype = np.float32
+            return _FakeRun(
+                instrument={"HED_IA1_JF500K3/CORR/JNGFR03:daqOutput": {"data.adc": kd}},
+                control={},
+            )
+
+        def _fake_open_run(proposal, run, data="all"):
+            if int(run) == 95 and str(data) == "raw":
+                return _make_raw()
+            if int(run) == 95 and str(data) == "proc":
+                return _make_proc()
+            raise FileNotFoundError(f"missing {(run, data)}")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            prop_dir = Path(tmp) / "p011658"
+            (prop_dir / "raw" / "r0095").mkdir(parents=True, exist_ok=True)
+            (prop_dir / "raw" / "r0095" / "RAW-R0095-VAREX1-S00000.h5").write_bytes(b"x")
+            (prop_dir / "proc" / "r0095").mkdir(parents=True, exist_ok=True)
+            (prop_dir / "proc" / "r0095" / "CORR-R0095-JNGFR03-S00000.h5").write_bytes(b"x")
+
+            orig_ed = ew.extra_data
+            orig_find = ew._find_proposal_dir
+            ew.extra_data = types.SimpleNamespace(
+                __version__="test",
+                by_id=type("_ById", (), {"__getitem__": staticmethod(lambda ids: ids)})(),
+                open_run=_fake_open_run,
+            )
+            ew._find_proposal_dir = lambda _p: prop_dir
+            session = ew.EuxfelSession()
+            try:
+                restored = session.handle(
+                    {
+                        "op": "restore_session",
+                        "activeConfig": 0,
+                        "openActiveRun": True,
+                        "configs": {
+                            "0": {
+                                "proposal": 11658,
+                                "run": 95,
+                                "data": "raw",
+                                "displayPath": str(prop_dir / "raw" / "r0095_avg"),
+                                "selectedSource": varex_ds,
+                                "frame": 1,
+                                "detectorLock": True,
+                                "lockedLabel": "Varex",
+                                "averageRun": True,
+                            },
+                            "1": {
+                                "proposal": 11658,
+                                "run": 95,
+                                "data": "proc",
+                                "displayPath": str(prop_dir / "proc" / "r0095"),
+                                "selectedSource": jf_ds,
+                                "frame": 1,
+                                "detectorLock": True,
+                                "lockedLabel": "Jungfrau",
+                                "lockedCalibrated": True,
+                                "averageRun": False,
+                            },
+                        },
+                    }
+                )
+                self.assertTrue(restored["ok"])
+                self.assertTrue(restored["activeRunRestored"])
+                self.assertEqual(restored["restoredConfigs"], 2)
+                # Restoring an averageRun session must NOT read/average detector pixels up front.
+                self.assertEqual(read_pixels["vx"], 0)
+                self.assertEqual(read_pixels["jf"], 0)
+                self.assertEqual(session.current_frame, 1)
+                self.assertTrue(session.average_run)
+                self.assertIn(1, session.config_states)
+
+                # First frame step immediately works and syncs companion Config 1 (proc Jungfrau).
+                step = session.handle({"op": "get_frame", "frame": 2, "activeConfig": 0})
+                self.assertTrue(step["ok"])
+                self.assertEqual(step["frame"], 2)
+                self.assertEqual(step["euxfel"]["run"], 95)
+                self.assertFalse(step["euxfel"]["averageRun"])
+                companions = step.get("companionFrames") or []
+                self.assertEqual(len(companions), 1)
+                self.assertEqual(companions[0]["configIndex"], 1)
+                self.assertEqual(companions[0]["euxfel"]["run"], 95)
+
+                # Missing run on restore still succeeds gracefully while preserving config_states.
+                missing = session.handle(
+                    {
+                        "op": "restore_session",
+                        "activeConfig": 0,
+                        "openActiveRun": True,
+                        "configs": {
+                            "0": {
+                                "proposal": 11658,
+                                "run": 999,
+                                "data": "bogus_mode",
+                                "selectedSource": varex_ds,
+                                "pulsePicker": {"enabled": False, "offset": 999999, "window": 999999},
+                                "autoDark": {"enabled": False, "frames": 999999},
+                            }
+                        },
+                    }
+                )
+                self.assertTrue(missing["ok"])
+                self.assertFalse(missing["activeRunRestored"])
+                self.assertEqual(missing["restoredConfigs"], 1)
+                self.assertIsNone(session.latest_seen_run)
+                self.assertEqual(session.config_states[0]["data_type"], "all")
+                self.assertLessEqual(session.config_states[0]["pp_config"]["offset"], ew._MAX_PP_OFFSET)
+                self.assertLessEqual(session.config_states[0]["auto_dark"]["frames"], ew._MAX_DARK_FRAMES)
+
+                # When openActiveRun=False (e.g. a replacement open_run fails), get_frame/configure
+                # still reopen the saved config cleanly instead of failing with "No EuXFEL run is open."
+                deferred = session.handle(
+                    {
+                        "op": "restore_session",
+                        "activeConfig": 0,
+                        "openActiveRun": False,
+                        "configs": {
+                            "0": {
+                                "proposal": 11658,
+                                "run": 95,
+                                "data": "raw",
+                                "selectedSource": varex_ds,
+                                "frame": 1,
+                            }
+                        },
+                    }
+                )
+                self.assertTrue(deferred["ok"])
+                self.assertFalse(deferred["activeRunRestored"])
+                reopened_step = session.handle({"op": "get_frame", "frame": 2, "activeConfig": 0})
+                self.assertTrue(reopened_step["ok"])
+                self.assertEqual(reopened_step["frame"], 2)
+
+                # Direct-path run (openedByPath=True) reopens via RunDirectory instead of facility lookup.
+                direct_dir = Path(tmp) / "copied" / "p011658" / "raw" / "r0095"
+                direct_dir.mkdir(parents=True, exist_ok=True)
+                (direct_dir / "RAW-R0095-VAREX1-S00000.h5").write_bytes(b"x")
+                run_dir_calls: list[str] = []
+                ew.extra_data = types.SimpleNamespace(
+                    __version__="test",
+                    by_id=type("_ById", (), {"__getitem__": staticmethod(lambda ids: ids)})(),
+                    open_run=_fake_open_run,
+                    RunDirectory=lambda p: (run_dir_calls.append(p), _make_raw())[1],
+                )
+                direct_open = session.handle({"op": "open_run", "path": str(direct_dir), "_skipRender": True})
+                self.assertTrue(direct_open["ok"])
+                # External op="open_run" must strip _skipRender and return a full rendered frame.
+                self.assertIn("dataPath", direct_open)
+                self.assertTrue(direct_open["euxfel"]["openedByPath"])
+                run_dir_calls.clear()
+                direct_restore = session.handle(
+                    {
+                        "op": "restore_session",
+                        "activeConfig": 0,
+                        "openActiveRun": True,
+                        "configs": {
+                            "0": {
+                                "proposal": 11658,
+                                "run": 95,
+                                "data": "raw",
+                                "openedByPath": True,
+                                "displayPath": str(direct_dir),
+                                "selectedSource": varex_ds,
+                                "frame": 0,
+                            }
+                        },
+                    }
+                )
+                self.assertTrue(direct_restore["ok"])
+                self.assertTrue(direct_restore["activeRunRestored"])
+                self.assertEqual(run_dir_calls, [str(direct_dir)])
+            finally:
+                session.cleanup()
+                ew.extra_data = orig_ed
+                ew._find_proposal_dir = orig_find
+
 
 if __name__ == "__main__":
     unittest.main()

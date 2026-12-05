@@ -275,6 +275,8 @@ impl SessionPool {
         // If restore fails, protect the existing file from being overwritten by an
         // empty workspace on disconnect.
         let mut recovery_failed = false;
+        let mut recovered_euxfel_ui: Option<Value> = None;
+        let mut recovered_state: Option<Value> = None;
         if let Some(path) = &checkpoint_path {
             let _guard = checkpoint_lock.lock().await;
             if path.is_file() {
@@ -286,24 +288,55 @@ impl SessionPool {
                         None,
                     )
                     .await;
-                let ok = restored
-                    .ok()
-                    .and_then(|pkt| {
-                        if pkt.len() < 4 {
-                            return None;
-                        }
-                        let len = u32::from_le_bytes(pkt[..4].try_into().ok()?) as usize;
-                        let hdr: Value = serde_json::from_slice(pkt.get(4..4 + len)?).ok()?;
-                        hdr["result"]["ok"].as_bool()
-                    })
+                let parsed_hdr = restored.ok().and_then(|pkt| {
+                    if pkt.len() < 4 {
+                        return None;
+                    }
+                    let len = u32::from_le_bytes(pkt[..4].try_into().ok()?) as usize;
+                    serde_json::from_slice::<Value>(pkt.get(4..4 + len)?).ok()
+                });
+                let ok = parsed_hdr
+                    .as_ref()
+                    .and_then(|hdr| hdr["result"]["ok"].as_bool())
                     .unwrap_or(false);
-                if !ok {
+                if ok {
+                    if let Some(hdr) = parsed_hdr {
+                        let eu = &hdr["result"]["recoveryUi"]["euxfel"];
+                        if eu.is_object() {
+                            recovered_euxfel_ui = Some(eu.clone());
+                        }
+                        if hdr["result"]["state"].is_object() {
+                            recovered_state = Some(hdr["result"]["state"].clone());
+                        }
+                    }
+                } else {
                     recovery_failed = true;
                 }
             }
         }
 
         let euxfel = Arc::new(euxfel::EuxfelSessionBridge::new(euxfel_cfg.clone(), root));
+        if euxfel.enabled() {
+            let restored_from_ui = recovered_euxfel_ui
+                .as_ref()
+                .is_some_and(|snap| euxfel.restore_recovery_snapshot(snap));
+            if restored_from_ui {
+                if let Some(st) = recovered_state.as_ref()
+                    && let (Some(idx), Some(count)) = (
+                        st.get("configurationIndex")
+                            .and_then(Value::as_u64)
+                            .and_then(|v| usize::try_from(v).ok()),
+                        st.get("configurationCount")
+                            .and_then(Value::as_u64)
+                            .and_then(|v| usize::try_from(v).ok()),
+                    )
+                {
+                    euxfel.sync_configuration_state(idx, count);
+                }
+            } else if let Some(st) = recovered_state.as_ref() {
+                let _ = euxfel.restore_from_processor_state(st);
+            }
+        }
         let live = Arc::new(LiveSession {
             processor,
             euxfel,
@@ -366,6 +399,16 @@ impl SessionPool {
             return;
         };
         let _guard = live.checkpoint_lock.lock().await;
+        // Serialize with in-flight EuXFEL steps and image/project replacements so
+        // `ui["euxfel"]` and the processor's `.dio` checkpoint describe the same state.
+        let Ok(_step_guard) =
+            tokio::time::timeout(Duration::from_secs(10), live.euxfel.step_lock.lock()).await
+        else {
+            return;
+        };
+        if !live.processor.is_alive() || live.recovery_protected.load(Ordering::Acquire) {
+            return;
+        }
         if let Some(parent) = path.parent() {
             let _ = tokio::fs::create_dir_all(parent).await;
             #[cfg(unix)]
@@ -374,11 +417,15 @@ impl SessionPool {
                 let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
             }
         }
+        let mut ui = serde_json::Map::new();
+        if let Some(euxfel_snap) = live.euxfel.recovery_snapshot() {
+            ui.insert("euxfel".into(), euxfel_snap);
+        }
         let saved = live
             .processor
             .call(
                 "recovery_checkpoint",
-                json!({ "path": path.to_string_lossy(), "ui": {} }),
+                json!({ "path": path.to_string_lossy(), "ui": Value::Object(ui) }),
                 Vec::new(),
                 None,
             )
@@ -2152,6 +2199,7 @@ async fn handle_socket(
                 if let Some(action) = euxfel_action {
                     let expected_gen = euxfel_bridge.generation();
                     let euxfel_bridge = euxfel_bridge.clone();
+                    let live_for_task = live.clone();
                     let session = session.clone();
                     let progressive_gen = progressive_gen.clone();
                     let progressive_msg_id = progressive_msg_id.clone();
@@ -2178,6 +2226,11 @@ async fn handle_socket(
                         )
                         .await;
                         let proc_ms = t_start.elapsed().as_secs_f64() * 1000.0;
+                        if euxfel::packet_committed_replacement(&packet) {
+                            live_for_task
+                                .recovery_protected
+                                .store(false, Ordering::Release);
+                        }
                         let use_progressive = allow_progressive && pass_gen.is_some();
                         send_encoded_reply(
                             req.id,
@@ -2233,19 +2286,18 @@ async fn handle_socket(
                 let needs_step_lock = replaces_image
                     || replaces_project
                     || is_config_cmd
-                    || (euxfel_bridge.has_worker()
-                        && !matches!(
-                            req.action.as_str(),
-                            "progress"
-                                | "cancel_refinement"
-                                | "pixel"
-                                | "validation_position"
-                                | "image_levels"
-                                | "integration_diagnostics"
-                                | "integration_phase_guides"
-                                | "integration_correction_preview"
-                                | "integration_correction_preload"
-                        ));
+                    || (!matches!(
+                        req.action.as_str(),
+                        "progress"
+                            | "cancel_refinement"
+                            | "pixel"
+                            | "validation_position"
+                            | "image_levels"
+                            | "integration_diagnostics"
+                            | "integration_phase_guides"
+                            | "integration_correction_preview"
+                            | "integration_correction_preload"
+                    ) && (euxfel_bridge.has_any_config() || euxfel_bridge.has_worker()));
 
                 let session = session.clone();
                 let live_for_task = live.clone();
@@ -2396,9 +2448,8 @@ async fn handle_socket(
                             euxfel::inject_euxfel_metadata(&packet, meta.unwrap_or(Value::Null))
                                 .unwrap_or(packet);
                     } else if req.action == "state" {
-                        let cfg_idx = if let Some((idx, count)) =
-                            euxfel::packet_configuration_state(&packet)
-                        {
+                        let parsed_cfg = euxfel::packet_configuration_state(&packet);
+                        let cfg_idx = if let Some((idx, count)) = parsed_cfg {
                             euxfel_bridge_for_task.sync_configuration_state(idx, count);
                             idx
                         } else {
@@ -2407,6 +2458,9 @@ async fn handle_socket(
                         if let Some(meta) = euxfel_bridge_for_task.meta_for(cfg_idx) {
                             packet =
                                 euxfel::inject_euxfel_metadata(&packet, meta).unwrap_or(packet);
+                        } else if euxfel_bridge_for_task.enabled() && parsed_cfg.is_some() {
+                            packet = euxfel::inject_euxfel_metadata(&packet, Value::Null)
+                                .unwrap_or(packet);
                         }
                     }
                     drop(_step_guard);
