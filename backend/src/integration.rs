@@ -208,10 +208,45 @@ struct ProcessedFrameWorker<'a> {
     variance: Vec<f64>,
     plugins: crate::mask_plugins::Plugins,
 }
+const MAX_CACHED_PLANS: usize = 4;
+const MIN_CACHED_PLANS: usize = 2;
+const MAX_CACHED_PIXELS: usize = 24_000_000;
+
+fn plan_pixels(plan: &Plan) -> usize {
+    plan.key.shape[0].saturating_mul(plan.key.shape[1])
+}
+
+fn get_or_build_plan<'a>(
+    plans: &'a mut Vec<Plan>,
+    builds: &mut u64,
+    k: Key,
+) -> Result<&'a mut Plan, String> {
+    if let Some(pos) = plans.iter().rposition(|p| p.key == k) {
+        if pos + 1 < plans.len() {
+            let plan = plans.remove(pos);
+            plans.push(plan);
+        }
+        return Ok(plans.last_mut().expect("non-empty plan cache"));
+    }
+    let plan = Plan::new(k)?;
+    *builds += 1;
+    plans.push(plan);
+    let mut total_pixels: usize = plans
+        .iter()
+        .fold(0usize, |acc, p| acc.saturating_add(plan_pixels(p)));
+    while plans.len() > MAX_CACHED_PLANS
+        || (plans.len() > MIN_CACHED_PLANS && total_pixels > MAX_CACHED_PIXELS)
+    {
+        let evicted = plans.remove(0);
+        total_pixels = total_pixels.saturating_sub(plan_pixels(&evicted));
+    }
+    Ok(plans.last_mut().expect("non-empty plan cache"))
+}
+
 #[derive(Default)]
 pub struct Engine {
-    pattern: Option<Plan>,
-    cake: Option<Plan>,
+    pattern: Vec<Plan>,
+    cake: Vec<Plan>,
     raw: Option<RawSource>,
     pattern_builds: u64,
     cake_builds: u64,
@@ -596,11 +631,7 @@ impl Engine {
             "processedFrameIntegrations":self.processed_frame_integrations,"dynamicSeriesPlanBuilds":self.dynamic_series_builds,"gpuIntegrations":self.gpu_integrations})
     }
     fn pattern_plan(&mut self, k: Key) -> Result<&mut Plan, String> {
-        if self.pattern.as_ref().is_none_or(|p| p.key != k) {
-            self.pattern = Some(Plan::new(k)?);
-            self.pattern_builds += 1;
-        }
-        Ok(self.pattern.as_mut().unwrap())
+        get_or_build_plan(&mut self.pattern, &mut self.pattern_builds, k)
     }
     /// Interactive compatibility integration reads the original integer image,
     /// scheduling independent bins in parallel without changing any row's math.
@@ -1471,11 +1502,7 @@ impl Engine {
     ) -> Result<(Raster, Vec<f64>), String> {
         self.cake_integrations += 1;
         let ck = key(shape, p, mask, o, true);
-        if self.cake.as_ref().is_none_or(|plan| plan.key != ck) {
-            self.cake = Some(Plan::new(ck)?);
-            self.cake_builds += 1;
-        }
-        let plan = self.cake.as_mut().unwrap();
+        let plan = get_or_build_plan(&mut self.cake, &mut self.cake_builds, ck)?;
         if o.dynamic_mask && plan.engine.mask().is_none_or(|m| m.data != mask) {
             plan.engine.set_mask(Mask {
                 data: mask.to_vec(),
@@ -1653,6 +1680,198 @@ mod zero_trimming_tests {
                 assert_eq!(sigma.len(), values.len());
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod plan_cache_tests {
+    use super::*;
+
+    fn test_options(bins: usize) -> Options {
+        Options {
+            bins,
+            automatic_bins: false,
+            cake_bins: 12,
+            unit: "2th_deg".into(),
+            polarization: 0.99,
+            errors: false,
+            supersampling: 1,
+            pyfai: false,
+            solid_angle: true,
+            azimuth: None,
+            cake_azimuth: None,
+            trim: false,
+            spread: false,
+            dynamic_mask: false,
+            csc: false,
+            auto_layout: false,
+            compute_backend: ComputeBackend::Cpu,
+            gpu_precision: GpuPrecision::F32Compensated,
+        }
+    }
+
+    fn test_params(shape: [usize; 2], dist: f64) -> Parameters {
+        Parameters {
+            pixel1: 1e-4,
+            pixel2: 1e-4,
+            poni1: shape[0] as f64 * 5e-5,
+            poni2: shape[1] as f64 * 5e-5,
+            dist,
+            ..Parameters::default()
+        }
+    }
+
+    #[test]
+    fn alternating_configurations_reuse_cached_pattern_and_cake_plans() {
+        let mut engine = Engine::default();
+        let shape_a = [24, 24];
+        let shape_b = [16, 32];
+        let data_a = vec![10.0; shape_a[0] * shape_a[1]];
+        let data_b = vec![20.0; shape_b[0] * shape_b[1]];
+        let mask_a = vec![0u8; data_a.len()];
+        let mask_b = vec![0u8; data_b.len()];
+        let params_a = test_params(shape_a, 0.05);
+        let params_b = test_params(shape_b, 0.08);
+        let opts = test_options(20);
+
+        for _ in 0..3 {
+            engine
+                .integrate_with_variance(&data_a, None, shape_a, &params_a, &mask_a, &opts, None)
+                .unwrap();
+            engine
+                .integrate_with_variance(&data_b, None, shape_b, &params_b, &mask_b, &opts, None)
+                .unwrap();
+        }
+
+        assert_eq!(engine.pattern_builds, 2);
+        assert_eq!(engine.cake_builds, 2);
+        assert_eq!(engine.pattern.len(), 2);
+        assert_eq!(engine.cake.len(), 2);
+    }
+
+    #[test]
+    fn plan_cache_evicts_least_recently_used_beyond_limit() {
+        let mut engine = Engine::default();
+        let shape = [16, 16];
+        let data = vec![5.0; shape[0] * shape[1]];
+        let mask = vec![0u8; data.len()];
+        let params = test_params(shape, 0.05);
+
+        // Fill cache with MAX_CACHED_PLANS distinct bin counts (10..10+MAX_CACHED_PLANS).
+        for i in 0..MAX_CACHED_PLANS {
+            let opts = test_options(10 + i);
+            engine
+                .integrate_pattern_with_variance(&data, None, shape, &params, &mask, &opts, None)
+                .unwrap();
+        }
+        assert_eq!(engine.pattern_builds as usize, MAX_CACHED_PLANS);
+
+        // Touch the oldest entry (bins=10) so bins=11 becomes the LRU entry.
+        engine
+            .integrate_pattern_with_variance(
+                &data,
+                None,
+                shape,
+                &params,
+                &mask,
+                &test_options(10),
+                None,
+            )
+            .unwrap();
+        assert_eq!(engine.pattern_builds as usize, MAX_CACHED_PLANS);
+
+        // Insert one more distinct plan: evicts bins=11, keeps bins=10.
+        engine
+            .integrate_pattern_with_variance(
+                &data,
+                None,
+                shape,
+                &params,
+                &mask,
+                &test_options(10 + MAX_CACHED_PLANS),
+                None,
+            )
+            .unwrap();
+        assert_eq!(engine.pattern_builds as usize, MAX_CACHED_PLANS + 1);
+        assert_eq!(engine.pattern.len(), MAX_CACHED_PLANS);
+
+        // bins=10 is still cached (no rebuild), while bins=11 must rebuild.
+        engine
+            .integrate_pattern_with_variance(
+                &data,
+                None,
+                shape,
+                &params,
+                &mask,
+                &test_options(10),
+                None,
+            )
+            .unwrap();
+        assert_eq!(engine.pattern_builds as usize, MAX_CACHED_PLANS + 1);
+
+        engine
+            .integrate_pattern_with_variance(
+                &data,
+                None,
+                shape,
+                &params,
+                &mask,
+                &test_options(11),
+                None,
+            )
+            .unwrap();
+        assert_eq!(engine.pattern_builds as usize, MAX_CACHED_PLANS + 2);
+    }
+
+    #[test]
+    fn cake_plan_cache_evicts_lru_and_failed_build_preserves_cache() {
+        let mut engine = Engine::default();
+        let shape = [16, 16];
+        let data = vec![5.0; shape[0] * shape[1]];
+        let mask = vec![0u8; data.len()];
+        let params = test_params(shape, 0.05);
+
+        for i in 0..MAX_CACHED_PLANS {
+            let opts = test_options(10 + i);
+            engine
+                .integrate_cake(&data, shape, &params, &mask, &opts)
+                .unwrap();
+        }
+        assert_eq!(engine.cake_builds as usize, MAX_CACHED_PLANS);
+
+        // Touch bins=10 so bins=11 becomes LRU, then insert one more plan.
+        engine
+            .integrate_cake(&data, shape, &params, &mask, &test_options(10))
+            .unwrap();
+        engine
+            .integrate_cake(
+                &data,
+                shape,
+                &params,
+                &mask,
+                &test_options(10 + MAX_CACHED_PLANS),
+            )
+            .unwrap();
+        assert_eq!(engine.cake_builds as usize, MAX_CACHED_PLANS + 1);
+        assert_eq!(engine.cake.len(), MAX_CACHED_PLANS);
+
+        // Failed Plan::new (detector shape mismatch) must not evict cached plans or bump build count.
+        let mut bad_params = params.clone();
+        bad_params.detector = Some(Arc::new(dioptrin::detector::named("Pilatus 1M").unwrap()));
+        let err = engine.integrate_cake(&data, shape, &bad_params, &mask, &test_options(99));
+        assert!(err.is_err());
+        assert_eq!(engine.cake_builds as usize, MAX_CACHED_PLANS + 1);
+        assert_eq!(engine.cake.len(), MAX_CACHED_PLANS);
+
+        // bins=10 is still cached, bins=11 must rebuild.
+        engine
+            .integrate_cake(&data, shape, &params, &mask, &test_options(10))
+            .unwrap();
+        assert_eq!(engine.cake_builds as usize, MAX_CACHED_PLANS + 1);
+        engine
+            .integrate_cake(&data, shape, &params, &mask, &test_options(11))
+            .unwrap();
+        assert_eq!(engine.cake_builds as usize, MAX_CACHED_PLANS + 2);
     }
 }
 
