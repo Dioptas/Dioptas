@@ -390,7 +390,10 @@ mod tests {
         let rect_h5 = make_h5("rect.h5", [24, 32]);
         let mut session = Session::new(root.clone());
         session
-            .dispatch("open_image", &json!({"path": rect_h5, "dataset": "/counts"}))
+            .dispatch(
+                "open_image",
+                &json!({"path": rect_h5, "dataset": "/counts"}),
+            )
             .unwrap();
         session
             .dispatch("image_transform", &json!({"operation": "rotate_right"}))
@@ -451,7 +454,10 @@ mod tests {
         }
         assert!(crate::processing::read_tiff_orientation(&untagged_rot).is_none());
         session
-            .dispatch("integration_image_background", &json!({"path": untagged_rot}))
+            .dispatch(
+                "integration_image_background",
+                &json!({"path": untagged_rot}),
+            )
             .unwrap();
         let vals = session.scientific_values();
         assert!(
@@ -489,9 +495,21 @@ mod tests {
         // 4. Fresh session opening a Dioptas-saved rotated TIFF as primary image and loading
         //    either the matching saved rotated TIFF or the raw unrotated image as background.
         for (primary, bg, label) in [
-            (&rect_saved, &rect_saved, "rect saved primary + rect saved bg"),
-            (&sq_saved, &sq_saved, "square saved primary + square saved bg"),
-            (&rect_saved, &rect_h5, "rect saved primary + raw unrotated bg"),
+            (
+                &rect_saved,
+                &rect_saved,
+                "rect saved primary + rect saved bg",
+            ),
+            (
+                &sq_saved,
+                &sq_saved,
+                "square saved primary + square saved bg",
+            ),
+            (
+                &rect_saved,
+                &rect_h5,
+                "rect saved primary + raw unrotated bg",
+            ),
             (&sq_saved, &sq_h5, "square saved primary + raw unrotated bg"),
         ] {
             let mut fresh = Session::new(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(".."));

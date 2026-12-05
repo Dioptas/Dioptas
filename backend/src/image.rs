@@ -466,7 +466,8 @@ impl Image {
             );
         }
         let file_identity = FileIdentity::read(&path).ok();
-        let source_orientation = crate::processing::read_tiff_orientation(&path).unwrap_or_default();
+        let source_orientation =
+            crate::processing::read_tiff_orientation(&path).unwrap_or_default();
         let image = Self {
             reader: Some(Arc::new(Mutex::new(reader))),
             buffer: Arc::new(FrameBuffer::default()),

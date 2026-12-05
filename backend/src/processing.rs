@@ -34,7 +34,9 @@ impl Plane {
             let mut mapping = crate::transform::inverse(&saved_ops);
             mapping.extend_from_slice(primary_orientation);
             if crate::transform::shape(image.shape, &mapping) != source_shape {
-                return Err("Correction/background image must have the same detector shape.".into());
+                return Err(
+                    "Correction/background image must have the same detector shape.".into(),
+                );
             }
             crate::transform::apply(&image.values, image.shape, &mapping, control)?
         } else if !primary_orientation.is_empty()

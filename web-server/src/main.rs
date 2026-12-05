@@ -1757,16 +1757,11 @@ async fn run_euxfel_step(
                 Ok(c_packet) => {
                     let detail = packet_error_message(&c_packet)
                         .unwrap_or_else(|| "frame could not be loaded".to_owned());
-                    companion_errors.push(format!(
-                        "Config {} ({comp_label}): {detail}",
-                        comp_idx + 1
-                    ));
+                    companion_errors
+                        .push(format!("Config {} ({comp_label}): {detail}", comp_idx + 1));
                 }
                 Err(err) => {
-                    companion_errors.push(format!(
-                        "Config {} ({comp_label}): {err}",
-                        comp_idx + 1
-                    ));
+                    companion_errors.push(format!("Config {} ({comp_label}): {err}", comp_idx + 1));
                 }
             }
         }
@@ -1780,7 +1775,12 @@ async fn run_euxfel_step(
             (Vec::new(), None)
         };
         let restore_res = session
-            .call("configuration", restore_payload, restore_bufs, restore_prods)
+            .call(
+                "configuration",
+                restore_payload,
+                restore_bufs,
+                restore_prods,
+            )
             .await;
         let restore_pkt = match restore_res {
             Ok(pkt)
