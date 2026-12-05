@@ -12,7 +12,9 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import ipaddress
 import os
+import re
 import secrets
 import shutil
 import signal
@@ -22,6 +24,7 @@ import subprocess
 import sys
 import time
 import urllib.parse
+from collections.abc import Mapping
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -242,31 +245,367 @@ def _terminate_process(proc: subprocess.Popen[bytes] | None) -> None:
             pass
 
 
-def _jupyter_public_origin() -> str:
-    for env_key in ("JUPYTERHUB_PUBLIC_URL", "JUPYTERHUB_PUBLIC_HUB_URL", "JUPYTERHUB_HOST"):
-        raw = os.environ.get(env_key, "").strip()
+_LOOPBACK_OR_WILDCARD_HOSTS = frozenset(
+    {"127.0.0.1", "localhost", "localhost.localdomain", "::1", "0.0.0.0", ""}
+)
+_GENERIC_INTERNAL_SHORT_HOSTS = frozenset({"hub", "jupyterhub", "proxy"})
+
+_EUXFEL_ONC_SASE_BY_INSTRUMENT: dict[str, str] = {
+    "spb": "sa1",
+    "fxe": "sa1",
+    "mid": "sa2",
+    "hed": "sa2",
+    "sqs": "sa3",
+    "scs": "sa3",
+    "sxp": "sa3",
+}
+
+_KNOWN_DESY_HUB_HOSTS: tuple[str, ...] = (
+    "max-jhub.desy.de",
+    "max-jhub002.desy.de",
+    *(
+        f"{sase}-onc-{inst}.desy.de"
+        for inst, sase in _EUXFEL_ONC_SASE_BY_INSTRUMENT.items()
+    ),
+)
+
+_MAX_JHUB_RE = re.compile(r"^max-jhub\d*(?:\.desy\.de)?$")
+_SA_ONC_HOST_RE = re.compile(
+    r"^(sa[123])-onc-(spb|fxe|mid|hed|sqs|scs|sxp)(?:[-_]?(?:\d+|jhub\d*))?(?:\.desy\.de)?$"
+)
+_ONC_INST_HOST_RE = re.compile(
+    r"^(?:exfl[-_]?)?onc[-_](spb|fxe|mid|hed|sqs|scs|sxp)(?:[-_]?(?:\d+|jhub\d*))?(?:\.desy\.de)?$"
+)
+_INST_ONC_HOST_RE = re.compile(
+    r"^(?:exfl[-_]?)?(spb|fxe|mid|hed|sqs|scs|sxp)[-_]onc(?:[-_]?(?:\d+|jhub\d*))?(?:\.desy\.de)?$"
+)
+_GENERIC_ONC_TOKEN_RE = re.compile(r"(?:^|[-_.])(?:exfl)?onc(?:[-_.\d]|$)")
+_INSTRUMENT_TOKEN_RE = re.compile(
+    r"(?:^|[^a-z0-9])(spb|fxe|mid|hed|sqs|scs|sxp)(?:[^a-z0-9]|$)"
+)
+_MAX_COMPUTE_RE = re.compile(r"^max-[a-z0-9-]+(?:\.desy\.de)?$")
+
+
+def _is_ip_address(host: str) -> bool:
+    try:
+        ipaddress.ip_address(host.strip("[]"))
+        return True
+    except ValueError:
+        return False
+
+
+def _format_host_for_header(host: str) -> str:
+    bare = host.strip().strip("[]").rstrip(".").lower()
+    if not bare:
+        return ""
+    try:
+        ip = ipaddress.ip_address(bare)
+        return f"[{ip}]" if ip.version == 6 else str(ip)
+    except ValueError:
+        return bare
+
+
+def _parse_origin(raw: str) -> str | None:
+    text = raw.strip()
+    if not text:
+        return None
+    try:
+        parsed = urllib.parse.urlparse(text if "://" in text else f"https://{text}")
+        port = parsed.port
+    except ValueError:
+        return None
+    if parsed.scheme.lower() not in ("http", "https") or not parsed.hostname:
+        return None
+    host = _format_host_for_header(parsed.hostname)
+    if not host:
+        return None
+    netloc = f"{host}:{port}" if port is not None else host
+    return f"{parsed.scheme.lower()}://{netloc}"
+
+
+def _extract_hostname(raw: str) -> str | None:
+    text = raw.strip()
+    if not text:
+        return None
+    try:
+        parsed = urllib.parse.urlparse(text if "://" in text else f"https://{text}")
+    except ValueError:
+        return None
+    if not parsed.hostname:
+        return None
+    host = _format_host_for_header(parsed.hostname)
+    return host or None
+
+
+def _resolv_search_domain(resolv_conf: Path = Path("/etc/resolv.conf")) -> str:
+    domain = ""
+    try:
+        for line in resolv_conf.read_text(encoding="utf-8", errors="ignore").splitlines():
+            stripped = re.split(r"[#;]", line, maxsplit=1)[0].strip()
+            if not stripped:
+                continue
+            parts = stripped.split()
+            if len(parts) >= 2 and parts[0] in ("domain", "search"):
+                domain = parts[1].strip().strip(".").lower()
+    except OSError:
+        pass
+    return domain
+
+
+def _expand_short_host(host: str, domain: str) -> str:
+    if (
+        not host
+        or host in _LOOPBACK_OR_WILDCARD_HOSTS
+        or _is_ip_address(host)
+        or "." in host
+    ):
+        return host
+    return f"{host}.{domain}" if domain else host
+
+
+def _lookup_etc_hosts_names(ip: str, hosts_file: Path = Path("/etc/hosts")) -> list[str]:
+    names: list[str] = []
+    try:
+        target_ip = ipaddress.ip_address(ip.strip("[]"))
+    except ValueError:
+        return names
+    try:
+        for line in hosts_file.read_text(encoding="utf-8", errors="ignore").splitlines():
+            stripped = line.split("#", 1)[0].strip()
+            if not stripped:
+                continue
+            parts = stripped.split()
+            if len(parts) < 2:
+                continue
+            try:
+                entry_ip = ipaddress.ip_address(parts[0])
+            except ValueError:
+                continue
+            if entry_ip == target_ip:
+                for candidate in parts[1:]:
+                    norm = candidate.strip().rstrip(".").lower()
+                    if norm and norm not in _LOOPBACK_OR_WILDCARD_HOSTS and norm not in names:
+                        names.append(norm)
+    except OSError:
+        pass
+    return names
+
+
+def _normalize_desy_public_host(host: str) -> str | None:
+    h = host.strip().rstrip(".").lower()
+    if not h:
+        return None
+    if _MAX_JHUB_RE.match(h):
+        return "max-jhub.desy.de"
+    match = _SA_ONC_HOST_RE.match(h)
+    if match:
+        return f"{match.group(1)}-onc-{match.group(2)}.desy.de"
+    match = _ONC_INST_HOST_RE.match(h) or _INST_ONC_HOST_RE.match(h)
+    if match:
+        inst = match.group(1)
+        sase = _EUXFEL_ONC_SASE_BY_INSTRUMENT[inst]
+        return f"{sase}-onc-{inst}.desy.de"
+    return None
+
+
+def _infer_onc_instrument(
+    env: Mapping[str, str],
+    start_dir: str | None,
+    fallback_dir: Path | None = None,
+) -> str | None:
+    for env_key in (
+        "SLURM_JOB_PARTITION",
+        "SLURM_CLUSTER_NAME",
+        "SLURM_JOB_RESERVATION",
+        "SLURM_JOB_ACCOUNT",
+    ):
+        raw = env.get(env_key, "").strip().lower()
         if not raw:
             continue
-        parsed = urllib.parse.urlparse(raw if "://" in raw else f"https://{raw}")
-        if parsed.scheme and parsed.netloc:
-            return f"{parsed.scheme}://{parsed.netloc}"
+        match = _INSTRUMENT_TOKEN_RE.search(raw)
+        if match:
+            return match.group(1)
+    for path_hint in (start_dir, str(fallback_dir) if fallback_dir else None):
+        if not path_hint:
+            continue
+        for part in Path(path_hint).parts:
+            low = part.lower()
+            if low in _EUXFEL_ONC_SASE_BY_INSTRUMENT:
+                return low
+    return None
+
+
+def _host_candidates_from_value(
+    raw: str,
+    domain: str,
+    hosts_file: Path,
+) -> list[str]:
+    host = _extract_hostname(raw)
+    if not host or host in _LOOPBACK_OR_WILDCARD_HOSTS or host in _GENERIC_INTERNAL_SHORT_HOSTS:
+        return []
+    if _is_ip_address(host):
+        return [_expand_short_host(name, domain) for name in _lookup_etc_hosts_names(host, hosts_file)]
+    expanded = _expand_short_host(host, domain)
+    return [expanded] if expanded == host else [expanded, host]
+
+
+def _jupyter_public_origin(
+    explicit_hub_url: str | None = None,
+    *,
+    env: Mapping[str, str] | None = None,
+    fqdn: str | None = None,
+    start_dir: str | None = None,
+    fallback_dir: Path | None = None,
+    resolv_domain: str | None = None,
+    hosts_file: Path = Path("/etc/hosts"),
+) -> str:
+    env_map = os.environ if env is None else env
+    if explicit_hub_url:
+        origin = _parse_origin(explicit_hub_url)
+        if origin:
+            return origin
+    for env_key in (
+        "DIOPTAS_HUB_URL",
+        "JUPYTERHUB_PUBLIC_URL",
+        "JUPYTERHUB_PUBLIC_HUB_URL",
+        "JUPYTERHUB_HOST",
+    ):
+        origin = _parse_origin(env_map.get(env_key, ""))
+        if origin:
+            return origin
+
+    domain = _resolv_search_domain() if resolv_domain is None else resolv_domain
+
+    # Prefer hub-side endpoints (e.g. JUPYTERHUB_API_URL / SLURM_SUBMIT_HOST),
+    # which identify the JupyterHub frontend even when jobs run on compute nodes.
+    hub_hosts: list[str] = []
+    for env_key in ("JUPYTERHUB_API_URL", "JUPYTERHUB_ACTIVITY_URL", "SLURM_SUBMIT_HOST"):
+        for candidate in _host_candidates_from_value(env_map.get(env_key, ""), domain, hosts_file):
+            if candidate not in hub_hosts:
+                hub_hosts.append(candidate)
+
+    for host in hub_hosts:
+        normalized = _normalize_desy_public_host(host)
+        if normalized:
+            return f"https://{normalized}"
+    is_maxwell_cluster = env_map.get("SLURM_CLUSTER_NAME", "").strip().lower() == "maxwell"
+    for host in hub_hosts:
+        if _GENERIC_ONC_TOKEN_RE.search(host):
+            inst = _infer_onc_instrument(env_map, start_dir, fallback_dir)
+            if inst:
+                sase = _EUXFEL_ONC_SASE_BY_INSTRUMENT[inst]
+                return f"https://{sase}-onc-{inst}.desy.de"
+        if is_maxwell_cluster and _MAX_COMPUTE_RE.match(host):
+            return "https://max-jhub.desy.de"
+        if "." in host:
+            return f"https://{host}"
+
+    # Next inspect the server/node hostname (covers single-host / local-spawner
+    # JupyterHub deployments where JUPYTERHUB_API_URL uses 127.0.0.1).
+    node_fqdn = socket.getfqdn() if fqdn is None else fqdn
+    node_hosts: list[str] = []
+    for raw in (
+        env_map.get("JUPYTER_SERVER_URL", ""),
+        env_map.get("HOSTNAME", ""),
+        node_fqdn,
+    ):
+        for candidate in _host_candidates_from_value(raw, domain, hosts_file):
+            if candidate not in node_hosts:
+                node_hosts.append(candidate)
+
+    for host in node_hosts:
+        normalized = _normalize_desy_public_host(host)
+        if normalized:
+            return f"https://{normalized}"
+    for host in node_hosts:
+        if _GENERIC_ONC_TOKEN_RE.search(host):
+            inst = _infer_onc_instrument(env_map, start_dir, fallback_dir)
+            if inst:
+                sase = _EUXFEL_ONC_SASE_BY_INSTRUMENT[inst]
+                return f"https://{sase}-onc-{inst}.desy.de"
+            if "." in host:
+                return f"https://{host}"
+    if env_map.get("SLURM_CLUSTER_NAME", "").strip().lower() == "maxwell" or any(
+        _MAX_COMPUTE_RE.match(host) for host in node_hosts
+    ):
+        return "https://max-jhub.desy.de"
+    for host in node_hosts:
+        if "." in host:
+            return f"https://{host}"
     return "https://max-jhub.desy.de"
 
 
-def _jupyter_allowed_hosts() -> list[str]:
+def _jupyter_allowed_hosts(
+    public_origin: str | None = None,
+    *,
+    env: Mapping[str, str] | None = None,
+    fqdn: str | None = None,
+    resolv_domain: str | None = None,
+    hosts_file: Path = Path("/etc/hosts"),
+) -> list[str]:
+    env_map = os.environ if env is None else env
+    domain = _resolv_search_domain() if resolv_domain is None else resolv_domain
     hosts: list[str] = []
-    for env_key in ("JUPYTERHUB_HOST", "JUPYTER_SERVER_URL", "JUPYTERHUB_PUBLIC_URL"):
-        raw = os.environ.get(env_key, "").strip()
+
+    def _add(raw: str | None, *, keep_literal_ip: bool = False) -> None:
         if not raw:
-            continue
-        parsed = urllib.parse.urlparse(raw if "://" in raw else f"https://{raw}")
-        if parsed.hostname and parsed.hostname not in hosts:
-            hosts.append(parsed.hostname)
-    # Common EuXFEL Maxwell JupyterHub public hostnames
-    if os.environ.get("JUPYTERHUB_SERVICE_PREFIX"):
-        for h in ("max-jhub.desy.de", "max-jhub002.desy.de", socket.getfqdn()):
-            if h and h not in hosts:
-                hosts.append(h)
+            return
+        host = _extract_hostname(raw)
+        if (
+            not host
+            or host in _LOOPBACK_OR_WILDCARD_HOSTS
+            or host in _GENERIC_INTERNAL_SHORT_HOSTS
+        ):
+            return
+        if _is_ip_address(host):
+            if keep_literal_ip and host not in hosts:
+                hosts.append(host)
+            candidates = _lookup_etc_hosts_names(host, hosts_file)
+        else:
+            candidates = [host]
+        for item in candidates:
+            if item in _GENERIC_INTERNAL_SHORT_HOSTS:
+                continue
+            expanded = _expand_short_host(item, domain)
+            for h in (item, expanded, _normalize_desy_public_host(expanded)):
+                if (
+                    h
+                    and h not in _LOOPBACK_OR_WILDCARD_HOSTS
+                    and h not in _GENERIC_INTERNAL_SHORT_HOSTS
+                    and h not in hosts
+                ):
+                    hosts.append(h)
+
+    _add(public_origin, keep_literal_ip=True)
+    for env_key in (
+        "DIOPTAS_HUB_URL",
+        "JUPYTERHUB_PUBLIC_URL",
+        "JUPYTERHUB_PUBLIC_HUB_URL",
+        "JUPYTERHUB_HOST",
+    ):
+        _add(env_map.get(env_key, ""), keep_literal_ip=True)
+
+    # Hub-side and compute-node hostnames only apply inside a JupyterHub session.
+    if env_map.get("JUPYTERHUB_SERVICE_PREFIX"):
+        for env_key in (
+            "JUPYTERHUB_API_URL",
+            "JUPYTERHUB_ACTIVITY_URL",
+            "JUPYTER_SERVER_URL",
+            "SLURM_SUBMIT_HOST",
+            "HOSTNAME",
+        ):
+            _add(env_map.get(env_key, ""))
+        node_fqdn = socket.getfqdn() if fqdn is None else fqdn
+        _add(node_fqdn)
+        is_desy_env = (
+            domain == "desy.de"
+            or env_map.get("SLURM_CLUSTER_NAME", "").strip().lower() == "maxwell"
+            or any(h == "desy.de" or h.endswith(".desy.de") for h in hosts)
+        )
+        if is_desy_env:
+            for h in _KNOWN_DESY_HUB_HOSTS:
+                if h not in hosts:
+                    hosts.append(h)
     return hosts
 
 
@@ -285,6 +624,11 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--build-processor", action="store_true", help="Rebuild dioptas-processor before starting")
     parser.add_argument("--start-dir", default=os.getcwd(), help="Initial server directory (default: cwd)")
     parser.add_argument("--allowed-host", action="append", default=[], help="Extra allowed Host/Origin hostname")
+    parser.add_argument(
+        "--hub-url",
+        default=None,
+        help="Public JupyterHub origin URL (e.g. https://sa2-onc-hed.desy.de; auto-detected when omitted)",
+    )
     parser.add_argument(
         "--with-glassure",
         action="store_true",
@@ -396,10 +740,36 @@ def main(argv: list[str] | None = None) -> int:
         print(f"Published shared build:\n  frontend:  {dist_dir / 'index.html'}\n  server:    {web_bin}\n  processor: {proc_bin}", flush=True)
         return 0
 
+    if args.hub_url and _parse_origin(args.hub_url) is None:
+        print(
+            f"Error: invalid --hub-url value: {args.hub_url!r} (expected http(s)://host[:port]).",
+            file=sys.stderr,
+        )
+        return 1
     port = _pick_free_port(args.host, args.port)
     token = os.environ.get("DIOPTAS_WEB_TOKEN") or secrets.token_hex(24)
-    allowed_hosts = list(dict.fromkeys([*_jupyter_allowed_hosts(), *args.allowed_host]))
     resolved_start_dir = str(Path(args.start_dir).resolve())
+    prefix = os.environ.get("JUPYTERHUB_SERVICE_PREFIX", "").rstrip("/")
+    origin = (
+        _jupyter_public_origin(
+            args.hub_url,
+            start_dir=resolved_start_dir,
+            fallback_dir=REPO_ROOT,
+        ).rstrip("/")
+        if (prefix or args.hub_url)
+        else ""
+    )
+    extra_allowed = [
+        h for raw in args.allowed_host if (h := _extract_hostname(raw)) is not None
+    ]
+    allowed_hosts = list(
+        dict.fromkeys(
+            [
+                *_jupyter_allowed_hosts(public_origin=origin or None),
+                *extra_allowed,
+            ]
+        )
+    )
 
     glassure_proc: subprocess.Popen[bytes] | None = None
     glassure_port: int | None = None
@@ -447,8 +817,6 @@ def main(argv: list[str] | None = None) -> int:
             return 1
 
     # Pass bearer tokens and paired URL via environment (not argv) so multi-user ps/proc cannot read them.
-    prefix = os.environ.get("JUPYTERHUB_SERVICE_PREFIX", "").rstrip("/")
-    origin = _jupyter_public_origin().rstrip("/") if prefix else ""
     dioptas_env = env.copy()
     dioptas_env["DIOPTAS_WEB_TOKEN"] = token
     if glassure_port is not None and glassure_token is not None:
