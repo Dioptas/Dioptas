@@ -1233,7 +1233,10 @@ fn can_access_euxfel_config(
                     )
                     && let Some(prop_dir) = parent.parent()
                     && prop_dir.file_name().and_then(|s| s.to_str()) == Some(prop_name.as_str())
-                    && prop_dir.parent().and_then(Path::parent).and_then(Path::parent)
+                    && prop_dir
+                        .parent()
+                        .and_then(Path::parent)
+                        .and_then(Path::parent)
                         == Some(Path::new("/gpfs/exfel/exp"))
                     && proposal_dir_has_readable_data(prop_dir, &data, run, root)
                 {

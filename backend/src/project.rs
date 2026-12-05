@@ -286,9 +286,7 @@ impl Session {
                         })
                     });
                 let mut reply = self.configuration_reply();
-                if include_euxfel
-                    && let Some(euxfel) = project_euxfel
-                {
+                if include_euxfel && let Some(euxfel) = project_euxfel {
                     reply.result["projectEuxfel"] = euxfel;
                 }
                 let legacy_detector = self.project.document["configurations"]
