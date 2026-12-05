@@ -610,6 +610,7 @@ fn encode_bf16_packet_with_mode(
     let mut header: Value = serde_json::from_slice(&packet[4..4 + header_len]).ok()?;
     let mut f32_rasters = std::collections::HashMap::new();
     let mut progressive_ids = std::collections::HashSet::new();
+    let mut primary_image_id: Option<String> = None;
     if let Some(result) = header.get("result") {
         collect_f32_rasters(result, &mut f32_rasters);
         // Restrict 3-pass progressive streaming to primary detector images
@@ -621,6 +622,9 @@ fn encode_bf16_packet_with_mode(
                 .and_then(|v| v.get("bufferId"))
                 .and_then(Value::as_str)
             {
+                if key == "image" {
+                    primary_image_id = Some(id.to_owned());
+                }
                 progressive_ids.insert(id.to_owned());
             }
         }
@@ -700,6 +704,15 @@ fn encode_bf16_packet_with_mode(
 
     if !any_encoded {
         return None;
+    }
+    if let Some(primary_id) = primary_image_id.as_deref()
+        && let Some(pos) = progressive_specs
+            .iter()
+            .position(|spec| spec.buffer_id == primary_id)
+        && pos > 0
+    {
+        let primary = progressive_specs.remove(pos);
+        progressive_specs.insert(0, primary);
     }
     let new_header = serde_json::to_vec(&header).ok()?;
     let mut out = Vec::with_capacity(4 + new_header.len() + out_payload.len());
@@ -2015,17 +2028,45 @@ async fn handle_socket(
     let progressive_msg_id = Arc::new(std::sync::atomic::AtomicU64::new(0x4000_0000));
     let progressive_send_lock = Arc::new(tokio::sync::Mutex::new(()));
     let inflight_permits = Arc::new(tokio::sync::Semaphore::new(WS_MAX_INFLIGHT_REQUESTS));
+    let awaiting_pong = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let awaiting_pong_writer = awaiting_pong.clone();
 
     let writer = tokio::spawn(async move {
-        while let Some(msg) = out_rx.recv().await {
-            if ws_tx.send(msg).await.is_err() {
-                break;
+        let mut ping = tokio::time::interval(Duration::from_secs(30));
+        ping.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        ping.tick().await;
+        loop {
+            tokio::select! {
+                maybe_msg = out_rx.recv() => {
+                    let Some(msg) = maybe_msg else { break };
+                    if ws_tx.send(msg).await.is_err() {
+                        break;
+                    }
+                    ping.reset();
+                }
+                _ = ping.tick() => {
+                    if awaiting_pong_writer.swap(true, std::sync::atomic::Ordering::AcqRel) {
+                        // Peer did not respond to the previous keepalive Ping.
+                        break;
+                    }
+                    if ws_tx.send(Message::Ping(Vec::new().into())).await.is_err() {
+                        break;
+                    }
+                }
             }
         }
     });
 
-    while let Some(incoming) = ws_rx.next().await {
+    loop {
+        let incoming = tokio::select! {
+            _ = out_tx.closed() => break,
+            maybe = ws_rx.next() => match maybe {
+                Some(item) => item,
+                None => break,
+            },
+        };
         let Ok(msg) = incoming else { break };
+        awaiting_pong.store(false, std::sync::atomic::Ordering::Release);
         match msg {
             Message::Text(text) => {
                 let req: WsRequest = match serde_json::from_str(&text) {
@@ -2292,7 +2333,6 @@ async fn handle_socket(
                             | "cancel_refinement"
                             | "pixel"
                             | "validation_position"
-                            | "image_levels"
                             | "integration_diagnostics"
                             | "integration_phase_guides"
                             | "integration_correction_preview"
@@ -2485,6 +2525,7 @@ async fn handle_socket(
             Message::Ping(payload) => {
                 let _ = out_tx.send(Message::Pong(payload)).await;
             }
+            Message::Pong(_) => {}
             Message::Close(_) => break,
             _ => {}
         }
@@ -3397,6 +3438,38 @@ mod tests {
         assert_eq!(f64_enc_len, f64_bytes.len());
         let body = &encoded[4 + enc_hdr_len..];
         assert_eq!(&body[f32_enc_len..f32_enc_len + f64_enc_len], f64_bytes);
+    }
+
+    #[test]
+    fn progressive_specs_prioritize_image_before_raw_image() {
+        let width = 512usize;
+        let height = 512usize;
+        let raster_bytes: Vec<u8> = (0..(width * height))
+            .flat_map(|i| ((i as f32) * 0.25).to_le_bytes())
+            .collect();
+        let header = json!({
+            "result": {
+                "ok": true,
+                "rawImage": { "bufferId": "raw-buf", "dtype": "f32le", "width": width, "height": height },
+                "image": { "bufferId": "img-buf", "dtype": "f32le", "width": width, "height": height }
+            },
+            "buffers": [
+                { "id": "raw-buf", "length": raster_bytes.len() },
+                { "id": "img-buf", "length": raster_bytes.len() }
+            ]
+        })
+        .to_string()
+        .into_bytes();
+        let mut pkt = (header.len() as u32).to_le_bytes().to_vec();
+        pkt.extend_from_slice(&header);
+        pkt.extend_from_slice(&raster_bytes);
+        pkt.extend_from_slice(&raster_bytes);
+
+        let (_encoded, progressive) = encode_bf16_packet_with_mode(&pkt, true)
+            .expect("large f32 rasters produce progressive specs");
+        assert_eq!(progressive.len(), 2);
+        assert_eq!(progressive[0].buffer_id, "img-buf");
+        assert_eq!(progressive[1].buffer_id, "raw-buf");
     }
 
     #[test]

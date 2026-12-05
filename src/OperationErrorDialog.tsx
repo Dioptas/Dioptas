@@ -3,6 +3,7 @@ import { useLayoutEffect, useRef, useState } from "react";
 import "./operationErrorDialog.css";
 
 import type { OperationFailure } from "./errorReporting";
+import { isWebHost } from "./webTransport";
 
 export function OperationErrorDialog({
   failure,
@@ -45,25 +46,31 @@ export function OperationErrorDialog({
     >
       <h2 id="operation-error-title">{failure.title}</h2>
       <p id="operation-error-message">
-        {mismatch
-          ? "This calibration’s detector does not match the current image."
-          : failure.title === "An error occurred"
-            ? failure.details || "An operation could not be completed."
-            : failure.title.includes("save")
-              ? "The selected file could not be saved."
-              : "The selected file could not be loaded."}
+        {failure.message ??
+          (mismatch
+            ? "This calibration’s detector does not match the current image."
+            : failure.title === "An error occurred"
+              ? failure.details || "An operation could not be completed."
+              : failure.title.includes("save")
+                ? "The selected file could not be saved."
+                : "The selected file could not be loaded.")}
       </p>
       <p>
-        {mismatch
-          ? "Open the matching detector image, then load the calibration."
-          : failure.title === "An error occurred"
-            ? "The error report below includes diagnostic details and your recent steps."
-            : failure.details ||
-              "Check the selected file. Details below explain the problem."}
+        {failure.guidance ??
+          (mismatch
+            ? "Open the matching detector image, then load the calibration."
+            : failure.title === "An error occurred"
+              ? "The error report below includes diagnostic details and your recent steps."
+              : failure.details ||
+                "Check the selected file. Details below explain the problem.")}
       </p>
       <details>
         <summary>
-          {failure.report ? "Error report and recent steps" : "Details"}
+          {failure.report
+            ? "Error report and recent steps"
+            : failure.kind === "server-connection"
+              ? "Technical details"
+              : "Details"}
         </summary>
         {failure.report ? (
           <TextArea
@@ -86,6 +93,12 @@ export function OperationErrorDialog({
         {failure.report && (
           <Button type="button" onClick={() => void copy()}>
             {copied ? "Copied" : "Copy error report"}
+          </Button>
+        )}
+        {(failure.kind === "server-connection" ||
+          (failure.kind === "processor-stopped" && isWebHost())) && (
+          <Button type="button" onClick={() => window.location.reload()}>
+            Reload page
           </Button>
         )}
         <Button

@@ -3,7 +3,11 @@ import type { CommandResult } from "./commandCoordinator";
 import type { CalibrationResetRequest } from "./CalibrationResetDialog";
 import { restoreMapPosition } from "./linkedPosition.ts";
 import { prepareDetectorImage } from "./prepareDetectorImage.ts";
-import { fileOperationFailure } from "./errorReporting.ts";
+import {
+  fileOperationFailure,
+  processorStoppedFailure,
+  serverConnectionFailure,
+} from "./errorReporting.ts";
 import {
   historyActionLabel,
   isCalibrationHistoryCommand,
@@ -268,12 +272,19 @@ export async function handleCommandResponse(
     };
   } catch (error) {
     const details = error instanceof Error ? error.message : String(error);
-    const failure = fileOperationFailure(command, details, args);
+    const connection = serverConnectionFailure(error, details);
+    const processorStopped = processorStoppedFailure(details);
+    const failure =
+      connection ??
+      processorStopped ??
+      fileOperationFailure(command, details, args);
     ports.workflow.error(failure?.title ?? details);
-    try {
-      ports.apply(await invoke("state"), false);
-    } catch {
-      /* Preserve the original error and plot context. */
+    if (!connection && !processorStopped) {
+      try {
+        ports.apply(await invoke("state"), false);
+      } catch {
+        /* Preserve the original error and plot context. */
+      }
     }
     return { status: "failed", error };
   }

@@ -48,10 +48,6 @@ export function EuxfelRunBar() {
   const hasState = state !== null;
 
   useEffect(() => {
-    busyRef.current = busy;
-  }, [busy]);
-
-  useEffect(() => {
     if (!isEuxfelEnabled()) return;
     return subscribeEuxfelState((next) => {
       setState(next);
@@ -199,6 +195,8 @@ export function EuxfelRunBar() {
       averageRun: boolean;
     }>,
   ) => {
+    if (busyRef.current) return;
+    busyRef.current = true;
     const willAverage =
       patch.averageRun === true ||
       (averageRun &&
@@ -219,6 +217,7 @@ export function EuxfelRunBar() {
     } catch (err) {
       reportEuxfelError(err instanceof Error ? err.message : String(err));
     } finally {
+      busyRef.current = false;
       setBusy(false);
       setBusyLabel("Loading…");
     }
@@ -259,6 +258,8 @@ export function EuxfelRunBar() {
   };
 
   const stepRun = async (direction: -1 | 1) => {
+    if (busyRef.current) return;
+    busyRef.current = true;
     if (direction < 0) setAutoLatest(false);
     setBusyLabel(averageRun ? "Averaging…" : "Loading…");
     setBusy(true);
@@ -269,6 +270,7 @@ export function EuxfelRunBar() {
     } catch (err) {
       reportEuxfelError(err instanceof Error ? err.message : String(err));
     } finally {
+      busyRef.current = false;
       setBusy(false);
       setBusyLabel("Loading…");
     }
@@ -279,6 +281,8 @@ export function EuxfelRunBar() {
     dataType?: string,
     strictSource?: boolean,
   ) => {
+    if (busyRef.current) return;
+    busyRef.current = true;
     if (state.run !== null && runNumber < state.run) setAutoLatest(false);
     setBusyLabel(averageRun ? "Averaging…" : "Loading…");
     setBusy(true);
@@ -295,12 +299,15 @@ export function EuxfelRunBar() {
     } catch (err) {
       reportEuxfelError(err instanceof Error ? err.message : String(err));
     } finally {
+      busyRef.current = false;
       setBusy(false);
       setBusyLabel("Loading…");
     }
   };
 
   const switchDetector = async (dataset: string) => {
+    if (busyRef.current) return;
+    busyRef.current = true;
     setBusyLabel(averageRun ? "Averaging…" : "Loading…");
     setBusy(true);
     reportEuxfelError(null);
@@ -310,6 +317,7 @@ export function EuxfelRunBar() {
     } catch (err) {
       reportEuxfelError(err instanceof Error ? err.message : String(err));
     } finally {
+      busyRef.current = false;
       setBusy(false);
       setBusyLabel("Loading…");
     }
@@ -402,6 +410,8 @@ export function EuxfelRunBar() {
   );
 
   const browseRuns = async () => {
+    if (busyRef.current) return;
+    busyRef.current = true;
     setBusy(true);
     reportEuxfelError(null);
     try {
@@ -410,11 +420,14 @@ export function EuxfelRunBar() {
     } catch (err) {
       reportEuxfelError(err instanceof Error ? err.message : String(err));
     } finally {
+      busyRef.current = false;
       setBusy(false);
     }
   };
 
   const openLatestRun = async () => {
+    if (busyRef.current) return;
+    busyRef.current = true;
     setBusyLabel(averageRun ? "Averaging…" : "Loading…");
     setBusy(true);
     reportEuxfelError(null);
@@ -424,6 +437,7 @@ export function EuxfelRunBar() {
     } catch (err) {
       reportEuxfelError(err instanceof Error ? err.message : String(err));
     } finally {
+      busyRef.current = false;
       setBusy(false);
       setBusyLabel("Loading…");
     }
