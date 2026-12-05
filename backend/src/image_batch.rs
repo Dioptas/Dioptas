@@ -109,11 +109,15 @@ impl Session {
                     &self.control,
                 )?;
                 let invalid = self.physical_mask_for(image.shape, Some(&image))?;
+                let mut total_ops = image.source_orientation.clone();
+                total_ops.extend_from_slice(&self.settings.transformations);
+                let orientation_desc = crate::transform::orientation_description(&total_ops);
                 save_image_tiff(
                     &staging.path().join(&names[i]),
                     &values,
                     image.shape,
                     invalid.as_deref().map(Vec::as_slice),
+                    orientation_desc.as_deref(),
                 )?;
             } else {
                 // Infer acquisition invalidity from each original input before
@@ -203,6 +207,7 @@ fn save_image_tiff(
     values: &[f64],
     shape: [usize; 2],
     invalid: Option<&[u8]>,
+    orientation_desc: Option<&str>,
 ) -> Result<(), String> {
     let data: Vec<i32> = values
         .chunks_exact(shape[1])
@@ -222,13 +227,15 @@ fn save_image_tiff(
         .collect();
     file_workflow::atomic_render(path, |out| {
         let mut encoder = tiff::encoder::TiffEncoder::new(out).map_err(|e| e.to_string())?;
-        encoder
-            .write_image::<tiff::encoder::colortype::GrayI32>(
-                shape[1] as u32,
-                shape[0] as u32,
-                &data,
-            )
-            .map_err(|e| e.to_string())
+        let mut img = encoder
+            .new_image::<tiff::encoder::colortype::GrayI32>(shape[1] as u32, shape[0] as u32)
+            .map_err(|e| e.to_string())?;
+        if let Some(desc) = orientation_desc {
+            img.encoder()
+                .write_tag(tiff::tags::Tag::ImageDescription, desc)
+                .map_err(|e| e.to_string())?;
+        }
+        img.write_data(&data).map_err(|e| e.to_string())
     })
 }
 
@@ -353,5 +360,182 @@ mod tests {
             assert_eq!(session.effective_mask[index], 0);
             assert_eq!(session.image.as_ref().unwrap().values[index], -1.);
         }
+    }
+
+    #[test]
+    fn rotated_saved_and_untagged_background_tiffs_align_without_double_rotation() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("..");
+        let make_h5 = |name: &str, shape: [usize; 2]| {
+            let path = dir.path().join(name);
+            let [h, w] = shape;
+            let mut data = vec![0.0_f32; h * w];
+            for r in 0..h {
+                for c in 0..w {
+                    data[r * w + c] = (r * 100 + c) as f32 + 0.5;
+                }
+            }
+            let file = hdf5::File::create(&path).unwrap();
+            file.new_dataset::<f32>()
+                .shape(shape)
+                .create("counts")
+                .unwrap()
+                .write_raw(&data)
+                .unwrap();
+            path
+        };
+
+        // 1. Non-square [24, 32] detector rotated right -> saved TIFF (tagged) -> loaded as background
+        //    on the same rotated view, unrotated view, and rotate_left view: exact 0.0 residual!
+        let rect_h5 = make_h5("rect.h5", [24, 32]);
+        let mut session = Session::new(root.clone());
+        session
+            .dispatch(
+                "open_image",
+                &json!({"path": rect_h5, "dataset": "/counts"}),
+            )
+            .unwrap();
+        session
+            .dispatch("image_transform", &json!({"operation": "rotate_right"}))
+            .unwrap();
+        let rect_saved = dir.path().join("rect_rotated.tiff");
+        session
+            .dispatch(
+                "integration_save_image",
+                &json!({"path": rect_saved, "source": "image"}),
+            )
+            .unwrap();
+        assert_eq!(
+            crate::processing::read_tiff_orientation(&rect_saved),
+            crate::transform::orientation_ops("rotate_right")
+        );
+
+        for op in [None, Some("reset"), Some("rotate_left")] {
+            if let Some(op) = op {
+                session
+                    .dispatch("image_transform", &json!({"operation": op}))
+                    .unwrap();
+            }
+            session
+                .dispatch("integration_image_background", &json!({"path": rect_saved}))
+                .unwrap();
+            let vals = session.scientific_values();
+            assert!(
+                vals.iter().all(|v| v.abs() < 1e-4),
+                "non-square tagged bg residual non-zero for op={op:?}: max={}",
+                vals.iter().map(|v| v.abs()).fold(0.0_f64, f64::max)
+            );
+            session
+                .dispatch("integration_image_background", &json!({"reset": true}))
+                .unwrap();
+        }
+
+        // 2. Untagged rotated non-square TIFF ([32, 24] on [24, 32] source rotated right):
+        //    aligned via inverse of current view transformations -> exact 0.0 residual!
+        session
+            .dispatch("image_transform", &json!({"operation": "reset"}))
+            .unwrap();
+        session
+            .dispatch("image_transform", &json!({"operation": "rotate_right"}))
+            .unwrap();
+        let rotated_vals = session.scientific_values();
+        let untagged_rot = dir.path().join("rect_untagged_rot.tiff");
+        {
+            let [h, w] = [32usize, 24usize];
+            let pixels: Vec<f32> = (0..h)
+                .rev()
+                .flat_map(|r| rotated_vals[r * w..(r + 1) * w].iter().map(|&v| v as f32))
+                .collect();
+            let mut out = std::fs::File::create(&untagged_rot).unwrap();
+            let mut writer = tiff::encoder::TiffEncoder::new(&mut out).unwrap();
+            writer
+                .write_image::<tiff::encoder::colortype::Gray32Float>(w as u32, h as u32, &pixels)
+                .unwrap();
+        }
+        assert!(crate::processing::read_tiff_orientation(&untagged_rot).is_none());
+        session
+            .dispatch(
+                "integration_image_background",
+                &json!({"path": untagged_rot}),
+            )
+            .unwrap();
+        let vals = session.scientific_values();
+        assert!(
+            vals.iter().all(|v| v.abs() < 1e-4),
+            "untagged rotated non-square bg residual non-zero"
+        );
+
+        // 3. Square [32, 32] detector rotated right -> saved TIFF (tagged) -> loaded as background:
+        //    must NOT double-rotate (exact 0.0 residual!).
+        let sq_h5 = make_h5("square.h5", [32, 32]);
+        let mut sq_session = Session::new(root);
+        sq_session
+            .dispatch("open_image", &json!({"path": sq_h5, "dataset": "/counts"}))
+            .unwrap();
+        sq_session
+            .dispatch("image_transform", &json!({"operation": "rotate_right"}))
+            .unwrap();
+        let sq_saved = dir.path().join("square_rotated.tiff");
+        sq_session
+            .dispatch(
+                "integration_save_image",
+                &json!({"path": sq_saved, "source": "image"}),
+            )
+            .unwrap();
+        sq_session
+            .dispatch("integration_image_background", &json!({"path": sq_saved}))
+            .unwrap();
+        let sq_vals = sq_session.scientific_values();
+        assert!(
+            sq_vals.iter().all(|v| v.abs() < 1e-4),
+            "square rotated bg was double-rotated: max={}",
+            sq_vals.iter().map(|v| v.abs()).fold(0.0_f64, f64::max)
+        );
+
+        // 4. Fresh session opening a Dioptas-saved rotated TIFF as primary image and loading
+        //    either the matching saved rotated TIFF or the raw unrotated image as background.
+        for (primary, bg, label) in [
+            (
+                &rect_saved,
+                &rect_saved,
+                "rect saved primary + rect saved bg",
+            ),
+            (
+                &sq_saved,
+                &sq_saved,
+                "square saved primary + square saved bg",
+            ),
+            (
+                &rect_saved,
+                &rect_h5,
+                "rect saved primary + raw unrotated bg",
+            ),
+            (&sq_saved, &sq_h5, "square saved primary + raw unrotated bg"),
+        ] {
+            let mut fresh = Session::new(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(".."));
+            fresh
+                .dispatch("open_image", &json!({"path": primary}))
+                .unwrap();
+            fresh
+                .dispatch("integration_image_background", &json!({"path": bg}))
+                .unwrap();
+            let fresh_vals = fresh.scientific_values();
+            assert!(
+                fresh_vals.iter().all(|v| v.abs() < 1e-4),
+                "{label} residual non-zero: max={}",
+                fresh_vals.iter().map(|v| v.abs()).fold(0.0_f64, f64::max)
+            );
+        }
+
+        // 5. Mismatched detector shape is still rejected cleanly.
+        let wrong_h5 = make_h5("wrong.h5", [40, 40]);
+        let err = sq_session
+            .dispatch("integration_image_background", &json!({"path": wrong_h5}))
+            .err()
+            .unwrap();
+        assert_eq!(
+            err,
+            "Correction/background image must have the same detector shape."
+        );
     }
 }

@@ -9,16 +9,54 @@ struct Plane {
     #[serde(with = "crate::history_transfer::arc")]
     values: Arc<Vec<f64>>,
 }
+pub(crate) fn read_tiff_orientation(path: &Path) -> Option<Vec<crate::transform::Transform>> {
+    let ext = path.extension()?.to_string_lossy().to_lowercase();
+    if !matches!(ext.as_str(), "tif" | "tiff") {
+        return None;
+    }
+    let file = std::fs::File::open(path).ok()?;
+    let mut decoder = tiff::decoder::Decoder::new(file).ok()?;
+    let desc = decoder
+        .get_tag_ascii_string(tiff::tags::Tag::ImageDescription)
+        .ok()?;
+    crate::transform::parse_orientation_description(&desc)
+}
 impl Plane {
-    fn open(path: &Path, shape: [usize; 2]) -> Result<Self, String> {
+    fn open(
+        path: &Path,
+        source_shape: [usize; 2],
+        primary_orientation: &[crate::transform::Transform],
+        transformations: &[crate::transform::Transform],
+        control: &crate::control::Control,
+    ) -> Result<Self, String> {
         let image = Image::open(path, &json!({}))?;
-        if image.shape != shape {
+        let values = if let Some(saved_ops) = read_tiff_orientation(&image.path) {
+            let mut mapping = crate::transform::inverse(&saved_ops);
+            mapping.extend_from_slice(primary_orientation);
+            if crate::transform::shape(image.shape, &mapping) != source_shape {
+                return Err(
+                    "Correction/background image must have the same detector shape.".into(),
+                );
+            }
+            crate::transform::apply(&image.values, image.shape, &mapping, control)?
+        } else if !primary_orientation.is_empty()
+            && crate::transform::shape(image.shape, primary_orientation) == source_shape
+        {
+            crate::transform::apply(&image.values, image.shape, primary_orientation, control)?
+        } else if image.shape == source_shape {
+            image.values
+        } else if !transformations.is_empty()
+            && image.shape == crate::transform::shape(source_shape, transformations)
+        {
+            let inv = crate::transform::inverse(transformations);
+            crate::transform::apply(&image.values, image.shape, &inv, control)?
+        } else {
             return Err("Correction/background image must have the same detector shape.".into());
-        }
+        };
         Ok(Self {
             path: image.path.to_string_lossy().into_owned(),
-            shape,
-            values: image.values,
+            shape: source_shape,
+            values,
         })
     }
 }
@@ -486,7 +524,14 @@ impl Processing {
         self.cache = None;
         Ok(())
     }
-    pub fn transfer(&mut self, args: &Value, shape: [usize; 2]) -> Result<(), String> {
+    pub fn transfer(
+        &mut self,
+        args: &Value,
+        shape: [usize; 2],
+        primary_orientation: &[crate::transform::Transform],
+        transformations: &[crate::transform::Transform],
+        control: &crate::control::Control,
+    ) -> Result<(), String> {
         if let Some(source) = args.get("source") {
             let source = source
                 .as_str()
@@ -511,6 +556,9 @@ impl Processing {
                 let plane = Plane::open(
                     Path::new(path.as_str().ok_or("Transfer path must be a string.")?),
                     shape,
+                    primary_orientation,
+                    transformations,
+                    control,
                 )?;
                 self.restore_transfer(source, plane.path, shape, plane.values.as_ref().clone())?;
             }
@@ -560,11 +608,24 @@ impl Processing {
     pub fn details(&self) -> Value {
         json!({"imageBackground":{"filename":self.background.as_ref().map(|p|&p.path),"scale":self.scale,"offset":self.offset,"poisson":self.background_poisson},"flatField":{"filename":self.flat.as_ref().map(|p|&p.path),"enabled":self.flat_enabled},"transfer":{"original":self.transfer_original.as_ref().map(|p|&p.path),"response":self.transfer_response.as_ref().map(|p|&p.path),"enabled":self.transfer_enabled},"corrections":self.corrections})
     }
-    pub fn background(&mut self, args: &Value, shape: [usize; 2]) -> Result<(), String> {
+    pub fn background(
+        &mut self,
+        args: &Value,
+        shape: [usize; 2],
+        primary_orientation: &[crate::transform::Transform],
+        transformations: &[crate::transform::Transform],
+        control: &crate::control::Control,
+    ) -> Result<(), String> {
         if args.get("reset").is_some_and(|v| v == true) {
             self.background = None;
         } else if let Some(path) = args.get("path").and_then(Value::as_str) {
-            self.background = Some(Plane::open(Path::new(path), shape)?);
+            self.background = Some(Plane::open(
+                Path::new(path),
+                shape,
+                primary_orientation,
+                transformations,
+                control,
+            )?);
         }
         if let Some(v) = args.get("poisson") {
             self.background_poisson = v
@@ -585,7 +646,14 @@ impl Processing {
         self.cache = None;
         Ok(())
     }
-    pub fn flat_field(&mut self, args: &Value, shape: [usize; 2]) -> Result<(), String> {
+    pub fn flat_field(
+        &mut self,
+        args: &Value,
+        shape: [usize; 2],
+        primary_orientation: &[crate::transform::Transform],
+        transformations: &[crate::transform::Transform],
+        control: &crate::control::Control,
+    ) -> Result<(), String> {
         let enabled = args
             .get("enabled")
             .map(|v| v.as_bool().ok_or("Flat field enabled must be a boolean."))
@@ -604,7 +672,13 @@ impl Processing {
             self.flat_enabled = false;
         } else {
             if let Some(path) = args.get("path").and_then(Value::as_str) {
-                let mut plane = Plane::open(Path::new(path), shape)?;
+                let mut plane = Plane::open(
+                    Path::new(path),
+                    shape,
+                    primary_orientation,
+                    transformations,
+                    control,
+                )?;
                 let mean = plane.values.iter().sum::<f64>() / plane.values.len() as f64;
                 let response: Vec<_> = plane
                     .values

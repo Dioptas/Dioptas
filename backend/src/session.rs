@@ -1326,7 +1326,10 @@ impl Session {
             | "integration_transfer"
             | "integration_correction" => {
                 self.require_image()?;
-                let shape = self.image.as_ref().unwrap().source_shape;
+                let (shape, primary_orientation) = {
+                    let img = self.image.as_ref().unwrap();
+                    (img.source_shape, img.source_orientation.as_slice())
+                };
                 match action {
                     "integration_image_background" => {
                         check_keys(
@@ -1340,18 +1343,36 @@ impl Session {
                                 "defer_integration",
                             ],
                         )?;
-                        self.processing.background(args, shape)?;
+                        self.processing.background(
+                            args,
+                            shape,
+                            primary_orientation,
+                            &self.settings.transformations,
+                            &self.control,
+                        )?;
                     }
                     "integration_transfer" => {
                         check_keys(
                             args,
                             &["source", "path", "enabled", "reset", "defer_integration"],
                         )?;
-                        self.processing.transfer(args, shape)?;
+                        self.processing.transfer(
+                            args,
+                            shape,
+                            primary_orientation,
+                            &self.settings.transformations,
+                            &self.control,
+                        )?;
                     }
                     "integration_flat_field" => {
                         check_keys(args, &["path", "enabled", "reset", "defer_integration"])?;
-                        self.processing.flat_field(args, shape)?;
+                        self.processing.flat_field(
+                            args,
+                            shape,
+                            primary_orientation,
+                            &self.settings.transformations,
+                            &self.control,
+                        )?;
                     }
                     _ => {
                         check_keys(

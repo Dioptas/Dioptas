@@ -1330,6 +1330,640 @@ class TestEuxfelWorker(unittest.TestCase):
             session.cleanup()
             ew.extra_data = orig_ed
 
+    def test_average_run_chunks_shots_autodark_multipulse_and_navigation(self):
+        # 12 trains (> _AVG_CHUNK_TRAINS = 8) to exercise chunked accumulation.
+        tids_r1 = [2000 + i for i in range(12)]
+        varex_r1 = np.zeros((12, 16, 16), dtype=np.float32)
+        for i in range(12):
+            varex_r1[i] = 100.0 + i * 10.0  # mean over all 12 = 155.0
+        # Shots at idx 6 (val 160) and idx 9 (val 190) -> shot mean = 175.0
+        # Pre-shot dark frames: idx 0..3 (mean of 100, 110, 120, 130 = 115.0)
+        pp_r1 = [1, 1, 1, 1, 1, 1, 2, 2, 2, 3, 3, 3]
+
+        # Multi-pulse 4D Jungfrau with one permanent NaN pixel (0, 0) and one transient NaN (0, 1).
+        jf_r1 = np.zeros((12, 2, 16, 16), dtype=np.float32)
+        for i in range(12):
+            jf_r1[i, 0] = 20.0 + i * 2.0
+            jf_r1[i, 1] = 24.0 + i * 2.0
+        jf_r1[:, :, 0, 0] = np.nan
+        jf_r1[0, 0, 0, 1] = np.nan  # transient NaN in 1 of 24 planes
+
+        # Second run to test persistence across step_run.
+        tids_r2 = [3000 + i for i in range(4)]
+        varex_r2 = np.zeros((4, 16, 16), dtype=np.float32)
+        for i in range(4):
+            varex_r2[i] = 500.0 + i * 20.0  # mean = 530.0
+        pp_r2 = [1, 1, 1, 1]
+
+        run1 = _FakeRun(
+            instrument={
+                "HED_XTD6_VAREX/DET/1:daqOutput": {
+                    "image.data": _FakeKeyData(tids_r1, varex_r1, (16, 16))
+                },
+                "HED_IA1_JF500K1/DET/JNGFR01:daqOutput": {
+                    "data.adc": _FakeKeyData(tids_r1, jf_r1, (2, 16, 16))
+                },
+            },
+            control={
+                "HED_OPT_PP/MOTOR/PICKER": {
+                    "actualPosition.value": _FakeKeyData(tids_r1, pp_r1, ())
+                }
+            },
+        )
+        run2 = _FakeRun(
+            instrument={
+                "HED_XTD6_VAREX/DET/1:daqOutput": {
+                    "image.data": _FakeKeyData(tids_r2, varex_r2, (16, 16))
+                },
+            },
+            control={
+                "HED_OPT_PP/MOTOR/PICKER": {
+                    "actualPosition.value": _FakeKeyData(tids_r2, pp_r2, ())
+                }
+            },
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            prop_dir = Path(tmp) / "p009999"
+            (prop_dir / "raw" / "r0001").mkdir(parents=True)
+            (prop_dir / "raw" / "r0002").mkdir(parents=True)
+            (prop_dir / "raw" / "r0001" / "RAW-R0001-VAREX1-S00000.h5").write_bytes(b"x")
+            (prop_dir / "raw" / "r0002" / "RAW-R0002-VAREX1-S00000.h5").write_bytes(b"x")
+
+            fake_ed = types.SimpleNamespace(
+                __version__="test",
+                by_id=type("_ById", (), {"__getitem__": staticmethod(lambda ids: ids)})(),
+                open_run=lambda proposal, run, data="all": run1 if int(run) == 1 else run2,
+                RunDirectory=lambda path: run1 if "r0001" in str(path) else run2,
+            )
+            orig_ed = ew.extra_data
+            orig_find = ew._find_proposal_dir
+            ew.extra_data = fake_ed
+            ew._find_proposal_dir = lambda prop: prop_dir
+            session = ew.EuxfelSession()
+            try:
+                # 1. Open run 1 on Varex (frame 3) -> single frame value = 130.0.
+                r0 = session.handle(
+                    {
+                        "op": "open_run",
+                        "proposal": 9999,
+                        "run": 1,
+                        "data": "raw",
+                        "detector": "varex",
+                        "frame": 3,
+                    }
+                )
+                self.assertTrue(r0["ok"])
+                self.assertFalse(r0["euxfel"]["averageRun"])
+                self.assertIsNone(r0["euxfel"]["averageFrames"])
+                self.assertAlmostEqual(float(np.load(r0["dataPath"])[0, 0]), 130.0, places=3)
+
+                # 2. Enable Average -> averages all 12 frames (mean = 155.0) and preserves frame=3.
+                avg_all = session.handle({"op": "configure", "averageRun": True})
+                self.assertTrue(avg_all["ok"])
+                self.assertTrue(avg_all["euxfel"]["averageRun"])
+                self.assertEqual(avg_all["euxfel"]["averageFrames"], 12)
+                self.assertEqual(avg_all["euxfel"]["averageTrains"], 12)
+                self.assertEqual(avg_all["frame"], 3)
+                self.assertIn("Average (12 frames)", avg_all["fileInfo"])
+                self.assertAlmostEqual(float(np.load(avg_all["dataPath"])[0, 0]), 155.0, places=3)
+
+                # 3. Enable Auto Dark (4 pre-shot frames: 100, 110, 120, 130 -> mean 115.0).
+                avg_dark = session.handle(
+                    {"op": "configure", "autoDark": {"enabled": True, "frames": 4}}
+                )
+                self.assertTrue(avg_dark["ok"])
+                self.assertTrue(avg_dark["euxfel"]["averageRun"])
+                self.assertAlmostEqual(
+                    float(np.load(avg_dark["dataPath"])[0, 0]), 155.0 - 115.0, places=3
+                )
+
+                # 4. Enable Shots (check=False so exact transitions idx 6 & 9 are selected).
+                # Shot mean = (160 + 190) / 2 = 175.0; minus dark 115.0 = 60.0.
+                avg_shots = session.handle(
+                    {
+                        "op": "configure",
+                        "pulsePicker": {"enabled": True, "check": False},
+                    }
+                )
+                self.assertTrue(avg_shots["ok"])
+                self.assertTrue(avg_shots["euxfel"]["averageRun"])
+                self.assertEqual(avg_shots["euxfel"]["averageFrames"], 2)
+                self.assertIn("Average (2 shots)", avg_shots["fileInfo"])
+                self.assertAlmostEqual(
+                    float(np.load(avg_shots["dataPath"])[0, 0]), 175.0 - 115.0, places=3
+                )
+
+                # Disable Shots & Auto Dark before testing detector switch and multi-pulse.
+                session.handle(
+                    {
+                        "op": "configure",
+                        "pulsePicker": {"enabled": False},
+                        "autoDark": {"enabled": False},
+                    }
+                )
+
+                # 5. Switch detector to multi-pulse Jungfrau -> stays in averageRun=True!
+                jf_ds = next(
+                    s["dataset"] for s in r0["euxfel"]["sources"] if "JNGFR01" in s["dataset"]
+                )
+                avg_jf = session.handle({"op": "get_frame", "source": jf_ds, "frame": 0})
+                self.assertTrue(avg_jf["ok"])
+                self.assertTrue(avg_jf["euxfel"]["averageRun"])
+                self.assertEqual(avg_jf["euxfel"]["averageFrames"], 24)
+                self.assertEqual(avg_jf["euxfel"]["averageTrains"], 12)
+                jf_arr = np.load(avg_jf["dataPath"])
+                # Normal pixel mean across 12 trains × 2 pulses: mean(20..42, 24..46) = 33.0
+                self.assertAlmostEqual(float(jf_arr[2, 2]), 33.0, places=3)
+                # Permanent NaN pixel stays NaN.
+                self.assertTrue(np.isnan(jf_arr[0, 0]))
+                # Transient NaN (missing value 20.0 out of 24 planes): (24*33 - 20) / 23 = 772 / 23
+                self.assertAlmostEqual(float(jf_arr[0, 1]), 772.0 / 23.0, places=3)
+
+                # 6. pulseMode="sum" averages train-sums (mean = 66.0) and scales Auto Dark by 2x.
+                avg_jf_sum = session.handle(
+                    {
+                        "op": "configure",
+                        "pulseMode": "sum",
+                        "autoDark": {"enabled": True, "frames": 2},
+                    }
+                )
+                self.assertTrue(avg_jf_sum["ok"])
+                self.assertTrue(avg_jf_sum["euxfel"]["averageRun"])
+                # Pre-shot dark uses trains 2 & 3 (guard of 2 before first shot idx 6):
+                # train 2 pulses (24, 28), train 3 pulses (26, 30) -> dark2d mean = 27.0 -> 2x = 54.0.
+                # Wait: first_shot_tid is idx 6, end = 6 - 2 = 4, start = 4 - 2 = 2 -> trains 2 & 3.
+                # Train 2: (24, 28), Train 3: (26, 30) -> mean = 27.0, dark_scale = 2.0 -> 66.0 - 54.0 = 12.0.
+                self.assertAlmostEqual(
+                    float(np.load(avg_jf_sum["dataPath"])[2, 2]), 66.0 - 54.0, places=3
+                )
+
+                # 7. Switch back to Varex, turn off Auto Dark, then step_run to r0002 -> preserves averageRun=True!
+                varex_ds = r0["selectedSource"]
+                session.handle({"op": "configure", "autoDark": {"enabled": False}, "pulseMode": "step"})
+                session.handle({"op": "get_frame", "source": varex_ds, "frame": 0})
+                r2_avg = session.handle({"op": "step_run", "direction": 1})
+                self.assertTrue(r2_avg["ok"])
+                self.assertEqual(r2_avg["euxfel"]["run"], 2)
+                self.assertTrue(r2_avg["euxfel"]["averageRun"])
+                self.assertEqual(r2_avg["euxfel"]["averageFrames"], 4)
+                self.assertAlmostEqual(float(np.load(r2_avg["dataPath"])[0, 0]), 530.0, places=3)
+
+                # 8. Stepping/jumping a frame via get_frame exits averageRun mode.
+                single_f2 = session.handle(
+                    {"op": "get_frame", "source": varex_ds, "frame": 2}
+                )
+                self.assertTrue(single_f2["ok"])
+                self.assertFalse(single_f2["euxfel"]["averageRun"])
+                self.assertIsNone(single_f2["euxfel"]["averageFrames"])
+                self.assertAlmostEqual(float(np.load(single_f2["dataPath"])[0, 0]), 540.0, places=3)
+
+                # 9. Toggling Average on and off returns to the preserved frame (frame 2 -> 540.0).
+                r2_on = session.handle({"op": "configure", "averageRun": True})
+                self.assertTrue(r2_on["ok"])
+                self.assertTrue(r2_on["euxfel"]["averageRun"])
+                self.assertTrue(r2_on["displayPath"].endswith("r0002_avg"))
+                self.assertAlmostEqual(float(np.load(r2_on["dataPath"])[0, 0]), 530.0, places=3)
+                r2_off = session.handle({"op": "configure", "averageRun": False})
+                self.assertTrue(r2_off["ok"])
+                self.assertFalse(r2_off["euxfel"]["averageRun"])
+                self.assertFalse(r2_off["displayPath"].endswith("_avg"))
+                self.assertEqual(r2_off["frame"], 2)
+                self.assertAlmostEqual(float(np.load(r2_off["dataPath"])[0, 0]), 540.0, places=3)
+            finally:
+                session.cleanup()
+                ew.extra_data = orig_ed
+                ew._find_proposal_dir = orig_find
+
+    def test_average_run_edge_cases_weighting_display_path_rollback_and_companions(self):
+        # 1. Variable pulses per train (3D): train 100 has [2, 2], train 101 has [8].
+        #    step -> (2+2+8)/3 = 4.0; mean -> (2+8)/2 = 5.0; sum -> (4+8)/2 = 6.0.
+        var_tids = [100, 100, 101]
+        var_arr = np.zeros((3, 16, 16), dtype=np.float32)
+        var_arr[0] = 2.0
+        var_arr[1] = 2.0
+        var_arr[2] = 8.0
+
+        # 2. 4D array with two entries on tid 200 and one entry on tid 201 (2 pulses/entry).
+        #    train 200 has 4 unit planes (sum=4), train 201 has 2 unit planes (sum=2) -> mean sum = 3.0.
+        dup4d_tids = [200, 200, 201]
+        dup4d_arr = np.ones((3, 2, 16, 16), dtype=np.float32)
+
+        # 3. Later-chunk NaN promotion (12 trains, NaN only in train 10 -> chunk >= 1).
+        #    Also test PPU with 2 transitions where shot 2's train has no detector data.
+        tids_nan = [300 + i for i in range(12)]
+        nan_arr = np.full((12, 16, 16), 10.0, dtype=np.float32)
+        nan_arr[10, 0, 0] = np.nan
+        # Detector only has trains 300..311; PPU has an extra train 312 with shot 2.
+        pp_tids = [300 + i for i in range(13)]
+        pp_vals = [1, 1, 1, 1, 1, 2, 2, 2, 2, 2, 2, 2, 3]
+
+        # Track ndarray reads to verify _average_cache hits.
+        read_count = {"n": 0}
+
+        class _CountingKD(_FakeKeyData):
+            def select_trains(self, selector):
+                sub = super().select_trains(selector)
+                return _CountingKD(sub._train_ids, sub._data, sub.entry_shape)
+
+            def ndarray(self):
+                read_count["n"] += 1
+                return super().ndarray()
+
+            def data_counts(self, labelled=True):
+                counts: dict[int, int] = {}
+                for t in self._train_ids:
+                    counts[t] = counts.get(t, 0) + 1
+                return counts
+
+        run1 = _FakeRun(
+            instrument={
+                "HED_IA1_JF500K1/DET/JNGFR01:daqOutput": {
+                    "data.adc": _CountingKD(var_tids, var_arr, (16, 16))
+                },
+                "HED_IA1_JF500K2/DET/JNGFR02:daqOutput": {
+                    "data.adc": _CountingKD(dup4d_tids, dup4d_arr, (2, 16, 16))
+                },
+                "HED_XTD6_VAREX/DET/1:daqOutput": {
+                    "image.data": _CountingKD(tids_nan, nan_arr, (16, 16))
+                },
+            },
+            control={
+                "HED_OPT_PP/MOTOR/PICKER": {
+                    "actualPosition.value": _FakeKeyData(pp_tids, pp_vals, ())
+                }
+            },
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            prop_dir = Path(tmp) / "p009998"
+            (prop_dir / "raw" / "r0001").mkdir(parents=True)
+            (prop_dir / "raw" / "r0001" / "RAW-R0001-VAREX1-S00000.h5").write_bytes(b"x")
+
+            fake_ed = types.SimpleNamespace(
+                __version__="test",
+                by_id=type("_ById", (), {"__getitem__": staticmethod(lambda ids: ids)})(),
+                open_run=lambda proposal, run, data="all": run1,
+                RunDirectory=lambda path: run1,
+            )
+            orig_ed = ew.extra_data
+            orig_find = ew._find_proposal_dir
+            ew.extra_data = fake_ed
+            ew._find_proposal_dir = lambda prop: prop_dir
+            session = ew.EuxfelSession()
+            try:
+                # A. Variable-pulse 3D train weighting: step=4.0, mean=5.0, sum=6.0.
+                jf1_ds = "HED_IA1_JF500K1/DET/JNGFR01:daqOutput::data.adc"
+                r = session.handle(
+                    {
+                        "op": "open_run",
+                        "proposal": 9998,
+                        "run": 1,
+                        "data": "raw",
+                        "source": jf1_ds,
+                        "averageRun": True,
+                        "pulseMode": "step",
+                    }
+                )
+                self.assertTrue(r["ok"])
+                self.assertAlmostEqual(float(np.load(r["dataPath"])[0, 0]), 4.0, places=3)
+
+                r_mean = session.handle({"op": "configure", "pulseMode": "mean"})
+                self.assertTrue(r_mean["ok"])
+                self.assertAlmostEqual(float(np.load(r_mean["dataPath"])[0, 0]), 5.0, places=3)
+
+                r_sum = session.handle({"op": "configure", "pulseMode": "sum"})
+                self.assertTrue(r_sum["ok"])
+                self.assertAlmostEqual(float(np.load(r_sum["dataPath"])[0, 0]), 6.0, places=3)
+                self.assertIn("sum", r_sum["fileInfo"])
+
+                # B. 4D duplicate train IDs in sum mode -> 2 distinct trains, mean sum = 3.0.
+                jf2_ds = "HED_IA1_JF500K2/DET/JNGFR02:daqOutput::data.adc"
+                r_4d = session.handle({"op": "get_frame", "source": jf2_ds, "frame": 0})
+                self.assertTrue(r_4d["ok"])
+                self.assertTrue(r_4d["euxfel"]["averageRun"])
+                self.assertEqual(r_4d["euxfel"]["averageTrains"], 2)
+                self.assertEqual(r_4d["euxfel"]["averageFrames"], 6)
+                self.assertAlmostEqual(float(np.load(r_4d["dataPath"])[0, 0]), 3.0, places=3)
+
+                # C. Later-chunk NaN promotion + cache hit when toggling autoDark.
+                varex_ds = "HED_XTD6_VAREX/DET/1:daqOutput::image.data"
+                session.handle({"op": "configure", "pulseMode": "step"})
+                read_count["n"] = 0
+                r_nan = session.handle({"op": "get_frame", "source": varex_ds, "frame": 0})
+                self.assertTrue(r_nan["ok"])
+                self.assertAlmostEqual(float(np.load(r_nan["dataPath"])[0, 0]), 10.0, places=3)
+                self.assertAlmostEqual(float(np.load(r_nan["dataPath"])[1, 1]), 10.0, places=3)
+                reads_after_avg = read_count["n"]
+                self.assertGreater(reads_after_avg, 0)
+                # Re-reading average (with autoDark toggled off -> cached hit) must not re-read chunks.
+                r_cached = session.handle({"op": "configure", "averageRun": True})
+                self.assertTrue(r_cached["ok"])
+                self.assertEqual(read_count["n"], reads_after_avg)
+
+                # D. Shot reporting uses only shots that contributed detector frames (1 of 2).
+                r_shots = session.handle(
+                    {"op": "configure", "pulsePicker": {"enabled": True, "check": False}}
+                )
+                self.assertTrue(r_shots["ok"])
+                self.assertEqual(r_shots["euxfel"]["averageShots"], 1)
+                self.assertIn("Average (1 shot)", r_shots["fileInfo"])
+
+                # E. Failed get_frame must roll back average_run=True and current_frame.
+                session.handle({"op": "configure", "pulsePicker": {"enabled": False}})
+                self.assertTrue(session.average_run)
+                orig_read = session._read_frame
+                try:
+                    def _boom(_idx):
+                        raise RuntimeError("transient GPFS read error")
+
+                    session._read_frame = _boom
+                    with self.assertRaises(RuntimeError):
+                        session.handle({"op": "get_frame", "source": varex_ds, "frame": 3})
+                    self.assertTrue(session.average_run)
+                    self.assertEqual(session.current_frame, 0)
+                finally:
+                    session._read_frame = orig_read
+
+                # F. Multi-config companion sync: stepping a frame on config 0 exits
+                #    averageRun on synced same-run companion config 1 as well.
+                session.handle({"op": "sync_config", "action": "duplicate"})
+                session.handle({"op": "get_frame", "source": jf1_ds, "frame": 0})
+                self.assertTrue(session.average_run)
+                session.handle({"op": "sync_config", "action": "select", "index": 0})
+                self.assertTrue(session.average_run)
+                stepped = session.handle({"op": "get_frame", "source": varex_ds, "frame": 1})
+                self.assertTrue(stepped["ok"])
+                self.assertFalse(stepped["euxfel"]["averageRun"])
+                companions = stepped.get("companionFrames") or []
+                self.assertEqual(len(companions), 1)
+                self.assertFalse(companions[0]["euxfel"]["averageRun"])
+            finally:
+                session.cleanup()
+                ew.extra_data = orig_ed
+                ew._find_proposal_dir = orig_find
+
+    def test_multi_config_missing_source_partial_sync_cross_data_type_and_warnings(self) -> None:
+        tids_500 = [1000, 1001, 1002]
+        tids_525 = [2000, 2001, 2002]
+        tids_526 = [3000, 3001]
+        tids_530 = [4000, 4001, 4002]
+
+        varex_ds = "HED_EXP_VAREX/CAM/1:daqOutput::data.image.pixels"
+        jf_ds = "HED_IA1_JF500K3/CORR/JNGFR03:daqOutput::data.adc"
+
+        def _make_raw(tids, val):
+            arr = np.full((len(tids), 16, 16), val, dtype=np.uint16)
+            kd = _FakeKeyData(tids, arr, (16, 16))
+            kd.dtype = np.uint16
+            return _FakeRun(
+                instrument={"HED_EXP_VAREX/CAM/1:daqOutput": {"data.image.pixels": kd}},
+                control={},
+            )
+
+        def _make_proc(tids, val):
+            arr = np.full((len(tids), 1, 16, 32), val, dtype=np.float32)
+            kd = _FakeKeyData(tids, arr, (1, 16, 32))
+            kd.dtype = np.float32
+            return _FakeRun(
+                instrument={"HED_IA1_JF500K3/CORR/JNGFR03:daqOutput": {"data.adc": kd}},
+                control={},
+            )
+
+        def _make_all(tids, v_val, j_val):
+            instr = {}
+            if v_val is not None:
+                arr = np.full((len(tids), 16, 16), v_val, dtype=np.uint16)
+                kd = _FakeKeyData(tids, arr, (16, 16))
+                kd.dtype = np.uint16
+                instr["HED_EXP_VAREX/CAM/1:daqOutput"] = {"data.image.pixels": kd}
+            if j_val is not None:
+                arr = np.full((len(tids), 1, 16, 32), j_val, dtype=np.float32)
+                kd = _FakeKeyData(tids, arr, (1, 16, 32))
+                kd.dtype = np.float32
+                instr["HED_IA1_JF500K3/CORR/JNGFR03:daqOutput"] = {"data.adc": kd}
+            return _FakeRun(instrument=instr, control={})
+
+        def _make_other_only(tids):
+            arr = np.full((len(tids), 16, 16), 7, dtype=np.uint16)
+            kd = _FakeKeyData(tids, arr, (16, 16))
+            kd.dtype = np.uint16
+            return _FakeRun(
+                instrument={"HED_EXP_OTHER/CAM/9:daqOutput": {"data.image.pixels": kd}},
+                control={},
+            )
+
+        runs_by_mode = {
+            (500, "raw"): _make_raw(tids_500, 100),
+            (500, "proc"): _make_proc(tids_500, 10.0),
+            (500, "all"): _make_all(tids_500, 100, 10.0),
+            # Run 525: raw Varex ONLY (no proc Jungfrau!)
+            (525, "raw"): _make_raw(tids_525, 250),
+            (525, "all"): _make_all(tids_525, 250, None),
+            # Run 526: unrelated detector only (neither Varex nor Jungfrau!)
+            (526, "raw"): _make_other_only(tids_526),
+            (526, "all"): _make_other_only(tids_526),
+            # Run 530: BOTH Varex and Jungfrau back!
+            (530, "raw"): _make_raw(tids_530, 300),
+            (530, "proc"): _make_proc(tids_530, 30.0),
+            (530, "all"): _make_all(tids_530, 300, 30.0),
+        }
+
+        def _fake_open_run(proposal, run, data="all"):
+            key = (run, data)
+            if key not in runs_by_mode:
+                raise FileNotFoundError(f"No {data} directory for r{run:04d}")
+            return runs_by_mode[key]
+
+        with tempfile.TemporaryDirectory() as tmp:
+            prop_dir = Path(tmp) / "p009999"
+            for r in (500, 525, 526, 530):
+                (prop_dir / "raw" / f"r{r:04d}").mkdir(parents=True, exist_ok=True)
+                (prop_dir / "raw" / f"r{r:04d}" / f"RAW-R{r:04d}-VAREX1-S00000.h5").write_bytes(b"x")
+            for r in (500, 530):
+                (prop_dir / "proc" / f"r{r:04d}").mkdir(parents=True, exist_ok=True)
+                (prop_dir / "proc" / f"r{r:04d}" / f"CORR-R{r:04d}-JNGFR03-S00000.h5").write_bytes(b"x")
+
+            orig_ed = ew.extra_data
+            orig_find = ew._find_proposal_dir
+            ew.extra_data = types.SimpleNamespace(
+                __version__="test",
+                by_id=type("_ById", (), {"__getitem__": staticmethod(lambda ids: ids)})(),
+                open_run=_fake_open_run,
+                RunDirectory=lambda path: runs_by_mode[(500, "all")],
+            )
+            ew._find_proposal_dir = lambda _p: prop_dir
+            session = ew.EuxfelSession()
+            try:
+                # 1. Config 0 opens Run 500 in data="raw" (Varex), Config 1 opens Run 500 in data="proc" (Jungfrau).
+                r0 = session.handle(
+                    {
+                        "op": "open_run",
+                        "proposal": 9999,
+                        "run": 500,
+                        "data": "raw",
+                        "source": varex_ds,
+                        "activeConfig": 0,
+                    }
+                )
+                self.assertTrue(r0["ok"])
+                session.handle({"op": "sync_config", "action": "add", "fromIndex": 0, "newIndex": 1})
+                r1 = session.handle(
+                    {
+                        "op": "open_run",
+                        "proposal": 9999,
+                        "run": 500,
+                        "data": "proc",
+                        "source": jf_ds,
+                        "activeConfig": 1,
+                    }
+                )
+                self.assertTrue(r1["ok"])
+
+                # 1b. Same-run frame stepping on Config 1 (proc) syncs Config 0 (raw) cleanly
+                #     with no false warnings, and switching back to Config 0 reopens raw cleanly.
+                step_same_run = session.handle({"op": "get_frame", "frame": 1, "activeConfig": 1})
+                self.assertTrue(step_same_run["ok"])
+                self.assertEqual(len(step_same_run.get("companionFrames", [])), 1)
+                self.assertEqual(step_same_run["companionFrames"][0]["configIndex"], 0)
+                self.assertEqual(step_same_run.get("companionWarnings", []), [])
+                session.handle({"op": "sync_config", "action": "select", "index": 0})
+                c0_step = session.handle({"op": "get_frame", "frame": 2, "activeConfig": 0})
+                self.assertTrue(c0_step["ok"])
+                self.assertEqual(c0_step["selectedSource"], varex_ds)
+
+                # 1c. Opening raw-only Run 525 from Config 1 (data="proc") falls back to sync
+                #     Config 0 (Varex) while preserving Config 0's data_type="raw" and existing run_dir.
+                session.handle({"op": "sync_config", "action": "select", "index": 1})
+                r525_from_proc = session.handle(
+                    {
+                        "op": "open_run",
+                        "proposal": 9999,
+                        "run": 525,
+                        "data": "proc",
+                        "source": jf_ds,
+                        "activeConfig": 1,
+                    }
+                )
+                self.assertTrue(r525_from_proc["ok"])
+                self.assertTrue(r525_from_proc.get("keepActiveImage"))
+                self.assertEqual(len(r525_from_proc.get("companionFrames", [])), 1)
+                self.assertEqual(session.config_states[0]["data_type"], "raw")
+                self.assertTrue(Path(session.config_states[0]["run_dir"]).is_dir())
+                self.assertIn(525, [r["run"] for r in session.sibling_runs])
+
+                # 2. From Config 0 (data="raw"), opening Run 530 lazily opens proc to sync Config 1 (Jungfrau)!
+                session.handle({"op": "sync_config", "action": "select", "index": 0})
+                r530_from_raw = session.handle(
+                    {
+                        "op": "open_run",
+                        "proposal": 9999,
+                        "run": 530,
+                        "data": "raw",
+                        "source": varex_ds,
+                    }
+                )
+                self.assertTrue(r530_from_raw["ok"])
+                self.assertEqual(len(r530_from_raw.get("companionFrames", [])), 1)
+                c1_530 = r530_from_raw["companionFrames"][0]
+                self.assertEqual(c1_530["configIndex"], 1)
+                self.assertEqual(c1_530["selectedSource"], jf_ds)
+                self.assertAlmostEqual(float(np.load(c1_530["dataPath"])[0, 0]), 30.0, places=2)
+
+                # 3. Switch to Config 1 (Jungfrau on Run 500/all) and step to Run 525 (Varex only, NO Jungfrau):
+                #    Config 1 keeps its image cleanly (keepActiveImage=True), Config 0 (Varex) syncs to Run 525,
+                #    and a clear warning is reported.
+                r500_all = session.handle(
+                    {
+                        "op": "open_run",
+                        "proposal": 9999,
+                        "run": 500,
+                        "data": "all",
+                        "source": jf_ds,
+                        "activeConfig": 1,
+                    }
+                )
+                self.assertTrue(r500_all["ok"])
+                step_525 = session.handle({"op": "step_run", "direction": 1, "activeConfig": 1})
+                self.assertTrue(step_525["ok"])
+                self.assertTrue(step_525.get("keepActiveImage"))
+                self.assertEqual(len(step_525.get("companionFrames", [])), 1)
+                self.assertEqual(step_525["companionFrames"][0]["configIndex"], 0)
+                self.assertEqual(step_525["companionFrames"][0]["euxfel"]["run"], 525)
+                self.assertAlmostEqual(
+                    float(np.load(step_525["companionFrames"][0]["dataPath"])[0, 0]), 250.0, places=2
+                )
+                self.assertTrue(step_525.get("companionWarnings"))
+                self.assertIn("kept r0500", step_525["companionWarnings"][0])
+                # Config 1 saved run stays truthfully at 500 while Config 0 moved to 525.
+                self.assertEqual(session.config_states[1]["run_number"], 500)
+                self.assertEqual(session.config_states[0]["run_number"], 525)
+
+                # 4. Stepping +1 again from Config 1 advances from browse cursor 525 -> 526 (neither detector present!):
+                #    must fail cleanly without corrupting Config 0 (525) or Config 1 (500).
+                step_526 = session.handle({"op": "step_run", "direction": 1, "activeConfig": 1})
+                self.assertFalse(step_526["ok"])
+                self.assertIn("r0526", step_526["error"])
+                self.assertEqual(session.config_states[0]["run_number"], 525)
+                self.assertEqual(session.config_states[1]["run_number"], 500)
+
+                # 5. Jumping to Run 530 from Config 1 restores BOTH Config 1 (Jungfrau) and Config 0 (Varex)
+                #    and clears the browse cursor.
+                r530 = session.handle(
+                    {
+                        "op": "open_run",
+                        "proposal": 9999,
+                        "run": 530,
+                        "data": "all",
+                        "source": jf_ds,
+                        "activeConfig": 1,
+                    }
+                )
+                self.assertTrue(r530["ok"])
+                self.assertFalse(r530.get("keepActiveImage", False))
+                self.assertEqual(r530["euxfel"]["run"], 530)
+                self.assertEqual(len(r530.get("companionFrames", [])), 1)
+                self.assertEqual(r530["companionFrames"][0]["euxfel"]["run"], 530)
+                self.assertNotIn(1, session._browse_run_cursor)
+
+                # 6. Same-run frame stepping surfaces companion read failures via companionWarnings
+                #    instead of silently swallowing them.
+                orig_read = session._read_frame
+                call_n = {"count": 0}
+
+                def _fail_second_read(idx):
+                    call_n["count"] += 1
+                    if call_n["count"] == 2:
+                        raise RuntimeError("corrupt companion train")
+                    return orig_read(idx)
+
+                session._read_frame = _fail_second_read
+                try:
+                    step_frame = session.handle({"op": "get_frame", "frame": 1, "activeConfig": 1})
+                finally:
+                    session._read_frame = orig_read
+                self.assertTrue(step_frame["ok"])
+                self.assertEqual(step_frame.get("companionFrames", []), [])
+                self.assertTrue(step_frame.get("companionWarnings"))
+                self.assertIn("corrupt companion train", step_frame["companionWarnings"][0])
+                self.assertIn("corrupt companion train", step_frame["euxfel"]["companionWarnings"][0])
+
+                # 7. Opening a run whose proc directory is missing in single-config proc mode returns
+                #    a clean friendly error instead of raising FileNotFoundError.
+                solo = ew.EuxfelSession()
+                try:
+                    missing_proc = solo.handle(
+                        {"op": "open_run", "proposal": 9999, "run": 525, "data": "proc"}
+                    )
+                    self.assertFalse(missing_proc["ok"])
+                    self.assertIn("No processed (proc) data found", missing_proc["error"])
+                finally:
+                    solo.cleanup()
+            finally:
+                session.cleanup()
+                ew.extra_data = orig_ed
+                ew._find_proposal_dir = orig_find
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -114,6 +114,9 @@ _MAX_PP_OFFSET = 1000
 _MAX_DARK_FRAMES = 100
 _DARK_CHUNK_TRAINS = 8
 _DARK_CACHE_MAX = 4
+_AVG_CHUNK_TRAINS = 8
+_AVG_CHUNK_MAX_BYTES = 128 * 1024 * 1024
+_AVERAGE_CACHE_MAX = 4
 _MAX_SHOT_CHECK_PROBED_EDGES = 2
 _FRAME_CACHE_MAX = 8
 _MAX_TEMP_FILES = 16
@@ -1151,18 +1154,23 @@ class EuxfelSession:
             "frames": 10,
         }
         self._dark_cache: dict[tuple[Any, ...], tuple[np.ndarray, int, str]] = {}
+        self._average_cache: dict[
+            tuple[Any, ...], tuple[np.ndarray, int, int, float, frozenset[int]]
+        ] = {}
         self._shot_check_cache: dict[tuple[Any, ...], list[dict[str, Any]]] = {}
         self._frame_cache: dict[tuple[Any, ...], tuple[np.ndarray, int]] = {}
         self._sibling_runs_cache: tuple[tuple[str, str], float, list[dict[str, Any]]] | None = None
         self.shot_checks_by_tid: dict[int, dict[str, Any]] = {}
         self.pp_no_shots: bool = False
         self.pulse_mode: str = "step"  # "step" | "mean" | "sum"
+        self.average_run: bool = False
 
         # (train_id, pulse_idx_or_None, pulses_in_train, shot_num_or_None)
         self.frame_entries: list[tuple[int, int | None, int, int | None]] = []
         self.total_shots: int = 0
         self.current_frame: int = 0
         self.sibling_runs: list[dict[str, Any]] = []
+        self._browse_run_cursor: dict[int, tuple[int | None, str, int]] = {}
         self._inspect_cache: tuple[tuple[Any, ...], float, dict[str, Any]] | None = None
 
     def _snapshot_state(self) -> dict[str, Any]:
@@ -1186,6 +1194,7 @@ class EuxfelSession:
             "pp_config": dict(self.pp_config),
             "auto_dark": dict(self.auto_dark),
             "pulse_mode": self.pulse_mode,
+            "average_run": self.average_run,
             "frame_entries": list(self.frame_entries),
             "total_shots": self.total_shots,
             "pp_no_shots": self.pp_no_shots,
@@ -1193,9 +1202,11 @@ class EuxfelSession:
             "current_frame": self.current_frame,
             "sibling_runs": [dict(r) for r in self.sibling_runs],
             "_dark_cache": dict(self._dark_cache),
+            "_average_cache": dict(self._average_cache),
             "_shot_check_cache": dict(self._shot_check_cache),
             "_frame_cache": dict(self._frame_cache),
             "active_config": self.active_config,
+            "_browse_run_cursor": dict(self._browse_run_cursor),
             "config_states": {
                 k: {
                     **v,
@@ -1226,6 +1237,7 @@ class EuxfelSession:
         self.pp_config = snap["pp_config"]
         self.auto_dark = snap["auto_dark"]
         self.pulse_mode = snap["pulse_mode"]
+        self.average_run = snap["average_run"]
         self.frame_entries = snap["frame_entries"]
         self.total_shots = snap["total_shots"]
         self.pp_no_shots = snap["pp_no_shots"]
@@ -1233,9 +1245,11 @@ class EuxfelSession:
         self.current_frame = snap["current_frame"]
         self.sibling_runs = snap["sibling_runs"]
         self._dark_cache = snap["_dark_cache"]
+        self._average_cache = snap["_average_cache"]
         self._shot_check_cache = snap["_shot_check_cache"]
         self._frame_cache = snap["_frame_cache"]
         self.active_config = snap["active_config"]
+        self._browse_run_cursor = dict(snap.get("_browse_run_cursor", {}))
         self.config_states = snap["config_states"]
 
     def _save_active_config(self, *, force_run: bool = False) -> None:
@@ -1255,6 +1269,7 @@ class EuxfelSession:
                     "locked_calibrated": self.locked_calibrated,
                     "auto_dark": dict(self.auto_dark),
                     "pulse_mode": self.pulse_mode,
+                    "average_run": self.average_run,
                     "pp_config": dict(self.pp_config),
                     "current_frame": self.current_frame,
                 }
@@ -1268,6 +1283,7 @@ class EuxfelSession:
             "locked_calibrated": self.locked_calibrated,
             "auto_dark": dict(self.auto_dark),
             "pulse_mode": self.pulse_mode,
+            "average_run": self.average_run,
             "pp_config": dict(self.pp_config),
             "current_frame": self.current_frame,
             "proposal": self.proposal,
@@ -1283,6 +1299,7 @@ class EuxfelSession:
         self.locked_calibrated = bool(cfg.get("locked_calibrated", False))
         self.auto_dark = dict(cfg.get("auto_dark") or {"enabled": False, "frames": 10})
         self.pulse_mode = str(cfg.get("pulse_mode") or "step")
+        self.average_run = bool(cfg.get("average_run", False))
         self.pp_config = dict(
             cfg.get("pp_config")
             or {"enabled": False, "channel": "", "offset": 0, "window": 0, "check": True}
@@ -1300,20 +1317,71 @@ class EuxfelSession:
                 return True
         return False
 
+    def _has_other_euxfel_configs(self) -> bool:
+        return any(
+            idx != self.active_config and bool(cfg.get("selected_source"))
+            for idx, cfg in self.config_states.items()
+        )
+
+    @staticmethod
+    def _format_kept_run(run_num: Any) -> str:
+        try:
+            if run_num is not None:
+                return f"kept r{int(run_num):04d}"
+        except (TypeError, ValueError):
+            pass
+        return "kept previous image"
+
+    def _alt_data_type_for_companion(
+        self, cfg: dict[str, Any], loaded_data_type: str
+    ) -> str | None:
+        if loaded_data_type == "all":
+            return None
+        cfg_dtype = str(cfg.get("data_type") or "all")
+        cfg_src = str(cfg.get("selected_source") or "").upper()
+        needs_proc = bool(
+            cfg.get("locked_calibrated")
+            or "CORR" in cfg_src
+            or "JNGFR" in cfg_src
+            or "__LAZY_PROC__" in cfg_src
+            or cfg_dtype == "proc"
+        )
+        if loaded_data_type == "raw" and (needs_proc or cfg_dtype in ("proc", "all")):
+            return "proc"
+        if loaded_data_type == "proc" and (not needs_proc or cfg_dtype in ("raw", "all")):
+            return "raw"
+        return None
+
     def _config_matches_loaded_run(self, cfg: dict[str, Any]) -> bool:
         if self.run_obj is None:
             return False
         if self.proposal is not None:
-            return (
+            same_run = (
                 cfg.get("proposal") == self.proposal
                 and cfg.get("run_number") == self.run_number
             )
-        return self.run_dir is not None and cfg.get("run_dir") == str(self.run_dir)
+        else:
+            same_run = self.run_dir is not None and cfg.get("run_dir") == str(self.run_dir)
+        if not same_run:
+            return False
+        cfg_dtype = str(cfg.get("data_type") or "")
+        if (
+            self._loaded_data_type != "all"
+            and cfg_dtype
+            and cfg_dtype != self._loaded_data_type
+        ):
+            return False
+        cfg_src = str(cfg.get("selected_source") or "")
+        if cfg_src and not any(s["dataset"] == cfg_src for s in self.sources):
+            if not (self._loaded_data_type == "raw" and self.data_type == "all"):
+                return False
+        return True
 
     def _clear_active_detector_fields(self) -> None:
         self.selected_source = ""
         self.locked_label = ""
         self.locked_calibrated = False
+        self.average_run = False
         self.frame_entries = []
         self.total_shots = 0
 
@@ -1363,23 +1431,70 @@ class EuxfelSession:
             return [], []
 
         saved_active = {
+            "run_obj": self.run_obj,
+            "data_type": self.data_type,
+            "_loaded_data_type": self._loaded_data_type,
+            "sources": self.sources,
+            "empty_sources": self.empty_sources,
+            "pp_channels": self.pp_channels,
             "selected_source": self.selected_source,
             "detector_lock": self.detector_lock,
             "locked_label": self.locked_label,
             "locked_calibrated": self.locked_calibrated,
             "auto_dark": dict(self.auto_dark),
             "pulse_mode": self.pulse_mode,
+            "average_run": self.average_run,
             "pp_config": dict(self.pp_config),
             "frame_entries": list(self.frame_entries),
             "total_shots": self.total_shots,
             "pp_no_shots": self.pp_no_shots,
             "shot_checks_by_tid": dict(self.shot_checks_by_tid),
             "current_frame": self.current_frame,
+            "_dark_cache": self._dark_cache,
+            "_average_cache": self._average_cache,
+            "_shot_check_cache": self._shot_check_cache,
+            "_frame_cache": self._frame_cache,
         }
-        real_active = [s for s in self.sources if not s.get("lazyProc")]
+        base_run_obj = self.run_obj
+        base_data_type = self.data_type
+        base_loaded_data_type = self._loaded_data_type
+        base_sources = self.sources
+        base_empty_sources = self.empty_sources
+        base_pp_channels = self.pp_channels
+        real_active = [s for s in base_sources if not s.get("lazyProc")]
         companions: list[dict[str, Any]] = []
         warnings: list[str] = []
         cur_run_dir = str(self.run_dir) if self.run_dir else None
+        # Lazily opened alternate data_type runs (e.g. proc when active config is raw-only).
+        alt_runs: dict[str, tuple[Any, list[dict[str, Any]], list[dict[str, Any]], list[str]] | None] = {}
+
+        def _get_alt_run(alt_dtype: str) -> tuple[Any, list[dict[str, Any]], list[dict[str, Any]], list[str]] | None:
+            if alt_dtype in alt_runs:
+                return alt_runs[alt_dtype]
+            if self.proposal is None or self.run_number is None:
+                alt_runs[alt_dtype] = None
+                return None
+            try:
+                alt_obj = _open_extra_data_run(
+                    int(self.proposal),
+                    int(self.run_number),
+                    alt_dtype,
+                    self.proposal_dir,
+                )
+            except Exception:
+                alt_runs[alt_dtype] = None
+                return None
+            try:
+                alt_active, alt_empty, alt_pp_pri, alt_pp_oth = _discover_sources_from_run(
+                    alt_obj, data_type=alt_dtype, include_pp=True
+                )
+                entry = (alt_obj, alt_active, alt_empty, alt_pp_pri + alt_pp_oth[:120])
+                alt_runs[alt_dtype] = entry
+                return entry
+            except Exception:
+                _close_run_obj(alt_obj)
+                alt_runs[alt_dtype] = None
+                return None
 
         try:
             for cfg_idx in other_indices:
@@ -1403,20 +1518,92 @@ class EuxfelSession:
                     if not (same_prop_run or same_dir):
                         continue
 
+                use_run_obj = base_run_obj
+                use_sources = base_sources
+                use_empty_sources = base_empty_sources
+                use_pp_channels = base_pp_channels
+                use_loaded_dtype = base_loaded_data_type
+                use_cfg_dtype = base_data_type
+                using_alt_run = False
+
                 src_meta = next((s for s in real_active if s["dataset"] == cfg_src), None)
+                if src_meta is None:
+                    alt_dtype = self._alt_data_type_for_companion(cfg, base_loaded_data_type)
+                    if alt_dtype:
+                        alt_entry = _get_alt_run(alt_dtype)
+                        if alt_entry is not None:
+                            alt_obj, alt_active, alt_empty, alt_pp = alt_entry
+                            alt_real = [s for s in alt_active if not s.get("lazyProc")]
+                            alt_match = next(
+                                (s for s in alt_real if s["dataset"] == cfg_src), None
+                            )
+                            if alt_match is not None:
+                                src_meta = alt_match
+                                use_run_obj = alt_obj
+                                use_sources = alt_active
+                                use_empty_sources = alt_empty
+                                use_pp_channels = alt_pp
+                                use_loaded_dtype = alt_dtype
+                                use_cfg_dtype = alt_dtype
+                                using_alt_run = True
+                            elif any(s["dataset"] == cfg_src for s in alt_empty):
+                                use_empty_sources = alt_empty
+
                 if src_meta is None:
                     if not cfg.get("detector_lock", True) and real_active:
                         src_meta = real_active[0]
                     else:
-                        if not require_same_run:
-                            lbl = str(cfg.get("locked_label") or cfg_src)
+                        lbl = str(cfg.get("locked_label") or cfg_src)
+                        kept = self._format_kept_run(cfg.get("run_number"))
+                        if any(s["dataset"] == cfg_src for s in use_empty_sources):
                             warnings.append(
-                                f"Config {cfg_idx + 1} ({lbl}): not in {self.display_label} (kept previous image)"
+                                f"Config {cfg_idx + 1} ({lbl}): 0 frames in {self.display_label} ({kept})"
+                            )
+                        else:
+                            warnings.append(
+                                f"Config {cfg_idx + 1} ({lbl}): not in {self.display_label} ({kept})"
                             )
                         continue
 
+                if not using_alt_run:
+                    saved_dtype = str(cfg.get("data_type") or "")
+                    is_cal = bool(src_meta.get("calibrated", False))
+                    if base_loaded_data_type == "all":
+                        if saved_dtype == "all":
+                            use_cfg_dtype = "all"
+                        elif saved_dtype == "raw" and not is_cal:
+                            use_cfg_dtype = "raw"
+                        elif saved_dtype == "proc" and is_cal:
+                            use_cfg_dtype = "proc"
+                        else:
+                            use_cfg_dtype = "all"
+                    else:
+                        use_cfg_dtype = base_loaded_data_type
+
                 try:
+                    self.run_obj = use_run_obj
+                    self.sources = use_sources
+                    self.empty_sources = use_empty_sources
+                    self.pp_channels = use_pp_channels
+                    self._loaded_data_type = use_loaded_dtype
+                    self.data_type = use_cfg_dtype
+                    if using_alt_run:
+                        self._dark_cache = {}
+                        self._average_cache = {}
+                        self._shot_check_cache = {}
+                        self._frame_cache = {}
+                    else:
+                        self._dark_cache = saved_active["_dark_cache"]
+                        self._average_cache = saved_active["_average_cache"]
+                        self._shot_check_cache = saved_active["_shot_check_cache"]
+                        self._frame_cache = saved_active["_frame_cache"]
+
                     self._apply_saved_config_fields(cfg)
+                    if require_same_run:
+                        # Stepping to a specific frame/shot on the active config also exits
+                        # run-average mode on synced same-run companions so Combine Patterns/Cakes
+                        # never mixes a single train with a full-run average.
+                        self.average_run = False
                     self.selected_source = src_meta["dataset"]
                     self.locked_label = str(src_meta.get("label") or self.selected_source)
                     self.locked_calibrated = bool(src_meta.get("calibrated", False))
@@ -1430,10 +1617,10 @@ class EuxfelSession:
                         self.pp_config["channel"] = self.pp_channels[0]
                     self._rebuild_frame_index()
                     if not self.frame_entries:
-                        if not require_same_run:
-                            warnings.append(
-                                f"Config {cfg_idx + 1} ({self.locked_label}): 0 frames in {self.display_label}"
-                            )
+                        kept = self._format_kept_run(cfg.get("run_number"))
+                        warnings.append(
+                            f"Config {cfg_idx + 1} ({self.locked_label}): 0 frames in {self.display_label} ({kept})"
+                        )
                         continue
                     matched_idx = self._find_frame_for_train(
                         target_tid,
@@ -1444,6 +1631,15 @@ class EuxfelSession:
                     comp_reply = self._read_frame(matched_idx)
                     comp_reply["configIndex"] = cfg_idx
                     companions.append(comp_reply)
+                    self._browse_run_cursor.pop(cfg_idx, None)
+                    comp_run_dir = cur_run_dir
+                    if self.proposal_dir is not None and self.run_number is not None:
+                        sub_pref = ("raw", "proc") if use_cfg_dtype == "raw" else ("proc", "raw")
+                        for sub in sub_pref:
+                            cand_dir = self.proposal_dir / sub / f"r{int(self.run_number):04d}"
+                            if cand_dir.is_dir():
+                                comp_run_dir = str(cand_dir)
+                                break
                     self.config_states[cfg_idx] = {
                         "selected_source": self.selected_source,
                         "detector_lock": self.detector_lock,
@@ -1451,30 +1647,44 @@ class EuxfelSession:
                         "locked_calibrated": self.locked_calibrated,
                         "auto_dark": dict(self.auto_dark),
                         "pulse_mode": self.pulse_mode,
+                        "average_run": self.average_run,
                         "pp_config": dict(self.pp_config),
                         "current_frame": self.current_frame,
                         "proposal": self.proposal,
                         "run_number": self.run_number,
-                        "data_type": self.data_type,
-                        "run_dir": cur_run_dir,
+                        "data_type": use_cfg_dtype,
+                        "run_dir": comp_run_dir,
                     }
                 except Exception as exc:
-                    if not require_same_run:
-                        lbl = str(cfg.get("locked_label") or cfg_src)
-                        warnings.append(f"Config {cfg_idx + 1} ({lbl}): {exc}")
+                    lbl = str(cfg.get("locked_label") or cfg_src)
+                    warnings.append(f"Config {cfg_idx + 1} ({lbl}): {exc}")
         finally:
+            for entry in alt_runs.values():
+                if entry is not None:
+                    _close_run_obj(entry[0])
+            self.run_obj = saved_active["run_obj"]
+            self.data_type = saved_active["data_type"]
+            self._loaded_data_type = saved_active["_loaded_data_type"]
+            self.sources = saved_active["sources"]
+            self.empty_sources = saved_active["empty_sources"]
+            self.pp_channels = saved_active["pp_channels"]
             self.selected_source = saved_active["selected_source"]
             self.detector_lock = saved_active["detector_lock"]
             self.locked_label = saved_active["locked_label"]
             self.locked_calibrated = saved_active["locked_calibrated"]
             self.auto_dark = saved_active["auto_dark"]
             self.pulse_mode = saved_active["pulse_mode"]
+            self.average_run = saved_active["average_run"]
             self.pp_config = saved_active["pp_config"]
             self.frame_entries = saved_active["frame_entries"]
             self.total_shots = saved_active["total_shots"]
             self.pp_no_shots = saved_active["pp_no_shots"]
             self.shot_checks_by_tid = saved_active["shot_checks_by_tid"]
             self.current_frame = saved_active["current_frame"]
+            self._dark_cache = saved_active["_dark_cache"]
+            self._average_cache = saved_active["_average_cache"]
+            self._shot_check_cache = saved_active["_shot_check_cache"]
+            self._frame_cache = saved_active["_frame_cache"]
 
         return companions, warnings
 
@@ -1528,6 +1738,11 @@ class EuxfelSession:
             for k, v in self.config_states.items():
                 shifted[k - 1 if k > rem_idx else k] = v
             self.config_states = shifted
+            self._browse_run_cursor.pop(rem_idx, None)
+            self._browse_run_cursor = {
+                (k - 1 if k > rem_idx else k): v
+                for k, v in self._browse_run_cursor.items()
+            }
             self.active_config = new_idx
             cfg = self.config_states.get(new_idx)
             if cfg is not None:
@@ -1550,11 +1765,13 @@ class EuxfelSession:
         if action == "clear_config":
             idx = int(req.get("index", self.active_config))
             self.config_states.pop(idx, None)
+            self._browse_run_cursor.pop(idx, None)
             if idx == self.active_config:
                 self._clear_active_detector_fields()
             return {"ok": True, "activeConfig": self.active_config}
         if action == "clear_all":
             self.config_states.clear()
+            self._browse_run_cursor.clear()
             self.active_config = int(req.get("activeConfig", 0))
             self._clear_active_detector_fields()
             return {"ok": True, "activeConfig": self.active_config}
@@ -2218,6 +2435,286 @@ class EuxfelSession:
         self._dark_cache[cache_key] = result
         return result
 
+    @staticmethod
+    def _group_chunk_by_train(
+        chunk_tids: list[int], sub: Any, arr: np.ndarray
+    ) -> list[tuple[int, np.ndarray]]:
+        """Return ordered `(train_id, planes_3d)` groups from an EXtra-data chunk."""
+        if arr.size == 0:
+            return []
+        if arr.ndim == 2:
+            tid = int(chunk_tids[0]) if chunk_tids else 0
+            return [(tid, arr[np.newaxis, ...])]
+        if arr.ndim == 3:
+            n_entries = int(arr.shape[0])
+            if n_entries == 0:
+                return []
+            coords: list[int] | None = None
+            if hasattr(sub, "train_id_coordinates"):
+                try:
+                    raw_coords = [int(t) for t in sub.train_id_coordinates()]
+                    if len(raw_coords) == n_entries:
+                        coords = raw_coords
+                except Exception:
+                    coords = None
+            if coords is None:
+                if len(chunk_tids) == n_entries:
+                    coords = [int(t) for t in chunk_tids]
+                else:
+                    tid = int(chunk_tids[0]) if chunk_tids else 0
+                    return [(tid, arr)]
+            groups: dict[int, list[int]] = {}
+            for i, tid in enumerate(coords):
+                groups.setdefault(tid, []).append(i)
+            out: list[tuple[int, np.ndarray]] = []
+            for tid, idxs in groups.items():
+                if len(idxs) == 1:
+                    i0 = idxs[0]
+                    out.append((tid, arr[i0 : i0 + 1]))
+                elif idxs[-1] - idxs[0] + 1 == len(idxs):
+                    out.append((tid, arr[idxs[0] : idxs[-1] + 1]))
+                else:
+                    out.append((tid, arr[idxs]))
+            return out
+        if arr.ndim == 4:
+            if arr.shape[0] == 0 or arr.shape[1] == 0:
+                return []
+            n_entries = int(arr.shape[0])
+            coords = None
+            if hasattr(sub, "train_id_coordinates"):
+                try:
+                    raw_coords = [int(t) for t in sub.train_id_coordinates()]
+                    if len(raw_coords) == n_entries:
+                        coords = raw_coords
+                except Exception:
+                    coords = None
+            if coords is None:
+                if len(chunk_tids) == n_entries:
+                    coords = [int(t) for t in chunk_tids]
+                else:
+                    coords = list(range(n_entries))
+            groups = {}
+            for i, tid in enumerate(coords):
+                groups.setdefault(tid, []).append(i)
+            h, w = int(arr.shape[-2]), int(arr.shape[-1])
+            out = []
+            for tid, idxs in groups.items():
+                if len(idxs) == 1:
+                    out.append((tid, arr[idxs[0]]))
+                elif idxs[-1] - idxs[0] + 1 == len(idxs):
+                    out.append((tid, arr[idxs[0] : idxs[-1] + 1].reshape(-1, h, w)))
+                else:
+                    out.append((tid, arr[idxs].reshape(-1, h, w)))
+            return out
+        raise ValueError(f"Unsupported detector array shape {arr.shape}")
+
+    @staticmethod
+    def _accumulate_2d(
+        acc: np.ndarray | None,
+        valid_counts: np.ndarray | None,
+        used_items: int,
+        plane2d: np.ndarray,
+        is_float: bool,
+    ) -> tuple[np.ndarray, np.ndarray | None]:
+        """Accumulate one 2D image into `(acc, valid_counts)` without allocating 3D copies."""
+        if acc is not None and acc.shape != plane2d.shape:
+            raise ValueError(
+                f"Inconsistent frame shapes in run: {acc.shape} vs {plane2d.shape}"
+            )
+        if not is_float:
+            if acc is None:
+                acc = np.array(plane2d, dtype=np.float64, copy=True)
+            else:
+                acc += plane2d
+                if valid_counts is not None:
+                    valid_counts += 1
+            return acc, valid_counts
+        finite = np.isfinite(plane2d)
+        if finite.all():
+            if acc is None:
+                acc = np.array(plane2d, dtype=np.float64, copy=True)
+            else:
+                acc += plane2d
+                if valid_counts is not None:
+                    valid_counts += 1
+            return acc, valid_counts
+        if acc is None:
+            acc = np.zeros(plane2d.shape, dtype=np.float64)
+            valid_counts = np.zeros(plane2d.shape, dtype=np.int64)
+        elif valid_counts is None:
+            valid_counts = np.full(acc.shape, used_items, dtype=np.int64)
+        acc[finite] += plane2d[finite]
+        valid_counts[finite] += 1
+        return acc, valid_counts
+
+    @staticmethod
+    def _reduce_train_planes(
+        planes: np.ndarray, mode: str, is_float: bool
+    ) -> np.ndarray:
+        """Reduce all pulses in one train to a 2D float64 image (`mean` or `sum`)."""
+        n_planes = int(planes.shape[0])
+        if n_planes == 1:
+            return planes[0].astype(np.float64, copy=False)
+        t_sum = np.sum(planes, axis=0, dtype=np.float64)
+        if not is_float or np.isfinite(t_sum).all():
+            return t_sum if mode == "sum" else (t_sum / float(n_planes))
+        t_acc = np.zeros(t_sum.shape, dtype=np.float64)
+        t_cnt = np.zeros(t_sum.shape, dtype=np.int64)
+        for p in range(n_planes):
+            plane = planes[p]
+            finite = np.isfinite(plane)
+            if finite.all():
+                t_acc += plane
+                t_cnt += 1
+            else:
+                t_acc[finite] += plane[finite]
+                t_cnt[finite] += 1
+        out = np.full(t_sum.shape, np.nan, dtype=np.float64)
+        mask = t_cnt > 0
+        if mode == "sum":
+            # Scale partial-NaN train pixels to the train's pulse count so transient NaNs
+            # do not bias the train sum downward.
+            out[mask] = (t_acc[mask] / t_cnt[mask]) * float(n_planes)
+        else:
+            out[mask] = t_acc[mask] / t_cnt[mask]
+        return out
+
+    def _compute_average_frame(
+        self, src_meta: dict[str, Any]
+    ) -> tuple[np.ndarray, int, int, float, frozenset[int]]:
+        """Compute (and cache) the mean 2D image across all active frames in the run."""
+        if not self.run_obj or not self.frame_entries:
+            raise ValueError(
+                "No frames available to average for the selected source."
+            )
+        selected_tids = list(dict.fromkeys(entry[0] for entry in self.frame_entries))
+        cache_key = (self.selected_source, self.pulse_mode, tuple(selected_tids))
+        cached = self._average_cache.get(cache_key)
+        if cached is not None:
+            return cached
+
+        # Bound chunk reads by memory budget so high-pulse-count 4D trains (e.g.
+        # 128 pulses/train float32) never exhaust JupyterHub memory.
+        shape = src_meta.get("shape") or [0, 0]
+        h_est = int(shape[0]) if len(shape) >= 2 else 0
+        w_est = int(shape[1]) if len(shape) >= 2 else 0
+        pulses_hint = max(1, int(src_meta.get("pulsesPerEntry") or 1))
+        try:
+            itemsize = int(np.dtype(src_meta.get("dtype") or "float32").itemsize)
+        except Exception:
+            itemsize = 4
+        est_train_bytes = h_est * w_est * pulses_hint * itemsize
+        if est_train_bytes > 0:
+            chunk_trains = max(
+                1, min(_AVG_CHUNK_TRAINS, _AVG_CHUNK_MAX_BYTES // est_train_bytes)
+            )
+        else:
+            chunk_trains = _AVG_CHUNK_TRAINS
+
+        kd = self.run_obj[src_meta["source"], src_meta["key"]]
+        acc: np.ndarray | None = None
+        valid_counts: np.ndarray | None = None
+        used_planes = 0
+        used_trains = 0
+        used_items = 0
+        contributing_tids: set[int] = set()
+        per_train_mode = self.pulse_mode in ("mean", "sum")
+
+        for start_i in range(0, len(selected_tids), chunk_trains):
+            chunk_tids = selected_tids[start_i : start_i + chunk_trains]
+            sub = kd.select_trains(extra_data.by_id[chunk_tids])
+            arr = np.asarray(sub.ndarray())
+            train_groups = self._group_chunk_by_train(chunk_tids, sub, arr)
+            if not train_groups:
+                continue
+
+            is_float = np.issubdtype(arr.dtype, np.floating)
+            all_single_plane = all(int(tp.shape[0]) == 1 for _, tp in train_groups)
+
+            # Fast chunk path for 1-plane-per-train data (e.g. Varex) or pulse_mode="step"
+            # when we haven't seen NaNs yet (or integer data, which cannot have NaNs).
+            if (not per_train_mode or all_single_plane) and (
+                not is_float or valid_counts is None
+            ):
+                if arr.ndim == 2:
+                    flat_planes = arr[np.newaxis, ...]
+                elif arr.ndim == 3:
+                    flat_planes = arr
+                else:
+                    flat_planes = arr.reshape(-1, arr.shape[-2], arr.shape[-1])
+                n_chunk_planes = int(flat_planes.shape[0])
+                chunk_sum = np.sum(flat_planes, axis=0, dtype=np.float64)
+                if not is_float or np.isfinite(chunk_sum).all():
+                    if acc is None:
+                        acc = np.array(chunk_sum, dtype=np.float64, copy=True)
+                    else:
+                        if acc.shape != chunk_sum.shape:
+                            raise ValueError(
+                                f"Inconsistent frame shapes in run: {acc.shape} vs {chunk_sum.shape}"
+                            )
+                        acc += chunk_sum
+                        if valid_counts is not None:
+                            valid_counts += n_chunk_planes
+                    used_planes += n_chunk_planes
+                    used_trains += len(train_groups)
+                    used_items += n_chunk_planes
+                    for tid, _ in train_groups:
+                        contributing_tids.add(tid)
+                    continue
+
+            # Memory-safe 2D plane/train accumulation (no 3D NaN copies; exact per-train
+            # weighting for `mean` and `sum` when pulse counts vary across trains).
+            for tid, t_planes in train_groups:
+                n_t_planes = int(t_planes.shape[0])
+                if n_t_planes == 0:
+                    continue
+                if per_train_mode:
+                    train_img = self._reduce_train_planes(
+                        t_planes, self.pulse_mode, is_float
+                    )
+                    acc, valid_counts = self._accumulate_2d(
+                        acc, valid_counts, used_items, train_img, True
+                    )
+                    used_items += 1
+                else:
+                    for p in range(n_t_planes):
+                        acc, valid_counts = self._accumulate_2d(
+                            acc, valid_counts, used_items, t_planes[p], is_float
+                        )
+                        used_items += 1
+                used_planes += n_t_planes
+                used_trains += 1
+                contributing_tids.add(tid)
+
+        if acc is None or used_items <= 0 or used_planes <= 0:
+            raise ValueError("No valid frames available to average.")
+
+        if valid_counts is not None:
+            avg = np.full(acc.shape, np.nan, dtype=np.float64)
+            mask = valid_counts > 0
+            avg[mask] = acc[mask] / valid_counts[mask]
+            avg2d = avg.astype(np.float32)
+        else:
+            avg2d = (acc / float(used_items)).astype(np.float32)
+
+        if self.pulse_mode == "sum" and used_trains > 0 and used_planes > used_trains:
+            dark_scale = float(used_planes) / float(used_trains)
+        else:
+            dark_scale = 1.0
+
+        result = (
+            avg2d,
+            used_planes,
+            used_trains,
+            dark_scale,
+            frozenset(contributing_tids),
+        )
+        if len(self._average_cache) >= _AVERAGE_CACHE_MAX:
+            oldest = next(iter(self._average_cache))
+            del self._average_cache[oldest]
+        self._average_cache[cache_key] = result
+        return result
+
     def _read_frame(self, frame_index: int) -> dict[str, Any]:
         if not self.frame_entries:
             raise ValueError(
@@ -2230,55 +2727,75 @@ class EuxfelSession:
         src_meta = next(
             s for s in self.sources if s["dataset"] == self.selected_source
         )
-        frame_key = (self.selected_source, tid, pulse_idx, self.pulse_mode)
-        cached_entry = self._frame_cache.get(frame_key)
-        if cached_entry is not None:
-            frame2d, summed_pulses = cached_entry
+        avg_frames = 0
+        avg_trains = 0
+        avg_shots = 0
+        if self.average_run:
+            (
+                frame2d,
+                avg_frames,
+                avg_trains,
+                dark_scale,
+                contributing_tids,
+            ) = self._compute_average_frame(src_meta)
+            avg_shots = len(
+                {
+                    entry[3]
+                    for entry in self.frame_entries
+                    if entry[3] is not None and entry[0] in contributing_tids
+                }
+            )
         else:
-            kd = self.run_obj[src_meta["source"], src_meta["key"]]
-            sub = kd.select_trains(extra_data.by_id[[tid]])
-            arr = np.asarray(sub.ndarray())
-            summed_pulses = 1
-
-            if arr.ndim == 2:
-                frame2d = arr
-            elif arr.ndim == 3:
-                if arr.shape[0] == 0:
-                    raise ValueError(f"Train {tid} contains 0 frames.")
-                if pulse_idx is None:
-                    if self.pulse_mode == "sum":
-                        frame2d = np.sum(arr, axis=0, dtype=np.float32)
-                        summed_pulses = int(arr.shape[0])
-                    else:
-                        frame2d = np.mean(arr, axis=0, dtype=np.float32)
-                else:
-                    p = min(max(0, pulse_idx), arr.shape[0] - 1)
-                    frame2d = arr[p]
-            elif arr.ndim == 4:
-                if arr.shape[0] == 0 or arr.shape[1] == 0:
-                    raise ValueError(f"Train {tid} contains 0 frames.")
-                block = arr.reshape(-1, arr.shape[-2], arr.shape[-1])
-                if pulse_idx is None:
-                    if self.pulse_mode == "sum":
-                        frame2d = np.sum(block, axis=0, dtype=np.float32)
-                        summed_pulses = int(block.shape[0])
-                    else:
-                        frame2d = np.mean(block, axis=0, dtype=np.float32)
-                else:
-                    p = min(max(0, pulse_idx), block.shape[0] - 1)
-                    frame2d = block[p]
+            frame_key = (self.selected_source, tid, pulse_idx, self.pulse_mode)
+            cached_entry = self._frame_cache.get(frame_key)
+            if cached_entry is not None:
+                frame2d, summed_pulses = cached_entry
             else:
-                raise ValueError(f"Unsupported detector array shape {arr.shape}")
+                kd = self.run_obj[src_meta["source"], src_meta["key"]]
+                sub = kd.select_trains(extra_data.by_id[[tid]])
+                arr = np.asarray(sub.ndarray())
+                summed_pulses = 1
 
-            # Cache up to _FRAME_CACHE_MAX owned 2D planes (never retain views
-            # into multi-pulse train blocks) so toggling Auto Dark or stepping
-            # back doesn't re-read 16+ MB from GPFS/dCache.
-            owned_frame = frame2d.copy() if frame2d.base is not None else frame2d
-            if len(self._frame_cache) >= _FRAME_CACHE_MAX:
-                oldest = next(iter(self._frame_cache))
-                del self._frame_cache[oldest]
-            self._frame_cache[frame_key] = (owned_frame, summed_pulses)
-            frame2d = owned_frame
+                if arr.ndim == 2:
+                    frame2d = arr
+                elif arr.ndim == 3:
+                    if arr.shape[0] == 0:
+                        raise ValueError(f"Train {tid} contains 0 frames.")
+                    if pulse_idx is None:
+                        if self.pulse_mode == "sum":
+                            frame2d = np.sum(arr, axis=0, dtype=np.float32)
+                            summed_pulses = int(arr.shape[0])
+                        else:
+                            frame2d = np.mean(arr, axis=0, dtype=np.float32)
+                    else:
+                        p = min(max(0, pulse_idx), arr.shape[0] - 1)
+                        frame2d = arr[p]
+                elif arr.ndim == 4:
+                    if arr.shape[0] == 0 or arr.shape[1] == 0:
+                        raise ValueError(f"Train {tid} contains 0 frames.")
+                    block = arr.reshape(-1, arr.shape[-2], arr.shape[-1])
+                    if pulse_idx is None:
+                        if self.pulse_mode == "sum":
+                            frame2d = np.sum(block, axis=0, dtype=np.float32)
+                            summed_pulses = int(block.shape[0])
+                        else:
+                            frame2d = np.mean(block, axis=0, dtype=np.float32)
+                    else:
+                        p = min(max(0, pulse_idx), block.shape[0] - 1)
+                        frame2d = block[p]
+                else:
+                    raise ValueError(f"Unsupported detector array shape {arr.shape}")
+
+                # Cache up to _FRAME_CACHE_MAX owned 2D planes (never retain views
+                # into multi-pulse train blocks) so toggling Auto Dark or stepping
+                # back doesn't re-read 16+ MB from GPFS/dCache.
+                owned_frame = frame2d.copy() if frame2d.base is not None else frame2d
+                if len(self._frame_cache) >= _FRAME_CACHE_MAX:
+                    oldest = next(iter(self._frame_cache))
+                    del self._frame_cache[oldest]
+                self._frame_cache[frame_key] = (owned_frame, summed_pulses)
+                frame2d = owned_frame
+            dark_scale = float(summed_pulses)
 
         dark_used = 0
         dark_basis = ""
@@ -2287,9 +2804,9 @@ class EuxfelSession:
             if dark_info is not None:
                 dark2d, dark_used, dark_basis = dark_info
                 if dark2d.shape == frame2d.shape:
-                    if summed_pulses > 1:
+                    if dark_scale > 1.0:
                         frame2d = frame2d.astype(np.float32, copy=False) - (
-                            dark2d * float(summed_pulses)
+                            dark2d * float(dark_scale)
                         )
                     else:
                         frame2d = frame2d.astype(np.float32, copy=False) - dark2d
@@ -2299,20 +2816,67 @@ class EuxfelSession:
             (i for i, r in enumerate(self.sibling_runs) if r["run"] == self.run_number),
             -1,
         )
-        file_info_parts = [
-            self.display_label,
-            src_meta.get("label") or self.selected_source,
-            f"Train {tid}",
-        ]
-        if pulses_in_train > 1:
-            if pulse_idx is not None:
-                file_info_parts.append(f"Pulse {pulse_idx}/{pulses_in_train}")
+        if self.average_run:
+            file_info_parts = [
+                self.display_label,
+                src_meta.get("label") or self.selected_source,
+            ]
+            sum_multipulse = (
+                self.pulse_mode == "sum"
+                and avg_trains > 0
+                and avg_frames > avg_trains
+            )
+            if (
+                self.pp_config.get("enabled")
+                and not self.pp_no_shots
+                and avg_shots > 0
+            ):
+                shot_word = "shot" if avg_shots == 1 else "shots"
+                if sum_multipulse:
+                    train_word = "train" if avg_trains == 1 else "trains"
+                    if avg_trains == avg_shots:
+                        file_info_parts.append(
+                            f"Average ({avg_shots} {shot_word}, sum)"
+                        )
+                    else:
+                        file_info_parts.append(
+                            f"Average ({avg_trains} {train_word}, {avg_shots} {shot_word}, sum)"
+                        )
+                elif avg_frames == avg_shots:
+                    file_info_parts.append(f"Average ({avg_shots} {shot_word})")
+                else:
+                    frame_word = "frame" if avg_frames == 1 else "frames"
+                    file_info_parts.append(
+                        f"Average ({avg_frames} {frame_word}, {avg_shots} {shot_word})"
+                    )
             else:
-                file_info_parts.append(f"{self.pulse_mode}({pulses_in_train} pulses)")
-        if shot_num is not None:
-            file_info_parts.append(f"Shot {shot_num}/{self.total_shots}")
-        if self.auto_dark.get("enabled") and dark_used > 0:
-            file_info_parts.append(f"Dark −{dark_used} ({dark_basis})")
+                if sum_multipulse:
+                    train_word = "train" if avg_trains == 1 else "trains"
+                    file_info_parts.append(
+                        f"Average ({avg_trains} {train_word}, sum)"
+                    )
+                else:
+                    frame_word = "frame" if avg_frames == 1 else "frames"
+                    file_info_parts.append(f"Average ({avg_frames} {frame_word})")
+            if self.auto_dark.get("enabled") and dark_used > 0:
+                file_info_parts.append(f"Dark −{dark_used} ({dark_basis})")
+        else:
+            file_info_parts = [
+                self.display_label,
+                src_meta.get("label") or self.selected_source,
+                f"Train {tid}",
+            ]
+            if pulses_in_train > 1:
+                if pulse_idx is not None:
+                    file_info_parts.append(f"Pulse {pulse_idx}/{pulses_in_train}")
+                else:
+                    file_info_parts.append(
+                        f"{self.pulse_mode}({pulses_in_train} pulses)"
+                    )
+            if shot_num is not None:
+                file_info_parts.append(f"Shot {shot_num}/{self.total_shots}")
+            if self.auto_dark.get("enabled") and dark_used > 0:
+                file_info_parts.append(f"Dark −{dark_used} ({dark_basis})")
 
         prev_shot_frame: int | None = None
         next_shot_frame: int | None = None
@@ -2332,10 +2896,19 @@ class EuxfelSession:
                         next_best_shot = es
                         next_shot_frame = i
 
+        if self.average_run:
+            display_path = (
+                str(self.run_dir.with_name(f"{self.run_dir.name}_avg"))
+                if self.run_dir
+                else f"{self.display_label}_avg"
+            )
+        else:
+            display_path = str(self.run_dir) if self.run_dir else self.display_label
+
         return {
             "ok": True,
             "dataPath": data_path,
-            "displayPath": str(self.run_dir) if self.run_dir else self.display_label,
+            "displayPath": display_path,
             "fileInfo": " · ".join(file_info_parts),
             "frame": idx,
             "frames": len(self.frame_entries),
@@ -2362,6 +2935,19 @@ class EuxfelSession:
                 "nextShotFrame": next_shot_frame,
                 "frame": idx,
                 "frames": len(self.frame_entries),
+                "averageRun": self.average_run,
+                "averageFrames": avg_frames if self.average_run else None,
+                "averageTrains": avg_trains if self.average_run else None,
+                "averageShots": (
+                    avg_shots
+                    if (
+                        self.average_run
+                        and self.pp_config.get("enabled")
+                        and not self.pp_no_shots
+                        and avg_shots > 0
+                    )
+                    else None
+                ),
                 "pulseMode": self.pulse_mode,
                 "pulsePicker": dict(self.pp_config),
                 "pulsePickerChannels": self.pp_channels,
@@ -2644,43 +3230,88 @@ class EuxfelSession:
                 )
             )
             opened_fast_raw = False
-            if prefer_raw_fast:
-                try:
-                    run_obj = extra_data.open_run(proposal=prop_int, run=run_int, data="raw")
-                    opened_fast_raw = True
-                except Exception:
+            fallback_opened = False
+            new_display_label = f"p{prop_int:06d} / r{run_int:04d} ({data_type})"
+            try:
+                if prefer_raw_fast:
+                    try:
+                        run_obj = extra_data.open_run(proposal=prop_int, run=run_int, data="raw")
+                        opened_fast_raw = True
+                    except Exception:
+                        run_obj = _open_extra_data_run(prop_int, run_int, data_type, prop_dir)
+                else:
                     run_obj = _open_extra_data_run(prop_int, run_int, data_type, prop_dir)
-            else:
-                run_obj = _open_extra_data_run(prop_int, run_int, data_type, prop_dir)
+            except Exception as open_exc:
+                # If a single-side data mode (e.g. proc) doesn't exist yet for this run
+                # while companion configurations exist (e.g. raw Varex), fall back to
+                # opening data="all" so companions can still sync cleanly.
+                if (
+                    data_type != "all"
+                    and req.get("_syncCompanions", True)
+                    and self._has_other_euxfel_configs()
+                    and not requested_detector_early
+                ):
+                    try:
+                        run_obj = _open_extra_data_run(prop_int, run_int, "all", prop_dir)
+                        fallback_opened = True
+                    except Exception:
+                        fallback_opened = False
+                if not fallback_opened:
+                    if (
+                        data_type == "proc"
+                        and prop_dir is not None
+                        and (prop_dir / "raw" / f"r{run_int:04d}").is_dir()
+                    ):
+                        return {
+                            "ok": False,
+                            "error": (
+                                f"No processed (proc) data found for p{prop_int:06d} / r{run_int:04d}. "
+                                "Try switching Data to 'all' or 'raw'."
+                            ),
+                        }
+                    return {
+                        "ok": False,
+                        "error": f"Could not open {new_display_label}: {open_exc}",
+                    }
             new_proposal: int | None = prop_int
             new_proposal_dir: Path | None = prop_dir
             new_run_number: int | None = run_int
             new_data_type = data_type
+            eff_dir_dtype = "all" if fallback_opened else data_type
             if prop_dir:
-                sub = "raw" if data_type == "raw" else "proc"
+                sub = "raw" if eff_dir_dtype == "raw" else "proc"
                 cand = prop_dir / sub / f"r{run_int:04d}"
-                if not cand.is_dir() and data_type == "all":
+                if not cand.is_dir() and eff_dir_dtype == "all":
                     cand = prop_dir / "raw" / f"r{run_int:04d}"
                 new_run_dir: Path | None = cand
-                new_sibling_runs = self._get_cached_proposal_runs(prop_dir, data_type)
+                new_sibling_runs = self._get_cached_proposal_runs(prop_dir, eff_dir_dtype)
             else:
                 new_run_dir = None
                 new_sibling_runs = []
-            new_display_label = f"p{prop_int:06d} / r{run_int:04d} ({data_type})"
         elif path:
             opened_fast_raw = False
+            fallback_opened = False
             run_path = Path(path)
             if not _validate_within_root(run_path, root):
                 return _forbidden_reply()
-            run_obj = extra_data.RunDirectory(str(run_path))
-            new_run_dir = run_path
-            m = _RUN_RE.match(run_path.name)
-            new_run_number = int(m.group(1)) if m else None
             new_data_type = (
                 run_path.parent.name
                 if run_path.parent.name in ("proc", "raw")
                 else data_type
             )
+            new_display_label = (
+                f"{run_path.parent.parent.name}/{run_path.name} ({new_data_type})"
+            )
+            try:
+                run_obj = extra_data.RunDirectory(str(run_path))
+            except Exception as open_exc:
+                return {
+                    "ok": False,
+                    "error": f"Could not open {new_display_label}: {open_exc}",
+                }
+            new_run_dir = run_path
+            m = _RUN_RE.match(run_path.name)
+            new_run_number = int(m.group(1)) if m else None
             inferred_prop = (
                 int(proposal)
                 if proposal is not None
@@ -2693,9 +3324,6 @@ class EuxfelSession:
                 else None
             )
             new_sibling_runs = _list_runs_in_dir(run_path.parent)
-            new_display_label = (
-                f"{run_path.parent.parent.name}/{run_path.name} ({new_data_type})"
-            )
         else:
             return {
                 "ok": False,
@@ -2704,7 +3332,11 @@ class EuxfelSession:
 
         # Discover sources on the candidate run BEFORE mutating active session state
         # so a missing locked detector never corrupts or clears the currently open run.
-        loaded_data_type = "raw" if opened_fast_raw else new_data_type
+        loaded_data_type = (
+            "raw"
+            if opened_fast_raw
+            else ("all" if fallback_opened else new_data_type)
+        )
         try:
             active, empty_xrd, pp_priority, pp_other = _discover_sources_from_run(
                 run_obj, data_type=loaded_data_type, include_pp=True
@@ -2753,6 +3385,51 @@ class EuxfelSession:
             _close_run_obj(run_obj)
             raise
 
+        if (
+            not active
+            and not fallback_opened
+            and new_data_type != "all"
+            and new_proposal is not None
+            and new_run_number is not None
+            and req.get("_syncCompanions", True)
+            and self._has_other_euxfel_configs()
+            and not str(req.get("detector") or "").strip()
+        ):
+            try:
+                alt_all_run = _open_extra_data_run(
+                    new_proposal, new_run_number, "all", new_proposal_dir
+                )
+            except Exception:
+                alt_all_run = None
+            if alt_all_run is not None:
+                try:
+                    alt_active, alt_empty, alt_pp_pri, alt_pp_oth = _discover_sources_from_run(
+                        alt_all_run, data_type="all", include_pp=True
+                    )
+                    if alt_active:
+                        _close_run_obj(run_obj)
+                        run_obj = alt_all_run
+                        fallback_opened = True
+                        loaded_data_type = "all"
+                        active, empty_xrd, pp_priority, pp_other = (
+                            alt_active,
+                            alt_empty,
+                            alt_pp_pri,
+                            alt_pp_oth,
+                        )
+                        if new_proposal_dir is not None:
+                            cand = new_proposal_dir / "proc" / f"r{new_run_number:04d}"
+                            if not cand.is_dir():
+                                cand = new_proposal_dir / "raw" / f"r{new_run_number:04d}"
+                            new_run_dir = cand
+                            new_sibling_runs = self._get_cached_proposal_runs(
+                                new_proposal_dir, "all"
+                            )
+                    else:
+                        _close_run_obj(alt_all_run)
+                except Exception:
+                    _close_run_obj(alt_all_run)
+
         if not active:
             _close_run_obj(run_obj)
             extra_hint = ""
@@ -2773,6 +3450,132 @@ class EuxfelSession:
         strict_source = bool(req.get("strictSource", effective_lock))
         real_active = [s for s in active if not s.get("lazyProc")]
 
+        def _try_companion_only_open(
+            missing_src: str, missing_label: str
+        ) -> dict[str, Any] | None:
+            if not req.get("_syncCompanions", True) or not self._has_other_euxfel_configs():
+                return None
+            snap_comp = self._snapshot_state()
+            old_run_comp = self.run_obj
+            saved_active_cfg = snap_comp["config_states"].get(self.active_config)
+            try:
+                self.proposal = new_proposal
+                self.proposal_dir = new_proposal_dir
+                self.run_number = new_run_number
+                self.data_type = new_data_type
+                self._loaded_data_type = loaded_data_type
+                self.run_dir = new_run_dir
+                self.sibling_runs = new_sibling_runs
+                self.display_label = new_display_label
+                self.run_obj = run_obj
+                self.sources = active
+                self.empty_sources = empty_xrd
+                self.pp_channels = pp_priority + pp_other[:120]
+                self._dark_cache.clear()
+                self._average_cache.clear()
+                self._shot_check_cache.clear()
+                self._frame_cache.clear()
+                companions, comp_warnings = self._sync_companion_configs(
+                    0,
+                    None,
+                    int(req.get("frame", 0)),
+                    require_same_run=False,
+                )
+            except Exception:
+                self._restore_state(snap_comp)
+                return None
+
+            if not companions:
+                self._restore_state(snap_comp)
+                return None
+
+            # Preserve the active configuration's truthful run/source metadata while
+            # recording the browsed run cursor so +/- stepping keeps moving forward.
+            if saved_active_cfg is not None:
+                self.config_states[self.active_config] = {
+                    **saved_active_cfg,
+                    "auto_dark": dict(saved_active_cfg.get("auto_dark", {})),
+                    "pp_config": dict(saved_active_cfg.get("pp_config", {})),
+                }
+            else:
+                self.config_states.pop(self.active_config, None)
+            self.frame_entries = []
+            self.total_shots = 0
+            if new_run_number is not None:
+                self._browse_run_cursor[self.active_config] = (
+                    new_proposal,
+                    new_data_type,
+                    new_run_number,
+                )
+
+            scope_comp = (
+                self.proposal,
+                self.data_type,
+                str(self.run_dir.parent) if self.run_dir is not None else None,
+            )
+            if scope_comp != self._latest_scope:
+                self._latest_scope = scope_comp
+                self.latest_seen_run = self.run_number
+                self._pending_snapshots.clear()
+                self._failed_runs.clear()
+            elif self.run_number is not None:
+                if self.latest_seen_run is None or self.run_number > self.latest_seen_run:
+                    self.latest_seen_run = self.run_number
+                self._failed_runs.pop(self.run_number, None)
+                self._pending_snapshots.pop(self.run_number, None)
+            if old_run_comp is not None and old_run_comp is not run_obj:
+                _close_run_obj(old_run_comp)
+
+            kept_run = self._format_kept_run(
+                saved_active_cfg.get("run_number")
+                if isinstance(saved_active_cfg, dict)
+                else snap_comp.get("run_number")
+            )
+            is_empty = any(s["dataset"] == missing_src for s in empty_xrd)
+            active_warn = (
+                f"Config {self.active_config + 1} ({missing_label}): "
+                f"{'0 frames in' if is_empty else 'not in'} {new_display_label} ({kept_run})"
+            )
+            all_warnings = [active_warn, *comp_warnings]
+            return {
+                "ok": True,
+                "keepActiveImage": True,
+                "companionFrames": companions,
+                "companionWarnings": all_warnings,
+                "euxfel": {
+                    "companionWarnings": all_warnings,
+                },
+            }
+
+        if fallback_opened:
+            # We only fell back to data="all" because the requested single-side mode
+            # (e.g. proc) was missing or empty; never silently hijack the active config
+            # onto a wrong-side detector—sync companions only or return a clear error.
+            missing_src = str(requested_source or self.selected_source or "")
+            missing_label = self.locked_label or missing_src or new_data_type
+            partial = _try_companion_only_open(missing_src, missing_label)
+            if partial is not None:
+                return partial
+            _close_run_obj(run_obj)
+            if (
+                new_data_type == "proc"
+                and new_proposal is not None
+                and new_run_number is not None
+                and new_proposal_dir is not None
+                and (new_proposal_dir / "raw" / f"r{new_run_number:04d}").is_dir()
+            ):
+                return {
+                    "ok": False,
+                    "error": (
+                        f"No processed (proc) data found for p{new_proposal:06d} / r{new_run_number:04d}. "
+                        "Try switching Data to 'all' or 'raw'."
+                    ),
+                }
+            return {
+                "ok": False,
+                "error": f"No 2D detector frames found in {new_display_label}.",
+            }
+
         chosen_source: str | None = None
         if requested_source and any(
             s["dataset"] == requested_source
@@ -2781,10 +3584,24 @@ class EuxfelSession:
         ):
             chosen_source = str(requested_source)
         elif requested_detector:
-            match = next(
-                (s for s in real_active if s.get("detector") == requested_detector),
-                None,
-            )
+            target_unit_hint = str(req.get("_targetUnit") or "").strip().upper()
+            match = None
+            if target_unit_hint:
+                match = next(
+                    (
+                        s
+                        for s in real_active
+                        if s.get("detector") == requested_detector
+                        and target_unit_hint in s["source"].upper()
+                        and s.get("calibrated")
+                    ),
+                    None,
+                )
+            if match is None:
+                match = next(
+                    (s for s in real_active if s.get("detector") == requested_detector),
+                    None,
+                )
             if match is None:
                 _close_run_obj(run_obj)
                 avail = ", ".join(s["label"] for s in active[:4])
@@ -2797,8 +3614,11 @@ class EuxfelSession:
                 }
             chosen_source = match["dataset"]
         elif requested_source and strict_source:
-            _close_run_obj(run_obj)
             missing_label = self.locked_label or str(requested_source)
+            partial = _try_companion_only_open(str(requested_source), missing_label)
+            if partial is not None:
+                return partial
+            _close_run_obj(run_obj)
             avail = ", ".join(s["label"] for s in active[:4])
             return {
                 "ok": False,
@@ -2812,8 +3632,11 @@ class EuxfelSession:
         ):
             chosen_source = self.selected_source
         elif self.selected_source and effective_lock:
-            _close_run_obj(run_obj)
             missing_label = self.locked_label or self.selected_source
+            partial = _try_companion_only_open(self.selected_source, missing_label)
+            if partial is not None:
+                return partial
+            _close_run_obj(run_obj)
             avail = ", ".join(s["label"] for s in active[:4])
             return {
                 "ok": False,
@@ -2841,6 +3664,7 @@ class EuxfelSession:
             self.run_obj = run_obj
             self.detector_lock = effective_lock
             self._dark_cache.clear()
+            self._average_cache.clear()
             self._shot_check_cache.clear()
             self._frame_cache.clear()
             if isinstance(req.get("pulsePicker"), dict):
@@ -2849,6 +3673,8 @@ class EuxfelSession:
                 self._apply_auto_dark_patch(req["autoDark"])
             if req.get("pulseMode") in ("step", "mean", "sum"):
                 self.pulse_mode = req["pulseMode"]
+            if "averageRun" in req:
+                self.average_run = bool(req["averageRun"])
 
             self.sources = active
             self.empty_sources = empty_xrd
@@ -2893,6 +3719,7 @@ class EuxfelSession:
             self._pending_snapshots.pop(self.run_number, None)
         if old_run is not None and old_run is not run_obj:
             _close_run_obj(old_run)
+        self._browse_run_cursor.pop(self.active_config, None)
         self._save_active_config(force_run=True)
 
         if req.get("_syncCompanions", True):
@@ -2919,30 +3746,34 @@ class EuxfelSession:
         root: Any,
         frame: int | None = None,
         detector_lock: bool | None = None,
+        source: str | None = None,
     ) -> dict[str, Any] | None:
         target_frame = int(cfg.get("current_frame", 0)) if frame is None else int(frame)
+        target_source = self.selected_source if source is None else source
         if cfg.get("proposal") is not None and cfg.get("run_number") is not None:
             open_req: dict[str, Any] = {
                 "proposal": cfg["proposal"],
                 "run": cfg["run_number"],
                 "data": cfg.get("data_type") or self.data_type,
                 "root": root,
-                "source": self.selected_source,
+                "source": target_source,
                 "frame": target_frame,
                 "pulsePicker": dict(self.pp_config),
                 "autoDark": dict(self.auto_dark),
                 "pulseMode": self.pulse_mode,
+                "averageRun": self.average_run,
                 "_syncCompanions": False,
             }
         elif cfg.get("run_dir"):
             open_req = {
                 "path": cfg["run_dir"],
                 "root": root,
-                "source": self.selected_source,
+                "source": target_source,
                 "frame": target_frame,
                 "pulsePicker": dict(self.pp_config),
                 "autoDark": dict(self.auto_dark),
                 "pulseMode": self.pulse_mode,
+                "averageRun": self.average_run,
                 "_syncCompanions": False,
             }
         else:
@@ -2997,110 +3828,173 @@ class EuxfelSession:
             if not self.run_obj:
                 return {"ok": False, "error": "No EuXFEL run is open."}
             cfg = self.config_states.get(self.active_config)
-            if cfg is not None and not self._config_matches_loaded_run(cfg):
-                reopened = self._reopen_saved_config_run(
-                    cfg,
-                    root=root,
-                    frame=int(req.get("frame", self.current_frame)),
-                )
-                if reopened is not None and not req.get("source"):
-                    return reopened
-                if reopened is not None and not reopened.get("ok"):
-                    return reopened
             source = req.get("source")
-            if source and source != self.selected_source:
-                src_meta = next(
-                    (s for s in self.sources if s["dataset"] == source), None
-                )
-                # Transparently upgrade from raw-only fast-path when user selects
-                # a calibrated proc detector in data="all".
-                if (
-                    (src_meta is not None and src_meta.get("lazyProc"))
-                    or (src_meta is None and self._loaded_data_type != self.data_type)
-                ) and self.proposal is not None and self.run_number is not None:
-                    prev_calibrated = self.locked_calibrated
-                    next_auto_dark = dict(self.auto_dark)
-                    if (
-                        src_meta is not None
-                        and src_meta.get("calibrated")
-                        and not prev_calibrated
-                        and next_auto_dark.get("enabled")
-                    ):
-                        next_auto_dark["enabled"] = False
-                    upgrade_req: dict[str, Any] = {
-                        "proposal": self.proposal,
-                        "run": self.run_number,
-                        "data": self.data_type,
-                        "root": root,
-                        "frame": int(req.get("frame", 0)),
-                        "pulsePicker": dict(self.pp_config),
-                        "autoDark": next_auto_dark,
-                        "pulseMode": self.pulse_mode,
-                        "strictSource": False,
-                        "_disableRawFast": True,
-                        "_syncCompanions": False,
-                    }
-                    if src_meta is not None and src_meta.get("lazyProc"):
-                        upgrade_req["detector"] = src_meta.get("detector") or "jungfrau"
-                        target_unit = str(src_meta.get("source") or "").upper()
-                    else:
-                        upgrade_req["source"] = source
-                        target_unit = ""
-                    reply = self.open_run(upgrade_req)
-                    if reply.get("ok") and target_unit:
-                        # Prefer the specific calibrated unit if multiple modules exist.
-                        exact = next(
-                            (
-                                s["dataset"]
-                                for s in self.sources
-                                if target_unit in s["source"].upper() and s.get("calibrated")
-                            ),
-                            None,
+            switching_source = bool(source and source != self.selected_source)
+            prev_average_run = self.average_run
+            prev_frame = self.current_frame
+            if not switching_source:
+                self.average_run = False
+            try:
+                if cfg is not None and not self._config_matches_loaded_run(cfg):
+                    is_lazy_placeholder = bool(
+                        isinstance(source, str) and source.startswith("__lazy_proc__::")
+                    )
+                    reopened = self._reopen_saved_config_run(
+                        cfg,
+                        root=root,
+                        frame=int(req.get("frame", self.current_frame)),
+                        source=(
+                            source
+                            if (switching_source and not is_lazy_placeholder)
+                            else None
+                        ),
+                    )
+                    if reopened is not None and not reopened.get("ok"):
+                        self.average_run = prev_average_run
+                        self.current_frame = prev_frame
+                        return reopened
+                    if reopened is not None and not switching_source:
+                        ex_meta = reopened.get("euxfel") or {}
+                        companions, warnings = self._sync_companion_configs(
+                            int(ex_meta.get("trainId", 0)),
+                            ex_meta.get("shotIndex"),
+                            int(reopened.get("frame", 0)),
+                            require_same_run=True,
+                            target_pulse=ex_meta.get("pulseIndex"),
                         )
-                        if exact and exact != self.selected_source:
-                            return self.handle(
-                                {"op": "get_frame", "source": exact, "frame": int(req.get("frame", 0)), "root": root}
-                            )
-                    return reply
-                if src_meta is None:
-                    return {"ok": False, "error": f"Unknown source: {source}"}
-                snap = self._snapshot_state()
-                try:
-                    prev_calibrated = self.locked_calibrated
-                    self.selected_source = source
-                    self.locked_label = str(src_meta.get("label") or source)
-                    self.locked_calibrated = bool(src_meta.get("calibrated", False))
+                        if companions:
+                            reopened["companionFrames"] = companions
+                        if warnings:
+                            reopened["companionWarnings"] = warnings
+                            if isinstance(reopened.get("euxfel"), dict):
+                                reopened["euxfel"]["companionWarnings"] = warnings
+                        return reopened
                     if (
-                        self.locked_calibrated
-                        and not prev_calibrated
-                        and self.auto_dark.get("enabled")
+                        reopened is not None
+                        and switching_source
+                        and self.selected_source == source
                     ):
-                        self.auto_dark["enabled"] = False
-                    self._rebuild_frame_index()
-                    reply = self._read_frame(int(req.get("frame", self.current_frame)))
-                    self._save_active_config()
-                    return reply
-                except Exception:
-                    self._restore_state(snap)
-                    raise
-            if not any(s["dataset"] == self.selected_source for s in self.sources):
-                return {
-                    "ok": False,
-                    "error": f"{self.locked_label or self.selected_source} is not present in {self.display_label}.",
-                }
-            reply = self._read_frame(int(req.get("frame", self.current_frame)))
-            self._save_active_config()
-            ex_meta = reply.get("euxfel") or {}
-            companions, _ = self._sync_companion_configs(
-                int(ex_meta.get("trainId", 0)),
-                ex_meta.get("shotIndex"),
-                int(reply.get("frame", 0)),
-                require_same_run=True,
-                target_pulse=ex_meta.get("pulseIndex"),
-            )
-            if companions:
-                reply["companionFrames"] = companions
-            return reply
+                        return reopened
+                if switching_source:
+                    src_meta = next(
+                        (s for s in self.sources if s["dataset"] == source), None
+                    )
+                    # Transparently upgrade from raw-only fast-path when user selects
+                    # a calibrated proc detector in data="all".
+                    if (
+                        (src_meta is not None and src_meta.get("lazyProc"))
+                        or (src_meta is None and self._loaded_data_type != self.data_type)
+                    ) and self.proposal is not None and self.run_number is not None:
+                        prev_calibrated = self.locked_calibrated
+                        next_auto_dark = dict(self.auto_dark)
+                        if (
+                            src_meta is not None
+                            and src_meta.get("calibrated")
+                            and not prev_calibrated
+                            and next_auto_dark.get("enabled")
+                        ):
+                            next_auto_dark["enabled"] = False
+                        upgrade_req: dict[str, Any] = {
+                            "proposal": self.proposal,
+                            "run": self.run_number,
+                            "data": self.data_type,
+                            "root": root,
+                            "frame": int(req.get("frame", 0)),
+                            "pulsePicker": dict(self.pp_config),
+                            "autoDark": next_auto_dark,
+                            "pulseMode": self.pulse_mode,
+                            "averageRun": self.average_run,
+                            "strictSource": False,
+                            "_disableRawFast": True,
+                            "_syncCompanions": False,
+                        }
+                        if src_meta is not None and src_meta.get("lazyProc"):
+                            upgrade_req["detector"] = (
+                                src_meta.get("detector") or "jungfrau"
+                            )
+                            target_unit = str(src_meta.get("source") or "").upper()
+                            if target_unit:
+                                upgrade_req["_targetUnit"] = target_unit
+                        else:
+                            upgrade_req["source"] = source
+                            target_unit = ""
+                        reply = self.open_run(upgrade_req)
+                        if reply.get("ok") and target_unit:
+                            # Prefer the specific calibrated unit if multiple modules exist.
+                            exact = next(
+                                (
+                                    s["dataset"]
+                                    for s in self.sources
+                                    if target_unit in s["source"].upper()
+                                    and s.get("calibrated")
+                                ),
+                                None,
+                            )
+                            if exact and exact != self.selected_source:
+                                return self.handle(
+                                    {
+                                        "op": "get_frame",
+                                        "source": exact,
+                                        "frame": int(req.get("frame", 0)),
+                                        "root": root,
+                                    }
+                                )
+                        return reply
+                    if src_meta is None:
+                        return {"ok": False, "error": f"Unknown source: {source}"}
+                    snap = self._snapshot_state()
+                    try:
+                        prev_calibrated = self.locked_calibrated
+                        self.selected_source = source
+                        self.locked_label = str(src_meta.get("label") or source)
+                        self.locked_calibrated = bool(
+                            src_meta.get("calibrated", False)
+                        )
+                        if (
+                            self.locked_calibrated
+                            and not prev_calibrated
+                            and self.auto_dark.get("enabled")
+                        ):
+                            self.auto_dark["enabled"] = False
+                        self._rebuild_frame_index()
+                        reply = self._read_frame(
+                            int(req.get("frame", self.current_frame))
+                        )
+                        self._save_active_config()
+                        return reply
+                    except Exception:
+                        self._restore_state(snap)
+                        raise
+                if not any(s["dataset"] == self.selected_source for s in self.sources):
+                    self.average_run = prev_average_run
+                    self.current_frame = prev_frame
+                    return {
+                        "ok": False,
+                        "error": f"{self.locked_label or self.selected_source} is not present in {self.display_label}.",
+                    }
+                reply = self._read_frame(int(req.get("frame", self.current_frame)))
+                self._browse_run_cursor.pop(self.active_config, None)
+                self._save_active_config()
+                ex_meta = reply.get("euxfel") or {}
+                companions, warnings = self._sync_companion_configs(
+                    int(ex_meta.get("trainId", 0)),
+                    ex_meta.get("shotIndex"),
+                    int(reply.get("frame", 0)),
+                    require_same_run=True,
+                    target_pulse=ex_meta.get("pulseIndex"),
+                )
+                if companions:
+                    reply["companionFrames"] = companions
+                if warnings:
+                    reply["companionWarnings"] = warnings
+                    if isinstance(reply.get("euxfel"), dict):
+                        reply["euxfel"]["companionWarnings"] = warnings
+                return reply
+            except Exception:
+                if not switching_source:
+                    self.average_run = prev_average_run
+                    self.current_frame = prev_frame
+                raise
         if op == "configure":
             if not self.run_obj:
                 return {"ok": False, "error": "No EuXFEL run is open."}
@@ -3120,6 +4014,8 @@ class EuxfelSession:
                         index_changed = True
                 if isinstance(req.get("autoDark"), dict):
                     self._apply_auto_dark_patch(req["autoDark"])
+                if "averageRun" in req:
+                    self.average_run = bool(req["averageRun"])
                 cfg = self.config_states.get(self.active_config)
                 if cfg is not None and not self._config_matches_loaded_run(cfg):
                     reopened = self._reopen_saved_config_run(
@@ -3132,6 +4028,12 @@ class EuxfelSession:
                         if not reopened.get("ok"):
                             self._restore_state(snap)
                         return reopened
+                if not any(s["dataset"] == self.selected_source for s in self.sources):
+                    self._restore_state(snap)
+                    return {
+                        "ok": False,
+                        "error": f"{self.locked_label or self.selected_source} is not present in {self.display_label}.",
+                    }
                 if index_changed:
                     self._rebuild_frame_index()
                     reply = self._read_frame(0)
@@ -3144,15 +4046,30 @@ class EuxfelSession:
                 raise
         if op == "step_run":
             cfg = self.config_states.get(self.active_config)
-            if cfg is not None and not self._config_matches_loaded_run(cfg):
+            cursor = self._browse_run_cursor.get(self.active_config)
+            cfg_prop = cfg.get("proposal") if cfg is not None else self.proposal
+            cfg_dtype = str((cfg.get("data_type") if cfg is not None else "") or self.data_type)
+            use_browse_cursor = (
+                cursor is not None
+                and cursor[0] == cfg_prop
+                and self.proposal == cursor[0]
+                and self.run_obj is not None
+                and bool(self.sibling_runs)
+                and any(r["run"] == cursor[2] for r in self.sibling_runs)
+            )
+            if not use_browse_cursor and cfg is not None and not self._config_matches_loaded_run(cfg):
                 reopened = self._reopen_saved_config_run(cfg, root=root)
                 if reopened is not None and not reopened.get("ok"):
                     return reopened
-            if not self.run_obj or not self.sibling_runs or self.run_number is None:
+            base_run = cursor[2] if use_browse_cursor and cursor is not None else self.run_number
+            step_data_type = (
+                cursor[1] if use_browse_cursor and cursor is not None else cfg_dtype
+            )
+            if not self.run_obj or not self.sibling_runs or base_run is None:
                 return {"ok": False, "error": "No adjacent runs available."}
             direction = 1 if int(req.get("direction", 1)) >= 0 else -1
             idx = next(
-                (i for i, r in enumerate(self.sibling_runs) if r["run"] == self.run_number),
+                (i for i, r in enumerate(self.sibling_runs) if r["run"] == base_run),
                 -1,
             )
             nxt = idx + direction
@@ -3163,12 +4080,13 @@ class EuxfelSession:
                 {
                     "proposal": self.proposal,
                     "run": target["run"],
-                    "data": self.data_type,
+                    "data": step_data_type,
                     "path": target["path"] if self.proposal is None else None,
                     "root": root,
                     "source": self.selected_source,
                     "pulsePicker": self.pp_config,
                     "pulseMode": self.pulse_mode,
+                    "averageRun": self.average_run,
                     "frame": 0,
                 }
             )
@@ -3178,19 +4096,35 @@ class EuxfelSession:
 
     def _open_latest_run(self, req: dict[str, Any]) -> dict[str, Any]:
         cfg = self.config_states.get(self.active_config)
-        if cfg is not None and not self._config_matches_loaded_run(cfg):
+        cursor = self._browse_run_cursor.get(self.active_config)
+        cfg_prop = cfg.get("proposal") if cfg is not None else self.proposal
+        cursor_matches = (
+            cursor is not None
+            and cursor[0] == cfg_prop
+            and self.proposal == cursor[0]
+        )
+        if (
+            not cursor_matches
+            and cfg is not None
+            and not self._config_matches_loaded_run(cfg)
+        ):
             reopened = self._reopen_saved_config_run(cfg, root=req.get("root"))
             if reopened is not None and not reopened.get("ok"):
                 return reopened
         if not self.run_obj:
             return {"ok": False, "error": "No EuXFEL run is open."}
 
+        latest_data_type = (
+            cursor[1]
+            if cursor_matches and cursor is not None
+            else str((cfg.get("data_type") if cfg is not None else "") or self.data_type)
+        )
         runs: list[dict[str, Any]] = []
         if self.proposal is not None:
             prop_dir = self.proposal_dir or _find_proposal_dir(self.proposal)
             if prop_dir is not None:
                 self.proposal_dir = prop_dir
-                runs = _list_proposal_runs(prop_dir, self.data_type)
+                runs = _list_proposal_runs(prop_dir, latest_data_type)
 
         if not runs:
             parent_dir: Path | None = None
@@ -3216,7 +4150,11 @@ class EuxfelSession:
             watermark = max(self.latest_seen_run or 0, self.run_number or 0)
             if target_run <= watermark:
                 return {"ok": True, "unchanged": True, "latestRun": watermark}
-        elif self.run_number is not None and target_run <= self.run_number:
+        elif (
+            not cursor_matches
+            and self.run_number is not None
+            and target_run <= self.run_number
+        ):
             return {"ok": True, "unchanged": True, "latestRun": self.run_number}
 
         target_path = Path(target["path"])
@@ -3262,6 +4200,7 @@ class EuxfelSession:
                     "source": self.selected_source,
                     "pulsePicker": self.pp_config,
                     "pulseMode": self.pulse_mode,
+                    "averageRun": self.average_run,
                     "frame": 0,
                 }
             )

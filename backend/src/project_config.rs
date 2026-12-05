@@ -467,7 +467,10 @@ pub(super) fn load(
             }
             s.settings.roi = Some(roi);
         }
-        let source_shape = s.image.as_ref().unwrap().source_shape;
+        let (source_shape, primary_orientation) = {
+            let im = s.image.as_ref().unwrap();
+            (im.source_shape, im.source_orientation.clone())
+        };
         if let Some((dims, values)) = array(file, "cache", &doc["background_data"])? {
             if dims != source_shape {
                 return Err("Project background dimensions differ from the image.".into());
@@ -478,14 +481,24 @@ pub(super) fn load(
                 values,
             );
         } else if !text(&img["background_filename"]).is_empty() {
-            s.processing
-                .background(&json!({"path":img["background_filename"]}), source_shape)?;
+            s.processing.background(
+                &json!({"path":img["background_filename"]}),
+                source_shape,
+                &primary_orientation,
+                &s.settings.transformations,
+                &s.control,
+            )?;
         }
         s.processing.scale = finite(&img["background_scaling"], "Background scale", -1e12, 1e12)?;
         s.processing.offset = finite(&img["background_offset"], "Background offset", -1e12, 1e12)?;
         if let Some(poisson) = doc["native_desktop"].get("background_poisson") {
-            s.processing
-                .background(&json!({"poisson":poisson}), source_shape)?;
+            s.processing.background(
+                &json!({"poisson":poisson}),
+                source_shape,
+                &primary_orientation,
+                &s.settings.transformations,
+                &s.control,
+            )?;
         }
         let transfer = &doc["native_desktop"]["transfer"];
         // Native projects retain disabled and partially loaded reference pairs.
@@ -514,12 +527,22 @@ pub(super) fn load(
                         values,
                     )?;
                 } else if let Some(path) = saved[&path_key].as_str().filter(|p| !p.is_empty()) {
-                    s.processing
-                        .transfer(&json!({"source":source,"path":path}), source_shape)?;
+                    s.processing.transfer(
+                        &json!({"source":source,"path":path}),
+                        source_shape,
+                        &primary_orientation,
+                        &s.settings.transformations,
+                        &s.control,
+                    )?;
                 }
             }
-            s.processing
-                .transfer(&json!({"enabled":legacy.is_object()}), source_shape)?;
+            s.processing.transfer(
+                &json!({"enabled":legacy.is_object()}),
+                source_shape,
+                &primary_orientation,
+                &s.settings.transformations,
+                &s.control,
+            )?;
         }
         if let Some(corrections) = img["corrections"].as_object() {
             for (name, parameters) in corrections {
@@ -573,6 +596,9 @@ pub(super) fn load(
                             s.processing.flat_field(
                                 &json!({"path":parameters["filename"]}),
                                 source_shape,
+                                &primary_orientation,
+                                &s.settings.transformations,
+                                &s.control,
                             )?;
                         }
                     }

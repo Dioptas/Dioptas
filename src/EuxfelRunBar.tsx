@@ -26,6 +26,7 @@ import "./euxfelRunBar.css";
 export function EuxfelRunBar() {
   const [state, setState] = useState<EuxfelRunState | null>(null);
   const [busy, setBusy] = useState(false);
+  const [busyLabel, setBusyLabel] = useState("Loading…");
   const [offsetDraft, setOffsetDraft] = useState("0");
   const [windowDraft, setWindowDraft] = useState("0");
   const [darkFramesDraft, setDarkFramesDraft] = useState("5");
@@ -172,14 +173,32 @@ export function EuxfelRunBar() {
     (state.sources ?? []).find((s) => s.dataset === state.selectedSource)?.label ||
     "detector";
 
+  const averageRun = Boolean(state.averageRun);
+  const averageFrames = state.averageFrames ?? state.frames;
+  const averageTrains = state.averageTrains ?? averageFrames;
+  const averageShots = state.averageShots ?? state.totalShots;
+  const shotsFiltered =
+    state.pulsePicker.enabled && !state.pulsePickerNoShots && averageShots > 0;
+  const sumMultipulse =
+    state.pulseMode === "sum" &&
+    averageTrains > 0 &&
+    averageFrames > averageTrains;
+
   const applyConfig = async (
     patch: Partial<{
       pulseMode: "step" | "mean" | "sum";
       pulsePicker: Partial<EuxfelRunState["pulsePicker"]>;
       autoDark: Partial<{ enabled: boolean; frames: number }>;
       detectorLock: boolean;
+      averageRun: boolean;
     }>,
   ) => {
+    const willAverage =
+      patch.averageRun === true ||
+      (averageRun &&
+        patch.averageRun !== false &&
+        (patch.pulsePicker !== undefined || patch.pulseMode !== undefined));
+    setBusyLabel(willAverage ? "Averaging…" : "Loading…");
     setBusy(true);
     reportEuxfelError(null);
     try {
@@ -188,12 +207,14 @@ export function EuxfelRunBar() {
       if (patch.pulsePicker !== undefined) payload.pulsePicker = patch.pulsePicker;
       if (patch.autoDark !== undefined) payload.autoDark = patch.autoDark;
       if (patch.detectorLock !== undefined) payload.detectorLock = patch.detectorLock;
+      if (patch.averageRun !== undefined) payload.averageRun = patch.averageRun;
       const res = await runEuxfelAction("euxfel_configure", payload);
       if (!res.ok) reportEuxfelError(res.error ?? "Could not update EuXFEL settings.");
     } catch (err) {
       reportEuxfelError(err instanceof Error ? err.message : String(err));
     } finally {
       setBusy(false);
+      setBusyLabel("Loading…");
     }
   };
 
@@ -233,6 +254,7 @@ export function EuxfelRunBar() {
 
   const stepRun = async (direction: -1 | 1) => {
     if (direction < 0) setAutoLatest(false);
+    setBusyLabel(averageRun ? "Averaging…" : "Loading…");
     setBusy(true);
     reportEuxfelError(null);
     try {
@@ -242,6 +264,7 @@ export function EuxfelRunBar() {
       reportEuxfelError(err instanceof Error ? err.message : String(err));
     } finally {
       setBusy(false);
+      setBusyLabel("Loading…");
     }
   };
 
@@ -251,6 +274,7 @@ export function EuxfelRunBar() {
     strictSource?: boolean,
   ) => {
     if (state.run !== null && runNumber < state.run) setAutoLatest(false);
+    setBusyLabel(averageRun ? "Averaging…" : "Loading…");
     setBusy(true);
     reportEuxfelError(null);
     try {
@@ -266,10 +290,12 @@ export function EuxfelRunBar() {
       reportEuxfelError(err instanceof Error ? err.message : String(err));
     } finally {
       setBusy(false);
+      setBusyLabel("Loading…");
     }
   };
 
   const switchDetector = async (dataset: string) => {
+    setBusyLabel(averageRun ? "Averaging…" : "Loading…");
     setBusy(true);
     reportEuxfelError(null);
     try {
@@ -279,6 +305,7 @@ export function EuxfelRunBar() {
       reportEuxfelError(err instanceof Error ? err.message : String(err));
     } finally {
       setBusy(false);
+      setBusyLabel("Loading…");
     }
   };
 
@@ -309,6 +336,7 @@ export function EuxfelRunBar() {
   };
 
   const openLatestRun = async () => {
+    setBusyLabel(averageRun ? "Averaging…" : "Loading…");
     setBusy(true);
     reportEuxfelError(null);
     try {
@@ -318,6 +346,7 @@ export function EuxfelRunBar() {
       reportEuxfelError(err instanceof Error ? err.message : String(err));
     } finally {
       setBusy(false);
+      setBusyLabel("Loading…");
     }
   };
 
@@ -482,7 +511,11 @@ export function EuxfelRunBar() {
         </Button>
 
         {state.shotIndex !== null && state.totalShots > 1 ? (
-          <span className="euxfel-shot-stepper" role="group" aria-label="Shot navigation">
+          <span
+            className={`euxfel-shot-stepper${averageRun ? " euxfel-shot-stepper-inactive" : ""}`}
+            role="group"
+            aria-label="Shot navigation"
+          >
             <Button
               type="button"
               className="euxfel-run-icon-btn"
@@ -519,7 +552,11 @@ export function EuxfelRunBar() {
             </Button>
           </span>
         ) : state.frames > 1 ? (
-          <span className="euxfel-shot-stepper" role="group" aria-label="Frame navigation">
+          <span
+            className={`euxfel-shot-stepper${averageRun ? " euxfel-shot-stepper-inactive" : ""}`}
+            role="group"
+            aria-label="Frame navigation"
+          >
             <Button
               type="button"
               className="euxfel-run-icon-btn"
@@ -548,6 +585,27 @@ export function EuxfelRunBar() {
             </Button>
           </span>
         ) : null}
+
+        <Button
+          type="button"
+          variant={averageRun ? "primary" : undefined}
+          aria-pressed={averageRun}
+          disabled={busy}
+          title={
+            averageRun
+              ? `Showing average of ${averageFrames} ${shotsFiltered ? "shot " : ""}${averageFrames === 1 ? "frame" : "frames"} in this run (click to return to single frame)`
+              : shotsFiltered
+                ? "Average all shot frames in this run"
+                : "Average all frames in this run"
+          }
+          onClick={() =>
+            void applyConfig({
+              averageRun: !averageRun,
+            })
+          }
+        >
+          {averageRun ? "Average: On" : "Average"}
+        </Button>
 
         <Button
           type="button"
@@ -582,40 +640,66 @@ export function EuxfelRunBar() {
         </Button>
 
         <span className="euxfel-run-meta">
-          Train {state.trainId}
-          {state.pulsesInTrain > 1 && state.pulseIndex !== null
-            ? ` · Pulse ${state.pulseIndex}/${state.pulsesInTrain}`
-            : ""}
-          {state.pulsePicker.enabled && state.pulsePickerNoShots ? (
-            <span
-              className="euxfel-shot-check-badge"
-              title="No PPU shot transitions in this run (likely a dark/pedestal run); showing all frames"
-            >
-              {" · No PPU shots"}
-            </span>
-          ) : state.pulsePicker.enabled && state.shotCheck ? (
-            <span
-              className="euxfel-shot-check-badge"
-              title={
-                state.shotCheck.verified
-                  ? `Shot verified against pre-shot dark (${state.shotCheck.snr ?? 0}× noise, train shift ${state.shotCheck.shift >= 0 ? "+" : ""}${state.shotCheck.shift}${state.shotCheck.spanFrames && state.shotCheck.spanFrames > 1 ? `, ${state.shotCheck.spanFrames} exposed frames` : ""})`
-                  : state.shotCheck.inferred
-                    ? `Timing inferred from earlier verified shot in this run (train shift ${state.shotCheck.shift >= 0 ? "+" : ""}${state.shotCheck.shift}${state.shotCheck.spanFrames && state.shotCheck.spanFrames > 1 ? `, ${state.shotCheck.spanFrames} exposed frames` : ""})`
-                    : `No detector signal above dark noise at this PPU transition${state.shotCheck.snr != null ? ` (${state.shotCheck.snr}× noise)` : ""}`
-              }
-            >
-              {state.shotCheck.verified
-                ? ` · ✓ dt${state.shotCheck.shift >= 0 ? "+" : ""}${state.shotCheck.shift}`
-                : state.shotCheck.inferred
-                  ? ` · ~dt${state.shotCheck.shift >= 0 ? "+" : ""}${state.shotCheck.shift}`
-                  : " · ⚠ dark"}
-            </span>
-          ) : null}
+          {averageRun ? (
+            <>
+              {shotsFiltered
+                ? sumMultipulse
+                  ? averageTrains === averageShots
+                    ? `Avg ${averageShots} ${averageShots === 1 ? "shot" : "shots"} (sum)`
+                    : `Avg ${averageTrains} ${averageTrains === 1 ? "train" : "trains"} (${averageShots} ${averageShots === 1 ? "shot" : "shots"}, sum)`
+                  : averageFrames === averageShots
+                    ? `Avg ${averageShots} ${averageShots === 1 ? "shot" : "shots"}`
+                    : `Avg ${averageFrames} ${averageFrames === 1 ? "frame" : "frames"} (${averageShots} ${averageShots === 1 ? "shot" : "shots"})`
+                : sumMultipulse
+                  ? `Avg ${averageTrains} ${averageTrains === 1 ? "train" : "trains"} (sum)`
+                  : `Avg ${averageFrames} ${averageFrames === 1 ? "frame" : "frames"}`}
+              {state.pulsePicker.enabled && state.pulsePickerNoShots ? (
+                <span
+                  className="euxfel-shot-check-badge"
+                  title="No PPU shot transitions in this run (likely a dark/pedestal run); averaging all frames"
+                >
+                  {" · No PPU shots"}
+                </span>
+              ) : null}
+            </>
+          ) : (
+            <>
+              Train {state.trainId}
+              {state.pulsesInTrain > 1 && state.pulseIndex !== null
+                ? ` · Pulse ${state.pulseIndex}/${state.pulsesInTrain}`
+                : ""}
+              {state.pulsePicker.enabled && state.pulsePickerNoShots ? (
+                <span
+                  className="euxfel-shot-check-badge"
+                  title="No PPU shot transitions in this run (likely a dark/pedestal run); showing all frames"
+                >
+                  {" · No PPU shots"}
+                </span>
+              ) : state.pulsePicker.enabled && state.shotCheck ? (
+                <span
+                  className="euxfel-shot-check-badge"
+                  title={
+                    state.shotCheck.verified
+                      ? `Shot verified against pre-shot dark (${state.shotCheck.snr ?? 0}× noise, train shift ${state.shotCheck.shift >= 0 ? "+" : ""}${state.shotCheck.shift}${state.shotCheck.spanFrames && state.shotCheck.spanFrames > 1 ? `, ${state.shotCheck.spanFrames} exposed frames` : ""})`
+                      : state.shotCheck.inferred
+                        ? `Timing inferred from earlier verified shot in this run (train shift ${state.shotCheck.shift >= 0 ? "+" : ""}${state.shotCheck.shift}${state.shotCheck.spanFrames && state.shotCheck.spanFrames > 1 ? `, ${state.shotCheck.spanFrames} exposed frames` : ""})`
+                        : `No detector signal above dark noise at this PPU transition${state.shotCheck.snr != null ? ` (${state.shotCheck.snr}× noise)` : ""}`
+                  }
+                >
+                  {state.shotCheck.verified
+                    ? ` · ✓ dt${state.shotCheck.shift >= 0 ? "+" : ""}${state.shotCheck.shift}`
+                    : state.shotCheck.inferred
+                      ? ` · ~dt${state.shotCheck.shift >= 0 ? "+" : ""}${state.shotCheck.shift}`
+                      : " · ⚠ dark"}
+                </span>
+              ) : null}
+            </>
+          )}
         </span>
 
         {busy && (
           <span className="euxfel-run-meta" role="status" aria-live="polite">
-            Loading…
+            {busyLabel}
           </span>
         )}
 
