@@ -70,6 +70,45 @@ export function withScheduling(
   return <const A extends RunInvocation>(...call: CheckedRunInvocation<A>) =>
     forwardScheduledRun(run, scheduledInvocation(call, options));
 }
+const DEFERRABLE_MASK_COMMANDS = new Set<CommandName>([
+  "mask_edit",
+  "mask_stroke",
+  "mask_plugin",
+  "clear_mask",
+  "undo_mask",
+  "redo_mask",
+  "mask_file",
+  "image_transform",
+  "open_image",
+  "next_image",
+  "select_image_source",
+  "integration_navigation",
+  "open_calibration",
+  "manual_geometry",
+  "reset_calibration",
+  "detector_file",
+  "distortion_file",
+  "settings",
+  "integration_settings",
+  "integration_roi",
+  "integration_image_background",
+  "integration_transfer",
+  "integration_flat_field",
+  "integration_correction",
+  "undo_calibration",
+  "redo_calibration",
+  "calibrate",
+  "auto_calibrate",
+  "estimate_rot3",
+  "apply_distortion",
+]);
+function canDeferCommandInMaskMode(invocation: CommandInvocation): boolean {
+  const [command, payload] = invocation;
+  if (!DEFERRABLE_MASK_COMMANDS.has(command)) return false;
+  if (command === "mask_file" && Boolean((payload as { save?: boolean }).save))
+    return false;
+  return true;
+}
 export function submitWorkspaceCommand(
   invoke: Invoke,
   call: ScheduledRunInvocation,
@@ -79,30 +118,18 @@ export function submitWorkspaceCommand(
   const invocation = commandInvocation(call);
   if (invocation[0] === "open_image" && mode === "calibration")
     return invoke("open_image", { ...invocation[1], detect_calibrant: true });
-  if (
-    mode === "mask" &&
-    canDefer &&
-    ![
-      "configuration",
-      "configuration_select",
-      "combination_settings",
-      "configuration_navigation",
-      "save_combined_pattern",
-      "processing_workers",
-    ].includes(invocation[0])
-  ) {
-    // defer_integration is shared transport metadata on every command payload.
+  if (invocation[0] === "map_select")
+    return invoke("map_select", {
+      ...invocation[1],
+      integration_view: mode === "integration",
+    });
+  if (mode === "mask" && canDefer && canDeferCommandInMaskMode(invocation)) {
     const deferred = [
       invocation[0],
       { ...invocation[1], defer_integration: true },
     ] as CommandInvocation;
     return forwardInvoke(invoke, deferred);
   }
-  if (invocation[0] === "map_select")
-    return invoke("map_select", {
-      ...invocation[1],
-      integration_view: mode === "integration",
-    });
   return forwardInvoke(invoke, invocation);
 }
 export function retryStoredMap(

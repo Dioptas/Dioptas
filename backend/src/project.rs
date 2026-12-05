@@ -214,7 +214,7 @@ impl Session {
             "development_restore" => self.restore_development_checkpoint(args).map(Some),
             "configuration_navigation" => self.navigate_configurations(args).map(Some),
             "save_project" => {
-                check_keys(args, &["path"])?;
+                check_keys(args, &["path", "defer_integration"])?;
                 let mut file = path(args)?.to_path_buf();
                 if !file
                     .extension()
@@ -255,7 +255,7 @@ impl Session {
                 Ok(Some(reply))
             }
             "open_project" => {
-                check_keys(args, &["path"])?;
+                check_keys(args, &["path", "defer_integration"])?;
                 self.open_native_project(path(args)?)?;
                 let legacy = self.project.document["configurations"]
                     .as_array()
@@ -675,5 +675,48 @@ mod tests {
         assert_eq!(reply.result.get("scxrd"), Some(&Value::Null));
         assert!(session.scxrd_undo.is_empty());
         assert!(session.scxrd_redo.is_empty());
+    }
+
+    #[test]
+    fn save_and_open_project_accept_defer_integration_flag_and_preserve_combination() {
+        let temporary = tempfile::tempdir().unwrap();
+        let path = temporary.path().join("mask_mode_save.dio");
+        let mut session = Session::new(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(".."));
+        session.settings.bins = 320;
+        session.settings.automatic_binning = false;
+        // Non-boolean defer_integration must be rejected centrally by invoke.
+        let bad = session.invoke(&Request {
+            id: 1,
+            action: "save_project".into(),
+            payload: json!({"path": path, "defer_integration": "yes"}),
+            cached_buffers: vec![],
+        });
+        assert_eq!(bad.result["ok"], json!(false));
+
+        // Seed an active combined pattern and ensure save_project with defer_integration: true
+        // neither fails nor wipes the live combined pattern.
+        session.combination.patterns = true;
+        session.combination.pattern = Some(Arc::new(json!({"x": [1.0], "y": [2.0]})));
+        let saved = session.invoke(&Request {
+            id: 2,
+            action: "save_project".into(),
+            payload: json!({"path": path, "defer_integration": true}),
+            cached_buffers: vec![],
+        });
+        assert_eq!(saved.result["ok"], json!(true));
+        assert!(
+            session.combination.pattern.is_some(),
+            "save_project must not wipe live combined pattern"
+        );
+
+        session.settings.bins = 128;
+        let opened = session.invoke(&Request {
+            id: 3,
+            action: "open_project".into(),
+            payload: json!({"path": path, "defer_integration": true}),
+            cached_buffers: vec![],
+        });
+        assert_eq!(opened.result["ok"], json!(true));
+        assert_eq!(session.settings.bins, 320);
     }
 }
