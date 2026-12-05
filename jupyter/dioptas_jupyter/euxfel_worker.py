@@ -18,6 +18,7 @@ import signal
 import sys
 import tempfile
 import time
+import warnings
 from pathlib import Path
 from typing import Any
 
@@ -113,6 +114,7 @@ _MAX_PP_WINDOW = 50
 _MAX_PP_OFFSET = 1000
 _MAX_DARK_FRAMES = 100
 _DARK_CHUNK_TRAINS = 8
+_DARK_MEDIAN_MAX_BYTES = 256 * 1024 * 1024
 _DARK_CACHE_MAX = 4
 _AVG_CHUNK_TRAINS = 8
 _AVG_CHUNK_MAX_BYTES = 128 * 1024 * 1024
@@ -168,12 +170,149 @@ def _count_h5_files_fast(run_dir: Path) -> int:
     return count
 
 
+def _validate_run_subdirs_within_root(
+    prop_dir: Path | None, run_int: int, data_type: str, root: str | None
+) -> bool:
+    """Validate candidate `raw`/`proc` run directories against optional `--root` jail."""
+    if not root:
+        return True
+    if prop_dir is None or not _validate_within_root(prop_dir, root):
+        return False
+    subs = (
+        ("raw",)
+        if data_type == "raw"
+        else ("proc",)
+        if data_type == "proc"
+        else ("proc", "raw")
+    )
+    for sub_name in subs:
+        cand = prop_dir / sub_name / f"r{run_int:04d}"
+        if os.path.lexists(cand) and not _validate_within_root(cand, root):
+            return False
+    return True
+
+
+def _peek_open_h5_handle(fa: Any) -> Any:
+    """Inspect an EXtra-data `FileAccess` without invoking its lazy `.file` property."""
+    d = getattr(fa, "__dict__", None)
+    if not isinstance(d, dict):
+        return None
+    return d.get("_file") or d.get("file")
+
+
+def _close_unretained_files(objs: list[Any], retained_obj: Any) -> None:
+    """Close file handles from temporary collections that are not retained in `retained_obj`."""
+    retained_files = list(getattr(retained_obj, "files", ()))
+    keep_ids = {id(fa) for fa in retained_files}
+    keep_raw_h5: set[int] = set()
+    for fa in retained_files:
+        raw_h5 = _peek_open_h5_handle(fa)
+        if raw_h5 is not None:
+            keep_raw_h5.add(id(raw_h5))
+    closed_ids: set[int] = set()
+    for obj in objs:
+        for fa in getattr(obj, "files", ()):
+            fa_id = id(fa)
+            if fa_id in keep_ids or fa_id in closed_ids:
+                continue
+            raw_h5 = _peek_open_h5_handle(fa)
+            if raw_h5 is not None and id(raw_h5) in keep_raw_h5:
+                continue
+            closed_ids.add(fa_id)
+            try:
+                fa.close()
+            except Exception:
+                pass
+
+
+def _attach_sibling_raw_pp_controls(
+    run_obj: Any,
+    prop_int: int | None = None,
+    run_int: int | None = None,
+    prop_dir: Path | None = None,
+    proc_path: Path | None = None,
+    root: str | None = None,
+) -> Any:
+    """When a `proc` run has no PPU control sources, union in only the PPU/control
+    sources from the sibling `raw` run so shot mode and pre-shot dark work
+    identically to `data='all'` without loading raw detector data."""
+    existing_ctrl = getattr(run_obj, "control_sources", ())
+    if existing_ctrl and any(_is_pulse_picker_candidate(s) for s in existing_ctrl):
+        return run_obj
+    if extra_data is None or not hasattr(run_obj, "union"):
+        return run_obj
+
+    raw_run: Any = None
+    raw_ctrl: Any = None
+    try:
+        if proc_path is not None:
+            resolved_proc = Path(os.path.abspath(proc_path))
+            if resolved_proc.parent.name != "proc":
+                real_proc = Path(os.path.realpath(proc_path))
+                if real_proc.parent.name == "proc":
+                    resolved_proc = real_proc
+            if resolved_proc.parent.name != "proc":
+                return run_obj
+            raw_dir = resolved_proc.parent.parent / "raw" / resolved_proc.name
+            if (
+                not raw_dir.is_dir()
+                or _is_archived_path(raw_dir)
+                or not _validate_within_root(raw_dir, root)
+            ):
+                return run_obj
+            raw_run = extra_data.RunDirectory(str(raw_dir))
+        elif prop_int is not None and run_int is not None:
+            if prop_dir is not None:
+                raw_dir = prop_dir / "raw" / f"r{run_int:04d}"
+                if (
+                    not raw_dir.is_dir()
+                    or _is_archived_path(raw_dir)
+                    or not _validate_within_root(raw_dir, root)
+                ):
+                    return run_obj
+                raw_run = extra_data.RunDirectory(str(raw_dir))
+            else:
+                if root:
+                    return run_obj
+                raw_run = extra_data.open_run(proposal=prop_int, run=run_int, data="raw")
+        else:
+            return run_obj
+
+        raw_ctrl_srcs = sorted(getattr(raw_run, "control_sources", ()))
+        if not raw_ctrl_srcs or not hasattr(raw_run, "select"):
+            _close_run_obj(raw_run)
+            return run_obj
+        pp_srcs = [s for s in raw_ctrl_srcs if _is_pulse_picker_candidate(s)]
+        chosen_srcs = pp_srcs if pp_srcs else raw_ctrl_srcs[:25]
+        raw_ctrl = raw_run.select([(s, "*") for s in chosen_srcs])
+        merged = run_obj.union(raw_ctrl)
+        _close_unretained_files([raw_run, raw_ctrl], merged)
+        return merged
+    except Exception:
+        temp_objs = [o for o in (raw_run, raw_ctrl) if o is not None]
+        if temp_objs:
+            _close_unretained_files(temp_objs, run_obj)
+        return run_obj
+
+
 def _open_extra_data_run(
-    prop_int: int, run_int: int, data_type: str, prop_dir: Path | None
+    prop_int: int,
+    run_int: int,
+    data_type: str,
+    prop_dir: Path | None,
+    root: str | None = None,
+    attach_proc_controls: bool = True,
 ) -> Any:
     """Open an EXtra-data run, handling processed-only or raw-only runs when data='all'."""
+    if root and not _validate_run_subdirs_within_root(prop_dir, run_int, data_type, root):
+        raise PermissionError("Path is outside the allowed root directory.")
     if data_type != "all":
-        return extra_data.open_run(proposal=prop_int, run=run_int, data=data_type)
+        run_obj = extra_data.open_run(proposal=prop_int, run=run_int, data=data_type)
+        if data_type == "proc" and attach_proc_controls:
+            run_obj = _attach_sibling_raw_pp_controls(
+                run_obj, prop_int=prop_int, run_int=run_int, prop_dir=prop_dir, root=root
+            )
+        return run_obj
     if prop_dir is not None:
         rname = f"r{run_int:04d}"
         raw_exists = (prop_dir / "raw" / rname).is_dir()
@@ -186,6 +325,8 @@ def _open_extra_data_run(
         return extra_data.open_run(proposal=prop_int, run=run_int, data="all")
     except FileNotFoundError as first_err:
         for fallback in ("proc", "raw"):
+            if root and not _validate_run_subdirs_within_root(prop_dir, run_int, fallback, root):
+                continue
             try:
                 return extra_data.open_run(proposal=prop_int, run=run_int, data=fallback)
             except FileNotFoundError:
@@ -357,24 +498,137 @@ def _classify_detector_source(src: str, key: str) -> tuple[str, str, str]:
     return ("other", "other", label)
 
 
-def detect_pulse_picker_transitions(
+def _angular_step_deg(v_prev: float, v_cur: float) -> float:
+    """Signed shortest angular difference in degrees within [-180, 180)."""
+    return ((v_cur - v_prev + 180.0) % 360.0) - 180.0
+
+
+def _collapse_ppu_rotor_close_edges(
+    tids: np.ndarray,
+    vals: np.ndarray,
+    transition_indices: list[int],
+    prev_values: dict[int, float],
+    channel: str = "",
+) -> tuple[list[int], set[int]]:
+    """Collapse single-shot PPU rotor open+close pairs into one shot center.
+
+    On HED XTD6 PPU, a single-train shot commands `rotor.targetPosition` in two
+    consecutive +30 deg steps on adjacent trains (`T`: closed->open, `T+1`:
+    open->closed, wrapping mod 360 deg), while `rotor.actualPosition` slews
+    across 3-9 consecutive trains. Returns `(kept_indices, closed_indices)` where
+    `closed_indices` marks shots known to have closed immediately.
+    """
+    if not transition_indices:
+        return [], set()
+
+    ch_low = channel.lower()
+    if "rotor.actualposition" in ch_low:
+        # Ignore minor encoder jitter (<0.5 deg) and group contiguous 1-train
+        # mechanical slew clusters. Only mark a cluster as `closed` when net
+        # angular travel matches a full closed->open->closed (~60 deg) cycle,
+        # never on a ~30 deg open-shutter opening move.
+        meaningful: list[int] = []
+        for idx in transition_indices:
+            if idx in prev_values and abs(_angular_step_deg(prev_values[idx], float(vals[idx]))) < 0.5:
+                continue
+            meaningful.append(idx)
+        if not meaningful:
+            return [], set()
+        collapsed: list[int] = []
+        closed: set[int] = set()
+        cluster_start = meaningful[0]
+        cluster_prev = meaningful[0]
+        cluster_travel = (
+            _angular_step_deg(prev_values[cluster_start], float(vals[cluster_start]))
+            if cluster_start in prev_values
+            else 0.0
+        )
+
+        def _finish_cluster(start_i: int, travel_deg: float) -> None:
+            collapsed.append(start_i)
+            if 45.0 <= abs(travel_deg) <= 75.0:
+                closed.add(start_i)
+
+        for idx in meaningful[1:]:
+            step_deg = _angular_step_deg(float(vals[cluster_prev]), float(vals[idx]))
+            if int(tids[idx] - tids[cluster_prev]) <= 1:
+                cluster_travel += step_deg
+                cluster_prev = idx
+            else:
+                _finish_cluster(cluster_start, cluster_travel)
+                cluster_start = idx
+                cluster_prev = idx
+                cluster_travel = (
+                    _angular_step_deg(prev_values[idx], float(vals[idx]))
+                    if idx in prev_values
+                    else 0.0
+                )
+        _finish_cluster(cluster_start, cluster_travel)
+        return collapsed, closed
+
+    if len(transition_indices) < 2:
+        return transition_indices, set()
+
+    is_angle_channel = (
+        "rotor" in ch_low or "position" in ch_low or ch_low == ""
+    )
+    if not is_angle_channel:
+        return transition_indices, set()
+
+    collapsed = []
+    closed = set()
+    k = 0
+    total = len(transition_indices)
+    while k < total:
+        i1 = transition_indices[k]
+        collapsed.append(i1)
+        if k + 1 < total:
+            i2 = transition_indices[k + 1]
+            if int(tids[i2] - tids[i1]) == 1 and i1 in prev_values:
+                v0 = prev_values[i1]
+                v1 = float(vals[i1])
+                v2 = float(vals[i2])
+                plausible_deg = (
+                    "rotor" in ch_low
+                    or "position" in ch_low
+                    or (
+                        -360.0 <= v0 <= 720.0
+                        and -360.0 <= v1 <= 720.0
+                        and -360.0 <= v2 <= 720.0
+                    )
+                )
+                if plausible_deg:
+                    d1 = _angular_step_deg(v0, v1)
+                    d2 = _angular_step_deg(v1, v2)
+                    if (
+                        20.0 <= abs(d1) <= 45.0
+                        and 20.0 <= abs(d2) <= 45.0
+                        and d1 * d2 > 0.0
+                    ):
+                        # Consume the paired closing step on T+1 as part of the same shot.
+                        closed.add(i1)
+                        k += 2
+                        continue
+        k += 1
+    return collapsed, closed
+
+
+def _detect_pulse_picker_transitions_detail(
     train_ids: list[int] | np.ndarray,
     values: list[Any] | np.ndarray,
     offset: int = 0,
     window: int = 0,
-) -> list[tuple[int, int]]:
-    """Detect trains where a pulse-picker index changes (e.g. 1 1 1 2 2 2 3 3).
-
-    Returns a sorted, deduplicated list of `(train_id, shot_number)` pairs
-    (1-based shot number) shifted by `offset` and expanded by `±window` trains.
-    """
+    channel: str = "",
+) -> tuple[list[tuple[int, int]], set[int]]:
+    """Internal transition detector that also returns `closed_tids` for paired
+    single-train open+close PPU steps."""
     tids = np.asarray(train_ids, dtype=np.int64)
     raw_vals = np.asarray(values)
     if tids.ndim != 1 or raw_vals.ndim != 1:
-        return []
+        return [], set()
     n = min(len(tids), len(raw_vals))
     if n < 2:
-        return []
+        return [], set()
 
     tids = tids[:n]
     raw_vals = raw_vals[:n]
@@ -382,16 +636,22 @@ def detect_pulse_picker_transitions(
     offset = _clamp_int(offset, -_MAX_PP_OFFSET, _MAX_PP_OFFSET, 0)
 
     transition_indices: list[int] = []
+    closed_indices: set[int] = set()
     try:
         vals = raw_vals.astype(np.float64)
         prev_val: float | None = None
+        prev_values: dict[int, float] = {}
         for i in range(n):
             v = float(vals[i])
-            if np.isnan(v):
+            if not np.isfinite(v):
                 continue
             if prev_val is not None and v != prev_val:
                 transition_indices.append(i)
+                prev_values[i] = prev_val
             prev_val = v
+        transition_indices, closed_indices = _collapse_ppu_rotor_close_edges(
+            tids, vals, transition_indices, prev_values, channel=channel
+        )
     except (TypeError, ValueError):
         prev_obj: Any = None
         for i in range(n):
@@ -403,8 +663,11 @@ def detect_pulse_picker_transitions(
             prev_obj = v_obj
 
     selected: dict[int, int] = {}
+    closed_tids: set[int] = set()
     for shot_num, idx in enumerate(transition_indices, start=1):
         center = idx + offset
+        if idx in closed_indices and 0 <= center < n:
+            closed_tids.add(int(tids[center]))
         for delta in range(-window, window + 1):
             j = center + delta
             if 0 <= j < n:
@@ -412,7 +675,25 @@ def detect_pulse_picker_transitions(
                 if tid not in selected:
                     selected[tid] = shot_num
 
-    return sorted(selected.items(), key=lambda pair: pair[0])
+    return sorted(selected.items(), key=lambda pair: pair[0]), closed_tids
+
+
+def detect_pulse_picker_transitions(
+    train_ids: list[int] | np.ndarray,
+    values: list[Any] | np.ndarray,
+    offset: int = 0,
+    window: int = 0,
+    channel: str = "",
+) -> list[tuple[int, int]]:
+    """Detect trains where a pulse-picker index changes (e.g. 1 1 1 2 2 2 3 3).
+
+    Returns a sorted, deduplicated list of `(train_id, shot_number)` pairs
+    (1-based shot number) shifted by `offset` and expanded by `±window` trains.
+    """
+    pairs, _ = _detect_pulse_picker_transitions_detail(
+        train_ids, values, offset=offset, window=window, channel=channel
+    )
+    return pairs
 
 
 def _is_pulse_picker_candidate(name: str) -> bool:
@@ -875,7 +1156,10 @@ def _fast_data_counts(kd: Any, source_tids: list[int]) -> dict[int, int]:
         return {}
 
 
-def _find_fast_pp_summary(run: Any) -> dict[str, Any]:
+def _find_fast_pp_summary(
+    run: Any,
+    allowed_tids: list[int] | None = None,
+) -> dict[str, Any]:
     """Fast (<5 ms) PPU transition summary for run inspection (no image reads)."""
     control_srcs = sorted(getattr(run, "control_sources", ()))
     pp_srcs = [s for s in control_srcs if _is_pulse_picker_candidate(s)]
@@ -900,12 +1184,25 @@ def _find_fast_pp_summary(run: Any) -> dict[str, Any]:
         kd = run[src, key]
         pp_tids = kd.train_id_coordinates()
         pp_vals = kd.ndarray()
-        transitions = detect_pulse_picker_transitions(pp_tids, pp_vals, offset=0, window=0)
+        transitions = detect_pulse_picker_transitions(
+            pp_tids, pp_vals, offset=0, window=0, channel=chan
+        )
+        if allowed_tids is not None:
+            if not allowed_tids:
+                transitions = []
+            else:
+                lo_tid = int(min(allowed_tids))
+                hi_tid = int(max(allowed_tids))
+                transitions = [pair for pair in transitions if lo_tid <= pair[0] <= hi_tid]
         first_idx: int | None = None
         if transitions:
             first_tid = transitions[0][0]
-            tids_arr = np.asarray(pp_tids, dtype=np.int64)
-            matches = np.flatnonzero(tids_arr >= first_tid)
+            ref_tids = (
+                np.asarray(allowed_tids, dtype=np.int64)
+                if allowed_tids is not None
+                else np.asarray(pp_tids, dtype=np.int64)
+            )
+            matches = np.flatnonzero(ref_tids >= first_tid)
             if len(matches) > 0:
                 first_idx = int(matches[0])
         return {
@@ -1133,6 +1430,7 @@ class EuxfelSession:
         self._failed_runs: dict[int, tuple[tuple[int, int], int, str]] = {}
         self.data_type: str = "all"
         self._loaded_data_type: str = "all"
+        self._root: str | None = None
         self.display_label: str = ""
 
         self.sources: list[dict[str, Any]] = []
@@ -1495,6 +1793,7 @@ class EuxfelSession:
                     int(self.run_number),
                     alt_dtype,
                     self.proposal_dir,
+                    root=self._root,
                 )
             except Exception:
                 alt_missing.add(alt_dtype)
@@ -1907,11 +2206,17 @@ class EuxfelSession:
                     self.pp_config.get("window", 0), 0, _MAX_PP_WINDOW, 0
                 )
                 if self.pp_config.get("check", True):
-                    raw_centers = detect_pulse_picker_transitions(
-                        pp_tids, pp_vals, offset=offset, window=0
+                    raw_centers, closed_tids = _detect_pulse_picker_transitions_detail(
+                        pp_tids, pp_vals, offset=offset, window=0, channel=ch
                     )
                     verified_shots = self._verify_shot_centers(
-                        kd, source_tids, train_counts, raw_centers, ch, offset
+                        kd,
+                        source_tids,
+                        train_counts,
+                        raw_centers,
+                        ch,
+                        offset,
+                        closed_tids=closed_tids,
                     )
                     shot_map = {}
                     tid_to_idx = {t: i for i, t in enumerate(source_tids)}
@@ -1940,7 +2245,7 @@ class EuxfelSession:
                     self.total_shots = len(verified_shots)
                 else:
                     transitions = detect_pulse_picker_transitions(
-                        pp_tids, pp_vals, offset=offset, window=window
+                        pp_tids, pp_vals, offset=offset, window=window, channel=ch
                     )
                     shot_map = dict(transitions)
                     self.total_shots = max((s for _, s in transitions), default=0)
@@ -2009,6 +2314,7 @@ class EuxfelSession:
         raw_centers: list[tuple[int, int]],
         pp_channel: str,
         pp_offset: int,
+        closed_tids: set[int] | None = None,
     ) -> list[dict[str, Any]]:
         """Check actual detector signal around each PPU transition.
 
@@ -2077,11 +2383,13 @@ class EuxfelSession:
         def _tids_for_edges(edge_indices: list[int], extra_tids: list[int] | None = None) -> list[int]:
             want: set[int] = set(extra_tids or ())
             for k in edge_indices:
-                _, cidx = center_indices[k]
+                orig_tid, cidx = center_indices[k]
                 for delta in probe_deltas:
                     j = cidx + delta
                     if 0 <= j < len(valid_tids):
                         want.add(valid_tids[j])
+                if closed_tids and orig_tid in closed_tids:
+                    continue
                 next_edge_idx = (
                     center_indices[k + 1][1] if k + 1 < n_edges else len(valid_tids)
                 )
@@ -2222,7 +2530,7 @@ class EuxfelSession:
                     _, s_mid = _score_at(mid_idx)
                     end_idx = next_edge_idx - 1
                     if (
-                        s_mid >= hit_ratio
+                        s_mid >= max(hit_ratio, min(chosen_snr * 0.10, hit_ratio * 4.0))
                         and end_idx > chosen_idx
                         and (end_idx - chosen_idx + 1) >= 4
                     ):
@@ -2280,14 +2588,15 @@ class EuxfelSession:
             for k in range(n_edges):
                 if k in probed_edge_set:
                     continue
-                if has_verified_hits and (k & 1) in skip_closing_parity:
+                orig_tid, cidx = center_indices[k]
+                is_closed_shot = bool(closed_tids and orig_tid in closed_tids)
+                if has_verified_hits and not is_closed_shot and (k & 1) in skip_closing_parity:
                     continue
-                _, cidx = center_indices[k]
                 chosen_idx = min(max(0, cidx + learned_shift), len(valid_tids) - 1)
                 chosen_tid = int(valid_tids[chosen_idx])
                 end_tid = None
                 span_frames = 1
-                if has_verified_hits and probed_open_shutter:
+                if has_verified_hits and probed_open_shutter and not is_closed_shot:
                     next_edge_idx = (
                         center_indices[k + 1][1] if k + 1 < n_edges else len(valid_tids)
                     )
@@ -2370,6 +2679,7 @@ class EuxfelSession:
                     0,
                 ),
                 window=0,
+                channel=ch,
             )
             if transitions:
                 return int(transitions[0][0])
@@ -2423,10 +2733,35 @@ class EuxfelSession:
         if not selected_tids:
             return None
 
-        # Accumulate dark mean in bounded chunks so large 100-frame Varex darks
-        # never allocate gigabytes of temporary memory at once.
+        # Prefer pixelwise median for bounded dark stacks (keeping native dtype
+        # so default 10-frame Varex uint16 fits comfortably inside 256 MiB and
+        # avoids unnecessary copies); transparently spill to NaN-safe streaming
+        # chunked mean when the stack exceeds `_DARK_MEDIAN_MAX_BYTES`.
+        planes: list[np.ndarray] | None = []
+        planes_bytes = 0
         acc: np.ndarray | None = None
+        acc_count: np.ndarray | None = None
         used = 0
+        expected_shape: tuple[int, int] | None = None
+
+        def _accumulate_chunk(chunk_arr: np.ndarray) -> None:
+            nonlocal acc, acc_count
+            is_float = bool(np.issubdtype(chunk_arr.dtype, np.floating))
+            has_chunk_nan = is_float and bool(np.isnan(chunk_arr).any())
+            if has_chunk_nan:
+                if acc_count is None:
+                    acc_count = np.full(expected_shape, used, dtype=np.int64)
+                chunk_sum = np.nansum(chunk_arr, axis=0, dtype=np.float64)
+                acc_count += np.count_nonzero(~np.isnan(chunk_arr), axis=0)
+            else:
+                chunk_sum = np.sum(chunk_arr, axis=0, dtype=np.float64)
+                if acc_count is not None:
+                    acc_count += int(chunk_arr.shape[0])
+            if acc is None:
+                acc = np.array(chunk_sum, dtype=np.float64, copy=True)
+            else:
+                acc += chunk_sum
+
         for start_i in range(0, len(selected_tids), _DARK_CHUNK_TRAINS):
             chunk_tids = selected_tids[start_i : start_i + _DARK_CHUNK_TRAINS]
             sub = kd.select_trains(extra_data.by_id[chunk_tids])
@@ -2434,28 +2769,78 @@ class EuxfelSession:
             if arr.size == 0:
                 continue
             if arr.ndim == 2:
-                chunk_sum = arr.astype(np.float64, copy=False)
-                chunk_n = 1
+                chunk_planes = arr[np.newaxis, :, :]
             elif arr.ndim == 3:
-                chunk_sum = np.sum(arr, axis=0, dtype=np.float64)
-                chunk_n = int(arr.shape[0])
+                chunk_planes = arr
             elif arr.ndim == 4:
-                chunk_sum = np.sum(arr, axis=(0, 1), dtype=np.float64)
-                chunk_n = int(arr.shape[0] * arr.shape[1])
+                chunk_planes = arr.reshape(-1, arr.shape[2], arr.shape[3])
             else:
                 return None
-            if acc is None:
-                acc = np.array(chunk_sum, dtype=np.float64, copy=True)
+            if chunk_planes.shape[0] == 0:
+                continue
+            plane_shape = (int(chunk_planes.shape[1]), int(chunk_planes.shape[2]))
+            if expected_shape is None:
+                expected_shape = plane_shape
+            elif expected_shape != plane_shape:
+                return None
+
+            chunk_n = int(chunk_planes.shape[0])
+            chunk_bytes = int(chunk_planes.nbytes)
+            if planes is not None and (planes_bytes + chunk_bytes) <= _DARK_MEDIAN_MAX_BYTES:
+                planes.append(chunk_planes)
+                planes_bytes += chunk_bytes
             else:
-                if acc.shape != chunk_sum.shape:
-                    return None
-                acc += chunk_sum
+                if planes is not None:
+                    prior_planes = planes
+                    planes = None
+                    used = 0
+                    for p in prior_planes:
+                        _accumulate_chunk(p)
+                        used += int(p.shape[0])
+                    prior_planes.clear()
+                _accumulate_chunk(chunk_planes)
             used += chunk_n
 
-        if acc is None or used <= 0:
+        if used <= 0:
             return None
 
-        dark2d = (acc / float(used)).astype(np.float32)
+        if planes is not None:
+            multi_chunk = len(planes) > 1
+            stack = np.concatenate(planes, axis=0) if multi_chunk else planes[0]
+            planes.clear()
+            owned_stack = multi_chunk or (stack.base is None and bool(stack.flags.writeable))
+            is_float = bool(np.issubdtype(stack.dtype, np.floating))
+            has_nan = is_float and bool(np.isnan(stack).any())
+            if stack.shape[0] >= 3:
+                if has_nan:
+                    with warnings.catch_warnings():
+                        warnings.simplefilter("ignore", RuntimeWarning)
+                        dark2d = np.nanmedian(
+                            stack, axis=0, overwrite_input=owned_stack
+                        ).astype(np.float32)
+                else:
+                    dark2d = np.median(
+                        stack, axis=0, overwrite_input=owned_stack
+                    ).astype(np.float32)
+            else:
+                if has_nan:
+                    with warnings.catch_warnings():
+                        warnings.simplefilter("ignore", RuntimeWarning)
+                        dark2d = np.nanmean(
+                            stack, axis=0, dtype=np.float64
+                        ).astype(np.float32)
+                else:
+                    dark2d = np.mean(stack, axis=0, dtype=np.float64).astype(np.float32)
+        else:
+            if acc is None:
+                return None
+            if acc_count is not None:
+                with np.errstate(divide="ignore", invalid="ignore"):
+                    dark2d = np.where(acc_count > 0, acc / acc_count, np.nan).astype(
+                        np.float32
+                    )
+            else:
+                dark2d = (acc / float(used)).astype(np.float32)
         result = (dark2d, used, basis)
         if len(self._dark_cache) >= _DARK_CACHE_MAX:
             oldest = next(iter(self._dark_cache))
@@ -3060,6 +3445,8 @@ class EuxfelSession:
         proposal = req.get("proposal")
         run_num = req.get("run")
         root = req.get("root")
+        if root:
+            self._root = str(root)
         data_type = _validate_data_type(req.get("data"), default="all")
 
         # Validate --root jail BEFORE consulting cache or opening any files.
@@ -3093,10 +3480,27 @@ class EuxfelSession:
         ):
             return self._inspect_cache[2]
 
+        base_tids_for_inspect: list[int] | None = None
         if proposal is not None and run_num is not None:
             prop_int = int(proposal)
             run_int = int(run_num)
-            run_obj = _open_extra_data_run(prop_int, run_int, data_type, prop_dir)
+            run_obj = _open_extra_data_run(
+                prop_int,
+                run_int,
+                data_type,
+                prop_dir,
+                root=root,
+                attach_proc_controls=False,
+            )
+            if data_type == "proc":
+                base_tids_for_inspect = [int(t) for t in getattr(run_obj, "train_ids", ())]
+                run_obj = _attach_sibling_raw_pp_controls(
+                    run_obj,
+                    prop_int=prop_int,
+                    run_int=run_int,
+                    prop_dir=prop_dir,
+                    root=root,
+                )
             label = f"p{prop_int:06d} / r{run_int:04d} ({data_type})"
             resolved_path = None
             if prop_dir:
@@ -3108,6 +3512,13 @@ class EuxfelSession:
         else:
             run_path = Path(path)
             run_obj = extra_data.RunDirectory(str(run_path))
+            abs_parent = Path(os.path.abspath(run_path)).parent.name
+            real_parent = Path(os.path.realpath(run_path)).parent.name
+            if abs_parent == "proc" or real_parent == "proc":
+                base_tids_for_inspect = [int(t) for t in getattr(run_obj, "train_ids", ())]
+                run_obj = _attach_sibling_raw_pp_controls(
+                    run_obj, proc_path=run_path, root=root
+                )
             m = _RUN_RE.match(run_path.name)
             run_int = int(m.group(1)) if m else None
             prop_int = (
@@ -3122,8 +3533,14 @@ class EuxfelSession:
             active, empty_xrd, _, _ = _discover_sources_from_run(
                 run_obj, data_type=data_type, include_pp=False
             )
-            pp_summary = _find_fast_pp_summary(run_obj)
-            train_count = len(getattr(run_obj, "train_ids", ()))
+            pp_summary = _find_fast_pp_summary(
+                run_obj, allowed_tids=base_tids_for_inspect
+            )
+            train_count = (
+                len(base_tids_for_inspect)
+                if base_tids_for_inspect is not None
+                else len(getattr(run_obj, "train_ids", ()))
+            )
             creation_date = None
             if hasattr(run_obj, "run_metadata"):
                 try:
@@ -3179,6 +3596,8 @@ class EuxfelSession:
         proposal = req.get("proposal")
         run_num = req.get("run")
         root = req.get("root")
+        if root:
+            self._root = str(root)
         data_type = _validate_data_type(req.get("data"), default="all")
         disable_raw_fast = bool(req.get("_disableRawFast", False))
 
@@ -3267,9 +3686,9 @@ class EuxfelSession:
                         run_obj = extra_data.open_run(proposal=prop_int, run=run_int, data="raw")
                         opened_fast_raw = True
                     except Exception:
-                        run_obj = _open_extra_data_run(prop_int, run_int, data_type, prop_dir)
+                        run_obj = _open_extra_data_run(prop_int, run_int, data_type, prop_dir, root=root)
                 else:
-                    run_obj = _open_extra_data_run(prop_int, run_int, data_type, prop_dir)
+                    run_obj = _open_extra_data_run(prop_int, run_int, data_type, prop_dir, root=root)
             except Exception as open_exc:
                 # If a single-side data mode (e.g. proc) doesn't exist yet for this run
                 # while companion configurations exist (e.g. raw Varex), fall back to
@@ -3281,7 +3700,7 @@ class EuxfelSession:
                     and not requested_detector_early
                 ):
                     try:
-                        run_obj = _open_extra_data_run(prop_int, run_int, "all", prop_dir)
+                        run_obj = _open_extra_data_run(prop_int, run_int, "all", prop_dir, root=root)
                         fallback_opened = True
                     except Exception:
                         fallback_opened = False
@@ -3334,6 +3753,12 @@ class EuxfelSession:
             )
             try:
                 run_obj = extra_data.RunDirectory(str(run_path))
+                abs_parent = Path(os.path.abspath(run_path)).parent.name
+                real_parent = Path(os.path.realpath(run_path)).parent.name
+                if new_data_type == "proc" or abs_parent == "proc" or real_parent == "proc":
+                    run_obj = _attach_sibling_raw_pp_controls(
+                        run_obj, proc_path=run_path, root=root
+                    )
             except Exception as open_exc:
                 return {
                     "ok": False,
@@ -3384,7 +3809,7 @@ class EuxfelSession:
                 if not found_in_raw:
                     _close_run_obj(run_obj)
                     run_obj = _open_extra_data_run(
-                        new_proposal, new_run_number, new_data_type, new_proposal_dir
+                        new_proposal, new_run_number, new_data_type, new_proposal_dir, root=root
                     )
                     opened_fast_raw = False
                     loaded_data_type = new_data_type
@@ -3428,7 +3853,7 @@ class EuxfelSession:
         ):
             try:
                 alt_all_run = _open_extra_data_run(
-                    new_proposal, new_run_number, "all", new_proposal_dir
+                    new_proposal, new_run_number, "all", new_proposal_dir, root=root
                 )
             except Exception:
                 alt_all_run = None
@@ -4053,6 +4478,8 @@ class EuxfelSession:
     def handle(self, req: dict[str, Any]) -> dict[str, Any]:
         op = req.get("op")
         root = req.get("root")
+        if root:
+            self._root = str(root)
         if op not in ("sync_config", "restore_session") and "activeConfig" in req and req["activeConfig"] is not None:
             req_cfg = int(req["activeConfig"])
             if req_cfg != self.active_config:
