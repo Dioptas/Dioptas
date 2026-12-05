@@ -30,6 +30,7 @@ export function EuxfelRunBar() {
   const [offsetDraft, setOffsetDraft] = useState("0");
   const [windowDraft, setWindowDraft] = useState("0");
   const [darkFramesDraft, setDarkFramesDraft] = useState("5");
+  const [frameDraft, setFrameDraft] = useState("1");
   const [autoLatest, setAutoLatest] = useState(false);
   const [pendingRun, setPendingRun] = useState<number | null>(null);
   const [settingsOpen, setSettingsOpen] = useState(false);
@@ -41,6 +42,9 @@ export function EuxfelRunBar() {
   const popoverRef = useRef<HTMLDivElement | null>(null);
   const pollInFlight = useRef(false);
   const busyRef = useRef(false);
+  const latestFrameRef = useRef(0);
+  const skipFrameBlurRef = useRef(false);
+  const selectOnMouseUpRef = useRef(false);
   const hasState = state !== null;
 
   useEffect(() => {
@@ -52,9 +56,11 @@ export function EuxfelRunBar() {
     return subscribeEuxfelState((next) => {
       setState(next);
       if (next) {
+        latestFrameRef.current = next.frame;
         setOffsetDraft(String(next.pulsePicker.offset));
         setWindowDraft(String(next.pulsePicker.window));
         setDarkFramesDraft(String(next.autoDark?.frames ?? 5));
+        setFrameDraft(String(next.frame + 1));
         setPendingRun(null);
       } else {
         reportEuxfelError(null);
@@ -310,17 +316,90 @@ export function EuxfelRunBar() {
   };
 
   const jumpToFrame = async (targetFrame: number) => {
+    if (busyRef.current) return;
+    busyRef.current = true;
     setBusy(true);
     reportEuxfelError(null);
     try {
       const res = await runEuxfelAction("open_image", { frame: targetFrame });
-      if (!res.ok) reportEuxfelError(res.error ?? "Could not switch frame.");
+      if (!res.ok) {
+        reportEuxfelError(res.error ?? "Could not switch frame.");
+        setFrameDraft(String(latestFrameRef.current + 1));
+      } else if (res.unchanged) {
+        setFrameDraft(String(latestFrameRef.current + 1));
+      }
     } catch (err) {
       reportEuxfelError(err instanceof Error ? err.message : String(err));
+      setFrameDraft(String(latestFrameRef.current + 1));
     } finally {
+      busyRef.current = false;
       setBusy(false);
     }
   };
+
+  const commitFrameJump = (allowSameFrame = false) => {
+    if (busy || busyRef.current) return;
+    const maxFrames = Math.max(1, state.frames);
+    const trimmed = frameDraft.trim();
+    if (!trimmed || !/^\d+$/.test(trimmed)) {
+      setFrameDraft(String(state.frame + 1));
+      return;
+    }
+    const parsed = Number(trimmed);
+    const clamped = Math.max(1, Math.min(maxFrames, parsed));
+    setFrameDraft(String(clamped));
+    if (clamped - 1 !== state.frame || (allowSameFrame && averageRun)) {
+      void jumpToFrame(clamped - 1);
+    }
+  };
+
+  const frameInputWidth = `${Math.max(4, String(Math.max(1, state.frames)).length) + 2}ch`;
+
+  const renderFrameJumpInput = (ariaLabel: string) => (
+    <Input
+      type="text"
+      inputMode="numeric"
+      aria-label={ariaLabel}
+      className="euxfel-frame-input"
+      style={{ width: frameInputWidth }}
+      disabled={busy}
+      value={frameDraft}
+      onChange={(e) => setFrameDraft(e.target.value)}
+      onFocus={(e) => {
+        selectOnMouseUpRef.current = true;
+        e.currentTarget.select();
+      }}
+      onMouseUp={(e) => {
+        if (selectOnMouseUpRef.current) {
+          e.preventDefault();
+          selectOnMouseUpRef.current = false;
+        }
+      }}
+      onBlur={() => {
+        selectOnMouseUpRef.current = false;
+        if (skipFrameBlurRef.current) {
+          skipFrameBlurRef.current = false;
+          return;
+        }
+        commitFrameJump(false);
+      }}
+      onKeyDown={(e) => {
+        if (e.key === "Enter") {
+          e.preventDefault();
+          skipFrameBlurRef.current = true;
+          e.currentTarget.blur();
+          skipFrameBlurRef.current = false;
+          commitFrameJump(true);
+        } else if (e.key === "Escape") {
+          e.preventDefault();
+          skipFrameBlurRef.current = true;
+          setFrameDraft(String(state.frame + 1));
+          e.currentTarget.blur();
+          skipFrameBlurRef.current = false;
+        }
+      }}
+    />
+  );
 
   const browseRuns = async () => {
     setBusy(true);
@@ -528,16 +607,34 @@ export function EuxfelRunBar() {
             >
               <ChevronLeft size={16} />
             </Button>
-            <span
-              className="euxfel-shot-stepper-label"
-              title={
-                state.frames > state.totalShots
-                  ? `Shot ${state.shotIndex} of ${state.totalShots} (frame ${state.frame + 1}/${state.frames})`
-                  : `Shot ${state.shotIndex} of ${state.totalShots}`
-              }
-            >
-              Shot {state.shotIndex}/{state.totalShots}
-            </span>
+            {state.frames === state.totalShots && state.shotIndex === state.frame + 1 ? (
+              <span
+                className="euxfel-frame-jump"
+                title={`Shot ${state.shotIndex} of ${state.totalShots} — enter number to jump`}
+              >
+                <span className="euxfel-frame-prefix">Shot</span>
+                {renderFrameJumpInput("Jump to shot number")}
+                <span className="euxfel-frame-total">/{state.totalShots}</span>
+              </span>
+            ) : (
+              <>
+                <span
+                  className="euxfel-shot-stepper-label"
+                  title={`Shot ${state.shotIndex} of ${state.totalShots} (frame ${state.frame + 1}/${state.frames})`}
+                >
+                  Shot {state.shotIndex}/{state.totalShots}
+                </span>
+                {state.frames > 1 && (
+                  <span
+                    className="euxfel-frame-jump"
+                    title={`Frame ${state.frame + 1} of ${state.frames} — enter number to jump`}
+                  >
+                    {renderFrameJumpInput("Jump to frame number")}
+                    <span className="euxfel-frame-total">/{state.frames}</span>
+                  </span>
+                )}
+              </>
+            )}
             <Button
               type="button"
               className="euxfel-run-icon-btn"
@@ -568,10 +665,11 @@ export function EuxfelRunBar() {
               <ChevronLeft size={16} />
             </Button>
             <span
-              className="euxfel-shot-stepper-label"
-              title={`Frame ${state.frame + 1} of ${state.frames}`}
+              className="euxfel-frame-jump"
+              title={`Image ${state.frame + 1} of ${state.frames} — enter number to jump`}
             >
-              {state.frame + 1}/{state.frames}
+              {renderFrameJumpInput("Jump to image number")}
+              <span className="euxfel-frame-total">/{state.frames}</span>
             </span>
             <Button
               type="button"

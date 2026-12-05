@@ -1171,6 +1171,10 @@ class EuxfelSession:
         self.current_frame: int = 0
         self.sibling_runs: list[dict[str, Any]] = []
         self._browse_run_cursor: dict[int, tuple[int | None, str, int]] = {}
+        self._companion_alt_runs: dict[
+            tuple[int, int, str],
+            tuple[Any, list[dict[str, Any]], list[dict[str, Any]], list[str]],
+        ] = {}
         self._inspect_cache: tuple[tuple[Any, ...], float, dict[str, Any]] | None = None
 
     def _snapshot_state(self) -> dict[str, Any]:
@@ -1465,15 +1469,21 @@ class EuxfelSession:
         companions: list[dict[str, Any]] = []
         warnings: list[str] = []
         cur_run_dir = str(self.run_dir) if self.run_dir else None
-        # Lazily opened alternate data_type runs (e.g. proc when active config is raw-only).
-        alt_runs: dict[str, tuple[Any, list[dict[str, Any]], list[dict[str, Any]], list[str]] | None] = {}
+        # Lazily opened alternate data_type runs (e.g. proc when active config is raw-only),
+        # cached on the session for the active (proposal, run_number) so frame stepping
+        # does not reopen GPFS runs on every click.
+        alt_missing: set[str] = set()
 
         def _get_alt_run(alt_dtype: str) -> tuple[Any, list[dict[str, Any]], list[dict[str, Any]], list[str]] | None:
-            if alt_dtype in alt_runs:
-                return alt_runs[alt_dtype]
-            if self.proposal is None or self.run_number is None:
-                alt_runs[alt_dtype] = None
+            if alt_dtype in alt_missing:
                 return None
+            if self.proposal is None or self.run_number is None:
+                alt_missing.add(alt_dtype)
+                return None
+            key = (int(self.proposal), int(self.run_number), alt_dtype)
+            cached = self._companion_alt_runs.get(key)
+            if cached is not None:
+                return cached
             try:
                 alt_obj = _open_extra_data_run(
                     int(self.proposal),
@@ -1482,18 +1492,18 @@ class EuxfelSession:
                     self.proposal_dir,
                 )
             except Exception:
-                alt_runs[alt_dtype] = None
+                alt_missing.add(alt_dtype)
                 return None
             try:
                 alt_active, alt_empty, alt_pp_pri, alt_pp_oth = _discover_sources_from_run(
                     alt_obj, data_type=alt_dtype, include_pp=True
                 )
                 entry = (alt_obj, alt_active, alt_empty, alt_pp_pri + alt_pp_oth[:120])
-                alt_runs[alt_dtype] = entry
+                self._companion_alt_runs[key] = entry
                 return entry
             except Exception:
                 _close_run_obj(alt_obj)
-                alt_runs[alt_dtype] = None
+                alt_missing.add(alt_dtype)
                 return None
 
         try:
@@ -1659,9 +1669,6 @@ class EuxfelSession:
                     lbl = str(cfg.get("locked_label") or cfg_src)
                     warnings.append(f"Config {cfg_idx + 1} ({lbl}): {exc}")
         finally:
-            for entry in alt_runs.values():
-                if entry is not None:
-                    _close_run_obj(entry[0])
             self.run_obj = saved_active["run_obj"]
             self.data_type = saved_active["data_type"]
             self._loaded_data_type = saved_active["_loaded_data_type"]
@@ -1761,6 +1768,8 @@ class EuxfelSession:
                     self.total_shots = 0
             else:
                 self._clear_active_detector_fields()
+            if not self._has_other_euxfel_configs():
+                self._clear_companion_alt_runs()
             return {"ok": True, "activeConfig": self.active_config}
         if action == "clear_config":
             idx = int(req.get("index", self.active_config))
@@ -1768,16 +1777,30 @@ class EuxfelSession:
             self._browse_run_cursor.pop(idx, None)
             if idx == self.active_config:
                 self._clear_active_detector_fields()
+            if not self._has_other_euxfel_configs():
+                self._clear_companion_alt_runs()
             return {"ok": True, "activeConfig": self.active_config}
         if action == "clear_all":
             self.config_states.clear()
             self._browse_run_cursor.clear()
             self.active_config = int(req.get("activeConfig", 0))
             self._clear_active_detector_fields()
+            self._clear_companion_alt_runs()
             return {"ok": True, "activeConfig": self.active_config}
         return {"ok": False, "error": f"Unknown sync_config action: {action}"}
 
+    def _clear_companion_alt_runs(
+        self, keep_keys: set[tuple[int, int, str]] | None = None
+    ) -> None:
+        for key in list(self._companion_alt_runs.keys()):
+            if keep_keys is not None and key in keep_keys:
+                continue
+            entry = self._companion_alt_runs.pop(key, None)
+            if entry is not None and entry[0] is not self.run_obj:
+                _close_run_obj(entry[0])
+
     def cleanup(self) -> None:
+        self._clear_companion_alt_runs()
         if self.run_obj is not None:
             _close_run_obj(self.run_obj)
             self.run_obj = None
@@ -3457,6 +3480,7 @@ class EuxfelSession:
                 return None
             snap_comp = self._snapshot_state()
             old_run_comp = self.run_obj
+            prev_alt_keys = set(self._companion_alt_runs.keys())
             saved_active_cfg = snap_comp["config_states"].get(self.active_config)
             try:
                 self.proposal = new_proposal
@@ -3483,10 +3507,12 @@ class EuxfelSession:
                 )
             except Exception:
                 self._restore_state(snap_comp)
+                self._clear_companion_alt_runs(keep_keys=prev_alt_keys)
                 return None
 
             if not companions:
                 self._restore_state(snap_comp)
+                self._clear_companion_alt_runs(keep_keys=prev_alt_keys)
                 return None
 
             # Preserve the active configuration's truthful run/source metadata while
@@ -3525,6 +3551,16 @@ class EuxfelSession:
                 self._pending_snapshots.pop(self.run_number, None)
             if old_run_comp is not None and old_run_comp is not run_obj:
                 _close_run_obj(old_run_comp)
+            keep_comp_keys = {
+                key
+                for key in self._companion_alt_runs
+                if new_proposal is not None
+                and new_run_number is not None
+                and key[0] == int(new_proposal)
+                and key[1] == int(new_run_number)
+                and key[2] != loaded_data_type
+            }
+            self._clear_companion_alt_runs(keep_keys=keep_comp_keys)
 
             kept_run = self._format_kept_run(
                 saved_active_cfg.get("run_number")
@@ -3719,6 +3755,7 @@ class EuxfelSession:
             self._pending_snapshots.pop(self.run_number, None)
         if old_run is not None and old_run is not run_obj:
             _close_run_obj(old_run)
+        self._clear_companion_alt_runs()
         self._browse_run_cursor.pop(self.active_config, None)
         self._save_active_config(force_run=True)
 

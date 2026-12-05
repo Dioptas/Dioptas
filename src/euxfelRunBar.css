@@ -96,8 +96,36 @@
   text-align: center;
 }
 
-.euxfel-shot-stepper-inactive .euxfel-shot-stepper-label {
+.euxfel-shot-stepper-inactive .euxfel-shot-stepper-label,
+.euxfel-shot-stepper-inactive .euxfel-frame-jump,
+.euxfel-shot-stepper-inactive .euxfel-frame-input {
   color: var(--muted);
+}
+
+.euxfel-frame-jump {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  color: var(--text);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.euxfel-frame-prefix {
+  padding-left: 2px;
+}
+
+.euxfel-run-bar .euxfel-frame-input {
+  min-width: 52px;
+  min-height: 26px;
+  padding: 2px 6px;
+  text-align: center;
+  font-variant-numeric: tabular-nums;
+}
+
+.euxfel-frame-total {
+  color: var(--muted);
+  padding-right: 2px;
 }
 
 .euxfel-settings-popover {

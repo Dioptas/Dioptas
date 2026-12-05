@@ -386,7 +386,7 @@ fn warmed_engine_alternates_fallbacks_and_prepared_calls_without_rebuilding() {
                 let actual = engine
                     .integrate_pattern_with_variance(&data, variance, shape, &p, &mask, &o, None)
                     .unwrap();
-                let plan = engine.pattern.as_mut().unwrap();
+                let plan = engine.pattern.last_mut().unwrap();
                 same_result(
                     &plan.general_pattern(&data, variance, &mask, &o).unwrap(),
                     &previous_result,

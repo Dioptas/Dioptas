@@ -1964,6 +1964,182 @@ class TestEuxfelWorker(unittest.TestCase):
                 ew.extra_data = orig_ed
                 ew._find_proposal_dir = orig_find
 
+    def test_companion_alt_run_cache_reuse_and_lifecycle(self) -> None:
+        tids_1 = [1000, 1001, 1002]
+        tids_2 = [2000, 2001]
+        varex_ds = "HED_EXP_VAREX/CAM/1:daqOutput::data.image.pixels"
+        jf_ds = "HED_IA1_JF500K3/CORR/JNGFR03:daqOutput::data.adc"
+
+        class _ClosableFile:
+            def __init__(self) -> None:
+                self.closed = False
+
+            def close(self) -> None:
+                self.closed = True
+
+        def _make_raw(tids, val, with_varex=True):
+            instr = {}
+            if with_varex:
+                arr = np.full((len(tids), 16, 16), val, dtype=np.uint16)
+                kd = _FakeKeyData(tids, arr, (16, 16))
+                kd.dtype = np.uint16
+                instr["HED_EXP_VAREX/CAM/1:daqOutput"] = {"data.image.pixels": kd}
+            else:
+                arr = np.full((len(tids), 16, 16), val, dtype=np.uint16)
+                kd = _FakeKeyData(tids, arr, (16, 16))
+                kd.dtype = np.uint16
+                instr["HED_EXP_OTHER/CAM/9:daqOutput"] = {"data.image.pixels": kd}
+            run = _FakeRun(instrument=instr, control={})
+            run._test_file = _ClosableFile()
+            run.files = [run._test_file]
+            return run
+
+        def _make_proc(tids, val, with_jf=True):
+            instr = {}
+            if with_jf:
+                arr = np.full((len(tids), 1, 16, 32), val, dtype=np.float32)
+                kd = _FakeKeyData(tids, arr, (1, 16, 32))
+                kd.dtype = np.float32
+                instr["HED_IA1_JF500K3/CORR/JNGFR03:daqOutput"] = {"data.adc": kd}
+            run = _FakeRun(instrument=instr, control={})
+            run._test_file = _ClosableFile()
+            run.files = [run._test_file]
+            return run
+
+        open_calls: list[tuple[int, str]] = []
+        opened_runs: list[_FakeRun] = []
+        fail_run2_proc_jf = {"empty": True}
+
+        def _fake_open_run(proposal, run, data="all"):
+            open_calls.append((int(run), str(data)))
+            if int(run) == 100 and str(data) == "raw":
+                obj = _make_raw(tids_1, 100, with_varex=True)
+            elif int(run) == 100 and str(data) == "proc":
+                obj = _make_proc(tids_1, 10.0, with_jf=True)
+            elif int(run) == 101 and str(data) == "raw":
+                obj = _make_raw(tids_2, 50, with_varex=False)
+            elif int(run) == 101 and str(data) == "proc":
+                obj = _make_proc(tids_2, 20.0, with_jf=not fail_run2_proc_jf["empty"])
+            else:
+                raise FileNotFoundError(f"missing {(run, data)}")
+            opened_runs.append(obj)
+            return obj
+
+        with tempfile.TemporaryDirectory() as tmp:
+            prop_dir = Path(tmp) / "p009999"
+            for r in (100, 101):
+                (prop_dir / "raw" / f"r{r:04d}").mkdir(parents=True, exist_ok=True)
+                (prop_dir / "raw" / f"r{r:04d}" / f"RAW-R{r:04d}-VAREX1-S00000.h5").write_bytes(b"x")
+                (prop_dir / "proc" / f"r{r:04d}").mkdir(parents=True, exist_ok=True)
+                (prop_dir / "proc" / f"r{r:04d}" / f"CORR-R{r:04d}-JNGFR03-S00000.h5").write_bytes(b"x")
+
+            orig_ed = ew.extra_data
+            orig_find = ew._find_proposal_dir
+            ew.extra_data = types.SimpleNamespace(
+                __version__="test",
+                by_id=type("_ById", (), {"__getitem__": staticmethod(lambda ids: ids)})(),
+                open_run=_fake_open_run,
+            )
+            ew._find_proposal_dir = lambda _p: prop_dir
+            session = ew.EuxfelSession()
+            try:
+                # Config 0 = raw Varex, Config 1 = proc Jungfrau on run 100.
+                r0 = session.handle(
+                    {"op": "open_run", "proposal": 9999, "run": 100, "data": "raw", "source": varex_ds}
+                )
+                self.assertTrue(r0["ok"])
+                session.handle({"op": "sync_config", "action": "duplicate"})
+                r1 = session.handle(
+                    {
+                        "op": "open_run",
+                        "proposal": 9999,
+                        "run": 100,
+                        "data": "proc",
+                        "source": jf_ds,
+                        "activeConfig": 1,
+                    }
+                )
+                self.assertTrue(r1["ok"])
+                session.handle({"op": "sync_config", "action": "select", "index": 0})
+                r_back = session.handle(
+                    {
+                        "op": "open_run",
+                        "proposal": 9999,
+                        "run": 100,
+                        "data": "raw",
+                        "source": varex_ds,
+                        "activeConfig": 0,
+                    }
+                )
+                self.assertTrue(r_back["ok"])
+                self.assertEqual(len(r_back.get("companionFrames", [])), 1)
+                self.assertIn((9999, 100, "proc"), session._companion_alt_runs)
+                cached_r100_proc = session._companion_alt_runs[(9999, 100, "proc")][0]
+
+                # Stepping frames on config 0 must reuse the cached proc alt run (zero extra open_run calls).
+                calls_before_steps = len(open_calls)
+                for frame_idx in (1, 2, 0):
+                    step = session.handle({"op": "get_frame", "frame": frame_idx, "activeConfig": 0})
+                    self.assertTrue(step["ok"])
+                    self.assertEqual(len(step.get("companionFrames", [])), 1)
+                self.assertEqual(len(open_calls), calls_before_steps)
+                self.assertFalse(cached_r100_proc._test_file.closed)
+
+                # Failed _try_companion_only_open on run 101 must close newly opened alt run,
+                # must NOT cache it, and must keep run 100's cached alt run alive.
+                fail_r101 = session.handle(
+                    {
+                        "op": "open_run",
+                        "proposal": 9999,
+                        "run": 101,
+                        "data": "raw",
+                        "source": varex_ds,
+                        "strictSource": True,
+                        "activeConfig": 0,
+                    }
+                )
+                self.assertFalse(fail_r101["ok"])
+                self.assertNotIn((9999, 101, "proc"), session._companion_alt_runs)
+                self.assertIn((9999, 100, "proc"), session._companion_alt_runs)
+                self.assertFalse(cached_r100_proc._test_file.closed)
+                # The failed run 101 proc run handle should have been closed on rollback.
+                failed_r101_proc = opened_runs[-1]
+                self.assertTrue(failed_r101_proc._test_file.closed)
+
+                # Once run 101 proc becomes available, retrying opens fresh from disk, keeps run 101 proc
+                # cached, and closes run 100's stale proc alt run.
+                fail_run2_proc_jf["empty"] = False
+                ok_r101 = session.handle(
+                    {
+                        "op": "open_run",
+                        "proposal": 9999,
+                        "run": 101,
+                        "data": "raw",
+                        "source": varex_ds,
+                        "strictSource": True,
+                        "activeConfig": 0,
+                    }
+                )
+                self.assertTrue(ok_r101["ok"])
+                self.assertTrue(ok_r101.get("keepActiveImage"))
+                self.assertTrue(cached_r100_proc._test_file.closed)
+                self.assertIn((9999, 101, "proc"), session._companion_alt_runs)
+                cached_r101_proc = session._companion_alt_runs[(9999, 101, "proc")][0]
+                self.assertFalse(cached_r101_proc._test_file.closed)
+
+                # _clear_companion_alt_runs must not close self.run_obj if aliased.
+                session._companion_alt_runs[(9999, 999, "raw")] = (session.run_obj, [], [], [])
+                session.handle(
+                    {"op": "sync_config", "action": "remove", "removedIndex": 1, "newIndex": 0}
+                )
+                self.assertEqual(session._companion_alt_runs, {})
+                self.assertTrue(cached_r101_proc._test_file.closed)
+                self.assertFalse(session.run_obj._test_file.closed)
+            finally:
+                session.cleanup()
+                ew.extra_data = orig_ed
+                ew._find_proposal_dir = orig_find
+
 
 if __name__ == "__main__":
     unittest.main()
