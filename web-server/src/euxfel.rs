@@ -331,57 +331,7 @@ impl EuxfelSessionBridge {
     }
 
     pub fn restore_recovery_snapshot(&self, snapshot: &Value) -> bool {
-        const MAX_CONFIG_INDEX: usize = 1024;
-        let Some(configs_obj) = snapshot.get("configs").and_then(Value::as_object) else {
-            return false;
-        };
-        if configs_obj.len() > MAX_CONFIG_INDEX {
-            return false;
-        }
-        let mut parsed = HashMap::new();
-        for (idx_str, entry) in configs_obj {
-            let Ok(idx) = idx_str.parse::<usize>() else {
-                continue;
-            };
-            if idx >= MAX_CONFIG_INDEX {
-                continue;
-            }
-            let Some(active_obj) = entry.get("active").and_then(Value::as_object) else {
-                continue;
-            };
-            let Some(mut meta) = entry.get("meta").filter(|v| v.is_object()).cloned() else {
-                continue;
-            };
-            normalize_restored_meta(&mut meta);
-            let display_path = active_obj
-                .get("displayPath")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_owned();
-            let selected_source = active_obj
-                .get("selectedSource")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_owned();
-            let frame = active_obj.get("frame").and_then(Value::as_u64).unwrap_or(0) as usize;
-            let frames = active_obj
-                .get("frames")
-                .and_then(Value::as_u64)
-                .unwrap_or(1)
-                .max(1) as usize;
-            parsed.insert(
-                idx,
-                ConfigEuxfel {
-                    active: ActiveEuxfel {
-                        display_path,
-                        selected_source,
-                        frame,
-                        frames,
-                    },
-                    meta,
-                },
-            );
-        }
+        let parsed = parse_snapshot_configs(snapshot, MAX_CONFIG_INDEX);
         if parsed.is_empty() {
             return false;
         }
@@ -410,121 +360,125 @@ impl EuxfelSessionBridge {
         true
     }
 
+    /// Parse, verify filesystem/root accessibility off-lock, and atomically commit
+    /// EuXFEL metadata restored from a user-saved `.dio` project (or legacy processor
+    /// state fallback). Returns the active configuration's metadata if accessible.
+    pub fn restore_project_checked(
+        &self,
+        expected_gen: u64,
+        project_euxfel: Option<&Value>,
+        processor_state: Option<&Value>,
+        active_after: usize,
+        count_after: usize,
+    ) -> Option<Value> {
+        let clamped_count = count_after.clamp(1, MAX_CONFIG_INDEX);
+        let clamped_active = active_after.min(clamped_count - 1);
+
+        let mut candidates = project_euxfel
+            .map(|snap| parse_snapshot_configs(snap, clamped_count))
+            .unwrap_or_default();
+
+        if !candidates.is_empty() {
+            // Re-enable `hasNextRun` / `hasPrevRun` hints so colleagues opening the project
+            // later (after new runs were recorded) can step immediately without stale bounds.
+            for cfg in candidates.values_mut() {
+                if let Some(obj) = cfg.meta.as_object_mut()
+                    && let Some(run) = obj.get("run").and_then(Value::as_u64)
+                    && run > 0
+                {
+                    obj.insert("hasNextRun".into(), json!(true));
+                    obj.insert("hasPrevRun".into(), json!(run > 1));
+                }
+            }
+        } else if let Some(st) = processor_state
+            && let Some((idx, _, cfg)) = parse_processor_state_config(st, clamped_count)
+        {
+            candidates.insert(idx, cfg);
+        }
+
+        if candidates.is_empty() {
+            return None;
+        }
+
+        let root = self.root.as_deref();
+        let mut proposal_cache = HashMap::new();
+        let verified: HashMap<usize, ConfigEuxfel> = candidates
+            .into_iter()
+            .filter(|(_, cfg)| {
+                can_access_euxfel_config(&cfg.active, &cfg.meta, root, &mut proposal_cache)
+            })
+            .collect();
+
+        if verified.is_empty() {
+            return None;
+        }
+
+        let mut guard = self.state.lock().unwrap();
+        if guard.generation != expected_gen {
+            return None;
+        }
+        guard.generation = guard.generation.wrapping_add(1);
+        guard.selected_config = clamped_active;
+        guard.config_count = clamped_count;
+        guard.configs = verified;
+        guard.worker_hydrated = false;
+        guard.configs.get(&clamped_active).map(|c| c.meta.clone())
+    }
+
+    /// Verify that the current user/process can actually read the restored EuXFEL
+    /// experiment(s) (and stays within `--root` when configured), pruning any
+    /// inaccessible configs so a restored session never shows a broken EuXFEL bar.
+    pub fn prune_inaccessible_restored_configs(&self) -> bool {
+        let (expected_gen, candidates): (u64, Vec<(usize, ActiveEuxfel, Value)>) = {
+            let guard = self.state.lock().unwrap();
+            (
+                guard.generation,
+                guard
+                    .configs
+                    .iter()
+                    .map(|(&idx, cfg)| (idx, cfg.active.clone(), cfg.meta.clone()))
+                    .collect(),
+            )
+        };
+        let root = self.root.as_deref();
+        let mut proposal_cache = HashMap::new();
+        let mut drop_indices = Vec::new();
+        for (idx, active, meta) in candidates {
+            if !can_access_euxfel_config(&active, &meta, root, &mut proposal_cache) {
+                drop_indices.push(idx);
+            }
+        }
+        let mut guard = self.state.lock().unwrap();
+        if guard.generation != expected_gen {
+            return !guard.configs.is_empty();
+        }
+        if !drop_indices.is_empty() {
+            guard.generation = guard.generation.wrapping_add(1);
+            for idx in drop_indices {
+                guard.configs.remove(&idx);
+            }
+        }
+        if guard.configs.is_empty() {
+            guard.worker_hydrated = true;
+            false
+        } else {
+            true
+        }
+    }
+
     /// Best-effort fallback when recovering a legacy checkpoint saved before `recoveryUi.euxfel`
     /// was persisted: detects a EuXFEL run display path from the restored processor state.
     pub fn restore_from_processor_state(&self, state: &Value) -> bool {
-        let Some(image_path) = state.get("imagePath").and_then(Value::as_str) else {
-            return false;
-        };
-        let Some((proposal, run, inferred_data, is_avg)) = parse_euxfel_display_path(image_path)
+        let Some((cfg_idx, cfg_count, cfg)) = parse_processor_state_config(state, MAX_CONFIG_INDEX)
         else {
             return false;
         };
-        let cfg_idx = state
-            .get("configurationIndex")
-            .and_then(Value::as_u64)
-            .and_then(|v| usize::try_from(v).ok())
-            .unwrap_or(0);
-        let cfg_count = state
-            .get("configurationCount")
-            .and_then(Value::as_u64)
-            .and_then(|v| usize::try_from(v).ok())
-            .unwrap_or(1)
-            .max(1);
-        let selected_source = state
-            .get("selectedImageSource")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_owned();
-        // A run opened in `all` mode can store a `proc/rNNNN` display path even when viewing
-        // a raw-only detector (e.g. Varex). Use `all` for legacy fallback unless the source
-        // clearly indicates processed/calibrated data on a proc path, so hydration never fails.
-        let src_upper = selected_source.to_uppercase();
-        let data = if inferred_data == "proc"
-            && !(src_upper.contains("CORR") || src_upper.contains("JNGFR"))
-        {
-            "all".to_owned()
-        } else {
-            inferred_data
-        };
-        let frame_1based = state
-            .pointer("/integration/frame")
-            .and_then(Value::as_u64)
-            .unwrap_or(1);
-        let frame = frame_1based.saturating_sub(1) as usize;
-        let frames = state
-            .pointer("/integration/frames")
-            .and_then(Value::as_u64)
-            .unwrap_or(1)
-            .max(1) as usize;
-        let locked_label = state
-            .get("configurationLabels")
-            .and_then(Value::as_array)
-            .and_then(|arr| arr.get(cfg_idx))
-            .and_then(Value::as_str)
-            .unwrap_or(&selected_source)
-            .to_owned();
-        let meta = json!({
-            "proposal": proposal,
-            "run": run,
-            "data": data,
-            "openedByPath": false,
-            "label": format!("p{proposal:06} r{run:04}"),
-            "trainId": null,
-            "pulseIndex": null,
-            "pulsesInTrain": 1,
-            "shotIndex": null,
-            "totalShots": 0,
-            "prevShotFrame": null,
-            "nextShotFrame": null,
-            "frame": frame,
-            "frames": frames,
-            "averageRun": is_avg,
-            "averageFrames": null,
-            "averageTrains": null,
-            "averageShots": null,
-            "pulseMode": "step",
-            "pulsePicker": {
-                "enabled": false,
-                "channel": "",
-                "offset": 0,
-                "window": 0,
-                "check": true,
-            },
-            "pulsePickerChannels": [],
-            "pulsePickerNoShots": false,
-            "shotCheck": null,
-            "autoDark": {
-                "enabled": false,
-                "frames": 10,
-                "usedFrames": 0,
-                "basis": "none",
-            },
-            "selectedSource": selected_source,
-            "detectorLock": true,
-            "lockedLabel": locked_label,
-            "sources": [],
-            "siblingRuns": [],
-            "hasPrevRun": run > 1,
-            "hasNextRun": true,
-        });
         let mut guard = self.state.lock().unwrap();
         guard.generation = guard.generation.wrapping_add(1);
         guard.selected_config = cfg_idx;
         guard.config_count = cfg_count.max(cfg_idx.saturating_add(1));
         guard.configs.clear();
-        guard.configs.insert(
-            cfg_idx,
-            ConfigEuxfel {
-                active: ActiveEuxfel {
-                    display_path: image_path.to_owned(),
-                    selected_source,
-                    frame,
-                    frames,
-                },
-                meta,
-            },
-        );
+        guard.configs.insert(cfg_idx, cfg);
         guard.worker_hydrated = false;
         true
     }
@@ -542,9 +496,14 @@ impl EuxfelSessionBridge {
     }
 
     pub fn sync_configuration_state(&self, selected_config: usize, config_count: usize) {
+        let clamped_count = config_count.clamp(1, MAX_CONFIG_INDEX);
         let mut guard = self.state.lock().unwrap();
-        guard.selected_config = selected_config;
-        guard.config_count = config_count.max(1);
+        guard.config_count = clamped_count;
+        guard.selected_config = selected_config.min(clamped_count - 1);
+        guard.configs.retain(|&idx, _| idx < clamped_count);
+        if guard.configs.is_empty() {
+            guard.worker_hydrated = true;
+        }
     }
 
     pub fn active(&self) -> Option<ActiveEuxfel> {
@@ -691,23 +650,33 @@ impl EuxfelSessionBridge {
                 .and_then(|s| s.get("calibrated"))
                 .and_then(Value::as_bool)
                 .or_else(|| meta.get("lockedCalibrated").and_then(Value::as_bool));
+            let proposal = meta
+                .get("proposal")
+                .and_then(Value::as_u64)
+                .filter(|&v| v > 0);
+            let run = meta.get("run").and_then(Value::as_u64).filter(|&v| v > 0);
+            let data = normalize_data_type(meta.get("data").and_then(Value::as_str));
+            let opened_by_path = meta
+                .get("openedByPath")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
             configs.insert(
                 idx.to_string(),
                 json!({
-                    "proposal": meta.get("proposal").cloned().unwrap_or(Value::Null),
-                    "run": meta.get("run").cloned().unwrap_or(Value::Null),
-                    "data": meta.get("data").cloned().unwrap_or(json!("all")),
-                    "openedByPath": meta.get("openedByPath").cloned().unwrap_or(json!(false)),
+                    "proposal": proposal,
+                    "run": run,
+                    "data": data,
+                    "openedByPath": opened_by_path,
                     "displayPath": cfg.active.display_path,
                     "selectedSource": cfg.active.selected_source,
                     "frame": cfg.active.frame,
-                    "detectorLock": meta.get("detectorLock").cloned().unwrap_or(json!(true)),
+                    "detectorLock": meta.get("detectorLock").and_then(Value::as_bool).unwrap_or(true),
                     "lockedLabel": meta.get("lockedLabel").cloned().unwrap_or(json!(cfg.active.selected_source)),
                     "lockedCalibrated": locked_calibrated,
                     "pulseMode": meta.get("pulseMode").cloned().unwrap_or(json!("step")),
                     "pulsePicker": meta.get("pulsePicker").cloned().unwrap_or(Value::Null),
                     "autoDark": meta.get("autoDark").cloned().unwrap_or(Value::Null),
-                    "averageRun": meta.get("averageRun").cloned().unwrap_or(json!(false)),
+                    "averageRun": meta.get("averageRun").and_then(Value::as_bool).unwrap_or(false),
                 }),
             );
         }
@@ -805,11 +774,209 @@ impl EuxfelSessionBridge {
     }
 }
 
+const MAX_CONFIG_INDEX: usize = 1024;
+
+fn parse_snapshot_configs(snapshot: &Value, max_configs: usize) -> HashMap<usize, ConfigEuxfel> {
+    let limit = max_configs.min(MAX_CONFIG_INDEX);
+    let Some(configs_obj) = snapshot.get("configs").and_then(Value::as_object) else {
+        return HashMap::new();
+    };
+    if configs_obj.len() > MAX_CONFIG_INDEX {
+        return HashMap::new();
+    }
+    let mut parsed = HashMap::new();
+    for (idx_str, entry) in configs_obj {
+        let Ok(idx) = idx_str.parse::<usize>() else {
+            continue;
+        };
+        if idx >= limit || idx.to_string() != *idx_str {
+            continue;
+        }
+        let Some(active_obj) = entry.get("active").and_then(Value::as_object) else {
+            continue;
+        };
+        let Some(mut meta) = entry.get("meta").filter(|v| v.is_object()).cloned() else {
+            continue;
+        };
+        normalize_restored_meta(&mut meta);
+        let display_path = active_obj
+            .get("displayPath")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_owned();
+        let selected_source = active_obj
+            .get("selectedSource")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_owned();
+        let frame = active_obj.get("frame").and_then(Value::as_u64).unwrap_or(0) as usize;
+        let frames = active_obj
+            .get("frames")
+            .and_then(Value::as_u64)
+            .unwrap_or(1)
+            .max(1) as usize;
+        parsed.insert(
+            idx,
+            ConfigEuxfel {
+                active: ActiveEuxfel {
+                    display_path,
+                    selected_source,
+                    frame,
+                    frames,
+                },
+                meta,
+            },
+        );
+    }
+    parsed
+}
+
+fn parse_processor_state_config(
+    state: &Value,
+    max_configs: usize,
+) -> Option<(usize, usize, ConfigEuxfel)> {
+    let limit = max_configs.min(MAX_CONFIG_INDEX);
+    let image_path = state.get("imagePath").and_then(Value::as_str)?;
+    let (proposal, run, inferred_data, is_avg) = parse_euxfel_display_path(image_path)?;
+    let cfg_idx = state
+        .get("configurationIndex")
+        .and_then(Value::as_u64)
+        .and_then(|v| usize::try_from(v).ok())
+        .unwrap_or(0);
+    if cfg_idx >= limit {
+        return None;
+    }
+    let cfg_count = state
+        .get("configurationCount")
+        .and_then(Value::as_u64)
+        .and_then(|v| usize::try_from(v).ok())
+        .unwrap_or(1)
+        .clamp(1, MAX_CONFIG_INDEX);
+    let selected_source = state
+        .get("selectedImageSource")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_owned();
+    // A run opened in `all` mode can store a `proc/rNNNN` display path even when viewing
+    // a raw-only detector (e.g. Varex). Use `all` for legacy fallback unless the source
+    // clearly indicates processed/calibrated data on a proc path, so hydration never fails.
+    let src_upper = selected_source.to_uppercase();
+    let data = if inferred_data == "proc"
+        && !(src_upper.contains("CORR") || src_upper.contains("JNGFR"))
+    {
+        "all".to_owned()
+    } else {
+        inferred_data
+    };
+    let frame_1based = state
+        .pointer("/integration/frame")
+        .and_then(Value::as_u64)
+        .unwrap_or(1);
+    let frame = frame_1based.saturating_sub(1) as usize;
+    let frames = state
+        .pointer("/integration/frames")
+        .and_then(Value::as_u64)
+        .unwrap_or(1)
+        .max(1) as usize;
+    let locked_label = state
+        .get("configurationLabels")
+        .and_then(Value::as_array)
+        .and_then(|arr| arr.get(cfg_idx))
+        .and_then(Value::as_str)
+        .unwrap_or(&selected_source)
+        .to_owned();
+    let meta = json!({
+        "proposal": proposal,
+        "run": run,
+        "data": data,
+        "openedByPath": false,
+        "label": format!("p{proposal:06} r{run:04}"),
+        "trainId": null,
+        "pulseIndex": null,
+        "pulsesInTrain": 1,
+        "shotIndex": null,
+        "totalShots": 0,
+        "prevShotFrame": null,
+        "nextShotFrame": null,
+        "frame": frame,
+        "frames": frames,
+        "averageRun": is_avg,
+        "averageFrames": null,
+        "averageTrains": null,
+        "averageShots": null,
+        "pulseMode": "step",
+        "pulsePicker": {
+            "enabled": false,
+            "channel": "",
+            "offset": 0,
+            "window": 0,
+            "check": true,
+        },
+        "pulsePickerChannels": [],
+        "pulsePickerNoShots": false,
+        "shotCheck": null,
+        "autoDark": {
+            "enabled": false,
+            "frames": 10,
+            "usedFrames": 0,
+            "basis": "none",
+        },
+        "selectedSource": selected_source,
+        "detectorLock": true,
+        "lockedLabel": locked_label,
+        "sources": [],
+        "siblingRuns": [],
+        "hasPrevRun": run > 1,
+        "hasNextRun": true,
+    });
+    Some((
+        cfg_idx,
+        cfg_count,
+        ConfigEuxfel {
+            active: ActiveEuxfel {
+                display_path: image_path.to_owned(),
+                selected_source,
+                frame,
+                frames,
+            },
+            meta,
+        },
+    ))
+}
+
+fn normalize_data_type(raw: Option<&str>) -> &'static str {
+    match raw.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+        Some("raw") => "raw",
+        Some("proc") => "proc",
+        _ => "all",
+    }
+}
+
 fn normalize_restored_meta(meta: &mut Value) {
     let Some(obj) = meta.as_object_mut() else {
         return;
     };
     obj.remove("companionWarnings");
+    // Canonicalize dispatch-critical fields to strict JSON types so Python's
+    // `bool(...)` / `int(...)` coercion in `_handle_restore_session` cannot
+    // diverge from Rust's `can_access_euxfel_config` checks.
+    let opened_by_path = obj
+        .get("openedByPath")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    obj.insert("openedByPath".into(), json!(opened_by_path));
+    let proposal = obj
+        .get("proposal")
+        .and_then(Value::as_u64)
+        .filter(|&v| v > 0);
+    obj.insert(
+        "proposal".into(),
+        proposal.map(Value::from).unwrap_or(Value::Null),
+    );
+    let run = obj.get("run").and_then(Value::as_u64).filter(|&v| v > 0);
+    obj.insert("run".into(), run.map(Value::from).unwrap_or(Value::Null));
+    let data = normalize_data_type(obj.get("data").and_then(Value::as_str));
+    obj.insert("data".into(), json!(data));
     if !obj.get("pulsePickerChannels").is_some_and(Value::is_array) {
         obj.insert("pulsePickerChannels".into(), json!([]));
     }
@@ -861,7 +1028,7 @@ pub(crate) fn parse_euxfel_display_path(path: &str) -> Option<(u64, u64, String,
     if run_digits.is_empty() || !run_digits.bytes().all(|b| b.is_ascii_digit()) {
         return None;
     }
-    let run = run_digits.parse::<u64>().ok()?;
+    let run = run_digits.parse::<u64>().ok().filter(|&v| v > 0)?;
     let proposal = parts.iter().find_map(|seg| {
         let digits = seg.strip_prefix('p')?;
         if (4..=6).contains(&digits.len()) && digits.bytes().all(|b| b.is_ascii_digit()) {
@@ -906,6 +1073,256 @@ pub fn inject_euxfel_metadata(packet: &[u8], euxfel_meta: Value) -> Result<Vec<u
     out.extend_from_slice(&new_header);
     out.extend_from_slice(trailing);
     Ok(out)
+}
+
+fn is_safe_absolute_path(path: &Path) -> bool {
+    if !path.is_absolute() {
+        return false;
+    }
+    if path.to_str().is_some_and(|s| s.contains('\0')) {
+        return false;
+    }
+    !path
+        .components()
+        .any(|c| matches!(c, std::path::Component::ParentDir))
+}
+
+fn is_run_dir_name(name: &str) -> bool {
+    name.strip_prefix('r')
+        .is_some_and(|digits| !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()))
+}
+
+fn is_readable_dir_within_root(path: &Path, root: Option<&Path>) -> bool {
+    if !is_safe_absolute_path(path) || !path.is_dir() {
+        return false;
+    }
+    let Ok(resolved) = std::fs::canonicalize(path) else {
+        return false;
+    };
+    if let Some(r) = root {
+        let Ok(canonical_root) = std::fs::canonicalize(r) else {
+            return false;
+        };
+        if !resolved.starts_with(&canonical_root) {
+            return false;
+        }
+    }
+    std::fs::read_dir(&resolved).is_ok()
+}
+
+fn proposal_dir_has_readable_data(
+    prop_dir: &Path,
+    data: &str,
+    run: Option<u64>,
+    root: Option<&Path>,
+) -> bool {
+    if !is_readable_dir_within_root(prop_dir, root) {
+        return false;
+    }
+    let subdirs: &[&str] = match data {
+        "raw" => &["raw"],
+        "proc" => &["proc"],
+        _ => &["raw", "proc"],
+    };
+    for sub in subdirs {
+        let data_dir = prop_dir.join(sub);
+        if !is_readable_dir_within_root(&data_dir, root) {
+            continue;
+        }
+        if let Some(r) = run.filter(|&v| v > 0) {
+            let run_dir = data_dir.join(format!("r{r:04}"));
+            if std::fs::symlink_metadata(&run_dir).is_ok()
+                && !is_readable_dir_within_root(&run_dir, root)
+            {
+                continue;
+            }
+        }
+        return true;
+    }
+    false
+}
+
+fn find_readable_proposal_dir(
+    proposal: u64,
+    data: &str,
+    run: Option<u64>,
+    root: Option<&Path>,
+) -> bool {
+    let exp_root = Path::new("/gpfs/exfel/exp");
+    let Ok(instruments) = std::fs::read_dir(exp_root) else {
+        return false;
+    };
+    let prop_name = format!("p{proposal:06}");
+    for inst in instruments.flatten() {
+        let Ok(cycles) = std::fs::read_dir(inst.path()) else {
+            continue;
+        };
+        for cycle in cycles.flatten() {
+            let cand = cycle.path().join(&prop_name);
+            if proposal_dir_has_readable_data(&cand, data, run, root) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn can_access_euxfel_config(
+    active: &ActiveEuxfel,
+    meta: &Value,
+    root: Option<&Path>,
+    proposal_cache: &mut HashMap<(u64, String, Option<u64>), bool>,
+) -> bool {
+    let opened_by_path = meta
+        .get("openedByPath")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let proposal = meta
+        .get("proposal")
+        .and_then(Value::as_u64)
+        .filter(|&p| p > 0);
+    let run = meta.get("run").and_then(Value::as_u64).filter(|&r| r > 0);
+    let data = meta
+        .get("data")
+        .and_then(Value::as_str)
+        .unwrap_or("all")
+        .trim()
+        .to_ascii_lowercase();
+    let raw_display = active.display_path.trim();
+    let stripped = raw_display.strip_suffix("_avg").unwrap_or(raw_display);
+
+    // Match `euxfel_worker.py`'s `restore_session` dispatch:
+    // 1. If `openedByPath` is true (or `proposal`/`run` is absent), the worker opens `displayPath`.
+    // 2. Otherwise it opens by `(proposal, run, data)` and ignores arbitrary `displayPath`.
+    if opened_by_path || proposal.is_none() || run.is_none() {
+        if stripped.is_empty() {
+            return false;
+        }
+        let p = Path::new(stripped);
+        if !is_readable_dir_within_root(p, root) {
+            return false;
+        }
+        if root.is_none() {
+            let looks_like_run = parse_euxfel_display_path(raw_display).is_some()
+                || p.file_name()
+                    .and_then(|s| s.to_str())
+                    .is_some_and(is_run_dir_name);
+            if !looks_like_run {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    let prop = proposal.unwrap();
+    let prop_name = format!("p{prop:06}");
+
+    // Fast path: if `displayPath` is a valid facility path for the *same* proposal,
+    // verify its proposal/data directory directly without scanning `/gpfs/exfel/exp`.
+    let target_run = run.unwrap();
+    if let Some((parsed_prop, _, parsed_data, _)) = parse_euxfel_display_path(raw_display)
+        && parsed_prop == prop
+    {
+        let p = Path::new(stripped);
+        if is_safe_absolute_path(p) {
+            if stripped.starts_with("/gpfs/exfel/exp/") {
+                if let Some(parent) = p.parent()
+                    && matches!(
+                        parent.file_name().and_then(|s| s.to_str()),
+                        Some("raw" | "proc")
+                    )
+                    && let Some(prop_dir) = parent.parent()
+                    && prop_dir.file_name().and_then(|s| s.to_str()) == Some(prop_name.as_str())
+                    && prop_dir.parent().and_then(Path::parent).and_then(Path::parent)
+                        == Some(Path::new("/gpfs/exfel/exp"))
+                    && proposal_dir_has_readable_data(prop_dir, &data, run, root)
+                {
+                    return true;
+                }
+            } else if (stripped.starts_with("/gpfs/exfel/d/raw/")
+                || stripped.starts_with("/gpfs/exfel/d/proc/"))
+                && (data == "all" || data == parsed_data)
+                && let Some(parent) = p.parent()
+                && parent.file_name().and_then(|s| s.to_str()) == Some(prop_name.as_str())
+                && matches!(
+                    parent.parent().and_then(Path::parent).and_then(Path::parent),
+                    Some(anc) if anc == Path::new("/gpfs/exfel/d/raw") || anc == Path::new("/gpfs/exfel/d/proc")
+                )
+                && is_readable_dir_within_root(parent, root)
+            {
+                let target_run_dir = parent.join(format!("r{target_run:04}"));
+                if std::fs::symlink_metadata(&target_run_dir).is_err()
+                    || is_readable_dir_within_root(&target_run_dir, root)
+                {
+                    return true;
+                }
+            }
+        }
+    }
+
+    let cache_key = (prop, data.clone(), run);
+    if let Some(&cached) = proposal_cache.get(&cache_key) {
+        return cached;
+    }
+    let allowed = find_readable_proposal_dir(prop, &data, run, root);
+    proposal_cache.insert(cache_key, allowed);
+    allowed
+}
+
+/// Extract and strip internal `result["projectEuxfel"]` from a `dioptas-processor`
+/// `open_project` reply packet without touching trailing raw pixel buffers.
+pub fn take_project_euxfel(packet: &[u8]) -> (Option<Value>, Vec<u8>) {
+    if packet.len() < 4 {
+        return (None, packet.to_vec());
+    }
+    let Ok(len_bytes) = packet[..4].try_into() else {
+        return (None, packet.to_vec());
+    };
+    let header_len = u32::from_le_bytes(len_bytes) as usize;
+    let Some(header_end) = header_len.checked_add(4) else {
+        return (None, packet.to_vec());
+    };
+    if header_end > packet.len() {
+        return (None, packet.to_vec());
+    }
+    let Ok(mut header) = serde_json::from_slice::<Value>(&packet[4..header_end]) else {
+        return (None, packet.to_vec());
+    };
+    let removed = header
+        .get_mut("result")
+        .and_then(Value::as_object_mut)
+        .and_then(|res| res.remove("projectEuxfel"));
+    let Some(removed_val) = removed else {
+        return (None, packet.to_vec());
+    };
+    let extracted = Some(removed_val).filter(|v| v.is_object());
+    let Ok(new_header) = serde_json::to_vec(&header) else {
+        return (extracted, packet.to_vec());
+    };
+    let trailing = &packet[header_end..];
+    let mut out = Vec::with_capacity(4 + new_header.len() + trailing.len());
+    out.extend_from_slice(&(new_header.len() as u32).to_le_bytes());
+    out.extend_from_slice(&new_header);
+    out.extend_from_slice(trailing);
+    (extracted, out)
+}
+
+/// Extract `result["state"]` from a successful `dioptas-processor` reply packet.
+pub fn packet_state(packet: &[u8]) -> Option<Value> {
+    if packet.len() < 4 {
+        return None;
+    }
+    let header_len = u32::from_le_bytes(packet[..4].try_into().ok()?) as usize;
+    let header_end = header_len.checked_add(4)?;
+    if header_end > packet.len() {
+        return None;
+    }
+    let header: Value = serde_json::from_slice(&packet[4..header_end]).ok()?;
+    let result = header.get("result")?;
+    if result["ok"].as_bool() != Some(true) {
+        return None;
+    }
+    result.get("state").filter(|v| v.is_object()).cloned()
 }
 
 /// Inspect a processor packet to check whether an `open_image` / `open_project` / `new_project`
@@ -1549,5 +1966,244 @@ mod tests {
         pkt.extend_from_slice(&(hdr.len() as u32).to_le_bytes());
         pkt.extend_from_slice(&hdr);
         assert!(!packet_committed_replacement(&pkt));
+    }
+
+    #[test]
+    fn project_euxfel_snapshot_extraction_restore_and_access_pruning() {
+        // 1. take_project_euxfel strips internal projectEuxfel (even non-objects) while keeping trailing binary bytes.
+        let payload_snap = json!({
+            "version": 1,
+            "selectedConfig": 0,
+            "configCount": 2,
+            "configs": {
+                "0": {
+                    "active": {
+                        "displayPath": "/tmp/placeholder",
+                        "selectedSource": "VAREX::pixels",
+                        "frame": 0,
+                        "frames": 1
+                    },
+                    "meta": {
+                        "proposal": 11658,
+                        "run": 309,
+                        "data": "raw",
+                        "hasNextRun": false,
+                        "hasPrevRun": false
+                    }
+                }
+            }
+        });
+        let hdr = serde_json::to_vec(&json!({
+            "result": {
+                "ok": true,
+                "projectEuxfel": payload_snap,
+                "state": { "configurationIndex": 0, "configurationCount": 2 }
+            },
+            "buffers": []
+        }))
+        .unwrap();
+        let trailing = b"\x01\x02\x03\x04";
+        let mut pkt = Vec::new();
+        pkt.extend_from_slice(&(hdr.len() as u32).to_le_bytes());
+        pkt.extend_from_slice(&hdr);
+        pkt.extend_from_slice(trailing);
+
+        let (extracted, cleaned) = take_project_euxfel(&pkt);
+        assert_eq!(extracted, Some(payload_snap));
+        let cleaned_len = u32::from_le_bytes(cleaned[..4].try_into().unwrap()) as usize;
+        let cleaned_hdr: Value = serde_json::from_slice(&cleaned[4..4 + cleaned_len]).unwrap();
+        assert!(cleaned_hdr["result"].get("projectEuxfel").is_none());
+        assert_eq!(&cleaned[4 + cleaned_len..], trailing);
+        assert_eq!(
+            packet_state(&cleaned).unwrap()["configurationCount"],
+            json!(2)
+        );
+
+        // Non-object projectEuxfel must still be stripped from the outgoing packet.
+        let null_hdr = serde_json::to_vec(&json!({
+            "result": { "ok": true, "projectEuxfel": null },
+            "buffers": []
+        }))
+        .unwrap();
+        let mut null_pkt = Vec::new();
+        null_pkt.extend_from_slice(&(null_hdr.len() as u32).to_le_bytes());
+        null_pkt.extend_from_slice(&null_hdr);
+        let (null_extracted, null_cleaned) = take_project_euxfel(&null_pkt);
+        assert!(null_extracted.is_none());
+        let null_cleaned_len = u32::from_le_bytes(null_cleaned[..4].try_into().unwrap()) as usize;
+        let null_cleaned_hdr: Value =
+            serde_json::from_slice(&null_cleaned[4..4 + null_cleaned_len]).unwrap();
+        assert!(null_cleaned_hdr["result"].get("projectEuxfel").is_none());
+
+        // 2. restore_project_checked atomically verifies access off-lock, clamps out-of-range
+        // config indices, refreshes hasNextRun/hasPrevRun, enforces openedByPath dispatch, and
+        // rejects traversal / non-run paths like `/tmp`.
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "dioptas-euxfel-proj-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let allowed = tmp_dir.join("allowed");
+        let run_dir = allowed.join("p011658").join("raw").join("r0309");
+        let outside_dir = tmp_dir.join("outside").join("r0309");
+        std::fs::create_dir_all(&run_dir).unwrap();
+        std::fs::create_dir_all(&outside_dir).unwrap();
+
+        let bridge = EuxfelSessionBridge::new(
+            EuxfelConfig {
+                python: None,
+                worker_script: None,
+                enabled: true,
+            },
+            Some(allowed.clone()),
+        );
+        let gen0 = bridge.generation();
+        let active_meta = bridge.restore_project_checked(
+            gen0,
+            Some(&json!({
+                "version": 1,
+                "selectedConfig": 0,
+                "configCount": 5,
+                "configs": {
+                    "0": {
+                        "active": {
+                            "displayPath": run_dir.to_string_lossy(),
+                            "selectedSource": "VAREX::pixels",
+                            "frame": 0,
+                            "frames": 1
+                        },
+                        "meta": {
+                            "proposal": 999999,
+                            "run": 309,
+                            "data": "raw",
+                            "openedByPath": true,
+                            "hasNextRun": false,
+                            "hasPrevRun": false
+                        }
+                    },
+                    "1": {
+                        "active": {
+                            "displayPath": outside_dir.to_string_lossy(),
+                            "selectedSource": "JF::adc",
+                            "frame": 0,
+                            "frames": 1
+                        },
+                        "meta": {
+                            "proposal": 999998,
+                            "run": 309,
+                            "data": "proc",
+                            "openedByPath": true,
+                            "hasNextRun": false,
+                            "hasPrevRun": false
+                        }
+                    },
+                    "2": {
+                        "active": {
+                            "displayPath": run_dir.to_string_lossy(),
+                            "selectedSource": "OUT_OF_RANGE::pixels",
+                            "frame": 0,
+                            "frames": 1
+                        },
+                        "meta": {
+                            "proposal": 999999,
+                            "run": 309,
+                            "data": "raw",
+                            "openedByPath": true
+                        }
+                    }
+                }
+            })),
+            None,
+            0,
+            2,
+        );
+        assert!(active_meta.is_some());
+        assert_eq!(bridge.meta_for(0).unwrap()["hasNextRun"], json!(true));
+        assert_eq!(bridge.meta_for(0).unwrap()["hasPrevRun"], json!(true));
+        assert!(
+            bridge.meta_for(1).is_none(),
+            "dir outside --root must be pruned"
+        );
+        assert!(
+            bridge.meta_for(2).is_none(),
+            "config index >= count_after must be pruned"
+        );
+        assert_eq!(bridge.config_count(), 2);
+
+        // 3. Hardened access checks: reject `/tmp` (not a run dir) when root is None,
+        // reject `..` traversal, and enforce proposal dispatch when openedByPath is false.
+        let mut cache = HashMap::new();
+        assert!(!can_access_euxfel_config(
+            &ActiveEuxfel {
+                display_path: std::env::temp_dir().to_string_lossy().into_owned(),
+                selected_source: "A".into(),
+                frame: 0,
+                frames: 1,
+            },
+            &json!({ "openedByPath": true }),
+            None,
+            &mut cache,
+        ));
+        let traversal = format!("{}/../outside/r0309", allowed.to_string_lossy());
+        assert!(!can_access_euxfel_config(
+            &ActiveEuxfel {
+                display_path: traversal,
+                selected_source: "A".into(),
+                frame: 0,
+                frames: 1,
+            },
+            &json!({ "openedByPath": true }),
+            None,
+            &mut cache,
+        ));
+        // When openedByPath is false, a spoofed readable displayPath cannot bypass proposal lookup.
+        assert!(!can_access_euxfel_config(
+            &ActiveEuxfel {
+                display_path: run_dir.to_string_lossy().into_owned(),
+                selected_source: "A".into(),
+                frame: 0,
+                frames: 1,
+            },
+            &json!({ "proposal": 999999, "run": 309, "data": "raw", "openedByPath": false }),
+            Some(&allowed),
+            &mut cache,
+        ));
+        // sync_configuration_state prunes out-of-range configs too.
+        bridge.sync_configuration_state(0, 1);
+        assert_eq!(bridge.config_count(), 1);
+        assert!(bridge.meta_for(0).is_some());
+
+        // 4. Strict type normalization prevents Rust-vs-Python coercion mismatches
+        // (`openedByPath: 1`, `proposal: "999999"`, `r0000`, non-canonical `"+0"` keys).
+        assert_eq!(
+            parse_euxfel_display_path("/gpfs/exfel/exp/HED/202601/p011658/raw/r0000"),
+            None
+        );
+        let parsed = parse_snapshot_configs(
+            &json!({
+                "configs": {
+                    "+0": {
+                        "active": { "displayPath": run_dir.to_string_lossy(), "selectedSource": "X", "frame": 0, "frames": 1 },
+                        "meta": { "openedByPath": true }
+                    },
+                    "0": {
+                        "active": { "displayPath": run_dir.to_string_lossy(), "selectedSource": "V", "frame": 0, "frames": 1 },
+                        "meta": { "proposal": "999999", "run": "1", "openedByPath": 1, "data": "bogus" }
+                    }
+                }
+            }),
+            4,
+        );
+        assert_eq!(parsed.len(), 1);
+        let norm_meta = &parsed.get(&0).unwrap().meta;
+        assert_eq!(norm_meta["proposal"], Value::Null);
+        assert_eq!(norm_meta["run"], Value::Null);
+        assert_eq!(norm_meta["openedByPath"], json!(false));
+        assert_eq!(norm_meta["data"], json!("all"));
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }
