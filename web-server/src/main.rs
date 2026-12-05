@@ -336,6 +336,12 @@ impl SessionPool {
             } else if let Some(st) = recovered_state.as_ref() {
                 let _ = euxfel.restore_from_processor_state(st);
             }
+            if euxfel.has_any_config() {
+                let b = euxfel.clone();
+                let _ =
+                    tokio::task::spawn_blocking(move || b.prune_inaccessible_restored_configs())
+                        .await;
+            }
         }
         let live = Arc::new(LiveSession {
             processor,
@@ -2326,6 +2332,7 @@ async fn handle_socket(
                 // temporarily selects a companion configuration.
                 let needs_step_lock = replaces_image
                     || replaces_project
+                    || req.action == "save_project"
                     || is_config_cmd
                     || (!matches!(
                         req.action.as_str(),
@@ -2377,6 +2384,27 @@ async fn handle_socket(
                         None
                     };
                     let prev_cfg = euxfel_bridge_for_task.selected_config();
+                    let mut payload = payload;
+                    if req.action == "save_project"
+                        && let Some(obj) = payload.as_object_mut()
+                    {
+                        if euxfel_bridge_for_task.enabled() {
+                            let snap = euxfel_bridge_for_task
+                                .recovery_snapshot()
+                                .unwrap_or(Value::Null);
+                            obj.insert("euxfel".into(), snap);
+                        } else {
+                            obj.remove("euxfel");
+                        }
+                    } else if req.action == "open_project"
+                        && let Some(obj) = payload.as_object_mut()
+                    {
+                        if euxfel_bridge_for_task.enabled() {
+                            obj.insert("include_euxfel".into(), json!(true));
+                        } else {
+                            obj.remove("include_euxfel");
+                        }
+                    }
                     let mut packet = match session
                         .call(
                             &req.action,
@@ -2399,15 +2427,13 @@ async fn handle_socket(
                             .store(false, Ordering::Release);
                     }
                     if replaces_project && euxfel::packet_committed_replacement(&packet) {
+                        let (project_euxfel, cleaned_packet) = euxfel::take_project_euxfel(&packet);
+                        packet = cleaned_packet;
                         euxfel_bridge_for_task.clear_active();
-                        let active_after = if let Some((idx, count)) =
-                            euxfel::packet_configuration_state(&packet)
-                        {
-                            euxfel_bridge_for_task.sync_configuration_state(idx, count);
-                            idx
-                        } else {
-                            0
-                        };
+                        let (active_after, count_after) =
+                            euxfel::packet_configuration_state(&packet).unwrap_or((0, 1));
+                        euxfel_bridge_for_task.sync_configuration_state(active_after, count_after);
+                        let gen_after_clear = euxfel_bridge_for_task.generation();
                         if euxfel_bridge_for_task.has_worker() {
                             let b = euxfel_bridge_for_task.clone();
                             let _ = tokio::task::spawn_blocking(move || {
@@ -2419,8 +2445,28 @@ async fn handle_socket(
                             })
                             .await;
                         }
-                        packet =
-                            euxfel::inject_euxfel_metadata(&packet, Value::Null).unwrap_or(packet);
+                        let restored_meta =
+                            if req.action == "open_project" && euxfel_bridge_for_task.enabled() {
+                                let proc_state = euxfel::packet_state(&packet);
+                                let b = euxfel_bridge_for_task.clone();
+                                tokio::task::spawn_blocking(move || {
+                                    b.restore_project_checked(
+                                        gen_after_clear,
+                                        project_euxfel.as_ref(),
+                                        proc_state.as_ref(),
+                                        active_after,
+                                        count_after,
+                                    )
+                                })
+                                .await
+                                .ok()
+                                .flatten()
+                                .unwrap_or(Value::Null)
+                            } else {
+                                Value::Null
+                            };
+                        packet = euxfel::inject_euxfel_metadata(&packet, restored_meta)
+                            .unwrap_or(packet);
                     } else if replaces_image && euxfel::packet_committed_replacement(&packet) {
                         euxfel_bridge_for_task.clear_active_config();
                         if euxfel_bridge_for_task.has_worker() {
