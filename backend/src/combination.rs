@@ -698,7 +698,24 @@ impl Session {
             return Ok(());
         }
         let active = self.combination.patterns || self.combination.cakes;
-        if active && args["defer_integration"] == true {
+        let skip_combination_update = matches!(
+            action,
+            "state"
+                | "display_products"
+                | "pixel"
+                | "image_levels"
+                | "integration_phase_state"
+                | "integration_phase_guides"
+                | "map_display"
+                | "map_poll"
+                | "integration_autoprocess_poll"
+                | "save_project"
+                | "save_calibration"
+                | "save_distortion"
+        ) || (action == "mask_file" && args["save"] == true);
+        if skip_combination_update {
+            // Non-mutating and save commands must neither wipe nor recompute combination.
+        } else if active && args["defer_integration"] == true && self.pattern.is_none() {
             self.combination.pattern = None;
             self.combination.cake = None;
             self.combination.cake_values = None;
@@ -707,21 +724,7 @@ impl Session {
                 self.combination.pattern_inputs = None;
                 self.combination.cake_inputs = None;
             }
-        } else if active
-            && self.combination_state()["ready"] == true
-            && !matches!(
-                action,
-                "state"
-                    | "display_products"
-                    | "pixel"
-                    | "image_levels"
-                    | "integration_phase_state"
-                    | "integration_phase_guides"
-                    | "map_display"
-                    | "map_poll"
-                    | "integration_autoprocess_poll"
-            )
-        {
+        } else if active && self.combination_state()["ready"] == true {
             #[cfg(feature = "dioptrin")]
             self.refresh_combination()?;
             #[cfg(not(feature = "dioptrin"))]

@@ -1298,7 +1298,7 @@ impl Session {
         args: &Value,
         defer: bool,
     ) -> Result<Value, String> {
-        check_keys(args, &["polarization"])?;
+        check_keys(args, &["polarization", "defer_integration"])?;
         let image = self.image.as_ref().ok_or("Open a detector image first.")?;
         if !self.settings.calibrated {
             return Err("Calibrate or load a detector geometry before estimating rot3.".into());
@@ -1807,7 +1807,7 @@ impl Session {
         args: &Value,
         defer: bool,
     ) -> Result<Value, String> {
-        check_keys(args, &[])?;
+        check_keys(args, &["defer_integration"])?;
         let pending = self
             .pending_distortion
             .clone()

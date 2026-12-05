@@ -340,6 +340,11 @@ impl Session {
             self.control.request_cake(true);
             self.control.request_calibration_rings(true);
         }
+        if let Some(defer_value) = request.payload.get("defer_integration")
+            && !defer_value.is_boolean()
+        {
+            return Reply::error("Defer integration must be true or false.");
+        }
         let read_only = matches!(
             request.action.as_str(),
             "state"
@@ -815,7 +820,7 @@ impl Session {
                 return Ok(self.snapshot(true));
             }
             "reset_calibration" => {
-                check_keys(args, &[])?;
+                check_keys(args, &["defer_integration"])?;
                 self.reset_detector_state()?;
                 self.calculate(defer)?;
                 self.revision += 1;
