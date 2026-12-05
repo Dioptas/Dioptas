@@ -1703,6 +1703,267 @@ class TestEuxfelWorker(unittest.TestCase):
                 ew.extra_data = orig_ed
                 ew._find_proposal_dir = orig_find
 
+    def test_multi_config_missing_source_partial_sync_cross_data_type_and_warnings(self) -> None:
+        tids_500 = [1000, 1001, 1002]
+        tids_525 = [2000, 2001, 2002]
+        tids_526 = [3000, 3001]
+        tids_530 = [4000, 4001, 4002]
+
+        varex_ds = "HED_EXP_VAREX/CAM/1:daqOutput::data.image.pixels"
+        jf_ds = "HED_IA1_JF500K3/CORR/JNGFR03:daqOutput::data.adc"
+
+        def _make_raw(tids, val):
+            arr = np.full((len(tids), 16, 16), val, dtype=np.uint16)
+            kd = _FakeKeyData(tids, arr, (16, 16))
+            kd.dtype = np.uint16
+            return _FakeRun(
+                instrument={"HED_EXP_VAREX/CAM/1:daqOutput": {"data.image.pixels": kd}},
+                control={},
+            )
+
+        def _make_proc(tids, val):
+            arr = np.full((len(tids), 1, 16, 32), val, dtype=np.float32)
+            kd = _FakeKeyData(tids, arr, (1, 16, 32))
+            kd.dtype = np.float32
+            return _FakeRun(
+                instrument={"HED_IA1_JF500K3/CORR/JNGFR03:daqOutput": {"data.adc": kd}},
+                control={},
+            )
+
+        def _make_all(tids, v_val, j_val):
+            instr = {}
+            if v_val is not None:
+                arr = np.full((len(tids), 16, 16), v_val, dtype=np.uint16)
+                kd = _FakeKeyData(tids, arr, (16, 16))
+                kd.dtype = np.uint16
+                instr["HED_EXP_VAREX/CAM/1:daqOutput"] = {"data.image.pixels": kd}
+            if j_val is not None:
+                arr = np.full((len(tids), 1, 16, 32), j_val, dtype=np.float32)
+                kd = _FakeKeyData(tids, arr, (1, 16, 32))
+                kd.dtype = np.float32
+                instr["HED_IA1_JF500K3/CORR/JNGFR03:daqOutput"] = {"data.adc": kd}
+            return _FakeRun(instrument=instr, control={})
+
+        def _make_other_only(tids):
+            arr = np.full((len(tids), 16, 16), 7, dtype=np.uint16)
+            kd = _FakeKeyData(tids, arr, (16, 16))
+            kd.dtype = np.uint16
+            return _FakeRun(
+                instrument={"HED_EXP_OTHER/CAM/9:daqOutput": {"data.image.pixels": kd}},
+                control={},
+            )
+
+        runs_by_mode = {
+            (500, "raw"): _make_raw(tids_500, 100),
+            (500, "proc"): _make_proc(tids_500, 10.0),
+            (500, "all"): _make_all(tids_500, 100, 10.0),
+            # Run 525: raw Varex ONLY (no proc Jungfrau!)
+            (525, "raw"): _make_raw(tids_525, 250),
+            (525, "all"): _make_all(tids_525, 250, None),
+            # Run 526: unrelated detector only (neither Varex nor Jungfrau!)
+            (526, "raw"): _make_other_only(tids_526),
+            (526, "all"): _make_other_only(tids_526),
+            # Run 530: BOTH Varex and Jungfrau back!
+            (530, "raw"): _make_raw(tids_530, 300),
+            (530, "proc"): _make_proc(tids_530, 30.0),
+            (530, "all"): _make_all(tids_530, 300, 30.0),
+        }
+
+        def _fake_open_run(proposal, run, data="all"):
+            key = (run, data)
+            if key not in runs_by_mode:
+                raise FileNotFoundError(f"No {data} directory for r{run:04d}")
+            return runs_by_mode[key]
+
+        with tempfile.TemporaryDirectory() as tmp:
+            prop_dir = Path(tmp) / "p009999"
+            for r in (500, 525, 526, 530):
+                (prop_dir / "raw" / f"r{r:04d}").mkdir(parents=True, exist_ok=True)
+                (prop_dir / "raw" / f"r{r:04d}" / f"RAW-R{r:04d}-VAREX1-S00000.h5").write_bytes(b"x")
+            for r in (500, 530):
+                (prop_dir / "proc" / f"r{r:04d}").mkdir(parents=True, exist_ok=True)
+                (prop_dir / "proc" / f"r{r:04d}" / f"CORR-R{r:04d}-JNGFR03-S00000.h5").write_bytes(b"x")
+
+            orig_ed = ew.extra_data
+            orig_find = ew._find_proposal_dir
+            ew.extra_data = types.SimpleNamespace(
+                __version__="test",
+                by_id=type("_ById", (), {"__getitem__": staticmethod(lambda ids: ids)})(),
+                open_run=_fake_open_run,
+                RunDirectory=lambda path: runs_by_mode[(500, "all")],
+            )
+            ew._find_proposal_dir = lambda _p: prop_dir
+            session = ew.EuxfelSession()
+            try:
+                # 1. Config 0 opens Run 500 in data="raw" (Varex), Config 1 opens Run 500 in data="proc" (Jungfrau).
+                r0 = session.handle(
+                    {
+                        "op": "open_run",
+                        "proposal": 9999,
+                        "run": 500,
+                        "data": "raw",
+                        "source": varex_ds,
+                        "activeConfig": 0,
+                    }
+                )
+                self.assertTrue(r0["ok"])
+                session.handle({"op": "sync_config", "action": "add", "fromIndex": 0, "newIndex": 1})
+                r1 = session.handle(
+                    {
+                        "op": "open_run",
+                        "proposal": 9999,
+                        "run": 500,
+                        "data": "proc",
+                        "source": jf_ds,
+                        "activeConfig": 1,
+                    }
+                )
+                self.assertTrue(r1["ok"])
+
+                # 1b. Same-run frame stepping on Config 1 (proc) syncs Config 0 (raw) cleanly
+                #     with no false warnings, and switching back to Config 0 reopens raw cleanly.
+                step_same_run = session.handle({"op": "get_frame", "frame": 1, "activeConfig": 1})
+                self.assertTrue(step_same_run["ok"])
+                self.assertEqual(len(step_same_run.get("companionFrames", [])), 1)
+                self.assertEqual(step_same_run["companionFrames"][0]["configIndex"], 0)
+                self.assertEqual(step_same_run.get("companionWarnings", []), [])
+                session.handle({"op": "sync_config", "action": "select", "index": 0})
+                c0_step = session.handle({"op": "get_frame", "frame": 2, "activeConfig": 0})
+                self.assertTrue(c0_step["ok"])
+                self.assertEqual(c0_step["selectedSource"], varex_ds)
+
+                # 1c. Opening raw-only Run 525 from Config 1 (data="proc") falls back to sync
+                #     Config 0 (Varex) while preserving Config 0's data_type="raw" and existing run_dir.
+                session.handle({"op": "sync_config", "action": "select", "index": 1})
+                r525_from_proc = session.handle(
+                    {
+                        "op": "open_run",
+                        "proposal": 9999,
+                        "run": 525,
+                        "data": "proc",
+                        "source": jf_ds,
+                        "activeConfig": 1,
+                    }
+                )
+                self.assertTrue(r525_from_proc["ok"])
+                self.assertTrue(r525_from_proc.get("keepActiveImage"))
+                self.assertEqual(len(r525_from_proc.get("companionFrames", [])), 1)
+                self.assertEqual(session.config_states[0]["data_type"], "raw")
+                self.assertTrue(Path(session.config_states[0]["run_dir"]).is_dir())
+                self.assertIn(525, [r["run"] for r in session.sibling_runs])
+
+                # 2. From Config 0 (data="raw"), opening Run 530 lazily opens proc to sync Config 1 (Jungfrau)!
+                session.handle({"op": "sync_config", "action": "select", "index": 0})
+                r530_from_raw = session.handle(
+                    {
+                        "op": "open_run",
+                        "proposal": 9999,
+                        "run": 530,
+                        "data": "raw",
+                        "source": varex_ds,
+                    }
+                )
+                self.assertTrue(r530_from_raw["ok"])
+                self.assertEqual(len(r530_from_raw.get("companionFrames", [])), 1)
+                c1_530 = r530_from_raw["companionFrames"][0]
+                self.assertEqual(c1_530["configIndex"], 1)
+                self.assertEqual(c1_530["selectedSource"], jf_ds)
+                self.assertAlmostEqual(float(np.load(c1_530["dataPath"])[0, 0]), 30.0, places=2)
+
+                # 3. Switch to Config 1 (Jungfrau on Run 500/all) and step to Run 525 (Varex only, NO Jungfrau):
+                #    Config 1 keeps its image cleanly (keepActiveImage=True), Config 0 (Varex) syncs to Run 525,
+                #    and a clear warning is reported.
+                r500_all = session.handle(
+                    {
+                        "op": "open_run",
+                        "proposal": 9999,
+                        "run": 500,
+                        "data": "all",
+                        "source": jf_ds,
+                        "activeConfig": 1,
+                    }
+                )
+                self.assertTrue(r500_all["ok"])
+                step_525 = session.handle({"op": "step_run", "direction": 1, "activeConfig": 1})
+                self.assertTrue(step_525["ok"])
+                self.assertTrue(step_525.get("keepActiveImage"))
+                self.assertEqual(len(step_525.get("companionFrames", [])), 1)
+                self.assertEqual(step_525["companionFrames"][0]["configIndex"], 0)
+                self.assertEqual(step_525["companionFrames"][0]["euxfel"]["run"], 525)
+                self.assertAlmostEqual(
+                    float(np.load(step_525["companionFrames"][0]["dataPath"])[0, 0]), 250.0, places=2
+                )
+                self.assertTrue(step_525.get("companionWarnings"))
+                self.assertIn("kept r0500", step_525["companionWarnings"][0])
+                # Config 1 saved run stays truthfully at 500 while Config 0 moved to 525.
+                self.assertEqual(session.config_states[1]["run_number"], 500)
+                self.assertEqual(session.config_states[0]["run_number"], 525)
+
+                # 4. Stepping +1 again from Config 1 advances from browse cursor 525 -> 526 (neither detector present!):
+                #    must fail cleanly without corrupting Config 0 (525) or Config 1 (500).
+                step_526 = session.handle({"op": "step_run", "direction": 1, "activeConfig": 1})
+                self.assertFalse(step_526["ok"])
+                self.assertIn("r0526", step_526["error"])
+                self.assertEqual(session.config_states[0]["run_number"], 525)
+                self.assertEqual(session.config_states[1]["run_number"], 500)
+
+                # 5. Jumping to Run 530 from Config 1 restores BOTH Config 1 (Jungfrau) and Config 0 (Varex)
+                #    and clears the browse cursor.
+                r530 = session.handle(
+                    {
+                        "op": "open_run",
+                        "proposal": 9999,
+                        "run": 530,
+                        "data": "all",
+                        "source": jf_ds,
+                        "activeConfig": 1,
+                    }
+                )
+                self.assertTrue(r530["ok"])
+                self.assertFalse(r530.get("keepActiveImage", False))
+                self.assertEqual(r530["euxfel"]["run"], 530)
+                self.assertEqual(len(r530.get("companionFrames", [])), 1)
+                self.assertEqual(r530["companionFrames"][0]["euxfel"]["run"], 530)
+                self.assertNotIn(1, session._browse_run_cursor)
+
+                # 6. Same-run frame stepping surfaces companion read failures via companionWarnings
+                #    instead of silently swallowing them.
+                orig_read = session._read_frame
+                call_n = {"count": 0}
+
+                def _fail_second_read(idx):
+                    call_n["count"] += 1
+                    if call_n["count"] == 2:
+                        raise RuntimeError("corrupt companion train")
+                    return orig_read(idx)
+
+                session._read_frame = _fail_second_read
+                try:
+                    step_frame = session.handle({"op": "get_frame", "frame": 1, "activeConfig": 1})
+                finally:
+                    session._read_frame = orig_read
+                self.assertTrue(step_frame["ok"])
+                self.assertEqual(step_frame.get("companionFrames", []), [])
+                self.assertTrue(step_frame.get("companionWarnings"))
+                self.assertIn("corrupt companion train", step_frame["companionWarnings"][0])
+                self.assertIn("corrupt companion train", step_frame["euxfel"]["companionWarnings"][0])
+
+                # 7. Opening a run whose proc directory is missing in single-config proc mode returns
+                #    a clean friendly error instead of raising FileNotFoundError.
+                solo = ew.EuxfelSession()
+                try:
+                    missing_proc = solo.handle(
+                        {"op": "open_run", "proposal": 9999, "run": 525, "data": "proc"}
+                    )
+                    self.assertFalse(missing_proc["ok"])
+                    self.assertIn("No processed (proc) data found", missing_proc["error"])
+                finally:
+                    solo.cleanup()
+            finally:
+                session.cleanup()
+                ew.extra_data = orig_ed
+                ew._find_proposal_dir = orig_find
+
 
 if __name__ == "__main__":
     unittest.main()

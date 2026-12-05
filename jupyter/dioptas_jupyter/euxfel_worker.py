@@ -1170,6 +1170,7 @@ class EuxfelSession:
         self.total_shots: int = 0
         self.current_frame: int = 0
         self.sibling_runs: list[dict[str, Any]] = []
+        self._browse_run_cursor: dict[int, tuple[int | None, str, int]] = {}
         self._inspect_cache: tuple[tuple[Any, ...], float, dict[str, Any]] | None = None
 
     def _snapshot_state(self) -> dict[str, Any]:
@@ -1205,6 +1206,7 @@ class EuxfelSession:
             "_shot_check_cache": dict(self._shot_check_cache),
             "_frame_cache": dict(self._frame_cache),
             "active_config": self.active_config,
+            "_browse_run_cursor": dict(self._browse_run_cursor),
             "config_states": {
                 k: {
                     **v,
@@ -1247,6 +1249,7 @@ class EuxfelSession:
         self._shot_check_cache = snap["_shot_check_cache"]
         self._frame_cache = snap["_frame_cache"]
         self.active_config = snap["active_config"]
+        self._browse_run_cursor = dict(snap.get("_browse_run_cursor", {}))
         self.config_states = snap["config_states"]
 
     def _save_active_config(self, *, force_run: bool = False) -> None:
@@ -1314,15 +1317,65 @@ class EuxfelSession:
                 return True
         return False
 
+    def _has_other_euxfel_configs(self) -> bool:
+        return any(
+            idx != self.active_config and bool(cfg.get("selected_source"))
+            for idx, cfg in self.config_states.items()
+        )
+
+    @staticmethod
+    def _format_kept_run(run_num: Any) -> str:
+        try:
+            if run_num is not None:
+                return f"kept r{int(run_num):04d}"
+        except (TypeError, ValueError):
+            pass
+        return "kept previous image"
+
+    def _alt_data_type_for_companion(
+        self, cfg: dict[str, Any], loaded_data_type: str
+    ) -> str | None:
+        if loaded_data_type == "all":
+            return None
+        cfg_dtype = str(cfg.get("data_type") or "all")
+        cfg_src = str(cfg.get("selected_source") or "").upper()
+        needs_proc = bool(
+            cfg.get("locked_calibrated")
+            or "CORR" in cfg_src
+            or "JNGFR" in cfg_src
+            or "__LAZY_PROC__" in cfg_src
+            or cfg_dtype == "proc"
+        )
+        if loaded_data_type == "raw" and (needs_proc or cfg_dtype in ("proc", "all")):
+            return "proc"
+        if loaded_data_type == "proc" and (not needs_proc or cfg_dtype in ("raw", "all")):
+            return "raw"
+        return None
+
     def _config_matches_loaded_run(self, cfg: dict[str, Any]) -> bool:
         if self.run_obj is None:
             return False
         if self.proposal is not None:
-            return (
+            same_run = (
                 cfg.get("proposal") == self.proposal
                 and cfg.get("run_number") == self.run_number
             )
-        return self.run_dir is not None and cfg.get("run_dir") == str(self.run_dir)
+        else:
+            same_run = self.run_dir is not None and cfg.get("run_dir") == str(self.run_dir)
+        if not same_run:
+            return False
+        cfg_dtype = str(cfg.get("data_type") or "")
+        if (
+            self._loaded_data_type != "all"
+            and cfg_dtype
+            and cfg_dtype != self._loaded_data_type
+        ):
+            return False
+        cfg_src = str(cfg.get("selected_source") or "")
+        if cfg_src and not any(s["dataset"] == cfg_src for s in self.sources):
+            if not (self._loaded_data_type == "raw" and self.data_type == "all"):
+                return False
+        return True
 
     def _clear_active_detector_fields(self) -> None:
         self.selected_source = ""
@@ -1378,6 +1431,12 @@ class EuxfelSession:
             return [], []
 
         saved_active = {
+            "run_obj": self.run_obj,
+            "data_type": self.data_type,
+            "_loaded_data_type": self._loaded_data_type,
+            "sources": self.sources,
+            "empty_sources": self.empty_sources,
+            "pp_channels": self.pp_channels,
             "selected_source": self.selected_source,
             "detector_lock": self.detector_lock,
             "locked_label": self.locked_label,
@@ -1391,11 +1450,51 @@ class EuxfelSession:
             "pp_no_shots": self.pp_no_shots,
             "shot_checks_by_tid": dict(self.shot_checks_by_tid),
             "current_frame": self.current_frame,
+            "_dark_cache": self._dark_cache,
+            "_average_cache": self._average_cache,
+            "_shot_check_cache": self._shot_check_cache,
+            "_frame_cache": self._frame_cache,
         }
-        real_active = [s for s in self.sources if not s.get("lazyProc")]
+        base_run_obj = self.run_obj
+        base_data_type = self.data_type
+        base_loaded_data_type = self._loaded_data_type
+        base_sources = self.sources
+        base_empty_sources = self.empty_sources
+        base_pp_channels = self.pp_channels
+        real_active = [s for s in base_sources if not s.get("lazyProc")]
         companions: list[dict[str, Any]] = []
         warnings: list[str] = []
         cur_run_dir = str(self.run_dir) if self.run_dir else None
+        # Lazily opened alternate data_type runs (e.g. proc when active config is raw-only).
+        alt_runs: dict[str, tuple[Any, list[dict[str, Any]], list[dict[str, Any]], list[str]] | None] = {}
+
+        def _get_alt_run(alt_dtype: str) -> tuple[Any, list[dict[str, Any]], list[dict[str, Any]], list[str]] | None:
+            if alt_dtype in alt_runs:
+                return alt_runs[alt_dtype]
+            if self.proposal is None or self.run_number is None:
+                alt_runs[alt_dtype] = None
+                return None
+            try:
+                alt_obj = _open_extra_data_run(
+                    int(self.proposal),
+                    int(self.run_number),
+                    alt_dtype,
+                    self.proposal_dir,
+                )
+            except Exception:
+                alt_runs[alt_dtype] = None
+                return None
+            try:
+                alt_active, alt_empty, alt_pp_pri, alt_pp_oth = _discover_sources_from_run(
+                    alt_obj, data_type=alt_dtype, include_pp=True
+                )
+                entry = (alt_obj, alt_active, alt_empty, alt_pp_pri + alt_pp_oth[:120])
+                alt_runs[alt_dtype] = entry
+                return entry
+            except Exception:
+                _close_run_obj(alt_obj)
+                alt_runs[alt_dtype] = None
+                return None
 
         try:
             for cfg_idx in other_indices:
@@ -1419,19 +1518,86 @@ class EuxfelSession:
                     if not (same_prop_run or same_dir):
                         continue
 
+                use_run_obj = base_run_obj
+                use_sources = base_sources
+                use_empty_sources = base_empty_sources
+                use_pp_channels = base_pp_channels
+                use_loaded_dtype = base_loaded_data_type
+                use_cfg_dtype = base_data_type
+                using_alt_run = False
+
                 src_meta = next((s for s in real_active if s["dataset"] == cfg_src), None)
+                if src_meta is None:
+                    alt_dtype = self._alt_data_type_for_companion(cfg, base_loaded_data_type)
+                    if alt_dtype:
+                        alt_entry = _get_alt_run(alt_dtype)
+                        if alt_entry is not None:
+                            alt_obj, alt_active, alt_empty, alt_pp = alt_entry
+                            alt_real = [s for s in alt_active if not s.get("lazyProc")]
+                            alt_match = next(
+                                (s for s in alt_real if s["dataset"] == cfg_src), None
+                            )
+                            if alt_match is not None:
+                                src_meta = alt_match
+                                use_run_obj = alt_obj
+                                use_sources = alt_active
+                                use_empty_sources = alt_empty
+                                use_pp_channels = alt_pp
+                                use_loaded_dtype = alt_dtype
+                                use_cfg_dtype = alt_dtype
+                                using_alt_run = True
+                            elif any(s["dataset"] == cfg_src for s in alt_empty):
+                                use_empty_sources = alt_empty
+
                 if src_meta is None:
                     if not cfg.get("detector_lock", True) and real_active:
                         src_meta = real_active[0]
                     else:
-                        if not require_same_run:
-                            lbl = str(cfg.get("locked_label") or cfg_src)
+                        lbl = str(cfg.get("locked_label") or cfg_src)
+                        kept = self._format_kept_run(cfg.get("run_number"))
+                        if any(s["dataset"] == cfg_src for s in use_empty_sources):
                             warnings.append(
-                                f"Config {cfg_idx + 1} ({lbl}): not in {self.display_label} (kept previous image)"
+                                f"Config {cfg_idx + 1} ({lbl}): 0 frames in {self.display_label} ({kept})"
+                            )
+                        else:
+                            warnings.append(
+                                f"Config {cfg_idx + 1} ({lbl}): not in {self.display_label} ({kept})"
                             )
                         continue
 
+                if not using_alt_run:
+                    saved_dtype = str(cfg.get("data_type") or "")
+                    is_cal = bool(src_meta.get("calibrated", False))
+                    if base_loaded_data_type == "all":
+                        if saved_dtype == "all":
+                            use_cfg_dtype = "all"
+                        elif saved_dtype == "raw" and not is_cal:
+                            use_cfg_dtype = "raw"
+                        elif saved_dtype == "proc" and is_cal:
+                            use_cfg_dtype = "proc"
+                        else:
+                            use_cfg_dtype = "all"
+                    else:
+                        use_cfg_dtype = base_loaded_data_type
+
                 try:
+                    self.run_obj = use_run_obj
+                    self.sources = use_sources
+                    self.empty_sources = use_empty_sources
+                    self.pp_channels = use_pp_channels
+                    self._loaded_data_type = use_loaded_dtype
+                    self.data_type = use_cfg_dtype
+                    if using_alt_run:
+                        self._dark_cache = {}
+                        self._average_cache = {}
+                        self._shot_check_cache = {}
+                        self._frame_cache = {}
+                    else:
+                        self._dark_cache = saved_active["_dark_cache"]
+                        self._average_cache = saved_active["_average_cache"]
+                        self._shot_check_cache = saved_active["_shot_check_cache"]
+                        self._frame_cache = saved_active["_frame_cache"]
+
                     self._apply_saved_config_fields(cfg)
                     if require_same_run:
                         # Stepping to a specific frame/shot on the active config also exits
@@ -1451,10 +1617,10 @@ class EuxfelSession:
                         self.pp_config["channel"] = self.pp_channels[0]
                     self._rebuild_frame_index()
                     if not self.frame_entries:
-                        if not require_same_run:
-                            warnings.append(
-                                f"Config {cfg_idx + 1} ({self.locked_label}): 0 frames in {self.display_label}"
-                            )
+                        kept = self._format_kept_run(cfg.get("run_number"))
+                        warnings.append(
+                            f"Config {cfg_idx + 1} ({self.locked_label}): 0 frames in {self.display_label} ({kept})"
+                        )
                         continue
                     matched_idx = self._find_frame_for_train(
                         target_tid,
@@ -1465,6 +1631,15 @@ class EuxfelSession:
                     comp_reply = self._read_frame(matched_idx)
                     comp_reply["configIndex"] = cfg_idx
                     companions.append(comp_reply)
+                    self._browse_run_cursor.pop(cfg_idx, None)
+                    comp_run_dir = cur_run_dir
+                    if self.proposal_dir is not None and self.run_number is not None:
+                        sub_pref = ("raw", "proc") if use_cfg_dtype == "raw" else ("proc", "raw")
+                        for sub in sub_pref:
+                            cand_dir = self.proposal_dir / sub / f"r{int(self.run_number):04d}"
+                            if cand_dir.is_dir():
+                                comp_run_dir = str(cand_dir)
+                                break
                     self.config_states[cfg_idx] = {
                         "selected_source": self.selected_source,
                         "detector_lock": self.detector_lock,
@@ -1477,14 +1652,22 @@ class EuxfelSession:
                         "current_frame": self.current_frame,
                         "proposal": self.proposal,
                         "run_number": self.run_number,
-                        "data_type": self.data_type,
-                        "run_dir": cur_run_dir,
+                        "data_type": use_cfg_dtype,
+                        "run_dir": comp_run_dir,
                     }
                 except Exception as exc:
-                    if not require_same_run:
-                        lbl = str(cfg.get("locked_label") or cfg_src)
-                        warnings.append(f"Config {cfg_idx + 1} ({lbl}): {exc}")
+                    lbl = str(cfg.get("locked_label") or cfg_src)
+                    warnings.append(f"Config {cfg_idx + 1} ({lbl}): {exc}")
         finally:
+            for entry in alt_runs.values():
+                if entry is not None:
+                    _close_run_obj(entry[0])
+            self.run_obj = saved_active["run_obj"]
+            self.data_type = saved_active["data_type"]
+            self._loaded_data_type = saved_active["_loaded_data_type"]
+            self.sources = saved_active["sources"]
+            self.empty_sources = saved_active["empty_sources"]
+            self.pp_channels = saved_active["pp_channels"]
             self.selected_source = saved_active["selected_source"]
             self.detector_lock = saved_active["detector_lock"]
             self.locked_label = saved_active["locked_label"]
@@ -1498,6 +1681,10 @@ class EuxfelSession:
             self.pp_no_shots = saved_active["pp_no_shots"]
             self.shot_checks_by_tid = saved_active["shot_checks_by_tid"]
             self.current_frame = saved_active["current_frame"]
+            self._dark_cache = saved_active["_dark_cache"]
+            self._average_cache = saved_active["_average_cache"]
+            self._shot_check_cache = saved_active["_shot_check_cache"]
+            self._frame_cache = saved_active["_frame_cache"]
 
         return companions, warnings
 
@@ -1551,6 +1738,11 @@ class EuxfelSession:
             for k, v in self.config_states.items():
                 shifted[k - 1 if k > rem_idx else k] = v
             self.config_states = shifted
+            self._browse_run_cursor.pop(rem_idx, None)
+            self._browse_run_cursor = {
+                (k - 1 if k > rem_idx else k): v
+                for k, v in self._browse_run_cursor.items()
+            }
             self.active_config = new_idx
             cfg = self.config_states.get(new_idx)
             if cfg is not None:
@@ -1573,11 +1765,13 @@ class EuxfelSession:
         if action == "clear_config":
             idx = int(req.get("index", self.active_config))
             self.config_states.pop(idx, None)
+            self._browse_run_cursor.pop(idx, None)
             if idx == self.active_config:
                 self._clear_active_detector_fields()
             return {"ok": True, "activeConfig": self.active_config}
         if action == "clear_all":
             self.config_states.clear()
+            self._browse_run_cursor.clear()
             self.active_config = int(req.get("activeConfig", 0))
             self._clear_active_detector_fields()
             return {"ok": True, "activeConfig": self.active_config}
@@ -3036,43 +3230,88 @@ class EuxfelSession:
                 )
             )
             opened_fast_raw = False
-            if prefer_raw_fast:
-                try:
-                    run_obj = extra_data.open_run(proposal=prop_int, run=run_int, data="raw")
-                    opened_fast_raw = True
-                except Exception:
+            fallback_opened = False
+            new_display_label = f"p{prop_int:06d} / r{run_int:04d} ({data_type})"
+            try:
+                if prefer_raw_fast:
+                    try:
+                        run_obj = extra_data.open_run(proposal=prop_int, run=run_int, data="raw")
+                        opened_fast_raw = True
+                    except Exception:
+                        run_obj = _open_extra_data_run(prop_int, run_int, data_type, prop_dir)
+                else:
                     run_obj = _open_extra_data_run(prop_int, run_int, data_type, prop_dir)
-            else:
-                run_obj = _open_extra_data_run(prop_int, run_int, data_type, prop_dir)
+            except Exception as open_exc:
+                # If a single-side data mode (e.g. proc) doesn't exist yet for this run
+                # while companion configurations exist (e.g. raw Varex), fall back to
+                # opening data="all" so companions can still sync cleanly.
+                if (
+                    data_type != "all"
+                    and req.get("_syncCompanions", True)
+                    and self._has_other_euxfel_configs()
+                    and not requested_detector_early
+                ):
+                    try:
+                        run_obj = _open_extra_data_run(prop_int, run_int, "all", prop_dir)
+                        fallback_opened = True
+                    except Exception:
+                        fallback_opened = False
+                if not fallback_opened:
+                    if (
+                        data_type == "proc"
+                        and prop_dir is not None
+                        and (prop_dir / "raw" / f"r{run_int:04d}").is_dir()
+                    ):
+                        return {
+                            "ok": False,
+                            "error": (
+                                f"No processed (proc) data found for p{prop_int:06d} / r{run_int:04d}. "
+                                "Try switching Data to 'all' or 'raw'."
+                            ),
+                        }
+                    return {
+                        "ok": False,
+                        "error": f"Could not open {new_display_label}: {open_exc}",
+                    }
             new_proposal: int | None = prop_int
             new_proposal_dir: Path | None = prop_dir
             new_run_number: int | None = run_int
             new_data_type = data_type
+            eff_dir_dtype = "all" if fallback_opened else data_type
             if prop_dir:
-                sub = "raw" if data_type == "raw" else "proc"
+                sub = "raw" if eff_dir_dtype == "raw" else "proc"
                 cand = prop_dir / sub / f"r{run_int:04d}"
-                if not cand.is_dir() and data_type == "all":
+                if not cand.is_dir() and eff_dir_dtype == "all":
                     cand = prop_dir / "raw" / f"r{run_int:04d}"
                 new_run_dir: Path | None = cand
-                new_sibling_runs = self._get_cached_proposal_runs(prop_dir, data_type)
+                new_sibling_runs = self._get_cached_proposal_runs(prop_dir, eff_dir_dtype)
             else:
                 new_run_dir = None
                 new_sibling_runs = []
-            new_display_label = f"p{prop_int:06d} / r{run_int:04d} ({data_type})"
         elif path:
             opened_fast_raw = False
+            fallback_opened = False
             run_path = Path(path)
             if not _validate_within_root(run_path, root):
                 return _forbidden_reply()
-            run_obj = extra_data.RunDirectory(str(run_path))
-            new_run_dir = run_path
-            m = _RUN_RE.match(run_path.name)
-            new_run_number = int(m.group(1)) if m else None
             new_data_type = (
                 run_path.parent.name
                 if run_path.parent.name in ("proc", "raw")
                 else data_type
             )
+            new_display_label = (
+                f"{run_path.parent.parent.name}/{run_path.name} ({new_data_type})"
+            )
+            try:
+                run_obj = extra_data.RunDirectory(str(run_path))
+            except Exception as open_exc:
+                return {
+                    "ok": False,
+                    "error": f"Could not open {new_display_label}: {open_exc}",
+                }
+            new_run_dir = run_path
+            m = _RUN_RE.match(run_path.name)
+            new_run_number = int(m.group(1)) if m else None
             inferred_prop = (
                 int(proposal)
                 if proposal is not None
@@ -3085,9 +3324,6 @@ class EuxfelSession:
                 else None
             )
             new_sibling_runs = _list_runs_in_dir(run_path.parent)
-            new_display_label = (
-                f"{run_path.parent.parent.name}/{run_path.name} ({new_data_type})"
-            )
         else:
             return {
                 "ok": False,
@@ -3096,7 +3332,11 @@ class EuxfelSession:
 
         # Discover sources on the candidate run BEFORE mutating active session state
         # so a missing locked detector never corrupts or clears the currently open run.
-        loaded_data_type = "raw" if opened_fast_raw else new_data_type
+        loaded_data_type = (
+            "raw"
+            if opened_fast_raw
+            else ("all" if fallback_opened else new_data_type)
+        )
         try:
             active, empty_xrd, pp_priority, pp_other = _discover_sources_from_run(
                 run_obj, data_type=loaded_data_type, include_pp=True
@@ -3145,6 +3385,51 @@ class EuxfelSession:
             _close_run_obj(run_obj)
             raise
 
+        if (
+            not active
+            and not fallback_opened
+            and new_data_type != "all"
+            and new_proposal is not None
+            and new_run_number is not None
+            and req.get("_syncCompanions", True)
+            and self._has_other_euxfel_configs()
+            and not str(req.get("detector") or "").strip()
+        ):
+            try:
+                alt_all_run = _open_extra_data_run(
+                    new_proposal, new_run_number, "all", new_proposal_dir
+                )
+            except Exception:
+                alt_all_run = None
+            if alt_all_run is not None:
+                try:
+                    alt_active, alt_empty, alt_pp_pri, alt_pp_oth = _discover_sources_from_run(
+                        alt_all_run, data_type="all", include_pp=True
+                    )
+                    if alt_active:
+                        _close_run_obj(run_obj)
+                        run_obj = alt_all_run
+                        fallback_opened = True
+                        loaded_data_type = "all"
+                        active, empty_xrd, pp_priority, pp_other = (
+                            alt_active,
+                            alt_empty,
+                            alt_pp_pri,
+                            alt_pp_oth,
+                        )
+                        if new_proposal_dir is not None:
+                            cand = new_proposal_dir / "proc" / f"r{new_run_number:04d}"
+                            if not cand.is_dir():
+                                cand = new_proposal_dir / "raw" / f"r{new_run_number:04d}"
+                            new_run_dir = cand
+                            new_sibling_runs = self._get_cached_proposal_runs(
+                                new_proposal_dir, "all"
+                            )
+                    else:
+                        _close_run_obj(alt_all_run)
+                except Exception:
+                    _close_run_obj(alt_all_run)
+
         if not active:
             _close_run_obj(run_obj)
             extra_hint = ""
@@ -3164,6 +3449,132 @@ class EuxfelSession:
         )
         strict_source = bool(req.get("strictSource", effective_lock))
         real_active = [s for s in active if not s.get("lazyProc")]
+
+        def _try_companion_only_open(
+            missing_src: str, missing_label: str
+        ) -> dict[str, Any] | None:
+            if not req.get("_syncCompanions", True) or not self._has_other_euxfel_configs():
+                return None
+            snap_comp = self._snapshot_state()
+            old_run_comp = self.run_obj
+            saved_active_cfg = snap_comp["config_states"].get(self.active_config)
+            try:
+                self.proposal = new_proposal
+                self.proposal_dir = new_proposal_dir
+                self.run_number = new_run_number
+                self.data_type = new_data_type
+                self._loaded_data_type = loaded_data_type
+                self.run_dir = new_run_dir
+                self.sibling_runs = new_sibling_runs
+                self.display_label = new_display_label
+                self.run_obj = run_obj
+                self.sources = active
+                self.empty_sources = empty_xrd
+                self.pp_channels = pp_priority + pp_other[:120]
+                self._dark_cache.clear()
+                self._average_cache.clear()
+                self._shot_check_cache.clear()
+                self._frame_cache.clear()
+                companions, comp_warnings = self._sync_companion_configs(
+                    0,
+                    None,
+                    int(req.get("frame", 0)),
+                    require_same_run=False,
+                )
+            except Exception:
+                self._restore_state(snap_comp)
+                return None
+
+            if not companions:
+                self._restore_state(snap_comp)
+                return None
+
+            # Preserve the active configuration's truthful run/source metadata while
+            # recording the browsed run cursor so +/- stepping keeps moving forward.
+            if saved_active_cfg is not None:
+                self.config_states[self.active_config] = {
+                    **saved_active_cfg,
+                    "auto_dark": dict(saved_active_cfg.get("auto_dark", {})),
+                    "pp_config": dict(saved_active_cfg.get("pp_config", {})),
+                }
+            else:
+                self.config_states.pop(self.active_config, None)
+            self.frame_entries = []
+            self.total_shots = 0
+            if new_run_number is not None:
+                self._browse_run_cursor[self.active_config] = (
+                    new_proposal,
+                    new_data_type,
+                    new_run_number,
+                )
+
+            scope_comp = (
+                self.proposal,
+                self.data_type,
+                str(self.run_dir.parent) if self.run_dir is not None else None,
+            )
+            if scope_comp != self._latest_scope:
+                self._latest_scope = scope_comp
+                self.latest_seen_run = self.run_number
+                self._pending_snapshots.clear()
+                self._failed_runs.clear()
+            elif self.run_number is not None:
+                if self.latest_seen_run is None or self.run_number > self.latest_seen_run:
+                    self.latest_seen_run = self.run_number
+                self._failed_runs.pop(self.run_number, None)
+                self._pending_snapshots.pop(self.run_number, None)
+            if old_run_comp is not None and old_run_comp is not run_obj:
+                _close_run_obj(old_run_comp)
+
+            kept_run = self._format_kept_run(
+                saved_active_cfg.get("run_number")
+                if isinstance(saved_active_cfg, dict)
+                else snap_comp.get("run_number")
+            )
+            is_empty = any(s["dataset"] == missing_src for s in empty_xrd)
+            active_warn = (
+                f"Config {self.active_config + 1} ({missing_label}): "
+                f"{'0 frames in' if is_empty else 'not in'} {new_display_label} ({kept_run})"
+            )
+            all_warnings = [active_warn, *comp_warnings]
+            return {
+                "ok": True,
+                "keepActiveImage": True,
+                "companionFrames": companions,
+                "companionWarnings": all_warnings,
+                "euxfel": {
+                    "companionWarnings": all_warnings,
+                },
+            }
+
+        if fallback_opened:
+            # We only fell back to data="all" because the requested single-side mode
+            # (e.g. proc) was missing or empty; never silently hijack the active config
+            # onto a wrong-side detector—sync companions only or return a clear error.
+            missing_src = str(requested_source or self.selected_source or "")
+            missing_label = self.locked_label or missing_src or new_data_type
+            partial = _try_companion_only_open(missing_src, missing_label)
+            if partial is not None:
+                return partial
+            _close_run_obj(run_obj)
+            if (
+                new_data_type == "proc"
+                and new_proposal is not None
+                and new_run_number is not None
+                and new_proposal_dir is not None
+                and (new_proposal_dir / "raw" / f"r{new_run_number:04d}").is_dir()
+            ):
+                return {
+                    "ok": False,
+                    "error": (
+                        f"No processed (proc) data found for p{new_proposal:06d} / r{new_run_number:04d}. "
+                        "Try switching Data to 'all' or 'raw'."
+                    ),
+                }
+            return {
+                "ok": False,
+                "error": f"No 2D detector frames found in {new_display_label}.",
+            }
 
         chosen_source: str | None = None
         if requested_source and any(
@@ -3203,8 +3614,11 @@ class EuxfelSession:
                 }
             chosen_source = match["dataset"]
         elif requested_source and strict_source:
-            _close_run_obj(run_obj)
             missing_label = self.locked_label or str(requested_source)
+            partial = _try_companion_only_open(str(requested_source), missing_label)
+            if partial is not None:
+                return partial
+            _close_run_obj(run_obj)
             avail = ", ".join(s["label"] for s in active[:4])
             return {
                 "ok": False,
@@ -3218,8 +3632,11 @@ class EuxfelSession:
         ):
             chosen_source = self.selected_source
         elif self.selected_source and effective_lock:
-            _close_run_obj(run_obj)
             missing_label = self.locked_label or self.selected_source
+            partial = _try_companion_only_open(self.selected_source, missing_label)
+            if partial is not None:
+                return partial
+            _close_run_obj(run_obj)
             avail = ", ".join(s["label"] for s in active[:4])
             return {
                 "ok": False,
@@ -3302,6 +3719,7 @@ class EuxfelSession:
             self._pending_snapshots.pop(self.run_number, None)
         if old_run is not None and old_run is not run_obj:
             _close_run_obj(old_run)
+        self._browse_run_cursor.pop(self.active_config, None)
         self._save_active_config(force_run=True)
 
         if req.get("_syncCompanions", True):
@@ -3437,7 +3855,7 @@ class EuxfelSession:
                         return reopened
                     if reopened is not None and not switching_source:
                         ex_meta = reopened.get("euxfel") or {}
-                        companions, _ = self._sync_companion_configs(
+                        companions, warnings = self._sync_companion_configs(
                             int(ex_meta.get("trainId", 0)),
                             ex_meta.get("shotIndex"),
                             int(reopened.get("frame", 0)),
@@ -3446,6 +3864,10 @@ class EuxfelSession:
                         )
                         if companions:
                             reopened["companionFrames"] = companions
+                        if warnings:
+                            reopened["companionWarnings"] = warnings
+                            if isinstance(reopened.get("euxfel"), dict):
+                                reopened["euxfel"]["companionWarnings"] = warnings
                         return reopened
                     if (
                         reopened is not None
@@ -3551,9 +3973,10 @@ class EuxfelSession:
                         "error": f"{self.locked_label or self.selected_source} is not present in {self.display_label}.",
                     }
                 reply = self._read_frame(int(req.get("frame", self.current_frame)))
+                self._browse_run_cursor.pop(self.active_config, None)
                 self._save_active_config()
                 ex_meta = reply.get("euxfel") or {}
-                companions, _ = self._sync_companion_configs(
+                companions, warnings = self._sync_companion_configs(
                     int(ex_meta.get("trainId", 0)),
                     ex_meta.get("shotIndex"),
                     int(reply.get("frame", 0)),
@@ -3562,6 +3985,10 @@ class EuxfelSession:
                 )
                 if companions:
                     reply["companionFrames"] = companions
+                if warnings:
+                    reply["companionWarnings"] = warnings
+                    if isinstance(reply.get("euxfel"), dict):
+                        reply["euxfel"]["companionWarnings"] = warnings
                 return reply
             except Exception:
                 if not switching_source:
@@ -3601,6 +4028,12 @@ class EuxfelSession:
                         if not reopened.get("ok"):
                             self._restore_state(snap)
                         return reopened
+                if not any(s["dataset"] == self.selected_source for s in self.sources):
+                    self._restore_state(snap)
+                    return {
+                        "ok": False,
+                        "error": f"{self.locked_label or self.selected_source} is not present in {self.display_label}.",
+                    }
                 if index_changed:
                     self._rebuild_frame_index()
                     reply = self._read_frame(0)
@@ -3613,15 +4046,30 @@ class EuxfelSession:
                 raise
         if op == "step_run":
             cfg = self.config_states.get(self.active_config)
-            if cfg is not None and not self._config_matches_loaded_run(cfg):
+            cursor = self._browse_run_cursor.get(self.active_config)
+            cfg_prop = cfg.get("proposal") if cfg is not None else self.proposal
+            cfg_dtype = str((cfg.get("data_type") if cfg is not None else "") or self.data_type)
+            use_browse_cursor = (
+                cursor is not None
+                and cursor[0] == cfg_prop
+                and self.proposal == cursor[0]
+                and self.run_obj is not None
+                and bool(self.sibling_runs)
+                and any(r["run"] == cursor[2] for r in self.sibling_runs)
+            )
+            if not use_browse_cursor and cfg is not None and not self._config_matches_loaded_run(cfg):
                 reopened = self._reopen_saved_config_run(cfg, root=root)
                 if reopened is not None and not reopened.get("ok"):
                     return reopened
-            if not self.run_obj or not self.sibling_runs or self.run_number is None:
+            base_run = cursor[2] if use_browse_cursor and cursor is not None else self.run_number
+            step_data_type = (
+                cursor[1] if use_browse_cursor and cursor is not None else cfg_dtype
+            )
+            if not self.run_obj or not self.sibling_runs or base_run is None:
                 return {"ok": False, "error": "No adjacent runs available."}
             direction = 1 if int(req.get("direction", 1)) >= 0 else -1
             idx = next(
-                (i for i, r in enumerate(self.sibling_runs) if r["run"] == self.run_number),
+                (i for i, r in enumerate(self.sibling_runs) if r["run"] == base_run),
                 -1,
             )
             nxt = idx + direction
@@ -3632,7 +4080,7 @@ class EuxfelSession:
                 {
                     "proposal": self.proposal,
                     "run": target["run"],
-                    "data": self.data_type,
+                    "data": step_data_type,
                     "path": target["path"] if self.proposal is None else None,
                     "root": root,
                     "source": self.selected_source,
@@ -3648,19 +4096,35 @@ class EuxfelSession:
 
     def _open_latest_run(self, req: dict[str, Any]) -> dict[str, Any]:
         cfg = self.config_states.get(self.active_config)
-        if cfg is not None and not self._config_matches_loaded_run(cfg):
+        cursor = self._browse_run_cursor.get(self.active_config)
+        cfg_prop = cfg.get("proposal") if cfg is not None else self.proposal
+        cursor_matches = (
+            cursor is not None
+            and cursor[0] == cfg_prop
+            and self.proposal == cursor[0]
+        )
+        if (
+            not cursor_matches
+            and cfg is not None
+            and not self._config_matches_loaded_run(cfg)
+        ):
             reopened = self._reopen_saved_config_run(cfg, root=req.get("root"))
             if reopened is not None and not reopened.get("ok"):
                 return reopened
         if not self.run_obj:
             return {"ok": False, "error": "No EuXFEL run is open."}
 
+        latest_data_type = (
+            cursor[1]
+            if cursor_matches and cursor is not None
+            else str((cfg.get("data_type") if cfg is not None else "") or self.data_type)
+        )
         runs: list[dict[str, Any]] = []
         if self.proposal is not None:
             prop_dir = self.proposal_dir or _find_proposal_dir(self.proposal)
             if prop_dir is not None:
                 self.proposal_dir = prop_dir
-                runs = _list_proposal_runs(prop_dir, self.data_type)
+                runs = _list_proposal_runs(prop_dir, latest_data_type)
 
         if not runs:
             parent_dir: Path | None = None
@@ -3686,7 +4150,11 @@ class EuxfelSession:
             watermark = max(self.latest_seen_run or 0, self.run_number or 0)
             if target_run <= watermark:
                 return {"ok": True, "unchanged": True, "latestRun": watermark}
-        elif self.run_number is not None and target_run <= self.run_number:
+        elif (
+            not cursor_matches
+            and self.run_number is not None
+            and target_run <= self.run_number
+        ):
             return {"ok": True, "unchanged": True, "latestRun": self.run_number}
 
         target_path = Path(target["path"])

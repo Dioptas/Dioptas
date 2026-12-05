@@ -1540,6 +1540,43 @@ async fn send_encoded_reply(
     }
 }
 
+fn packet_error_message(packet: &[u8]) -> Option<String> {
+    if packet.len() < 4 {
+        return None;
+    }
+    let header_len = u32::from_le_bytes(packet[..4].try_into().ok()?) as usize;
+    let end = 4usize.checked_add(header_len)?;
+    let header: Value = serde_json::from_slice(packet.get(4..end)?).ok()?;
+    header["result"]["error"].as_str().map(str::to_owned)
+}
+
+fn merge_companion_warnings(meta: &mut Value, extra: &[String]) {
+    if extra.is_empty() {
+        return;
+    }
+    if !meta.is_object() {
+        *meta = json!({});
+    }
+    let Some(obj) = meta.as_object_mut() else {
+        return;
+    };
+    let mut merged: Vec<String> = obj
+        .get("companionWarnings")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|v| v.as_str().map(str::to_owned))
+                .collect()
+        })
+        .unwrap_or_default();
+    for warn in extra {
+        if !merged.contains(warn) {
+            merged.push(warn.clone());
+        }
+    }
+    obj.insert("companionWarnings".to_owned(), json!(merged));
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run_euxfel_step(
     euxfel_bridge: Arc<euxfel::EuxfelSessionBridge>,
@@ -1638,8 +1675,13 @@ async fn run_euxfel_step(
     // Only cancel in-flight progressive passes once we actually have a new frame to load.
     let my_gen = progressive_gen.fetch_add(1, std::sync::atomic::Ordering::AcqRel) + 1;
 
+    let keep_active_image = reply["keepActiveImage"].as_bool() == Some(true);
+    let mut companion_errors: Vec<String> = Vec::new();
+    let mut restored_active_packet: Option<Vec<u8>> = None;
+
     // Update companion configurations FIRST so the active configuration's final
-    // `open_external_frame` immediately computes up-to-date Combine Patterns / Cakes.
+    // `open_external_frame` (or restored snapshot) immediately computes up-to-date
+    // Combine Patterns / Cakes.
     if let Some(companions) = reply["companionFrames"].as_array()
         && !companions.is_empty()
     {
@@ -1650,7 +1692,12 @@ async fn run_euxfel_step(
             if comp_idx == active_cfg {
                 continue;
             }
-            let Ok(sel_pkt) = session
+            let comp_label = comp["euxfel"]["lockedLabel"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .or_else(|| comp["selectedSource"].as_str().filter(|s| !s.is_empty()))
+                .unwrap_or("detector");
+            let sel_pkt = match session
                 .call(
                     "configuration",
                     json!({ "operation": "select", "index": comp_idx }),
@@ -1658,10 +1705,21 @@ async fn run_euxfel_step(
                     None,
                 )
                 .await
-            else {
-                continue;
+            {
+                Ok(pkt) => pkt,
+                Err(err) => {
+                    companion_errors.push(format!(
+                        "Config {} ({comp_label}): failed to select configuration ({err})",
+                        comp_idx + 1
+                    ));
+                    continue;
+                }
             };
             if euxfel::packet_configuration_state(&sel_pkt).map(|(idx, _)| idx) != Some(comp_idx) {
+                companion_errors.push(format!(
+                    "Config {} ({comp_label}): configuration unavailable during sync",
+                    comp_idx + 1
+                ));
                 continue;
             }
             let c_data_path = comp["dataPath"].as_str().unwrap_or("").to_owned();
@@ -1679,44 +1737,124 @@ async fn run_euxfel_step(
                 "file_info": comp["fileInfo"],
                 "defer_integration": false,
             });
-            if let Ok(c_packet) = session
+            match session
                 .call("open_external_frame", c_ext_payload, Vec::new(), None)
                 .await
-                && euxfel::packet_committed_replacement(&c_packet)
             {
-                let _ = euxfel_bridge.set_config_if_generation(
-                    expected_gen,
-                    comp_idx,
-                    euxfel::ActiveEuxfel {
-                        display_path: c_display_path,
-                        selected_source: c_selected_source,
-                        frame: c_frame,
-                        frames: c_frames,
-                    },
-                    comp["euxfel"].clone(),
-                );
+                Ok(c_packet) if euxfel::packet_committed_replacement(&c_packet) => {
+                    let _ = euxfel_bridge.set_config_if_generation(
+                        expected_gen,
+                        comp_idx,
+                        euxfel::ActiveEuxfel {
+                            display_path: c_display_path,
+                            selected_source: c_selected_source,
+                            frame: c_frame,
+                            frames: c_frames,
+                        },
+                        comp["euxfel"].clone(),
+                    );
+                }
+                Ok(c_packet) => {
+                    let detail = packet_error_message(&c_packet)
+                        .unwrap_or_else(|| "frame could not be loaded".to_owned());
+                    companion_errors.push(format!(
+                        "Config {} ({comp_label}): {detail}",
+                        comp_idx + 1
+                    ));
+                }
+                Err(err) => {
+                    companion_errors.push(format!(
+                        "Config {} ({comp_label}): {err}",
+                        comp_idx + 1
+                    ));
+                }
             }
         }
-        let restore_ok = session
-            .call(
-                "configuration",
-                json!({ "operation": "select", "index": active_cfg }),
-                Vec::new(),
-                None,
-            )
-            .await
-            .ok()
-            .and_then(|pkt| euxfel::packet_configuration_state(&pkt))
-            .is_some_and(|(idx, _)| idx == active_cfg);
-        if !restore_ok {
-            return (
-                metadata_packet(json!({
-                    "ok": false,
-                    "error": format!("Failed to restore active configuration {} after companion sync.", active_cfg + 1)
-                })),
-                None,
-            );
+        let mut restore_payload = json!({ "operation": "select", "index": active_cfg });
+        let (restore_bufs, restore_prods) = if keep_active_image {
+            if let Some(products) = requested_products.clone() {
+                restore_payload["requested_products"] = products;
+            }
+            (cached_buffers.clone(), cached_products.clone())
+        } else {
+            (Vec::new(), None)
+        };
+        let restore_res = session
+            .call("configuration", restore_payload, restore_bufs, restore_prods)
+            .await;
+        let restore_pkt = match restore_res {
+            Ok(pkt)
+                if euxfel::packet_configuration_state(&pkt)
+                    .is_some_and(|(idx, _)| idx == active_cfg) =>
+            {
+                pkt
+            }
+            Ok(pkt) => {
+                let detail = packet_error_message(&pkt)
+                    .map(|e| format!(" ({e})"))
+                    .unwrap_or_default();
+                return (
+                    metadata_packet(json!({
+                        "ok": false,
+                        "error": format!("Failed to restore active configuration {} after companion sync{detail}.", active_cfg + 1)
+                    })),
+                    None,
+                );
+            }
+            Err(err) => {
+                return (
+                    metadata_packet(json!({
+                        "ok": false,
+                        "error": format!("Failed to restore active configuration {} after companion sync: {err}", active_cfg + 1)
+                    })),
+                    None,
+                );
+            }
+        };
+        restored_active_packet = Some(restore_pkt);
+    }
+
+    if keep_active_image {
+        let packet = if let Some(pkt) = restored_active_packet {
+            pkt
+        } else {
+            let mut state_payload = json!({});
+            if let Some(products) = requested_products {
+                state_payload["requested_products"] = products;
+            }
+            match session
+                .call("state", state_payload, cached_buffers, cached_products)
+                .await
+            {
+                Ok(pkt) => pkt,
+                Err(error) => {
+                    return (
+                        metadata_packet(json!({ "ok": false, "error": error })),
+                        None,
+                    );
+                }
+            }
+        };
+        let mut active_meta = euxfel_bridge
+            .meta_for(active_cfg)
+            .unwrap_or_else(|| json!({}));
+        let mut warnings: Vec<String> = reply["companionWarnings"]
+            .as_array()
+            .or_else(|| reply["euxfel"]["companionWarnings"].as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|v| v.as_str().map(str::to_owned))
+                    .collect()
+            })
+            .unwrap_or_default();
+        for w in &companion_errors {
+            if !warnings.contains(w) {
+                warnings.push(w.clone());
+            }
         }
+        merge_companion_warnings(&mut active_meta, &warnings);
+        let out = euxfel::inject_euxfel_metadata(&packet, active_meta).unwrap_or(packet);
+        return (out, Some(my_gen));
     }
 
     let data_path = reply["dataPath"].as_str().unwrap_or("").to_owned();
@@ -1763,6 +1901,13 @@ async fn run_euxfel_step(
         return (packet, None);
     }
 
+    let mut final_euxfel = reply["euxfel"].clone();
+    merge_companion_warnings(&mut final_euxfel, &companion_errors);
+    let mut stored_euxfel = final_euxfel.clone();
+    if let Some(obj) = stored_euxfel.as_object_mut() {
+        obj.remove("companionWarnings");
+    }
+
     if !euxfel_bridge.set_config_if_generation(
         expected_gen,
         active_cfg,
@@ -1772,7 +1917,7 @@ async fn run_euxfel_step(
             frame,
             frames,
         },
-        reply["euxfel"].clone(),
+        stored_euxfel,
     ) {
         return (
             metadata_packet(json!({ "ok": true, "cancelled": true })),
@@ -1780,7 +1925,7 @@ async fn run_euxfel_step(
         );
     }
 
-    let out = euxfel::inject_euxfel_metadata(&packet, reply["euxfel"].clone()).unwrap_or(packet);
+    let out = euxfel::inject_euxfel_metadata(&packet, final_euxfel).unwrap_or(packet);
     (out, Some(my_gen))
 }
 
