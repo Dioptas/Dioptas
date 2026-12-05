@@ -451,8 +451,11 @@ pub(super) fn load(
     s.dispatch("integration_settings", &settings)?;
     s.processing.factor = finite(&img["factor"], "Image scale factor", -1e12, 1e12)?;
     if let Some(shape) = shape {
+        #[cfg(feature = "dioptrin")]
         let det_z_mm =
             crate::analytical_absorption::detector_front_distance_mm(&s.settings.geometry, shape);
+        #[cfg(not(feature = "dioptrin"))]
+        let det_z_mm = s.settings.geometry.dist * 1000.0;
         if let Some(drafts) = doc["native_desktop"]["correction_drafts"].as_object() {
             for kind in [
                 "cbn", "oiadac", "plate", "window", "slab", "cylinder", "sphere",
