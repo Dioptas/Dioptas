@@ -355,11 +355,12 @@ export function IntegrationCorrectionControls({
             )}
             {tab === "window" && (
               <p className="integration-note">
-                Absorption by a spherical-cap vacuum window in the diffracted
-                beam. Supports circular (corner radius = half width/height) and
-                rounded-rectangular apertures. Positive bulge bows toward the
-                sample (0 is flat). Tilt is relative to the incident beam;
-                rotation is about the beam.
+                Absorption by a spherical-cap vacuum window mounted in front of
+                the detector. Position, tilt, rotation and centering follow the
+                calibrated detector; window-to-detector distance sets the rim
+                standoff in front of the detector plane. Supports circular
+                (corner radius = half width/height) and rounded-rectangular
+                apertures. Positive bulge bows toward the sample (0 is flat).
               </p>
             )}
             {(tab === "cylinder" || tab === "sphere") && (

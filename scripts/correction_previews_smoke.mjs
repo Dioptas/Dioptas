@@ -382,6 +382,7 @@ try {
       await ready();
       for (const [tab, label, kind] of [
         ["cBN seat", "cBN seat", "cbn"],
+        ["Window", "curved window absorption", "window"],
         ["Slab", "slab self-absorption", "slab"],
         ["Cylinder", "cylinder absorption", "cylinder"],
         ["Sphere", "sphere absorption", "sphere"],
