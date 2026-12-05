@@ -286,6 +286,26 @@ fn geometry(p: &Value) -> Result<Geometry, String> {
     geometry.validate()?;
     Ok(geometry)
 }
+fn migrate_legacy_window(parameters: &mut Value, det_z_mm: f64) {
+    let Some(obj) = parameters.as_object_mut() else {
+        return;
+    };
+    obj.remove("window_tilt");
+    obj.remove("window_rotation");
+    let legacy_distance = obj.remove("distance").and_then(|v| v.as_f64());
+    if !obj.contains_key("detector_distance") {
+        let bulge = obj.get("bulge").and_then(Value::as_f64).unwrap_or(0.0);
+        let min_offset = if bulge < 0.0 { -bulge } else { 0.0 };
+        let offset = legacy_distance
+            .filter(|v| v.is_finite())
+            .map(|d| (det_z_mm - d).max(0.0))
+            .unwrap_or(0.0)
+            .max(min_offset)
+            .clamp(0.0, 100000.0);
+        obj.insert("detector_distance".into(), json!(offset));
+    }
+}
+
 pub(super) fn load(
     s: &mut Session,
     file: &hdf5::File,
@@ -431,12 +451,19 @@ pub(super) fn load(
     s.dispatch("integration_settings", &settings)?;
     s.processing.factor = finite(&img["factor"], "Image scale factor", -1e12, 1e12)?;
     if let Some(shape) = shape {
+        let det_z_mm =
+            crate::analytical_absorption::detector_front_distance_mm(&s.settings.geometry, shape);
         if let Some(drafts) = doc["native_desktop"]["correction_drafts"].as_object() {
             for kind in [
                 "cbn", "oiadac", "plate", "window", "slab", "cylinder", "sphere",
             ] {
                 if let Some(draft) = drafts.get(kind) {
-                    let mut args = json!({"kind":kind,"enabled":draft["enabled"],"parameters":draft["parameters"]});
+                    let mut parameters = draft["parameters"].clone();
+                    if kind == "window" {
+                        migrate_legacy_window(&mut parameters, det_z_mm);
+                    }
+                    let mut args =
+                        json!({"kind":kind,"enabled":draft["enabled"],"parameters":parameters});
                     if let Some(material) = draft.get("material") {
                         args["material"] = material.clone();
                     }
@@ -556,6 +583,9 @@ pub(super) fn load(
                                 .remove("seat_abs_length")
                         {
                             parameters["cbn_abs_length"] = value;
+                        }
+                        if name == "window" {
+                            migrate_legacy_window(&mut parameters, det_z_mm);
                         }
                         let mut args = json!({"kind":name,"enabled":true,"parameters":parameters});
                         if name == "cylinder"
@@ -1022,6 +1052,7 @@ pub(super) fn save(
     {
         native["sample_absorption"] = crate::sample_absorption::provenance();
         native["detector_absorption"] = json!({"model":"calibrated-pixel-incidence-v1"});
+        native["window_absorption"] = json!({"model":"detector-mounted-v1"});
     }
     native["attenuation_data"] = serde_json::from_str(include_str!("../data/attenuation.json"))
         .map_err(|e| e.to_string())?;

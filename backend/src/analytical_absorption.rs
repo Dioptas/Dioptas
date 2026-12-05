@@ -1,5 +1,5 @@
-//! Existing cBN/plate/slab formulas with scalar setup outside the pixel loop.
-use crate::control::Control;
+//! Existing cBN/plate/slab formulas and detector-mounted curved window absorption.
+use crate::{control::Control, geometry::Geometry};
 use rayon::prelude::*;
 use serde_json::Value;
 
@@ -32,85 +32,6 @@ fn kernel(kind: &str, p: &Value) -> Result<Kernel, String> {
                 -(-difference).exp_m1() / difference
             };
             thickness * (-incident.min(outgoing) * thickness).exp() * ratio
-        }))
-    } else if kind == "window" {
-        let thickness = n("thickness");
-        let mu = n("absorption_coefficient");
-        let distance = n("distance");
-        let half_w = 0.5 * n("aperture_width");
-        let half_h = 0.5 * n("aperture_height");
-        let corner_r = n("corner_radius");
-        let area = 4.0 * half_w * half_h - (4.0 - std::f64::consts::PI) * corner_r * corner_r;
-        let radius = (area / std::f64::consts::PI).sqrt();
-        let bulge = n("bulge");
-        let tilt = n("window_tilt").to_radians();
-        let rotation = n("window_rotation").to_radians();
-        let (tilt_cos, tilt_sin) = (tilt.cos(), tilt.sin());
-        let (rot_cos, rot_sin) = (rotation.cos(), rotation.sin());
-        let curved = bulge.abs() > 1e-12;
-        let rc = if curved {
-            (radius * radius + bulge * bulge) / (2.0 * bulge.abs())
-        } else {
-            0.0
-        };
-        let dc = if curved {
-            distance + (radius * radius - bulge * bulge) / (2.0 * bulge)
-        } else {
-            0.0
-        };
-        let dc_over_rc_sq = if curved { (dc / rc).powi(2) } else { 1.0 };
-        let sign = bulge.signum();
-        let inner_w = half_w - corner_r;
-        let inner_h = half_h - corner_r;
-        Ok(Box::new(move |tth, azi| {
-            if thickness == 0.0 || mu == 0.0 {
-                return 1.0;
-            }
-            let (tth_sin, tth_cos) = tth.sin_cos();
-            let d_azi = azi - rotation;
-            let c0 = tilt_cos * tth_cos + tilt_sin * tth_sin * d_azi.cos();
-            let flat_cos = c0.abs().max(1e-10);
-            let cosine = if !curved || c0 <= 0.0 {
-                flat_cos
-            } else {
-                let sin_sq = (1.0 - c0 * c0).max(0.0);
-                let disc_norm = 1.0 - dc_over_rc_sq * sin_sq;
-                if disc_norm <= 0.0 {
-                    flat_cos
-                } else {
-                    let cos_alpha = disc_norm.sqrt();
-                    let t_hit = dc * c0 - sign * rc * cos_alpha;
-                    if t_hit > 0.0 {
-                        // Project hit point onto local window plane axes (u, v) to test the
-                        // rounded-rectangle aperture boundary.
-                        let (azi_sin, azi_cos) = azi.sin_cos();
-                        let kx = tth_sin * azi_cos;
-                        let ky = tth_sin * azi_sin;
-                        let kz = tth_cos;
-                        let u = t_hit
-                            * (tilt_cos * rot_cos * kx + tilt_cos * rot_sin * ky - tilt_sin * kz);
-                        let v = t_hit * (-rot_sin * kx + rot_cos * ky);
-                        let qx = (u.abs() - inner_w).max(0.0);
-                        let qy = (v.abs() - inner_h).max(0.0);
-                        if u.abs() <= half_w
-                            && v.abs() <= half_h
-                            && qx.hypot(qy) <= corner_r + 1e-12
-                        {
-                            cos_alpha.max(1e-10)
-                        } else {
-                            flat_cos
-                        }
-                    } else {
-                        flat_cos
-                    }
-                }
-            };
-            let outgoing = mu / cosine;
-            if curved {
-                (-outgoing * thickness).max(-30.0).exp()
-            } else {
-                (-outgoing * thickness).exp()
-            }
         }))
     } else if kind == "cbn" {
         let diam = n("diamond_thickness");
@@ -182,6 +103,279 @@ pub(crate) fn build(
                 for (j, value) in out.iter_mut().enumerate() {
                     *value = kernel(tth[start + j], azi[start + j]);
                     if !value.is_finite() || *value <= 0. {
+                        return Err(
+                            "Correction is not finite and positive across this detector."
+                                .to_string(),
+                        );
+                    }
+                }
+                Ok(())
+            })
+    })?;
+    Ok(values)
+}
+
+/// Physical front-most normal offset and active-area midpoint `[z, y, x]` in metres
+/// in the calibrated detector frame.
+fn detector_window_anchor(
+    native: &dioptrin::geometry::Geometry,
+    geometry: &Geometry,
+    shape: [usize; 2],
+) -> [f64; 3] {
+    let [rows, cols] = shape;
+    let Some(detector) = native.detector() else {
+        return [
+            0.0,
+            0.5 * rows as f64 * geometry.pixel1,
+            0.5 * cols as f64 * geometry.pixel2,
+        ];
+    };
+    let [z_min, y_min, y_max, x_min, x_max] = if detector.is_flat() {
+        let mut bounds = [
+            0.0,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+        ];
+        let mut visit = |row: usize, col: usize| {
+            for [_, y, x] in detector.corners(shape, row, col) {
+                bounds[1] = bounds[1].min(y);
+                bounds[2] = bounds[2].max(y);
+                bounds[3] = bounds[3].min(x);
+                bounds[4] = bounds[4].max(x);
+            }
+        };
+        for col in 0..cols {
+            visit(0, col);
+            if rows > 1 {
+                visit(rows - 1, col);
+            }
+        }
+        for row in 1..rows.saturating_sub(1) {
+            visit(row, 0);
+            if cols > 1 {
+                visit(row, cols - 1);
+            }
+        }
+        bounds
+    } else {
+        crate::worker_pool::install(|| {
+            (0..rows)
+                .into_par_iter()
+                .map(|row| {
+                    let mut b = [
+                        f64::INFINITY,
+                        f64::INFINITY,
+                        f64::NEG_INFINITY,
+                        f64::INFINITY,
+                        f64::NEG_INFINITY,
+                    ];
+                    for col in 0..cols {
+                        for [z, y, x] in detector.corners(shape, row, col) {
+                            b[0] = b[0].min(z);
+                            b[1] = b[1].min(y);
+                            b[2] = b[2].max(y);
+                            b[3] = b[3].min(x);
+                            b[4] = b[4].max(x);
+                        }
+                    }
+                    b
+                })
+                .reduce(
+                    || {
+                        [
+                            f64::INFINITY,
+                            f64::INFINITY,
+                            f64::NEG_INFINITY,
+                            f64::INFINITY,
+                            f64::NEG_INFINITY,
+                        ]
+                    },
+                    |a, b| {
+                        [
+                            a[0].min(b[0]),
+                            a[1].min(b[1]),
+                            a[2].max(b[2]),
+                            a[3].min(b[3]),
+                            a[4].max(b[4]),
+                        ]
+                    },
+                )
+        })
+    };
+    [z_min, 0.5 * (y_min + y_max), 0.5 * (x_min + x_max)]
+}
+
+/// Front-most calibrated sample-to-detector plane distance in millimetres,
+/// accounting for non-flat detector `z` offsets when available.
+pub(crate) fn detector_front_distance_mm(geometry: &Geometry, shape: [usize; 2]) -> f64 {
+    let z_det = if shape[0] == 0 || shape[1] == 0 {
+        0.0
+    } else {
+        geometry
+            .native_geometry(shape)
+            .ok()
+            .map(|native| detector_window_anchor(&native, geometry, shape)[0])
+            .unwrap_or(0.0)
+    };
+    (geometry.dist + z_det) * 1000.0
+}
+
+/// Absorption transmission of a flat or spherical-cap vacuum window mounted
+/// directly in front of the calibrated detector.
+///
+/// The window inherits the detector's calibrated 3D position and orientation
+/// (`dist`, `poni1`, `poni2`, `rot1`, `rot2`, `rot3` and physical pixel map):
+/// it is parallel to the detector plane, centered on the detector active area,
+/// aligned with the detector width/height axes, and offset by
+/// `detector_distance` in front of the detector along the detector normal.
+/// Working in the detector frame (origin at the sample) makes the calibrated
+/// rotations (`rot1`, `rot2`, `rot3`) cancel out identically for both rays and
+/// the window surface.
+pub(crate) fn build_window(
+    p: &Value,
+    geometry: &Geometry,
+    shape: [usize; 2],
+    control: &Control,
+) -> Result<Vec<f64>, String> {
+    control.check()?;
+    let n = |key: &str| {
+        p[key]
+            .as_f64()
+            .filter(|v| v.is_finite())
+            .ok_or_else(|| format!("Invalid window parameter {key}."))
+    };
+    let thickness = n("thickness")?;
+    let mu = n("absorption_coefficient")?;
+    let detector_distance = n("detector_distance")?;
+    let width = n("aperture_width")?;
+    let height = n("aperture_height")?;
+    let corner_r = n("corner_radius")?;
+    let bulge = n("bulge")?;
+
+    if detector_distance < 0.0 {
+        return Err("Window-to-detector distance must be non-negative.".into());
+    }
+    let half_w = 0.5 * width;
+    let half_h = 0.5 * height;
+    if corner_r < 0.0 || corner_r > half_w.min(half_h) {
+        return Err(
+            "Corner radius must not exceed half of the smaller aperture dimension (reduce corner radius first)."
+                .into(),
+        );
+    }
+    let area = 4.0 * half_w * half_h - (4.0 - std::f64::consts::PI) * corner_r * corner_r;
+    let radius = (area / std::f64::consts::PI).sqrt();
+    if bulge.abs() > radius {
+        return Err(
+            "Center bulge magnitude must not exceed the equivalent aperture radius (reduce bulge first)."
+                .into(),
+        );
+    }
+    if detector_distance + bulge < 0.0 {
+        return Err(
+            "Negative center bulge bows toward the detector and cannot exceed the window-to-detector distance (increase window-to-detector distance first)."
+                .into(),
+        );
+    }
+
+    let native = geometry.native_geometry(shape)?;
+    if shape[0] == 0 || shape[1] == 0 {
+        return Ok(vec![]);
+    }
+    let [z_det, y_det, x_det] = detector_window_anchor(&native, geometry, shape);
+    let det_z_mm = (geometry.dist + z_det) * 1000.0;
+    let w_rim = det_z_mm - detector_distance;
+    if !w_rim.is_finite() || w_rim <= 0.0 {
+        return Err(
+            "Window-to-detector distance must be smaller than the calibrated detector distance."
+                .into(),
+        );
+    }
+    let apex_w = w_rim - bulge;
+    if !apex_w.is_finite() || apex_w <= 0.0 {
+        return Err(
+            "Window apex must lie in front of the sample (reduce window-to-detector distance or center bulge)."
+                .into(),
+        );
+    }
+
+    if thickness == 0.0 || mu == 0.0 {
+        return Ok(vec![1.0; shape[0] * shape[1]]);
+    }
+
+    let u0 = (x_det - geometry.poni2) * 1000.0;
+    let v0 = (y_det - geometry.poni1) * 1000.0;
+    let curved = bulge.abs() > 1e-12;
+    let signed_kappa = if curved {
+        2.0 * bulge / (radius * radius + bulge * bulge)
+    } else {
+        0.0
+    };
+    let kappa_sq = signed_kappa * signed_kappa;
+    let inner_w = half_w - corner_r;
+    let inner_h = half_h - corner_r;
+
+    let mut values = vec![0.0; shape[0] * shape[1]];
+    crate::worker_pool::install(|| {
+        values
+            .par_chunks_mut(shape[1])
+            .enumerate()
+            .try_for_each(|(row, out)| {
+                control.check()?;
+                for (col, value) in out.iter_mut().enumerate() {
+                    let [dz, y, x] = native.detector_position(row as f64 + 0.5, col as f64 + 0.5);
+                    let pu = (x - geometry.poni2) * 1000.0;
+                    let pv = (y - geometry.poni1) * 1000.0;
+                    let pw = (geometry.dist + dz) * 1000.0;
+                    let len = (pu * pu + pv * pv + pw * pw).sqrt();
+                    if !len.is_finite() || len <= 0.0 {
+                        return Err(
+                            "Correction is not finite and positive across this detector."
+                                .to_string(),
+                        );
+                    }
+                    let inv_len = 1.0 / len;
+                    let ku = pu * inv_len;
+                    let kv = pv * inv_len;
+                    let kw = pw * inv_len;
+                    let flat_cos = kw.abs().max(1e-10);
+                    let cosine = if !curved || kw <= 0.0 {
+                        flat_cos
+                    } else {
+                        let m = u0 * ku + v0 * kv + apex_w * kw;
+                        let du = u0 - m * ku;
+                        let dv = v0 - m * kv;
+                        let dw = apex_w - m * kw;
+                        let perp_sq = du * du + dv * dv + dw * dw;
+                        let cos_alpha_sq = kw * kw - 2.0 * signed_kappa * dw - kappa_sq * perp_sq;
+                        if cos_alpha_sq <= 0.0 {
+                            flat_cos
+                        } else {
+                            let cos_alpha = cos_alpha_sq.sqrt();
+                            let t_hit = m + (2.0 * dw + signed_kappa * perp_sq) / (kw + cos_alpha);
+                            if t_hit > 0.0 && 1.0 + signed_kappa * (apex_w - t_hit * kw) >= -1e-12 {
+                                let u = t_hit * ku - u0;
+                                let v = t_hit * kv - v0;
+                                let qx = (u.abs() - inner_w).max(0.0);
+                                let qy = (v.abs() - inner_h).max(0.0);
+                                if u.abs() <= half_w + 1e-12
+                                    && v.abs() <= half_h + 1e-12
+                                    && qx.hypot(qy) <= corner_r + 1e-12
+                                {
+                                    cos_alpha.max(1e-10)
+                                } else {
+                                    flat_cos
+                                }
+                            } else {
+                                flat_cos
+                            }
+                        }
+                    };
+                    let outgoing = mu / cosine;
+                    *value = (-outgoing * thickness).max(-30.0).exp();
+                    if !value.is_finite() || *value <= 0.0 {
                         return Err(
                             "Correction is not finite and positive across this detector."
                                 .to_string(),
