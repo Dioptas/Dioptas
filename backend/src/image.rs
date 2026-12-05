@@ -103,6 +103,7 @@ pub struct Image {
     pub shape: [usize; 2],
     pub source_shape: [usize; 2],
     pub source_values: Arc<Vec<f64>>,
+    pub(crate) source_orientation: Vec<crate::transform::Transform>,
     pub(crate) transformations: Vec<crate::transform::Transform>,
     pub values: Arc<Vec<f64>>,
     pub source_dtype: String,
@@ -274,6 +275,7 @@ impl Image {
             shape: self.source_shape,
             source_shape: self.source_shape,
             source_values: Arc::new(vec![]),
+            source_orientation: self.source_orientation.clone(),
             transformations: vec![],
             values: Arc::new(vec![]),
             source_dtype: self.source_dtype.clone(),
@@ -464,6 +466,7 @@ impl Image {
             );
         }
         let file_identity = FileIdentity::read(&path).ok();
+        let source_orientation = crate::processing::read_tiff_orientation(&path).unwrap_or_default();
         let image = Self {
             reader: Some(Arc::new(Mutex::new(reader))),
             buffer: Arc::new(FrameBuffer::default()),
@@ -474,6 +477,7 @@ impl Image {
             shape,
             source_shape: shape,
             source_values: Arc::new(vec![]),
+            source_orientation,
             transformations: vec![],
             values: Arc::new(vec![]),
             source_dtype: String::new(),
@@ -596,6 +600,8 @@ impl Image {
             .copied()
             .collect();
         let source_values = Arc::new(values);
+        let source_orientation =
+            crate::processing::read_tiff_orientation(&path).unwrap_or_default();
         Ok(Self {
             reader: None,
             buffer: Arc::new(FrameBuffer::default()),
@@ -606,6 +612,7 @@ impl Image {
             shape,
             source_shape: shape,
             source_values: source_values.clone(),
+            source_orientation,
             transformations: vec![],
             values: source_values,
             source_dtype: "F64".into(),

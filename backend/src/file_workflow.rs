@@ -966,6 +966,17 @@ impl Session {
                                 ],
                             )
                         };
+                        let orientation_desc = if source == "image" {
+                            let mut total_ops = self
+                                .image
+                                .as_ref()
+                                .map(|i| i.source_orientation.clone())
+                                .unwrap_or_default();
+                            total_ops.extend_from_slice(&self.settings.transformations);
+                            crate::transform::orientation_description(&total_ops)
+                        } else {
+                            None
+                        };
                         let write_integer = source == "image"
                             && data.iter().all(|&v| {
                                 v.is_finite()
@@ -984,13 +995,18 @@ impl Session {
                             atomic_render(&file, |out| {
                                 let mut writer = tiff::encoder::TiffEncoder::new(out)
                                     .map_err(|e| e.to_string())?;
-                                writer
-                                    .write_image::<tiff::encoder::colortype::GrayI32>(
+                                let mut img = writer
+                                    .new_image::<tiff::encoder::colortype::GrayI32>(
                                         shape[1] as u32,
                                         shape[0] as u32,
-                                        &pixels,
                                     )
-                                    .map_err(|e| e.to_string())
+                                    .map_err(|e| e.to_string())?;
+                                if let Some(desc) = orientation_desc.as_deref() {
+                                    img.encoder()
+                                        .write_tag(tiff::tags::Tag::ImageDescription, desc)
+                                        .map_err(|e| e.to_string())?;
+                                }
+                                img.write_data(&pixels).map_err(|e| e.to_string())
                             })?;
                         } else {
                             let pixels: Vec<f32> = (0..shape[0])
@@ -1004,13 +1020,18 @@ impl Session {
                             atomic_render(&file, |out| {
                                 let mut writer = tiff::encoder::TiffEncoder::new(out)
                                     .map_err(|e| e.to_string())?;
-                                writer
-                                    .write_image::<tiff::encoder::colortype::Gray32Float>(
+                                let mut img = writer
+                                    .new_image::<tiff::encoder::colortype::Gray32Float>(
                                         shape[1] as u32,
                                         shape[0] as u32,
-                                        &pixels,
                                     )
-                                    .map_err(|e| e.to_string())
+                                    .map_err(|e| e.to_string())?;
+                                if let Some(desc) = orientation_desc.as_deref() {
+                                    img.encoder()
+                                        .write_tag(tiff::tags::Tag::ImageDescription, desc)
+                                        .map_err(|e| e.to_string())?;
+                                }
+                                img.write_data(&pixels).map_err(|e| e.to_string())
                             })?;
                         }
                     }
