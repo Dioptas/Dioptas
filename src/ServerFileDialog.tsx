@@ -14,9 +14,11 @@ import {
 } from "lucide-react";
 import { Button, Dialog, Input, Portal, Select } from "./ui";
 import {
+  formatWebFetchError,
   getEuxfelState,
   isEuxfelEnabled,
   isWebHost,
+  readWebFetchError,
   registerServerFileChooser,
   resolveWebUrl,
   type EuxfelSourceInfo,
@@ -179,8 +181,7 @@ async function statServerPath(targetPath: string): Promise<FsStat | null> {
   url.searchParams.set("path", targetPath);
   const res = await fetch(url.toString());
   if (!res.ok) {
-    const text = await res.text();
-    throw new Error(text || `HTTP ${res.status}`);
+    throw await readWebFetchError(res);
   }
   return (await res.json()) as FsStat;
 }
@@ -384,12 +385,17 @@ function ServerFileDialogModal({
 
         const res = await fetch(url.toString(), { signal: controller.signal });
         if (!res.ok) {
-          if (fallbackOnFailure && targetPath) {
+          if (
+            fallbackOnFailure &&
+            targetPath &&
+            res.status !== 502 &&
+            res.status !== 503 &&
+            res.status !== 504
+          ) {
             // Stale initial directory (e.g. removed folder): fall back to server startDir.
             return void fetchDir("", preserveSelection, false);
           }
-          const text = await res.text();
-          throw new Error(text || `HTTP ${res.status}`);
+          throw await readWebFetchError(res);
         }
         const data = (await res.json()) as FsListing;
         if (seq !== fetchSeqRef.current) return;
@@ -404,7 +410,7 @@ function ServerFileDialogModal({
         ) {
           return;
         }
-        setError(err instanceof Error ? err.message : String(err));
+        setError(formatWebFetchError(err));
       } finally {
         if (seq === fetchSeqRef.current) setLoading(false);
       }
@@ -490,15 +496,14 @@ function ServerFileDialogModal({
         body: JSON.stringify({ parent: currentDir, name }),
       });
       if (!res.ok) {
-        const text = await res.text();
-        throw new Error(text || `HTTP ${res.status}`);
+        throw await readWebFetchError(res);
       }
       const created = (await res.json()) as { path: string };
       setCreatingFolder(false);
       setNewFolderName("");
       await fetchDir(created.path);
     } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
+      setError(formatWebFetchError(err));
     } finally {
       setBusyMessage("");
     }
@@ -541,8 +546,10 @@ function ServerFileDialogModal({
             });
           }
           if (!res.ok) {
-            const text = await res.text();
-            throw new Error(text || `Upload failed (HTTP ${res.status})`);
+            throw await readWebFetchError(
+              res,
+              `Upload failed (HTTP ${res.status})`,
+            );
           }
           const result = (await res.json()) as { path: string };
           uploadedPaths.push(result.path);
@@ -552,7 +559,7 @@ function ServerFileDialogModal({
           isMultiMode ? uploadedPaths : uploadedPaths.slice(0, 1),
         );
       } catch (err) {
-        setError(err instanceof Error ? err.message : String(err));
+        setError(formatWebFetchError(err));
       } finally {
         setBusyMessage("");
       }
@@ -604,8 +611,7 @@ function ServerFileDialogModal({
         url.searchParams.set("data", dataType);
         const res = await fetch(url.toString(), { signal: controller.signal });
         if (!res.ok) {
-          const text = await res.text();
-          throw new Error(text || `HTTP ${res.status}`);
+          throw await readWebFetchError(res);
         }
         const data = (await res.json()) as EuxfelInspectResult;
         if (seq !== inspectSeqRef.current) return;
@@ -634,7 +640,7 @@ function ServerFileDialogModal({
         ) {
           return;
         }
-        setInspectError(err instanceof Error ? err.message : String(err));
+        setInspectError(formatWebFetchError(err));
         setRunInspection(null);
       } finally {
         if (seq === inspectSeqRef.current) setInspectLoading(false);
@@ -671,8 +677,7 @@ function ServerFileDialogModal({
         url.searchParams.set("data", dataType);
         const res = await fetch(url.toString(), { signal: controller.signal });
         if (!res.ok) {
-          const text = await res.text();
-          throw new Error(text || `HTTP ${res.status}`);
+          throw await readWebFetchError(res);
         }
         const data = (await res.json()) as { runs?: EuxfelRunEntry[] };
         if (seq !== euxfelSeqRef.current) return;
@@ -699,7 +704,7 @@ function ServerFileDialogModal({
         ) {
           return;
         }
-        setEuxfelError(err instanceof Error ? err.message : String(err));
+        setEuxfelError(formatWebFetchError(err));
         setEuxfelRuns([]);
         setLoadedRunsMeta(null);
         setSelectedRun(null);
@@ -943,7 +948,7 @@ function ServerFileDialogModal({
         }
         onDone([finalTarget], currentDir);
       } catch (err) {
-        setError(err instanceof Error ? err.message : String(err));
+        setError(formatWebFetchError(err));
       } finally {
         setCheckingSave(false);
       }

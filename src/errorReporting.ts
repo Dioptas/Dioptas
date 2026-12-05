@@ -7,6 +7,9 @@ import type { Invoke, CommandInvocation } from "./commandContracts";
 export type OperationFailure = {
   title: string;
   details: string;
+  message?: string;
+  guidance?: string;
+  kind?: "server-connection" | "processor-stopped";
   report?: string;
 };
 export const failureEvent = "dioptas-operation-failure";
@@ -31,6 +34,7 @@ const quiet = new Set([
   "integration_phase_guides",
   "validation_position",
   "integration_autoprocess_poll",
+  "euxfel_poll_latest",
   "integration_glassure_patterns",
   "batch_glassure_profiles",
   "map_poll",
@@ -121,20 +125,108 @@ export function fileOperationFailure(
   };
   return titles[command] ? { title: titles[command], details } : null;
 }
+const SERVER_UNREACHABLE_PATTERN =
+  /cannot (?:connect to|reach) the (?:background )?dioptas(?: web)? server|web transport is not connected/i;
+const SERVER_DISCONNECTED_PATTERN =
+  /^(?:lost connection to|connection to) the (?:background )?dioptas(?: web)? server|websocket connection interrupted/i;
+const PROCESSOR_STOPPED_PATTERN =
+  /processor disconnected|local processing disconnected|processor connection is closed|processor closed before replying|dioptas server failed to start the processor/i;
+
+export function serverConnectionFailure(
+  error: unknown,
+  details = error instanceof Error ? error.message : String(error),
+): OperationFailure | null {
+  const reason =
+    error instanceof Error &&
+    error.name === "ServerConnectionError" &&
+    "reason" in error
+      ? (error as { reason?: unknown }).reason
+      : undefined;
+  if (reason === "unreachable") {
+    return {
+      title: "Background Dioptas server unavailable",
+      message:
+        "Could not reach the background Dioptas server. It may have stopped, restarted, or timed out.",
+      guidance:
+        "Check that the background server is running (or restart it), then reload the page or retry your action.",
+      details,
+      kind: "server-connection",
+    };
+  }
+  if (reason === "disconnected" || SERVER_DISCONNECTED_PATTERN.test(details)) {
+    return {
+      title: "Connection to Dioptas server lost",
+      message:
+        "The connection to the background Dioptas server was interrupted. The server may have stopped, restarted, or timed out.",
+      guidance:
+        "Check that the background server is still running (or restart it), then reload the page or retry your action.",
+      details,
+      kind: "server-connection",
+    };
+  }
+  if (SERVER_UNREACHABLE_PATTERN.test(details)) {
+    return {
+      title: "Background Dioptas server unavailable",
+      message:
+        "Could not reach the background Dioptas server. It may have stopped, restarted, or timed out.",
+      guidance:
+        "Check that the background server is running (or restart it), then reload the page or retry your action.",
+      details,
+      kind: "server-connection",
+    };
+  }
+  return null;
+}
+
+export function processorStoppedFailure(
+  details: string,
+): OperationFailure | null {
+  if (!PROCESSOR_STOPPED_PATTERN.test(details)) return null;
+  return {
+    title: "Background processor stopped",
+    message: "The background Dioptas processor disconnected unexpectedly.",
+    guidance:
+      "Reload the page or restart the application to start a fresh processor. You can copy the diagnostic report below if this keeps happening.",
+    details,
+    kind: "processor-stopped",
+  };
+}
+
 export function reportFailure(
   action: string,
   error: unknown,
   args: object = {},
   extra?: unknown,
 ) {
-  if (pendingFailure && quiet.has(action)) return;
+  if (
+    (action === "Unhandled asynchronous operation" ||
+      action === "Interface error") &&
+    error &&
+    typeof error === "object" &&
+    handledInvocationErrors.has(error)
+  ) {
+    return;
+  }
   const details = error instanceof Error ? error.message : String(error);
+  const connection = serverConnectionFailure(error, details);
+  if (connection) {
+    if (pendingFailure?.kind === "server-connection") return;
+    if (quiet.has(action) && serverConnectionNotified) return;
+    serverConnectionNotified = true;
+    pendingFailure = { ...connection, id: ++sequence };
+    window.dispatchEvent(
+      new CustomEvent(failureEvent, { detail: pendingFailure }),
+    );
+    return;
+  }
+  if (pendingFailure && quiet.has(action)) return;
   const short = details.includes("Open the matching detector image first.");
   const failure: OperationFailure = {
-    ...(fileOperationFailure(action, details, args) ?? {
-      title: "An error occurred",
-      details,
-    }),
+    ...(processorStoppedFailure(details) ??
+      fileOperationFailure(action, details, args) ?? {
+        title: "An error occurred",
+        details,
+      }),
     ...(!short && { report: createErrorReport(action, error, extra) }),
   };
   pendingFailure = { ...failure, id: ++sequence };
@@ -160,7 +252,16 @@ export function withErrorReporting(invoke: Invoke): Invoke {
     } catch (error) {
       if (entry) entry.status = "failed";
       reportFailure(action, error, args);
+      if (error && typeof error === "object") {
+        handledInvocationErrors.add(error);
+      }
       throw error;
+    }
+    if (
+      response.ok ||
+      !serverConnectionFailure(response.error, response.error ?? "")
+    ) {
+      serverConnectionNotified = false;
     }
     response = normalizeCompatibilityResult<A[0]>(action, response);
     if (entry)
@@ -207,9 +308,14 @@ export function withErrorReporting(invoke: Invoke): Invoke {
 }
 
 let pendingFailure: (OperationFailure & { id: number }) | null = null;
+let serverConnectionNotified = false;
+const handledInvocationErrors = new WeakSet<object>();
 export function currentFailure() {
   return pendingFailure;
 }
 export function dismissFailure() {
   pendingFailure = null;
+}
+export function resetServerConnectionNotice() {
+  serverConnectionNotified = false;
 }

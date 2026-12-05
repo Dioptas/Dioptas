@@ -3,6 +3,48 @@
  * (standalone browser or JupyterLab via `jupyter-server-proxy`).
  */
 
+export class ServerConnectionError extends Error {
+  readonly reason: "unreachable" | "disconnected";
+  constructor(reason: "unreachable" | "disconnected", message: string) {
+    super(message);
+    this.name = "ServerConnectionError";
+    this.reason = reason;
+  }
+}
+
+export async function readWebFetchError(
+  res: Response,
+  fallback?: string,
+): Promise<Error> {
+  if (res.status === 502 || res.status === 503 || res.status === 504) {
+    return new ServerConnectionError(
+      "unreachable",
+      `Cannot reach the background Dioptas server (HTTP ${res.status}). Check that the server is still running.`,
+    );
+  }
+  const contentType = res.headers?.get("content-type")?.toLowerCase() ?? "";
+  const text = (await res.text()).trim();
+  if (
+    text &&
+    !contentType.includes("text/html") &&
+    !/^<!doctype html|^<html/i.test(text)
+  ) {
+    return new Error(text);
+  }
+  return new Error(fallback ?? `HTTP ${res.status}`);
+}
+
+export function formatWebFetchError(err: unknown): string {
+  if (err instanceof ServerConnectionError) return err.message;
+  if (
+    err instanceof TypeError &&
+    /fetch|network|load failed/i.test(err.message)
+  ) {
+    return "Cannot reach the background Dioptas server. Check that the server is still running.";
+  }
+  return err instanceof Error ? err.message : String(err);
+}
+
 export interface DioptasWebBootstrap {
   version?: string;
   startDir?: string;
@@ -321,8 +363,14 @@ export function resolveWebSocketUrl(): string {
     url.searchParams.set("compress", "deflate-raw");
   }
   url.searchParams.set("bf16", "1");
-  url.searchParams.set("progressive", "1");
-  const session = new URLSearchParams(window.location.search).get("session");
+  const pageParams = new URLSearchParams(window.location.search);
+  // 3-pass progressive streaming causes visible blocky/spot-shifting flashes on
+  // large diffraction images; keep single-shot full-res bf16 by default and allow
+  // opting in via `?progressive=1` on slow WAN links.
+  if (pageParams.get("progressive") === "1") {
+    url.searchParams.set("progressive", "1");
+  }
+  const session = pageParams.get("session");
   if (session) {
     url.searchParams.set("session", session);
   }
@@ -783,6 +831,7 @@ function inspectHeaderResult(
 }
 
 interface PendingCall {
+  ws: WebSocket;
   resolve: (packet: ArrayBuffer) => void;
   reject: (error: Error) => void;
 }
@@ -795,6 +844,27 @@ interface ChunkAssembly {
   received: number;
   totalBytes: number;
 }
+
+const RECONNECT_SAFE_ACTIONS = new Set([
+  "progress",
+  "pixel",
+  "scxrd_pixel",
+  "state",
+  "image_levels",
+  "map_levels",
+  "batch_levels",
+  "map_display",
+  "map_snapshot",
+  "batch_snapshot",
+  "integration_phase_state",
+  "integration_phase_guides",
+  "validation_position",
+  "integration_autoprocess_poll",
+  "euxfel_poll_latest",
+  "integration_glassure_patterns",
+  "batch_glassure_profiles",
+  "map_poll",
+]);
 
 export class WebSocketTransport {
   private socket: WebSocket | null = null;
@@ -873,27 +943,43 @@ export class WebSocketTransport {
         if (!settled) {
           settled = true;
           this.connecting = null;
-          reject(new Error("Cannot connect to the Dioptas web server."));
+          reject(
+            new ServerConnectionError(
+              "unreachable",
+              "Cannot reach the background Dioptas server.",
+            ),
+          );
         }
       };
       ws.onclose = () => {
         if (!settled) {
           settled = true;
           this.connecting = null;
-          reject(new Error("Connection to the Dioptas web server was closed."));
+          reject(
+            new ServerConnectionError(
+              "unreachable",
+              "Cannot connect to the background Dioptas server (connection closed before opening).",
+            ),
+          );
+        }
+        const error = new ServerConnectionError(
+          "disconnected",
+          "Lost connection to the background Dioptas server.",
+        );
+        for (const [id, waiter] of this.pending) {
+          if (waiter.ws === ws) {
+            this.pending.delete(id);
+            waiter.reject(error);
+          }
         }
         if (this.socket === ws) {
           this.socket = null;
+          this.chunks.clear();
+          clearProgressiveBuffers();
         }
-        const error = new Error(
-          "WebSocket connection interrupted; retrying on next action.",
-        );
-        for (const waiter of this.pending.values()) waiter.reject(error);
-        this.pending.clear();
-        this.chunks.clear();
-        clearProgressiveBuffers();
       };
       ws.onmessage = (event) => {
+        if (this.socket !== ws) return;
         if (!(event.data instanceof ArrayBuffer) || event.data.byteLength < 9) {
           return;
         }
@@ -964,31 +1050,81 @@ export class WebSocketTransport {
     return this.connecting;
   }
 
+  private async sendOverSocket(
+    ws: WebSocket,
+    action: string,
+    payload: object,
+    cachedBuffers: string[],
+    cachedProducts: Record<string, string>,
+  ): Promise<ArrayBuffer> {
+    const id = this.nextId++;
+    const serialized = JSON.stringify({
+      id,
+      action,
+      payload,
+      cachedBuffers,
+      cachedProducts,
+    });
+    return new Promise<ArrayBuffer>((resolve, reject) => {
+      this.pending.set(id, { ws, resolve, reject });
+      try {
+        ws.send(serialized);
+      } catch (error) {
+        this.pending.delete(id);
+        reject(
+          error instanceof ServerConnectionError
+            ? error
+            : new ServerConnectionError(
+                "disconnected",
+                "Connection to the background Dioptas server is closed.",
+              ),
+        );
+      }
+    });
+  }
+
   private async sendOnce(
     action: string,
     payload: object,
     cachedBuffers: string[],
     cachedProducts: Record<string, string>,
   ): Promise<ArrayBuffer> {
+    const reusedOpenSocket =
+      this.socket !== null && this.socket.readyState === WebSocket.OPEN;
     const ws = await this.connect();
-    const id = this.nextId++;
-    return new Promise<ArrayBuffer>((resolve, reject) => {
-      this.pending.set(id, { resolve, reject });
-      try {
-        ws.send(
-          JSON.stringify({
-            id,
-            action,
-            payload,
-            cachedBuffers,
-            cachedProducts,
-          }),
+    try {
+      return await this.sendOverSocket(
+        ws,
+        action,
+        payload,
+        cachedBuffers,
+        cachedProducts,
+      );
+    } catch (error) {
+      // Behind reverse proxies (e.g. JupyterHub), an idle WebSocket can be
+      // closed before the browser notices. For read-only actions, retry once
+      // on a fresh socket so transient proxy drops recover silently while a
+      // truly stopped server immediately reports "unreachable".
+      if (
+        reusedOpenSocket &&
+        RECONNECT_SAFE_ACTIONS.has(action) &&
+        error instanceof ServerConnectionError &&
+        error.reason === "disconnected"
+      ) {
+        if (this.socket === ws) {
+          this.socket = null;
+        }
+        const freshWs = await this.connect();
+        return this.sendOverSocket(
+          freshWs,
+          action,
+          payload,
+          cachedBuffers,
+          cachedProducts,
         );
-      } catch (error) {
-        this.pending.delete(id);
-        reject(error instanceof Error ? error : new Error(String(error)));
       }
-    });
+      throw error;
+    }
   }
 
   async invoke(

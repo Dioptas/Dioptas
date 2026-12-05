@@ -319,3 +319,48 @@ test("a rejected response never reaches snapshot publication or success callback
     false,
   );
 });
+
+test("background server outages report server unavailability and skip redundant state refresh", async () => {
+  const err = Object.assign(
+    new Error("Cannot reach the background Dioptas server."),
+    { name: "ServerConnectionError", reason: "unreachable" },
+  );
+  const h = harness({
+    command: "open_image",
+    submit: async () => {
+      throw err;
+    },
+  });
+  const outcome = await handleCommandResponse(h.context, h.ports);
+  assert.equal(outcome.status, "failed");
+  assert.equal(outcome.error, err);
+  assert.deepEqual(
+    h.events.filter((e) => e[0] === "error"),
+    [["error", "Background Dioptas server unavailable"]],
+  );
+  assert.deepEqual(
+    h.events.filter((e) => e[0] === "invoke"),
+    [],
+  );
+});
+
+test("unexpected processor crashes report processor-stopped and skip redundant state refresh", async () => {
+  const err = new Error("Processor connection is closed");
+  const h = harness({
+    command: "open_image",
+    submit: async () => {
+      throw err;
+    },
+  });
+  const outcome = await handleCommandResponse(h.context, h.ports);
+  assert.equal(outcome.status, "failed");
+  assert.equal(outcome.error, err);
+  assert.deepEqual(
+    h.events.filter((e) => e[0] === "error"),
+    [["error", "Background processor stopped"]],
+  );
+  assert.deepEqual(
+    h.events.filter((e) => e[0] === "invoke"),
+    [],
+  );
+});

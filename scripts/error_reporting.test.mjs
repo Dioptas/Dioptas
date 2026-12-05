@@ -3,9 +3,11 @@ import { test } from "node:test";
 import {
   createErrorReport,
   recordAction,
+  reportFailure,
   withErrorReporting,
   currentFailure,
   dismissFailure,
+  resetServerConnectionNotice,
 } from "../src/errorReporting.ts";
 
 test("reports retain the error message when WebKit's stack omits it and bound activity data", () => {
@@ -135,5 +137,103 @@ test("SC hover misses from older workers clear the readout without hiding other 
     { frame: 0 },
   );
   assert.equal(currentFailure().details, original.error);
+  dismissFailure();
+});
+
+test("background server outages show clear guidance without bug-report dumps and suppress repeat hover/poll spam", async () => {
+  globalThis.window = new EventTarget();
+  dismissFailure();
+  resetServerConnectionNotice();
+
+  const unreachable = Object.assign(
+    new Error("Cannot reach the background Dioptas server."),
+    { name: "ServerConnectionError", reason: "unreachable" },
+  );
+  const disconnected = Object.assign(
+    new Error("Lost connection to the background Dioptas server."),
+    { name: "ServerConnectionError", reason: "disconnected" },
+  );
+
+  // Even file operations show the server-unavailable message instead of "Couldn't load image".
+  const failingOpen = withErrorReporting(async () => {
+    throw unreachable;
+  });
+  await assert.rejects(failingOpen("open_image", {}), /Cannot reach/);
+  const first = currentFailure();
+  assert.equal(first.title, "Background Dioptas server unavailable");
+  assert.equal(first.kind, "server-connection");
+  assert.match(first.message, /background Dioptas server/i);
+  assert.match(first.guidance, /reload the page/i);
+  assert.equal(first.report, undefined);
+
+  // Concurrent disconnect errors while the dialog is already open do not remount it.
+  await assert.rejects(
+    withErrorReporting(async () => {
+      throw disconnected;
+    })("save_project", {}),
+    /Lost connection/,
+  );
+  assert.equal(currentFailure().id, first.id);
+
+  // After dismissing the dialog, quiet hover/poll calls do not spam the modal again,
+  // even if the rethrown error reaches window.unhandledrejection.
+  dismissFailure();
+  const quietErr = Object.assign(
+    new Error("Cannot reach the background Dioptas server."),
+    { name: "ServerConnectionError", reason: "unreachable" },
+  );
+  await assert.rejects(
+    withErrorReporting(async () => {
+      throw quietErr;
+    })("pixel", { x: 10, y: 20 }),
+    /Cannot reach/,
+  );
+  assert.equal(currentFailure(), null);
+  reportFailure("Unhandled asynchronous operation", quietErr);
+  assert.equal(currentFailure(), null);
+  await assert.rejects(
+    withErrorReporting(async () => {
+      throw unreachable;
+    })("euxfel_poll_latest", {}),
+    /Cannot reach/,
+  );
+  assert.equal(currentFailure(), null);
+
+  // Explicit user actions still report the outage cleanly.
+  await assert.rejects(
+    withErrorReporting(async () => {
+      throw disconnected;
+    })("save_project", {}),
+    /Lost connection/,
+  );
+  assert.equal(currentFailure().title, "Connection to Dioptas server lost");
+  assert.equal(currentFailure().kind, "server-connection");
+  assert.equal(currentFailure().report, undefined);
+  dismissFailure();
+
+  // Once any server call succeeds, future outages notify again even from quiet calls.
+  await withErrorReporting(async () => ({ ok: true }))("pixel", { x: 1, y: 2 });
+  await assert.rejects(
+    withErrorReporting(async () => {
+      throw unreachable;
+    })("pixel", { x: 1, y: 2 }),
+    /Cannot reach/,
+  );
+  assert.equal(currentFailure().title, "Background Dioptas server unavailable");
+  dismissFailure();
+  resetServerConnectionNotice();
+});
+
+test("unexpected processor crashes show a clear title while preserving the diagnostic report", async () => {
+  globalThis.window = new EventTarget();
+  dismissFailure();
+  await withErrorReporting(async () => ({
+    ok: false,
+    error: "Processor connection is closed",
+  }))("open_image", {});
+  const failure = currentFailure();
+  assert.equal(failure.title, "Background processor stopped");
+  assert.equal(failure.kind, "processor-stopped");
+  assert.match(failure.report, /Processor connection is closed/);
   dismissFailure();
 });
