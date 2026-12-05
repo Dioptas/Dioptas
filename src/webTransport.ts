@@ -59,7 +59,7 @@ export interface EuxfelRunState {
   run: number | null;
   data: string;
   label: string;
-  trainId: number;
+  trainId: number | null;
   pulseIndex: number | null;
   pulsesInTrain: number;
   shotIndex: number | null;

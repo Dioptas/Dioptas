@@ -12,7 +12,11 @@ use std::{
     io::{BufRead, BufReader, Write},
     path::{Path, PathBuf},
     process::{Child, ChildStdin, ChildStdout, Command, Stdio},
-    sync::{Mutex, mpsc},
+    sync::{
+        Mutex,
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    },
     thread,
     time::Duration,
 };
@@ -212,12 +216,14 @@ struct BridgeState {
     selected_config: usize,
     config_count: usize,
     configs: HashMap<usize, ConfigEuxfel>,
+    worker_hydrated: bool,
 }
 
 pub struct EuxfelSessionBridge {
     config: EuxfelConfig,
     root: Option<PathBuf>,
     worker: Mutex<Option<EuxfelWorker>>,
+    worker_alive: AtomicBool,
     state: Mutex<BridgeState>,
     /// Serializes (worker frame write -> processor open_external_frame) and local file opens per WS session.
     pub step_lock: tokio::sync::Mutex<()>,
@@ -229,11 +235,13 @@ impl EuxfelSessionBridge {
             config,
             root,
             worker: Mutex::new(None),
+            worker_alive: AtomicBool::new(false),
             state: Mutex::new(BridgeState {
                 generation: 1,
                 selected_config: 0,
                 config_count: 1,
                 configs: HashMap::new(),
+                worker_hydrated: true,
             }),
             step_lock: tokio::sync::Mutex::new(()),
         }
@@ -244,7 +252,281 @@ impl EuxfelSessionBridge {
     }
 
     pub fn has_worker(&self) -> bool {
-        self.worker.lock().unwrap().is_some()
+        self.worker_alive.load(Ordering::Acquire)
+    }
+
+    pub fn has_any_config(&self) -> bool {
+        !self.state.lock().unwrap().configs.is_empty()
+    }
+
+    pub fn recovery_snapshot(&self) -> Option<Value> {
+        let guard = self.state.lock().unwrap();
+        if guard.configs.is_empty() {
+            return None;
+        }
+        let build = |strip_sibling_runs: bool, strip_extra_lists: bool| -> Value {
+            let mut configs = serde_json::Map::new();
+            for (&idx, cfg) in &guard.configs {
+                let locked_calibrated = cfg
+                    .meta
+                    .get("sources")
+                    .and_then(Value::as_array)
+                    .and_then(|arr| {
+                        arr.iter().find(|s| {
+                            s.get("dataset").and_then(Value::as_str)
+                                == Some(cfg.active.selected_source.as_str())
+                        })
+                    })
+                    .and_then(|s| s.get("calibrated"))
+                    .and_then(Value::as_bool)
+                    .or_else(|| cfg.meta.get("lockedCalibrated").and_then(Value::as_bool));
+                let mut meta = cfg.meta.clone();
+                if let Some(obj) = meta.as_object_mut() {
+                    obj.remove("companionWarnings");
+                    if let Some(cal) = locked_calibrated {
+                        obj.insert("lockedCalibrated".into(), json!(cal));
+                    }
+                    if strip_sibling_runs {
+                        obj.insert("siblingRuns".into(), json!([]));
+                    }
+                    if strip_extra_lists {
+                        obj.insert("pulsePickerChannels".into(), json!([]));
+                        obj.insert("sources".into(), json!([]));
+                    }
+                }
+                configs.insert(
+                    idx.to_string(),
+                    json!({
+                        "active": {
+                            "displayPath": cfg.active.display_path,
+                            "selectedSource": cfg.active.selected_source,
+                            "frame": cfg.active.frame,
+                            "frames": cfg.active.frames,
+                        },
+                        "meta": meta,
+                    }),
+                );
+            }
+            json!({
+                "version": 1,
+                "selectedConfig": guard.selected_config,
+                "configCount": guard.config_count,
+                "configs": Value::Object(configs),
+            })
+        };
+        let snap = build(false, false);
+        if snap.to_string().len() <= 160 * 1024 {
+            return Some(snap);
+        }
+        let compact = build(true, false);
+        if compact.to_string().len() <= 180 * 1024 {
+            return Some(compact);
+        }
+        let minimal = build(true, true);
+        if minimal.to_string().len() <= 200 * 1024 {
+            Some(minimal)
+        } else {
+            None
+        }
+    }
+
+    pub fn restore_recovery_snapshot(&self, snapshot: &Value) -> bool {
+        const MAX_CONFIG_INDEX: usize = 1024;
+        let Some(configs_obj) = snapshot.get("configs").and_then(Value::as_object) else {
+            return false;
+        };
+        if configs_obj.len() > MAX_CONFIG_INDEX {
+            return false;
+        }
+        let mut parsed = HashMap::new();
+        for (idx_str, entry) in configs_obj {
+            let Ok(idx) = idx_str.parse::<usize>() else {
+                continue;
+            };
+            if idx >= MAX_CONFIG_INDEX {
+                continue;
+            }
+            let Some(active_obj) = entry.get("active").and_then(Value::as_object) else {
+                continue;
+            };
+            let Some(mut meta) = entry.get("meta").filter(|v| v.is_object()).cloned() else {
+                continue;
+            };
+            normalize_restored_meta(&mut meta);
+            let display_path = active_obj
+                .get("displayPath")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_owned();
+            let selected_source = active_obj
+                .get("selectedSource")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_owned();
+            let frame = active_obj.get("frame").and_then(Value::as_u64).unwrap_or(0) as usize;
+            let frames = active_obj
+                .get("frames")
+                .and_then(Value::as_u64)
+                .unwrap_or(1)
+                .max(1) as usize;
+            parsed.insert(
+                idx,
+                ConfigEuxfel {
+                    active: ActiveEuxfel {
+                        display_path,
+                        selected_source,
+                        frame,
+                        frames,
+                    },
+                    meta,
+                },
+            );
+        }
+        if parsed.is_empty() {
+            return false;
+        }
+        let max_idx = parsed.keys().copied().max().unwrap_or(0);
+        let min_count = max_idx.saturating_add(1);
+        let config_count = snapshot
+            .get("configCount")
+            .and_then(Value::as_u64)
+            .and_then(|v| usize::try_from(v).ok())
+            .map(|v| v.min(MAX_CONFIG_INDEX))
+            .unwrap_or(min_count)
+            .max(min_count)
+            .max(1);
+        let selected_config = snapshot
+            .get("selectedConfig")
+            .and_then(Value::as_u64)
+            .and_then(|v| usize::try_from(v).ok())
+            .unwrap_or(0)
+            .min(config_count - 1);
+        let mut guard = self.state.lock().unwrap();
+        guard.generation = guard.generation.wrapping_add(1);
+        guard.selected_config = selected_config;
+        guard.config_count = config_count;
+        guard.configs = parsed;
+        guard.worker_hydrated = false;
+        true
+    }
+
+    /// Best-effort fallback when recovering a legacy checkpoint saved before `recoveryUi.euxfel`
+    /// was persisted: detects a EuXFEL run display path from the restored processor state.
+    pub fn restore_from_processor_state(&self, state: &Value) -> bool {
+        let Some(image_path) = state.get("imagePath").and_then(Value::as_str) else {
+            return false;
+        };
+        let Some((proposal, run, inferred_data, is_avg)) = parse_euxfel_display_path(image_path)
+        else {
+            return false;
+        };
+        let cfg_idx = state
+            .get("configurationIndex")
+            .and_then(Value::as_u64)
+            .and_then(|v| usize::try_from(v).ok())
+            .unwrap_or(0);
+        let cfg_count = state
+            .get("configurationCount")
+            .and_then(Value::as_u64)
+            .and_then(|v| usize::try_from(v).ok())
+            .unwrap_or(1)
+            .max(1);
+        let selected_source = state
+            .get("selectedImageSource")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_owned();
+        // A run opened in `all` mode can store a `proc/rNNNN` display path even when viewing
+        // a raw-only detector (e.g. Varex). Use `all` for legacy fallback unless the source
+        // clearly indicates processed/calibrated data on a proc path, so hydration never fails.
+        let src_upper = selected_source.to_uppercase();
+        let data = if inferred_data == "proc"
+            && !(src_upper.contains("CORR") || src_upper.contains("JNGFR"))
+        {
+            "all".to_owned()
+        } else {
+            inferred_data
+        };
+        let frame_1based = state
+            .pointer("/integration/frame")
+            .and_then(Value::as_u64)
+            .unwrap_or(1);
+        let frame = frame_1based.saturating_sub(1) as usize;
+        let frames = state
+            .pointer("/integration/frames")
+            .and_then(Value::as_u64)
+            .unwrap_or(1)
+            .max(1) as usize;
+        let locked_label = state
+            .get("configurationLabels")
+            .and_then(Value::as_array)
+            .and_then(|arr| arr.get(cfg_idx))
+            .and_then(Value::as_str)
+            .unwrap_or(&selected_source)
+            .to_owned();
+        let meta = json!({
+            "proposal": proposal,
+            "run": run,
+            "data": data,
+            "openedByPath": false,
+            "label": format!("p{proposal:06} r{run:04}"),
+            "trainId": null,
+            "pulseIndex": null,
+            "pulsesInTrain": 1,
+            "shotIndex": null,
+            "totalShots": 0,
+            "prevShotFrame": null,
+            "nextShotFrame": null,
+            "frame": frame,
+            "frames": frames,
+            "averageRun": is_avg,
+            "averageFrames": null,
+            "averageTrains": null,
+            "averageShots": null,
+            "pulseMode": "step",
+            "pulsePicker": {
+                "enabled": false,
+                "channel": "",
+                "offset": 0,
+                "window": 0,
+                "check": true,
+            },
+            "pulsePickerChannels": [],
+            "pulsePickerNoShots": false,
+            "shotCheck": null,
+            "autoDark": {
+                "enabled": false,
+                "frames": 10,
+                "usedFrames": 0,
+                "basis": "none",
+            },
+            "selectedSource": selected_source,
+            "detectorLock": true,
+            "lockedLabel": locked_label,
+            "sources": [],
+            "siblingRuns": [],
+            "hasPrevRun": run > 1,
+            "hasNextRun": true,
+        });
+        let mut guard = self.state.lock().unwrap();
+        guard.generation = guard.generation.wrapping_add(1);
+        guard.selected_config = cfg_idx;
+        guard.config_count = cfg_count.max(cfg_idx.saturating_add(1));
+        guard.configs.clear();
+        guard.configs.insert(
+            cfg_idx,
+            ConfigEuxfel {
+                active: ActiveEuxfel {
+                    display_path: image_path.to_owned(),
+                    selected_source,
+                    frame,
+                    frames,
+                },
+                meta,
+            },
+        );
+        guard.worker_hydrated = false;
+        true
     }
 
     pub fn generation(&self) -> u64 {
@@ -354,6 +636,9 @@ impl EuxfelSessionBridge {
         }
         guard.selected_config = new_index;
         guard.config_count = new_count.max(1);
+        if guard.configs.is_empty() {
+            guard.worker_hydrated = true;
+        }
         (
             guard.configs.get(&new_index).map(|c| c.meta.clone()),
             actually_removed,
@@ -365,6 +650,9 @@ impl EuxfelSessionBridge {
         guard.generation = guard.generation.wrapping_add(1);
         let idx = guard.selected_config;
         guard.configs.remove(&idx);
+        if guard.configs.is_empty() {
+            guard.worker_hydrated = true;
+        }
     }
 
     pub fn clear_active(&self) {
@@ -373,11 +661,68 @@ impl EuxfelSessionBridge {
         guard.selected_config = 0;
         guard.config_count = 1;
         guard.configs.clear();
+        guard.worker_hydrated = true;
     }
 
     pub fn close_worker(&self) {
         self.clear_active();
         let _ = self.worker.lock().unwrap().take();
+        self.worker_alive.store(false, Ordering::Release);
+    }
+
+    fn build_worker_restore_request(&self, open_active_run: bool) -> Option<(u64, bool, Value)> {
+        let guard = self.state.lock().unwrap();
+        if guard.worker_hydrated || guard.configs.is_empty() {
+            return None;
+        }
+        let active_has_entry = guard.configs.contains_key(&guard.selected_config);
+        let mut configs = serde_json::Map::new();
+        for (&idx, cfg) in &guard.configs {
+            let meta = &cfg.meta;
+            let locked_calibrated = meta
+                .get("sources")
+                .and_then(Value::as_array)
+                .and_then(|arr| {
+                    arr.iter().find(|s| {
+                        s.get("dataset").and_then(Value::as_str)
+                            == Some(cfg.active.selected_source.as_str())
+                    })
+                })
+                .and_then(|s| s.get("calibrated"))
+                .and_then(Value::as_bool)
+                .or_else(|| meta.get("lockedCalibrated").and_then(Value::as_bool));
+            configs.insert(
+                idx.to_string(),
+                json!({
+                    "proposal": meta.get("proposal").cloned().unwrap_or(Value::Null),
+                    "run": meta.get("run").cloned().unwrap_or(Value::Null),
+                    "data": meta.get("data").cloned().unwrap_or(json!("all")),
+                    "openedByPath": meta.get("openedByPath").cloned().unwrap_or(json!(false)),
+                    "displayPath": cfg.active.display_path,
+                    "selectedSource": cfg.active.selected_source,
+                    "frame": cfg.active.frame,
+                    "detectorLock": meta.get("detectorLock").cloned().unwrap_or(json!(true)),
+                    "lockedLabel": meta.get("lockedLabel").cloned().unwrap_or(json!(cfg.active.selected_source)),
+                    "lockedCalibrated": locked_calibrated,
+                    "pulseMode": meta.get("pulseMode").cloned().unwrap_or(json!("step")),
+                    "pulsePicker": meta.get("pulsePicker").cloned().unwrap_or(Value::Null),
+                    "autoDark": meta.get("autoDark").cloned().unwrap_or(Value::Null),
+                    "averageRun": meta.get("averageRun").cloned().unwrap_or(json!(false)),
+                }),
+            );
+        }
+        let mut req = json!({
+            "op": "restore_session",
+            "activeConfig": guard.selected_config,
+            "openActiveRun": open_active_run,
+            "configs": Value::Object(configs),
+        });
+        if let Some(root) = &self.root
+            && let Some(obj) = req.as_object_mut()
+        {
+            obj.insert("root".into(), json!(root.to_string_lossy()));
+        }
+        Some((guard.generation, active_has_entry, req))
     }
 
     pub fn call(&self, mut request: Value) -> Result<Value, String> {
@@ -386,16 +731,157 @@ impl EuxfelSessionBridge {
         {
             obj.insert("root".into(), json!(root.to_string_lossy()));
         }
+        let op = request
+            .get("op")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_owned();
+        let skip_hydrate = matches!(op.as_str(), "probe" | "list_proposals" | "list_runs")
+            || (op == "sync_config"
+                && request.get("action").and_then(Value::as_str) == Some("clear_all"));
         let mut guard = self.worker.lock().unwrap();
         if guard.is_none() {
             *guard = Some(EuxfelWorker::spawn(&self.config)?);
+            self.worker_alive.store(true, Ordering::Release);
+        }
+        let mut pending_open_run_gen: Option<u64> = None;
+        if !skip_hydrate
+            && let Some((restore_gen, active_has_entry, restore_req)) =
+                self.build_worker_restore_request(op != "open_run")
+        {
+            match guard.as_mut().unwrap().call(&restore_req) {
+                Ok(restore_reply) => {
+                    let ok = restore_reply["ok"].as_bool() == Some(true);
+                    let active_restored =
+                        restore_reply["activeRunRestored"].as_bool() == Some(true);
+                    if !ok {
+                        let msg = restore_reply["error"]
+                            .as_str()
+                            .unwrap_or("Failed to restore EuXFEL worker session.")
+                            .to_owned();
+                        return Ok(json!({ "ok": false, "error": msg }));
+                    }
+                    if op == "open_run" {
+                        pending_open_run_gen = Some(restore_gen);
+                    } else if active_restored || !active_has_entry {
+                        let mut st = self.state.lock().unwrap();
+                        if st.generation == restore_gen {
+                            st.worker_hydrated = true;
+                        }
+                    }
+                    if op == "sync_config" {
+                        return Ok(json!({ "ok": true }));
+                    }
+                }
+                Err(err) => {
+                    *guard = None;
+                    self.worker_alive.store(false, Ordering::Release);
+                    return Err(err);
+                }
+            }
         }
         let result = guard.as_mut().unwrap().call(&request);
-        if result.is_err() {
-            *guard = None;
+        match &result {
+            Ok(reply) => {
+                if let Some(restore_gen) = pending_open_run_gen
+                    && reply["ok"].as_bool() == Some(true)
+                {
+                    let mut st = self.state.lock().unwrap();
+                    if st.generation == restore_gen {
+                        st.worker_hydrated = true;
+                    }
+                }
+            }
+            Err(_) => {
+                *guard = None;
+                self.worker_alive.store(false, Ordering::Release);
+                let mut st = self.state.lock().unwrap();
+                if !st.configs.is_empty() {
+                    st.worker_hydrated = false;
+                }
+            }
         }
         result
     }
+}
+
+fn normalize_restored_meta(meta: &mut Value) {
+    let Some(obj) = meta.as_object_mut() else {
+        return;
+    };
+    obj.remove("companionWarnings");
+    if !obj.get("pulsePickerChannels").is_some_and(Value::is_array) {
+        obj.insert("pulsePickerChannels".into(), json!([]));
+    }
+    if !obj.get("siblingRuns").is_some_and(Value::is_array) {
+        obj.insert("siblingRuns".into(), json!([]));
+    }
+    if !obj.get("sources").is_some_and(Value::is_array) {
+        obj.insert("sources".into(), json!([]));
+    }
+    if !obj.get("pulsePicker").is_some_and(Value::is_object) {
+        obj.insert(
+            "pulsePicker".into(),
+            json!({
+                "enabled": false,
+                "channel": "",
+                "offset": 0,
+                "window": 0,
+                "check": true,
+            }),
+        );
+    }
+    if !obj.get("autoDark").is_some_and(Value::is_object) {
+        obj.insert(
+            "autoDark".into(),
+            json!({
+                "enabled": false,
+                "frames": 10,
+                "usedFrames": 0,
+                "basis": "none",
+            }),
+        );
+    }
+}
+
+pub(crate) fn parse_euxfel_display_path(path: &str) -> Option<(u64, u64, String, bool)> {
+    let is_facility_path = path.starts_with("/gpfs/exfel/exp/")
+        || path.starts_with("/gpfs/exfel/d/raw/")
+        || path.starts_with("/gpfs/exfel/d/proc/");
+    if !is_facility_path {
+        return None;
+    }
+    let parts: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
+    let last = *parts.last()?;
+    let (run_part, is_avg) = match last.strip_suffix("_avg") {
+        Some(stripped) => (stripped, true),
+        None => (last, false),
+    };
+    let run_digits = run_part.strip_prefix('r')?;
+    if run_digits.is_empty() || !run_digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let run = run_digits.parse::<u64>().ok()?;
+    let proposal = parts.iter().find_map(|seg| {
+        let digits = seg.strip_prefix('p')?;
+        if (4..=6).contains(&digits.len()) && digits.bytes().all(|b| b.is_ascii_digit()) {
+            digits.parse::<u64>().ok().filter(|&v| v > 0)
+        } else {
+            None
+        }
+    })?;
+    let parent = parts.get(parts.len().checked_sub(2)?).copied();
+    let d_bucket = if parts.get(2).copied() == Some("d") {
+        parts.get(3).copied()
+    } else {
+        None
+    };
+    let data = match (parent, d_bucket) {
+        (Some("proc"), _) | (_, Some("proc")) => "proc".to_owned(),
+        (Some("raw"), _) | (_, Some("raw")) => "raw".to_owned(),
+        _ => "all".to_owned(),
+    };
+    Some((proposal, run, data, is_avg))
 }
 
 /// Inject `result["euxfel"] = euxfel_meta` into a `dioptas-processor` binary packet
@@ -442,6 +928,7 @@ pub fn packet_committed_replacement(packet: &[u8]) -> bool {
         return false;
     }
     if result["cancelled"].as_bool() == Some(true)
+        || result["unchanged"].as_bool() == Some(true)
         || result["needsSourceSelection"].as_bool() == Some(true)
         || result["confirmCalibrationReset"].as_bool() == Some(true)
         || result["needsDecision"].as_bool() == Some(true)
@@ -832,5 +1319,235 @@ mod tests {
         pkt.extend_from_slice(&(hdr.len() as u32).to_le_bytes());
         pkt.extend_from_slice(&hdr);
         assert_eq!(packet_configuration_state(&pkt), Some((1, 3)));
+    }
+
+    #[test]
+    fn recovery_snapshot_roundtrip_and_worker_restore_payload() {
+        let cfg = EuxfelConfig {
+            python: None,
+            worker_script: None,
+            enabled: true,
+        };
+        let bridge = EuxfelSessionBridge::new(cfg.clone(), None);
+        assert!(bridge.recovery_snapshot().is_none());
+
+        let gen0 = bridge.generation();
+        assert!(bridge.set_config_if_generation(
+            gen0,
+            0,
+            ActiveEuxfel {
+                display_path: "/gpfs/exfel/exp/HED/202601/p011658/raw/r0095".into(),
+                selected_source: "HED_EXP_VAREX/CAM/1:daqOutput::data.image.pixels".into(),
+                frame: 5,
+                frames: 100,
+            },
+            json!({
+                "proposal": 11658,
+                "run": 95,
+                "data": "raw",
+                "selectedSource": "HED_EXP_VAREX/CAM/1:daqOutput::data.image.pixels",
+                "lockedLabel": "Varex",
+                "companionWarnings": ["transient warning"],
+            }),
+        ));
+        bridge.sync_configuration_state(0, 2);
+        assert!(bridge.set_config_if_generation(
+            gen0,
+            1,
+            ActiveEuxfel {
+                display_path: "/gpfs/exfel/exp/HED/202601/p011658/proc/r0095".into(),
+                selected_source: "HED_IA1_JF500K3/CORR/JNGFR03:daqOutput::data.adc".into(),
+                frame: 5,
+                frames: 100,
+            },
+            json!({
+                "proposal": 11658,
+                "run": 95,
+                "data": "proc",
+                "selectedSource": "HED_IA1_JF500K3/CORR/JNGFR03:daqOutput::data.adc",
+                "lockedLabel": "Jungfrau",
+                "sources": [{ "dataset": "HED_IA1_JF500K3/CORR/JNGFR03:daqOutput::data.adc", "calibrated": true }],
+            }),
+        ));
+
+        let snap = bridge.recovery_snapshot().expect("snapshot");
+        assert!(
+            snap["configs"]["0"]["meta"]
+                .get("companionWarnings")
+                .is_none(),
+            "transient companionWarnings should be stripped from recovery snapshot"
+        );
+
+        let restored = EuxfelSessionBridge::new(cfg, None);
+        assert!(restored.restore_recovery_snapshot(&snap));
+        assert!(restored.has_any_config());
+        assert_eq!(restored.selected_config(), 0);
+        assert_eq!(restored.config_count(), 2);
+        assert_eq!(restored.active().unwrap().frame, 5);
+        assert_eq!(restored.meta_for(1).unwrap()["data"], json!("proc"));
+
+        let (_, active_has_entry, req) = restored
+            .build_worker_restore_request(true)
+            .expect("worker should require lazy hydration after recovery");
+        assert!(active_has_entry);
+        assert_eq!(req["op"], json!("restore_session"));
+        assert_eq!(req["activeConfig"], json!(0));
+        assert_eq!(req["openActiveRun"], json!(true));
+        assert_eq!(req["configs"]["0"]["proposal"], json!(11658));
+        assert_eq!(req["configs"]["0"]["run"], json!(95));
+        assert_eq!(req["configs"]["1"]["data"], json!("proc"));
+        assert_eq!(req["configs"]["1"]["lockedCalibrated"], json!(true));
+
+        // Clearing all configs resets worker_hydrated so a fresh open_run isn't later overwritten.
+        restored.clear_active_config();
+        assert!(restored.build_worker_restore_request(true).is_some());
+        let _ = restored.on_config_removed(1, 0, 1);
+        assert!(restored.build_worker_restore_request(true).is_none());
+    }
+
+    #[test]
+    fn compact_and_minimal_recovery_snapshots_keep_required_arrays_and_guard_indices() {
+        let cfg = EuxfelConfig {
+            python: None,
+            worker_script: None,
+            enabled: true,
+        };
+        let bridge = EuxfelSessionBridge::new(cfg.clone(), None);
+        let gen0 = bridge.generation();
+        let big_siblings: Vec<Value> = (1..=3200)
+            .map(|r| {
+                json!({
+                    "run": r,
+                    "name": format!("r{r:04}_long_run_label_padding_for_size_test"),
+                    "hasVarex": true,
+                    "hasJungfrau": true,
+                })
+            })
+            .collect();
+        assert!(bridge.set_config_if_generation(
+            gen0,
+            0,
+            ActiveEuxfel {
+                display_path: "/gpfs/exfel/exp/HED/202601/p011658/proc/r0095".into(),
+                selected_source: "CUSTOM_DET::data".into(),
+                frame: 0,
+                frames: 10,
+            },
+            json!({
+                "proposal": 11658,
+                "run": 95,
+                "data": "proc",
+                "selectedSource": "CUSTOM_DET::data",
+                "pulsePickerChannels": ["HED/PPU::state"],
+                "siblingRuns": big_siblings,
+                "sources": [{ "dataset": "CUSTOM_DET::data", "calibrated": true }],
+            }),
+        ));
+        let snap = bridge.recovery_snapshot().expect("compacted snapshot");
+        assert!(snap.to_string().len() <= 180 * 1024);
+        let meta = &snap["configs"]["0"]["meta"];
+        assert_eq!(meta["siblingRuns"], json!([]));
+        assert_eq!(meta["pulsePickerChannels"], json!(["HED/PPU::state"]));
+        assert_eq!(meta["lockedCalibrated"], json!(true));
+
+        // Corrupt/overflow config keys must not panic, and missing UI list keys are normalized.
+        let restored = EuxfelSessionBridge::new(cfg, None);
+        assert!(restored.restore_recovery_snapshot(&json!({
+            "version": 1,
+            "selectedConfig": 9999,
+            "configCount": 50000,
+            "configs": {
+                "18446744073709551615": {
+                    "active": { "displayPath": "/x", "selectedSource": "A", "frame": 0, "frames": 1 },
+                    "meta": { "run": 1 }
+                },
+                "0": {
+                    "active": { "displayPath": "/gpfs/exfel/exp/HED/202601/p011658/raw/r0095", "selectedSource": "V", "frame": 0, "frames": 1 },
+                    "meta": { "proposal": 11658, "run": 95 }
+                }
+            }
+        })));
+        assert_eq!(restored.config_count(), 1024);
+        assert!(restored.selected_config() < restored.config_count());
+        let normalized = restored.meta_for(0).unwrap();
+        assert_eq!(normalized["pulsePickerChannels"], json!([]));
+        assert_eq!(normalized["siblingRuns"], json!([]));
+        assert_eq!(normalized["sources"], json!([]));
+        assert!(normalized["pulsePicker"].is_object());
+    }
+
+    #[test]
+    fn parse_and_restore_from_legacy_processor_state() {
+        assert_eq!(
+            parse_euxfel_display_path("/gpfs/exfel/exp/HED/202601/p011658/raw/r0095"),
+            Some((11658, 95, "raw".into(), false))
+        );
+        assert_eq!(
+            parse_euxfel_display_path("/gpfs/exfel/exp/HED/202601/p011658/raw/r0095_avg"),
+            Some((11658, 95, "raw".into(), true))
+        );
+        assert_eq!(
+            parse_euxfel_display_path("/gpfs/exfel/d/proc/HED/202601/p011658/r0095"),
+            Some((11658, 95, "proc".into(), false))
+        );
+        // Reject user scratch dirs, invalid proposal numbers, and regular files.
+        assert_eq!(
+            parse_euxfel_display_path("/gpfs/exfel/u/usr/HED/202601/p011658/raw/r0095"),
+            None
+        );
+        assert_eq!(
+            parse_euxfel_display_path("/gpfs/exfel/exp/HED/202601/p0000/raw/r0095"),
+            None
+        );
+        assert_eq!(
+            parse_euxfel_display_path("/gpfs/exfel/exp/HED/202601/p20260101/raw/r0095"),
+            None
+        );
+        assert_eq!(
+            parse_euxfel_display_path(
+                "/gpfs/exfel/d/proc/HED/202601/p011658/r0078/CORR-R0078-GH200-S00000.h5"
+            ),
+            None
+        );
+        assert_eq!(parse_euxfel_display_path("/tmp/local_image.tif"), None);
+
+        // Legacy `proc/r0095` display path with raw-only Varex source falls back to `data: "all"`
+        // and leaves `trainId` as null instead of fabricating Train 0.
+        let bridge = EuxfelSessionBridge::new(
+            EuxfelConfig {
+                python: None,
+                worker_script: None,
+                enabled: true,
+            },
+            None,
+        );
+        let ok = bridge.restore_from_processor_state(&json!({
+            "imagePath": "/gpfs/exfel/exp/HED/202601/p011658/proc/r0095_avg",
+            "selectedImageSource": "HED_EXP_VAREX/CAM/1:daqOutput::data.image.pixels",
+            "configurationIndex": 0,
+            "configurationCount": 2,
+            "configurationLabels": ["Varex", "Jungfrau"],
+            "integration": { "frame": 3, "frames": 100 }
+        }));
+        assert!(ok);
+        assert_eq!(bridge.active().unwrap().frame, 2);
+        let meta = bridge.meta_for(0).unwrap();
+        assert_eq!(meta["proposal"], json!(11658));
+        assert_eq!(meta["run"], json!(95));
+        assert_eq!(meta["data"], json!("all"));
+        assert_eq!(meta["trainId"], Value::Null);
+        assert_eq!(meta["averageRun"], json!(true));
+        assert!(bridge.build_worker_restore_request(true).is_some());
+
+        // `unchanged: true` must not count as a committed replacement.
+        let hdr = serde_json::to_vec(&json!({
+            "result": { "ok": true, "unchanged": true },
+            "buffers": []
+        }))
+        .unwrap();
+        let mut pkt = Vec::new();
+        pkt.extend_from_slice(&(hdr.len() as u32).to_le_bytes());
+        pkt.extend_from_slice(&hdr);
+        assert!(!packet_committed_replacement(&pkt));
     }
 }
