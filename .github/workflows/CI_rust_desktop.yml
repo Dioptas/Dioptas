@@ -58,6 +58,7 @@ jobs:
         with:
           workspaces: . -> target
           key: processor-${{ runner.os }}
+          cache-workspace-crates: true
           save-if: ${{ github.ref == 'refs/heads/develop' }}
       # A prebuilt, pinned binary instead of compiling the tool on every run.
       - name: Install cargo-llvm-cov
@@ -111,6 +112,7 @@ jobs:
           workspaces: . -> target
           key: processor-${{ runner.os }}-processor
           add-job-id-key: false
+          cache-workspace-crates: true
           save-if: 'false'
       - name: Build processor and test-fixture helpers for the UI checks
         # Keep Cargo.toml's opt-level=2 here so LA Cosmic and batch-background
@@ -245,55 +247,133 @@ jobs:
           path: artifacts/
 
   windows:
-    # Pull requests run only the native tests here; see the note at the top.
-    name: ${{ github.event_name == 'pull_request' && 'Windows processor' || 'Windows processor and headless UI' }}
+    # Keep native Windows Rust tests and cache saving separate from the slow
+    # Playwright suite so develop updates the Windows Rust cache in a few
+    # minutes and UI flakes cannot block cache saves.
+    name: Windows processor
     runs-on: windows-2022
-    timeout-minutes: 90
+    timeout-minutes: 45
     env:
       VSLANG: '1033'
     steps:
+      - name: Exclude build and test directories from Windows Defender
+        run: |
+          $paths = @($env:GITHUB_WORKSPACE, $env:RUNNER_TEMP, "$env:USERPROFILE\.cargo", "$env:USERPROFILE\.rustup")
+          try {
+            Add-MpPreference -ExclusionPath $paths -ErrorAction Stop
+            Add-MpPreference -ExclusionProcess @('rustc.exe', 'cargo.exe', 'link.exe', 'lld-link.exe', 'cl.exe', 'cmake.exe', 'tar.exe', 'zstd.exe', 'dioptas-processor.exe') -ErrorAction Stop
+          } catch {
+            Write-Host "Defender exclusion skipped: $_"
+          }
       # Keep Git for Windows' default core.autocrlf=true: this job checks out
       # like a developer machine, so .gitattributes must keep hashed data exact.
       - name: Enable long checkout paths
         run: git config --global core.longpaths true
       - uses: actions/checkout@v7
-      - if: github.event_name != 'pull_request'
-        uses: actions/setup-node@v7
-        with:
-          node-version: '26'
-          cache: npm
-          cache-dependency-path: package-lock.json
       - uses: ilammy/msvc-dev-cmd@v1
         with:
           arch: x64
+      - name: Configure fast LLD linker for MSVC
+        run: |
+          $lld = @(
+            (Get-Command lld-link.exe -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source),
+            'C:\Program Files\LLVM\bin\lld-link.exe',
+            "$env:VCINSTALLDIR\Tools\Llvm\x64\bin\lld-link.exe"
+          ) | Where-Object { $_ -and (Test-Path $_) } | Select-Object -First 1
+          if ($lld) {
+            Write-Host "Using LLD linker: $lld"
+            Add-Content -Path $env:GITHUB_PATH -Value (Split-Path -Parent $lld)
+            Add-Content -Path $env:GITHUB_ENV -Value 'CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER=lld-link.exe'
+          }
       - name: Install Rust
         run: rustup update stable
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: . -> target
           key: processor-${{ runner.os }}
+          cache-workspace-crates: true
           save-if: ${{ github.ref == 'refs/heads/develop' }}
-      # Lint and coverage run once, on Linux; this job covers Windows behavior.
-      # Pull requests lower opt-level only on dioptas-backend (dependencies stay
-      # at opt-level=2 in rust-cache) to cut MSVC compile time by ~3x.
+      # Lint, example compilation and coverage run on Linux; pass --lib --test
+      # integration so MSVC does not statically link HDF5 + Dioptrin into seven
+      # unused example binaries and an empty main.rs unit-test harness (Cargo
+      # still builds dioptas-processor.exe for CARGO_BIN_EXE_dioptas-processor).
+      # Lowering opt-level only on dioptas-backend keeps dependencies at
+      # opt-level=2 in rust-cache while cutting backend compile time by ~3x.
       - name: Test native processor on Windows
-        run: cargo test --locked --manifest-path backend/Cargo.toml --all-features --no-fail-fast ${{ github.event_name == 'pull_request' && '--config profile.dev.package.dioptas-backend.opt-level=0' || '' }}
+        run: cargo test --locked --manifest-path backend/Cargo.toml --all-features --lib --test integration --no-fail-fast --config profile.dev.package.dioptas-backend.opt-level=0
       - name: Test dioptas-web on Windows
-        run: cargo test --locked --manifest-path web-server/Cargo.toml
-      - if: github.event_name != 'pull_request'
-        run: npm ci
+        run: cargo test --locked --manifest-path web-server/Cargo.toml --config profile.dev.package.dioptas-backend.opt-level=0
+      - name: Build optimized processor and fixture helpers for Windows UI checks
+        if: github.event_name != 'pull_request'
+        run: cargo build --locked --manifest-path backend/Cargo.toml --all-features --bin dioptas-processor --example test_fixtures --example hdf5_master_fixture --example hdf5_source_fixture
+      - uses: actions/upload-artifact@v7
+        if: github.event_name != 'pull_request'
+        with:
+          name: windows-ui-binaries
+          path: |
+            target/debug/dioptas-processor.exe
+            target/debug/examples/test_fixtures.exe
+            target/debug/examples/hdf5_master_fixture.exe
+            target/debug/examples/hdf5_source_fixture.exe
+          retention-days: 1
+
+  windows-ui:
+    name: Windows headless UI
+    if: github.event_name != 'pull_request'
+    needs: [windows, ui-build]
+    runs-on: windows-2022
+    timeout-minutes: 60
+    steps:
+      - name: Exclude workspace and temp directories from Windows Defender
+        run: |
+          $paths = @($env:GITHUB_WORKSPACE, $env:RUNNER_TEMP, "$env:LOCALAPPDATA\ms-playwright")
+          try {
+            Add-MpPreference -ExclusionPath $paths -ErrorAction Stop
+            Add-MpPreference -ExclusionProcess @('node.exe', 'chrome.exe', 'headless_shell.exe', 'dioptas-processor.exe') -ErrorAction Stop
+          } catch {
+            Write-Host "Defender exclusion skipped: $_"
+          }
+      - name: Enable long checkout paths
+        run: git config --global core.longpaths true
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '26'
+          cache: npm
+          cache-dependency-path: package-lock.json
+      - run: npm ci
       # Chromium only: Tauri renders with WebView2 (Chromium) on Windows, so
       # Playwright's Windows WebKit tests no engine Windows users run.
-      - if: github.event_name != 'pull_request'
-        run: npx playwright install chromium
+      - name: Find the Playwright version
+        id: playwright
+        run: |
+          $version = node -p "require('playwright/package.json').version"
+          Add-Content -Path $env:GITHUB_OUTPUT -Value "version=$version"
+      - uses: actions/cache@v6
+        with:
+          path: ~/AppData/Local/ms-playwright
+          key: playwright-${{ runner.os }}-${{ steps.playwright.outputs.version }}
+      - run: npx playwright install chromium
+      - uses: actions/download-artifact@v8
+        with:
+          name: windows-ui-binaries
+          path: target/debug
+      - uses: actions/download-artifact@v8
+        with:
+          name: ui-frontend
+          path: dist
+      - uses: actions/download-artifact@v8
+        with:
+          name: ui-harnesses
+          path: target/test-harnesses
       - name: Run headless UI, data flow and stdio checks on Windows
-        if: github.event_name != 'pull_request'
         env:
+          DIOPTAS_GATE_PREBUILT: '1'
           DIOPTAS_GATE_UI_BROWSERS: chromium
           DIOPTAS_GATE_UI_KEEP_GOING: '1'
         run: node scripts/check_native_desktop.mjs --ui
       - uses: actions/upload-artifact@v7
-        if: always() && github.event_name != 'pull_request'
+        if: always()
         with:
           name: native-windows-ui
           path: artifacts/
