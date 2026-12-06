@@ -256,6 +256,42 @@ fn native_combination_scales_raw_contributions_keeps_masks_and_roundtrips() {
 }
 
 #[test]
+fn capture_overlay_uses_combined_pattern_when_combination_is_active() {
+    let temp = tempfile::tempdir().unwrap();
+    let a = temp.path().join("det_a.tif");
+    let b = temp.path().join("det_b.tif");
+    image(&a, [24, 32], 10);
+    image(&b, [24, 32], 50);
+
+    let mut s = Session::new(root());
+    call(&mut s, "open_image", json!({"path":a}));
+    geometry(&mut s);
+    call(&mut s, "configuration", json!({"operation":"duplicate"}));
+    call(&mut s, "open_image", json!({"path":b}));
+
+    // Select config 0 (intensity ~10) while combination combines 10 and 50 (~30).
+    call(
+        &mut s,
+        "configuration",
+        json!({"operation":"select","index":0}),
+    );
+    let combined = call(&mut s, "combination_settings", json!({"patterns":true}));
+    let combined_x = combined.result["pattern"]["x"].clone();
+    let combined_y = combined.result["pattern"]["y"].clone();
+
+    let captured = call(
+        &mut s,
+        "integration_overlay",
+        json!({"operation":"capture"}),
+    );
+    let curves = captured.result["pattern"]["curves"].as_array().unwrap();
+    assert_eq!(curves.len(), 1);
+    assert_eq!(curves[0]["name"], "Combined (2 detectors)");
+    assert_eq!(curves[0]["x"], combined_x);
+    assert_eq!(curves[0]["y"], combined_y);
+}
+
+#[test]
 fn unequal_detectors_and_combined_units_keep_independent_geometry() {
     let temp = tempfile::tempdir().unwrap();
     let a = temp.path().join("first.tif");
