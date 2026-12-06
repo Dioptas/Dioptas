@@ -162,6 +162,128 @@ fn legacy_detector_angles_are_discarded_and_recalculation_is_explained() {
     let current = call(&mut reopened, "open_project", json!({"path":project}));
     assert!(current.result.get("correctionNotice").is_none());
 }
+#[test]
+fn legacy_window_parameters_are_migrated_to_detector_geometry_with_notice() {
+    use hdf5::types::VarLenUnicode;
+    use std::str::FromStr;
+    let d = tempfile::tempdir().unwrap();
+    let source = d.path().join("raw.npy");
+    let calibration = d.path().join("geometry.poni");
+    let project = d.path().join("legacy_window.dio");
+    image(&source, 0.);
+    poni(&calibration);
+    let mut s = prepared(&source, &calibration, "2th_deg");
+    let corrected = call(
+        &mut s,
+        "integration_correction",
+        json!({
+            "kind":"window", "enabled":true,
+            "parameters":{
+                "window_tilt":15., "window_rotation":45., "distance":110.,
+                "detector_distance":20., "bulge":10.
+            }
+        }),
+    );
+    let correction = &corrected.result["state"]["integration"]["corrections"]["window"];
+    assert_eq!(correction["fields"].as_object().unwrap().len(), 7);
+    assert!(correction["parameters"].get("window_tilt").is_none());
+    assert!(correction["parameters"].get("window_rotation").is_none());
+    assert!(correction["parameters"].get("distance").is_none());
+    assert_eq!(correction["parameters"]["detector_distance"], json!(20.));
+    call(&mut s, "save_project", json!({"path":project}));
+    {
+        let file = hdf5::File::open_rw(&project).unwrap();
+        let dataset = file.dataset("state").unwrap();
+        let mut doc: Value =
+            serde_json::from_str(dataset.read_scalar::<VarLenUnicode>().unwrap().as_str()).unwrap();
+        for config in doc["configurations"].as_array_mut().unwrap() {
+            config["native_desktop"]
+                .as_object_mut()
+                .unwrap()
+                .remove("window_absorption");
+            let legacy_patch = |slot: &mut Value| {
+                let obj = slot.as_object_mut().unwrap();
+                obj.remove("detector_distance");
+                obj.insert("distance".into(), json!(110.));
+                obj.insert("window_tilt".into(), json!(15.));
+                obj.insert("window_rotation".into(), json!(45.));
+            };
+            legacy_patch(&mut config["img"]["corrections"]["window"]);
+            legacy_patch(
+                &mut config["native_desktop"]["correction_drafts"]["window"]["parameters"],
+            );
+        }
+        dataset
+            .write_scalar(&VarLenUnicode::from_str(&doc.to_string()).unwrap())
+            .unwrap();
+    }
+    let mut reopened = Session::new(root());
+    let restored = call(&mut reopened, "open_project", json!({"path":project}));
+    assert!(
+        restored.result["correctionNotice"]
+            .as_str()
+            .unwrap()
+            .contains("calibrated detector")
+    );
+    let restored_params =
+        &restored.result["state"]["integration"]["corrections"]["window"]["parameters"];
+    assert_eq!(restored_params["detector_distance"], json!(20.));
+    assert!(restored_params.get("window_tilt").is_none());
+    assert!(restored_params.get("window_rotation").is_none());
+    assert!(restored_params.get("distance").is_none());
+    assert_eq!(restored.result["pattern"], corrected.result["pattern"]);
+    call(&mut reopened, "save_project", json!({"path":project}));
+    let current = call(&mut reopened, "open_project", json!({"path":project}));
+    assert!(current.result.get("correctionNotice").is_none());
+
+    // Disabled legacy draft with negative bulge migrates silently without a notice,
+    // clamping detector_distance to at least -bulge.
+    let draft_project = d.path().join("legacy_window_draft.dio");
+    call(
+        &mut reopened,
+        "integration_correction",
+        json!({
+            "kind":"window", "enabled":false,
+            "parameters":{"detector_distance":25., "bulge":-25.}
+        }),
+    );
+    call(&mut reopened, "save_project", json!({"path":draft_project}));
+    {
+        let file = hdf5::File::open_rw(&draft_project).unwrap();
+        let dataset = file.dataset("state").unwrap();
+        let mut doc: Value =
+            serde_json::from_str(dataset.read_scalar::<VarLenUnicode>().unwrap().as_str()).unwrap();
+        for config in doc["configurations"].as_array_mut().unwrap() {
+            config["native_desktop"]
+                .as_object_mut()
+                .unwrap()
+                .remove("window_absorption");
+            let obj = config["native_desktop"]["correction_drafts"]["window"]["parameters"]
+                .as_object_mut()
+                .unwrap();
+            obj.remove("detector_distance");
+            obj.insert("distance".into(), json!(125.));
+            obj.insert("window_tilt".into(), json!(10.));
+            obj.insert("window_rotation".into(), json!(20.));
+        }
+        dataset
+            .write_scalar(&VarLenUnicode::from_str(&doc.to_string()).unwrap())
+            .unwrap();
+    }
+    let mut draft_session = Session::new(root());
+    let draft_restored = call(
+        &mut draft_session,
+        "open_project",
+        json!({"path":draft_project}),
+    );
+    assert!(draft_restored.result.get("correctionNotice").is_none());
+    let draft_params =
+        &draft_restored.result["state"]["integration"]["corrections"]["window"]["parameters"];
+    assert_eq!(draft_params["detector_distance"], json!(25.));
+    assert!(draft_params.get("window_tilt").is_none());
+    assert!(draft_params.get("window_rotation").is_none());
+    assert!(draft_params.get("distance").is_none());
+}
 #[cfg(debug_assertions)]
 #[test]
 fn worker_handoff_resumes_background_preparation_for_the_frontend() {

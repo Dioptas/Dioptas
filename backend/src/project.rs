@@ -277,15 +277,41 @@ impl Session {
                                 && doc["img"]["corrections"].get("oiadac").is_some()
                         })
                     });
-                if legacy_detector {
-                    reply.result["correctionNotice"] = json!(if legacy {
-                        "Recalculated legacy sample and detector absorption using calibrated geometry"
-                    } else {
-                        "Recalculated detector absorption using calibrated geometry; legacy detector tilt/rotation overrides were discarded"
+                let legacy_window = self.project.document["configurations"]
+                    .as_array()
+                    .is_some_and(|docs| {
+                        docs.iter().any(|doc| {
+                            doc["native_desktop"]["window_absorption"]["model"]
+                                != "detector-mounted-v1"
+                                && doc["img"]["corrections"].get("window").is_some()
+                        })
                     });
-                } else if legacy {
-                    reply.result["correctionNotice"] =
-                        json!("Recalculated legacy sample absorption using corrected geometry");
+                let notice = match (legacy, legacy_detector, legacy_window) {
+                    (false, false, false) => None,
+                    (true, false, false) => {
+                        Some("Recalculated legacy sample absorption using corrected geometry")
+                    }
+                    (false, true, false) => Some(
+                        "Recalculated detector absorption using calibrated geometry; legacy detector tilt/rotation overrides were discarded",
+                    ),
+                    (false, false, true) => Some(
+                        "Recalculated window absorption from the calibrated detector position and orientation; legacy window tilt/rotation overrides were discarded",
+                    ),
+                    (true, true, false) => Some(
+                        "Recalculated legacy sample and detector absorption using calibrated geometry",
+                    ),
+                    (true, false, true) => Some(
+                        "Recalculated legacy sample and window absorption using calibrated geometry",
+                    ),
+                    (false, true, true) => Some(
+                        "Recalculated detector and window absorption using calibrated geometry; legacy tilt/rotation overrides were discarded",
+                    ),
+                    (true, true, true) => Some(
+                        "Recalculated legacy sample, detector and window absorption using calibrated geometry",
+                    ),
+                };
+                if let Some(notice) = notice {
+                    reply.result["correctionNotice"] = json!(notice);
                 }
                 Ok(Some(reply))
             }

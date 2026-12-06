@@ -126,13 +126,11 @@
     "parameters": {
       "thickness": 0.5,
       "absorption_coefficient": 1.28,
-      "distance": 250.0,
+      "detector_distance": 0.0,
       "aperture_width": 430.0,
       "aperture_height": 430.0,
       "corner_radius": 50.0,
-      "bulge": 12.0,
-      "window_tilt": 0.0,
-      "window_rotation": 0.0
+      "bulge": 12.0
     },
     "fields": {
       "thickness": {
@@ -145,9 +143,9 @@
         "min": 0,
         "max": 1000000.0
       },
-      "distance": {
-        "label": "Sample-to-window distance (mm)",
-        "min": 0.001,
+      "detector_distance": {
+        "label": "Window-to-detector distance (mm)",
+        "min": 0.0,
         "max": 100000.0
       },
       "aperture_width": {
@@ -169,16 +167,6 @@
         "label": "Center bulge (mm)",
         "min": -1000.0,
         "max": 1000.0
-      },
-      "window_tilt": {
-        "label": "Tilt (\u00b0)",
-        "min": -89,
-        "max": 89
-      },
-      "window_rotation": {
-        "label": "Rotation (\u00b0)",
-        "min": -360,
-        "max": 360
       }
     },
     "material": {
