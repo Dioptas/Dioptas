@@ -2359,9 +2359,339 @@ class TestEuxfelWorker(unittest.TestCase):
                 ew.extra_data = orig_ed
                 ew._find_proposal_dir = orig_find
 
+    def test_ppu_rotor_open_close_collapse_proc_raw_controls_and_median_dark(self) -> None:
+        # 1. Consecutive +30 deg open+close PPU steps (including 360 deg wraparound)
+        # collapse into 1 closed shot, while 5 Hz bursts stay distinct, open-shutter
+        # runs (gap >= 2) are untouched, and non-angle counters are never collapsed.
+        tids = list(range(5000, 5012))
+        single_wrap = [305.0] * 4 + [335.0] + [5.0] * 7
+        pairs, closed = ew._detect_pulse_picker_transitions_detail(
+            tids, single_wrap, channel="HED_XTD6_PPU/MDL/PPU_TRIGGER::rotor.targetPosition.value"
+        )
+        self.assertEqual(pairs, [(5004, 1)])
+        self.assertEqual(closed, {5004})
+
+        burst_5hz = [245.0, 245.0, 275.0, 305.0, 335.0, 5.0, 5.0, 5.0, 5.0, 5.0, 5.0, 5.0]
+        self.assertEqual(
+            ew.detect_pulse_picker_transitions(
+                tids, burst_5hz, channel="HED_XTD6_PPU/MDL/PPU_TRIGGER::rotor.targetPosition.value"
+            ),
+            [(5002, 1), (5004, 2)],
+        )
+
+        # Open-shutter on rotor.targetPosition (gap = 4) stays uncollapsed & unclosed.
+        open_target = [5.0] * 3 + [35.0] * 4 + [65.0] * 5
+        open_pairs, open_closed = ew._detect_pulse_picker_transitions_detail(
+            tids, open_target, channel="HED_XTD6_PPU/MDL/PPU_TRIGGER::rotor.targetPosition.value"
+        )
+        self.assertEqual(open_pairs, [(5003, 1), (5007, 2)])
+        self.assertEqual(open_closed, set())
+
+        # rotor.actualPosition: ~60 deg full slew marks closed; ~30 deg open-shutter
+        # slew does NOT mark closed; <0.5 deg encoder jitter is ignored.
+        slew_full = [244.75, 244.76, 245.0, 264.0, 303.5, 307.0, 307.0, 307.0, 307.0, 307.0, 307.0, 307.0]
+        full_pairs, full_closed = ew._detect_pulse_picker_transitions_detail(
+            tids, slew_full, channel="HED_XTD6_PPU/MDL/PPU_TRIGGER::rotor.actualPosition.value"
+        )
+        self.assertEqual(full_pairs, [(5003, 1)])
+        self.assertEqual(full_closed, {5003})
+
+        slew_jitter_only = [244.75] * 6 + [244.76] * 6
+        self.assertEqual(
+            ew.detect_pulse_picker_transitions(
+                tids, slew_jitter_only, channel="HED_XTD6_PPU/MDL/PPU_TRIGGER::rotor.actualPosition.value"
+            ),
+            [],
+        )
+
+        slew_open_only = [5.0, 5.0, 15.0, 35.0, 35.0, 35.0, 35.0, 35.0, 48.0, 65.0, 65.0, 65.0]
+        open_act_pairs, open_act_closed = ew._detect_pulse_picker_transitions_detail(
+            tids, slew_open_only, channel="HED_XTD6_PPU/MDL/PPU_TRIGGER::rotor.actualPosition.value"
+        )
+        self.assertEqual(open_act_pairs, [(5002, 1), (5008, 2)])
+        self.assertEqual(open_act_closed, set())
+
+        # Non-angle counter channel stepping by +30 on adjacent trains must NOT collapse.
+        counter_vals = [1000.0, 1000.0, 1030.0, 1060.0, 1060.0, 1060.0, 1060.0, 1060.0, 1060.0, 1060.0, 1060.0, 1060.0]
+        self.assertEqual(
+            ew.detect_pulse_picker_transitions(
+                tids, counter_vals, channel="APP_DIPOLE/MDL/DIPOLE_PPU_TOD::trainTrigger.sequenceStart.value"
+            ),
+            [(5002, 1), (5003, 2)],
+        )
+
+        # 2. Opening data="proc" with 0 control sources unions sibling raw PPU controls,
+        # rejects explicit post-shot afterglow (s_mid >= hit_ratio) via closed_tids,
+        # preserves proc trainCount in inspect_run when raw has extra trains, and uses
+        # pixelwise median dark subtraction to reject a +1358 spike without emitting
+        # RuntimeWarning on all-NaN dead pixels.
+        n_proc = 20
+        proc_tids = list(range(6000, 6000 + n_proc))
+        raw_tids = list(range(5999, 6000 + n_proc + 2))  # 1 extra leading & 2 trailing trains
+        rng = np.random.default_rng(7)
+        jf_corr = rng.normal(0.6, 0.3, size=(n_proc, 1, 16, 16)).astype(np.float32)
+        jf_corr[:, 0, 0, 0] = np.nan  # permanently dead all-NaN pixel
+        jf_corr[7, 0, 3, 4] = 1358.0  # single-frame cosmic ray in pre-shot dark
+        jf_corr[10, 0] += 8.0  # real shot on train 6010
+        # Explicit post-shot afterglow (+0.6 std shift -> s_mid > 1.5) that would falsely
+        # expand to the end of the run if closed_tids did not gate open-shutter expansion!
+        jf_corr[11:, 0] += rng.normal(0.0, 0.8, size=(n_proc - 11, 16, 16)).astype(np.float32)
+        ppu_vals = [5.0] * 11 + [35.0] + [65.0] * (len(raw_tids) - 12)  # transition at 6010/6011
+
+        class _ClosableFA:
+            def __init__(self, name: str) -> None:
+                self.name = name
+                self.closed = False
+
+            def close(self) -> None:
+                self.closed = True
+
+        class _UnionableRun(_FakeRun):
+            def __init__(self, instrument, control, files, train_ids=None):
+                super().__init__(instrument=instrument, control=control)
+                if train_ids is not None:
+                    self.train_ids = list(train_ids)
+                self.files = list(files)
+
+            def select(self, sel):
+                wanted = {s for s, _ in sel}
+                ctrl = {k: v for k, v in self._control.items() if k in wanted}
+                kept = [f for f in self.files if f.name == "raw-ppu"]
+                return _UnionableRun({}, ctrl, kept, train_ids=self.train_ids)
+
+            def union(self, other):
+                inst = {**self._instrument, **other._instrument}
+                ctrl = {**self._control, **other._control}
+                merged_tids = sorted(set(self.train_ids) | set(other.train_ids))
+                return _UnionableRun(inst, ctrl, self.files + other.files, train_ids=merged_tids)
+
+        f_proc = _ClosableFA("proc-jf")
+        f_raw_ppu = _ClosableFA("raw-ppu")
+        f_raw_det = _ClosableFA("raw-varex")
+
+        def _make_proc():
+            return _UnionableRun(
+                instrument={
+                    "HED_IA1_JF500K2/CORR/JNGFR02:daqOutput": {
+                        "data.adc": _FakeKeyData(proc_tids, jf_corr, (1, 16, 16)),
+                    }
+                },
+                control={},
+                files=[f_proc],
+                train_ids=proc_tids,
+            )
+
+        def _make_raw():
+            return _UnionableRun(
+                instrument={},
+                control={
+                    "HED_XTD6_PPU/MDL/PPU_TRIGGER": {
+                        "rotor.targetPosition.value": _FakeKeyData(raw_tids, ppu_vals, ()),
+                    }
+                },
+                files=[f_raw_ppu, f_raw_det],
+                train_ids=raw_tids,
+            )
+
+        orig_ed = ew.extra_data
+        orig_find = ew._find_proposal_dir
+        ew._find_proposal_dir = lambda _p: None
+        ew.extra_data = types.SimpleNamespace(
+            __version__="test",
+            by_id=type("_ById", (), {"__getitem__": staticmethod(lambda ids: ids)})(),
+            open_run=lambda proposal, run, data="all": _make_proc() if data == "proc" else _make_raw(),
+            RunDirectory=lambda path: _make_proc(),
+        )
+        session = ew.EuxfelSession()
+        try:
+            # inspect_run(data="proc") keeps proc's trainCount (20, not raw's 23) and aligned firstShotFrame.
+            insp = session.handle({"op": "inspect_run", "proposal": 11658, "run": 307, "data": "proc"})
+            self.assertTrue(insp["ok"])
+            self.assertEqual(insp["trainCount"], n_proc)
+            self.assertEqual(insp["ppEdges"], 1)
+            self.assertEqual(insp["firstShotFrame"], 10)
+            # Reset closed flags for open_run check.
+            f_proc.closed = f_raw_ppu.closed = f_raw_det.closed = False
+
+            import warnings as _warnings
+            with _warnings.catch_warnings(record=True) as caught:
+                _warnings.simplefilter("always", RuntimeWarning)
+                res = session.handle(
+                    {
+                        "op": "open_run",
+                        "proposal": 11658,
+                        "run": 307,
+                        "data": "proc",
+                        "detector": "jungfrau",
+                        "pulsePicker": {"enabled": True, "check": True},
+                        "autoDark": {"enabled": True, "frames": 5},
+                    }
+                )
+            self.assertEqual([w for w in caught if issubclass(w.category, RuntimeWarning)], [])
+            self.assertTrue(res["ok"])
+            self.assertTrue(f_raw_det.closed)
+            self.assertFalse(f_proc.closed)
+            self.assertFalse(f_raw_ppu.closed)
+            self.assertEqual(res["euxfel"]["totalShots"], 1)
+            self.assertEqual(res["frames"], 1)
+            self.assertEqual(res["euxfel"]["trainId"], 6010)
+            self.assertEqual(res["euxfel"]["autoDark"]["basis"], "pre-shot")
+            img = np.load(res["dataPath"])
+            self.assertTrue(np.isnan(img[0, 0]))
+            self.assertGreater(float(img[3, 4]), 5.0)
+            self.assertAlmostEqual(float(np.nanmedian(img)), 8.0, delta=0.5)
+
+            session.cleanup()
+            self.assertTrue(f_proc.closed)
+            self.assertTrue(f_raw_ppu.closed)
+        finally:
+            session.cleanup()
+            ew.extra_data = orig_ed
+            ew._find_proposal_dir = orig_find
+
+    def test_dark_spill_nan_safe_multipulse_and_root_jail_and_inferred_closed_shots(self) -> None:
+        # 1. Spill path past _DARK_MEDIAN_MAX_BYTES handles single-frame NaNs inside the
+        # selected pre-shot dark window (indices 1..5) without poisoning pixel (2, 2).
+        n_trains = 10
+        tids = list(range(7000, 7000 + n_trains))
+        jf4 = np.full((n_trains, 2, 16, 16), 10.0, dtype=np.float32)
+        jf4[2, 0, 2, 2] = np.nan  # inside dark window [1..5]: acc_count normalizes by 9, not 10
+        jf4[:, :, 0, 0] = np.nan  # all-NaN dead pixel stays NaN
+        jf4[8:, :] = 25.0
+        ppu = [5.0] * 8 + [35.0, 65.0]
+        fake_run = _FakeRun(
+            instrument={
+                "HED_IA1_JF500K2/CORR/JNGFR02:daqOutput": {
+                    "data.adc": _FakeKeyData(tids, jf4, (2, 16, 16)),
+                }
+            },
+            control={
+                "HED_XTD6_PPU/MDL/PPU_TRIGGER": {
+                    "rotor.targetPosition.value": _FakeKeyData(tids, ppu, ()),
+                }
+            },
+        )
+        orig_ed = ew.extra_data
+        orig_budget = ew._DARK_MEDIAN_MAX_BYTES
+        ew._DARK_MEDIAN_MAX_BYTES = 128  # force spill to streaming chunked mean
+        ew.extra_data = types.SimpleNamespace(
+            __version__="test",
+            by_id=type("_ById", (), {"__getitem__": staticmethod(lambda ids: ids)})(),
+            open_run=lambda proposal, run, data="all": fake_run,
+            RunDirectory=lambda path: fake_run,
+        )
+        session = ew.EuxfelSession()
+        try:
+            res = session.handle(
+                {
+                    "op": "open_run",
+                    "proposal": 11658,
+                    "run": 310,
+                    "data": "all",
+                    "pulsePicker": {"enabled": True, "check": True},
+                    "autoDark": {"enabled": True, "frames": 5},
+                }
+            )
+            self.assertTrue(res["ok"])
+            img = np.load(res["dataPath"])
+            self.assertAlmostEqual(float(img[2, 2]), 15.0, places=3)
+            self.assertTrue(np.isnan(img[0, 0]))
+        finally:
+            session.cleanup()
+            ew.extra_data = orig_ed
+            ew._DARK_MEDIAN_MAX_BYTES = orig_budget
+
+        # 2. Mixed run (open-shutter edge 0 + close edge 1 -> skip_closing_parity={1},
+        # followed by closed single-train shots at even k=2 AND odd k=3 beyond
+        # _MAX_SHOT_CHECK_PROBED_EDGES): both closed shots must be kept with spanFrames=1!
+        n_mix = 28
+        mix_tids = list(range(8000, 8000 + n_mix))
+        rng = np.random.default_rng(11)
+        mix_arr = rng.normal(100.0, 2.0, size=(n_mix, 16, 16)).astype(np.float32)
+        mix_arr[4:10] += 40.0  # open shutter from idx 4..9 (edge 0=open at 4, edge 1=close at 10)
+        mix_arr[14] += 40.0    # closed single-train shot at idx 14 (k=2)
+        mix_arr[20] += 40.0    # closed single-train shot at idx 20 (k=3, odd parity!)
+        mix_ppu = (
+            [5.0] * 4
+            + [35.0] * 6
+            + [65.0] * 4
+            + [95.0]
+            + [125.0] * 5
+            + [155.0]
+            + [185.0] * (n_mix - 21)
+        )
+        mix_run = _FakeRun(
+            instrument={
+                "HED_EXP_VAREX/CAM/1:daqOutput": {
+                    "data.image.pixels": _FakeKeyData(mix_tids, mix_arr, (16, 16)),
+                }
+            },
+            control={
+                "HED_XTD6_PPU/MDL/PPU_TRIGGER": {
+                    "rotor.targetPosition.value": _FakeKeyData(mix_tids, mix_ppu, ()),
+                }
+            },
+        )
+        ew.extra_data = types.SimpleNamespace(
+            __version__="test",
+            by_id=type("_ById", (), {"__getitem__": staticmethod(lambda ids: ids)})(),
+            open_run=lambda proposal, run, data="all": mix_run,
+            RunDirectory=lambda path: mix_run,
+        )
+        session2 = ew.EuxfelSession()
+        try:
+            res2 = session2.handle(
+                {
+                    "op": "open_run",
+                    "proposal": 11658,
+                    "run": 311,
+                    "data": "all",
+                    "pulsePicker": {"enabled": True, "check": True},
+                }
+            )
+            self.assertTrue(res2["ok"])
+            # Shot 1 spans 6 frames (8004..8009), Shot 2 (8014) and Shot 3 (8020) are 1 frame each -> 8 frames!
+            self.assertEqual(res2["euxfel"]["totalShots"], 3)
+            self.assertEqual(res2["frames"], 8)
+            self.assertEqual(session2.shot_checks_by_tid[8014]["spanFrames"], 1)
+            self.assertEqual(session2.shot_checks_by_tid[8020]["spanFrames"], 1)
+        finally:
+            session2.cleanup()
+            ew.extra_data = orig_ed
+
+        # 3. _attach_sibling_raw_pp_controls enforces --root jail (blocks symlinks outside root
+        # and refuses to call open_run when root is set and prop_dir is None).
+        with tempfile.TemporaryDirectory() as tmp:
+            jail = Path(tmp) / "allowed"
+            outside = Path(tmp) / "outside_raw"
+            proc_r = jail / "p011658" / "proc" / "r0307"
+            raw_link = jail / "p011658" / "raw" / "r0307"
+            proc_r.mkdir(parents=True)
+            outside.mkdir(parents=True)
+            (jail / "p011658" / "raw").mkdir(parents=True, exist_ok=True)
+            os.symlink(outside, raw_link)
+
+            called_open: list[str] = []
+            proc_only = _FakeRun(instrument={}, control={})
+            proc_only.union = lambda other: (_ for _ in ()).throw(AssertionError("should not union"))
+            ew.extra_data = types.SimpleNamespace(
+                __version__="test",
+                open_run=lambda **kw: called_open.append(str(kw)),
+                RunDirectory=lambda p: called_open.append(p),
+            )
+            try:
+                out1 = ew._attach_sibling_raw_pp_controls(proc_only, proc_path=proc_r, root=str(jail))
+                out2 = ew._attach_sibling_raw_pp_controls(proc_only, prop_int=11658, run_int=307, prop_dir=None, root=str(jail))
+                self.assertIs(out1, proc_only)
+                self.assertIs(out2, proc_only)
+                self.assertEqual(called_open, [])
+            finally:
+                ew.extra_data = orig_ed
+
     def test_run_lru_cache_reuses_runs_invalidates_on_change_and_persists_to_shm_cache(self) -> None:
         orig_ed = ew.extra_data
         orig_find = ew._find_proposal_dir
+        varex_ds = "HED_EXP_VAREX/CAM/1:daqOutput::data.image.pixels"
         open_calls: list[tuple[int, str]] = []
         ndarray_reads: dict[int, int] = {}
         opened_objs: dict[int, list[object]] = {}
@@ -2416,7 +2746,7 @@ class TestEuxfelWorker(unittest.TestCase):
             ew._find_proposal_dir = lambda p: prop_dir
             session = ew.EuxfelSession()
             session._run_cache_max = 2
-            session._disk_cache = ew._RollingDiskCache(
+            session._disk_cache = ew._ShmDiskCache(
                 cache_dir=disk_cache_dir, max_bytes=32 * 1024 * 1024
             )
             try:
