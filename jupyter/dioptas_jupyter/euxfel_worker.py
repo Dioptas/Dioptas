@@ -10,16 +10,21 @@ pulse-picker transition filtering with configurable train offset and window.
 
 from __future__ import annotations
 
+from collections import OrderedDict
+import hashlib
 import json
 import os
 import re
+import secrets
 import shutil
 import signal
+import stat
 import sys
 import tempfile
 import time
+import zipfile
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 import numpy as np
 
@@ -118,14 +123,598 @@ _AVG_CHUNK_TRAINS = 8
 _AVG_CHUNK_MAX_BYTES = 128 * 1024 * 1024
 _AVERAGE_CACHE_MAX = 4
 _MAX_SHOT_CHECK_PROBED_EDGES = 2
-_FRAME_CACHE_MAX = 8
+_FRAME_CACHE_MAX = 16
 _MAX_TEMP_FILES = 16
 _SIBLING_RUNS_TTL_SEC = 15.0
 _INSPECT_CACHE_TTL_SEC = 5.0
 _PREFER_RAW_FAST_PROC_H5_THRESHOLD = 8
+_RUN_SETTLED_AGE_SEC = 120.0
+_RUN_SETTLED_RECHECK_SEC = 30.0
+_DISK_CACHE_MIN_FREE_BYTES = 1024 * 1024 * 1024
+_DISK_CACHE_UTIME_INTERVAL_SEC = 60.0
+_DISK_CACHE_SIZE_TTL_SEC = 15.0
+_DISK_CACHE_PRUNE_INTERVAL_SEC = 60.0
+_DISK_CACHE_STALE_TMP_SEC = 300.0
+_DISK_CACHE_MAX_JSON_BYTES = 8 * 1024 * 1024
+_DISK_CACHE_CORRUPT_ERRORS = (
+    json.JSONDecodeError,
+    UnicodeDecodeError,
+    zipfile.BadZipFile,
+    ValueError,
+    KeyError,
+    EOFError,
+)
+
+
+def _dir_mtime(path: Path) -> float:
+    try:
+        return round(os.stat(path).st_mtime, 6)
+    except OSError:
+        return 0.0
+
+
+def _dir_mtimes(dirs: list[Path]) -> tuple[float, ...]:
+    return tuple(_dir_mtime(d) for d in dirs)
+
+
+def _env_int(name: str, default: int, lo: int, hi: int) -> int:
+    raw = os.environ.get(name)
+    if raw is None or not raw.strip():
+        return default
+    try:
+        return max(lo, min(hi, int(raw.strip())))
+    except ValueError:
+        return default
+
+
+def _default_run_cache_max() -> int:
+    configured = _env_int("DIOPTAS_EUXFEL_RUN_CACHE_MAX", 16, 1, 64)
+    try:
+        import resource
+
+        soft, _ = resource.getrlimit(resource.RLIMIT_NOFILE)
+        if soft > 0 and soft < 2048:
+            # Stay well below low soft FD limits (~25-50 files per run).
+            configured = min(configured, max(2, soft // 128))
+    except Exception:
+        pass
+    return configured
+
+
+_RUN_CACHE_MAX = _default_run_cache_max()
+_CACHE_MAX_BYTES = _env_int("DIOPTAS_EUXFEL_CACHE_MB", 1024, 64, 16384) * 1024 * 1024
+_DISK_CACHE_MAX_BYTES = (
+    _env_int("DIOPTAS_EUXFEL_DISK_CACHE_MB", 4096, 0, 65536) * 1024 * 1024
+)
+
+
+class _LazyRunCollection:
+    """Deferred EXtra-data DataCollection backed by a loader closure.
+
+    Allows a rolling-cache metadata hit to serve cached frames, darks, and
+    averages without calling `extra_data.open_run()` until uncached HDF5 data
+    is actually requested.
+    """
+
+    __slots__ = ("_loader", "_real", "_closed")
+
+    def __init__(self, loader: Callable[[], Any]) -> None:
+        self._loader = loader
+        self._real: Any = None
+        self._closed: bool = False
+
+    def is_materialized(self) -> bool:
+        return self._real is not None
+
+    def materialize(self) -> Any:
+        if self._real is None:
+            if self._closed:
+                raise RuntimeError("Cached EuXFEL run handle is closed.")
+            self._real = self._loader()
+        return self._real
+
+    def __getitem__(self, key: Any) -> Any:
+        return self.materialize()[key]
+
+    def __getattr__(self, name: str) -> Any:
+        if name.startswith("__") and name.endswith("__"):
+            raise AttributeError(name)
+        return getattr(self.materialize(), name)
+
+    def close(self) -> None:
+        self._closed = True
+        if self._real is not None:
+            real = self._real
+            self._real = None
+            _close_run_obj(real)
+
+
+class _RunCacheEntry:
+    """Cached EXtra-data run collection plus all derived metadata and array caches."""
+
+    __slots__ = (
+        "key",
+        "run_obj",
+        "run_dirs",
+        "dir_mtimes",
+        "snapshot",
+        "snapshot_checked_at",
+        "active_sources",
+        "empty_sources",
+        "pp_priority",
+        "pp_other",
+        "persisted_meta",
+        "frame_index_cache",
+        "dark_cache",
+        "average_cache",
+        "shot_check_cache",
+        "frame_cache",
+    )
+
+    def __init__(
+        self,
+        key: tuple[Any, ...],
+        run_obj: Any,
+        run_dirs: list[Path],
+        snapshot: tuple[int, int, float] | None,
+        active_sources: list[dict[str, Any]],
+        empty_sources: list[dict[str, Any]],
+        pp_priority: list[str],
+        pp_other: list[str],
+        *,
+        persisted_meta: bool = False,
+    ) -> None:
+        self.key = key
+        self.run_obj = run_obj
+        self.run_dirs = list(run_dirs)
+        self.dir_mtimes = _dir_mtimes(self.run_dirs)
+        self.snapshot = snapshot
+        self.snapshot_checked_at = time.monotonic()
+        self.active_sources = list(active_sources)
+        self.empty_sources = list(empty_sources)
+        self.pp_priority = list(pp_priority)
+        self.pp_other = list(pp_other)
+        self.persisted_meta = persisted_meta
+        self.frame_index_cache: dict[
+            tuple[Any, ...],
+            tuple[
+                list[tuple[int, int | None, int, int | None]],
+                int,
+                bool,
+                dict[int, dict[str, Any]],
+            ],
+        ] = {}
+        self.dark_cache: OrderedDict[tuple[Any, ...], tuple[np.ndarray, int, str]] = (
+            OrderedDict()
+        )
+        self.average_cache: OrderedDict[
+            tuple[Any, ...], tuple[np.ndarray, int, int, float, frozenset[int]]
+        ] = OrderedDict()
+        self.shot_check_cache: dict[tuple[Any, ...], list[dict[str, Any]]] = {}
+        self.frame_cache: OrderedDict[tuple[Any, ...], tuple[np.ndarray, int]] = (
+            OrderedDict()
+        )
+
+    def memory_bytes(self) -> int:
+        total = 0
+        for arr, _ in self.frame_cache.values():
+            total += int(arr.nbytes)
+        for arr, _, _ in self.dark_cache.values():
+            total += int(arr.nbytes)
+        for arr, _, _, _, _ in self.average_cache.values():
+            total += int(arr.nbytes)
+        return total
+
+    def clear_arrays(self) -> None:
+        self.frame_index_cache.clear()
+        self.dark_cache.clear()
+        self.average_cache.clear()
+        self.shot_check_cache.clear()
+        self.frame_cache.clear()
+
+
+class _RollingDiskCache:
+    """Owner-only, GPFS-safe rolling LRU cache for run metadata and computed arrays.
+
+    Defaults to persistent cross-node storage under `$XDG_CACHE_HOME/dioptas/euxfel-cache`
+    (or `~/.cache/dioptas/euxfel-cache`), falling back to `/dev/shm/dioptas-euxfel-cache-<uid>`
+    when home cache is unavailable or low on space. Uses per-entry atomic temp-file
+    `os.replace()` rather than SQLite WAL so concurrent workers across multiple Maxwell
+    nodes can safely share the cache on GPFS without lock corruption.
+
+    Entries are keyed by a SHA-256 hash that includes the run's GPFS directory
+    snapshot `(h5_count, total_bytes, newest_mtime)` so updated or newly
+    calibrated runs automatically miss and overwrite stale data.
+    """
+
+    def __init__(
+        self,
+        cache_dir: Path | None = None,
+        max_bytes: int | None = None,
+    ) -> None:
+        self.max_bytes = (
+            _DISK_CACHE_MAX_BYTES if max_bytes is None else max(0, int(max_bytes))
+        )
+        self.dir: Path | None = None
+        self.kind: str | None = None
+        self._cached_total_bytes: int = 0
+        self._total_bytes_checked_at: float = 0.0
+        self._last_prune_at: float = 0.0
+        if self.max_bytes <= 0:
+            self.max_bytes = 0
+            return
+        if cache_dir is not None:
+            self.dir = cache_dir
+            self.kind = self._classify_kind(cache_dir)
+            return
+        if os.environ.get("DIOPTAS_EUXFEL_DISK_CACHE") == "0":
+            self.max_bytes = 0
+            return
+        explicit = os.environ.get("DIOPTAS_EUXFEL_DISK_CACHE_DIR")
+        if explicit:
+            p = Path(explicit)
+            self.dir = p
+            self.kind = self._classify_kind(p)
+            return
+
+        # 1) Prefer persistent user cache (~/.cache on Maxwell max-home, shared across nodes).
+        xdg_cache = os.environ.get("XDG_CACHE_HOME")
+        home_base = Path(xdg_cache) if xdg_cache else (Path.home() / ".cache")
+        if self._is_usable_base(home_base):
+            self.dir = home_base / "dioptas" / "euxfel-cache"
+            self.kind = "disk"
+            return
+
+        # 2) Fallback to node-local RAM tmpfs (/dev/shm).
+        shm = Path("/dev/shm")
+        if self._is_usable_base(shm):
+            uid = os.getuid() if hasattr(os, "getuid") else 0
+            self.dir = shm / f"dioptas-euxfel-cache-{uid}"
+            self.kind = "shm"
+            return
+
+        # No usable storage location found; mark disk cache disabled cleanly.
+        self.max_bytes = 0
+
+    @staticmethod
+    def _classify_kind(path: Path) -> str:
+        try:
+            s = str(path)
+            if s == "/dev/shm" or s.startswith("/dev/shm/"):
+                return "shm"
+        except Exception:
+            pass
+        return "disk"
+
+    @staticmethod
+    def _is_usable_base(base: Path) -> bool:
+        try:
+            probe = base
+            while not probe.exists():
+                parent = probe.parent
+                if parent == probe:
+                    return False
+                probe = parent
+            if not probe.is_dir() or not os.access(probe, os.W_OK):
+                return False
+            usage = shutil.disk_usage(probe)
+            return usage.free >= _DISK_CACHE_MIN_FREE_BYTES
+        except OSError:
+            return False
+
+    def _ensure_dir(self) -> Path | None:
+        if self.dir is None or self.max_bytes <= 0:
+            return None
+        try:
+            self.dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+            st = os.lstat(self.dir)
+            if not stat.S_ISDIR(st.st_mode) or stat.S_ISLNK(st.st_mode):
+                return None
+            if hasattr(os, "getuid") and st.st_uid != os.getuid():
+                return None
+            if stat.S_IMODE(st.st_mode) & 0o077:
+                try:
+                    os.chmod(self.dir, 0o700)
+                except OSError:
+                    return None
+            return self.dir
+        except OSError:
+            return None
+
+    @staticmethod
+    def _entry_path(base: Path, kind: str, key_parts: Any, ext: str = ".npz") -> Path:
+        raw = json.dumps(key_parts, sort_keys=True, separators=(",", ":")).encode(
+            "utf-8"
+        )
+        digest = hashlib.sha256(raw).hexdigest()[:32]
+        return base / f"{kind}_{digest}{ext}"
+
+    @staticmethod
+    def _touch_if_stale(path: Path, mtime: float) -> None:
+        if (time.time() - mtime) >= _DISK_CACHE_UTIME_INTERVAL_SEC:
+            try:
+                os.utime(path, None)
+            except OSError:
+                pass
+
+    @staticmethod
+    def _open_readonly_nofollow(path: Path, max_size: int) -> tuple[int, os.stat_result] | None:
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+        fd = os.open(path, flags)
+        try:
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode) or st.st_size <= 0 or st.st_size > max_size:
+                os.close(fd)
+                return None
+            return fd, st
+        except Exception:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+            raise
+
+    @staticmethod
+    def _create_private_tmp(base: Path, ext: str) -> tuple[Path, int]:
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+        for _ in range(4):
+            tmp = base / f".tmp_{os.getpid()}_{time.monotonic_ns()}_{secrets.token_hex(6)}{ext}"
+            try:
+                fd = os.open(tmp, flags, 0o600)
+                return tmp, fd
+            except FileExistsError:
+                continue
+        raise OSError("Could not create unique cache temp file")
+
+    def _maybe_prune(self, base: Path, written_bytes: int, keep_path: Path) -> None:
+        now_mono = time.monotonic()
+        if self._total_bytes_checked_at > 0.0:
+            self._cached_total_bytes += max(0, int(written_bytes))
+        should_prune = (
+            self._total_bytes_checked_at <= 0.0
+            or self._cached_total_bytes > self.max_bytes
+            or (now_mono - self._last_prune_at) >= _DISK_CACHE_PRUNE_INTERVAL_SEC
+        )
+        if should_prune:
+            self._prune(base, keep_path=keep_path)
+
+    def get_json(self, kind: str, key_parts: Any) -> dict[str, Any] | None:
+        base = self._ensure_dir()
+        if base is None:
+            return None
+        path = self._entry_path(base, kind, key_parts, ext=".json")
+        try:
+            opened = self._open_readonly_nofollow(path, _DISK_CACHE_MAX_JSON_BYTES)
+            if opened is None:
+                return None
+            fd, st = opened
+            with os.fdopen(fd, "rb") as fh:
+                data = json.loads(fh.read().decode("utf-8"))
+            if not isinstance(data, dict):
+                return None
+            self._touch_if_stale(path, st.st_mtime)
+            return data
+        except OSError:
+            return None
+        except _DISK_CACHE_CORRUPT_ERRORS:
+            try:
+                path.unlink(missing_ok=True)
+            except OSError:
+                pass
+            return None
+
+    def put_json(self, kind: str, key_parts: Any, payload: dict[str, Any]) -> None:
+        base = self._ensure_dir()
+        if base is None:
+            return
+        try:
+            raw = json.dumps(payload, separators=(",", ":")).encode("utf-8")
+        except Exception:
+            return
+        if not raw or len(raw) > _DISK_CACHE_MAX_JSON_BYTES or len(raw) > self.max_bytes:
+            return
+        target = self._entry_path(base, kind, key_parts, ext=".json")
+        tmp: Path | None = None
+        try:
+            tmp, fd = self._create_private_tmp(base, ".json")
+            with os.fdopen(fd, "wb") as fh:
+                fh.write(raw)
+            os.replace(tmp, target)
+            tmp = None
+            self._maybe_prune(base, len(raw), target)
+        except Exception:
+            if tmp is not None:
+                try:
+                    tmp.unlink(missing_ok=True)
+                except OSError:
+                    pass
+
+    def get_array(
+        self, kind: str, key_parts: Any
+    ) -> tuple[np.ndarray, dict[str, Any]] | None:
+        base = self._ensure_dir()
+        if base is None:
+            return None
+        path = self._entry_path(base, kind, key_parts, ext=".npz")
+        max_file_bytes = min(self.max_bytes, 256 * 1024 * 1024 + _DISK_CACHE_MAX_JSON_BYTES)
+        try:
+            opened = self._open_readonly_nofollow(path, max_file_bytes)
+            if opened is None:
+                return None
+            fd, st = opened
+            with os.fdopen(fd, "rb") as fh:
+                with np.load(fh, allow_pickle=False) as npz:
+                    arr = npz["arr"]
+                    meta_bytes = bytes(npz["meta"].tobytes())
+            meta = json.loads(meta_bytes.decode("utf-8"))
+            if not isinstance(meta, dict):
+                return None
+            self._touch_if_stale(path, st.st_mtime)
+            return arr, meta
+        except OSError:
+            return None
+        except _DISK_CACHE_CORRUPT_ERRORS:
+            try:
+                path.unlink(missing_ok=True)
+            except OSError:
+                pass
+            return None
+
+    def put_array(
+        self, kind: str, key_parts: Any, arr: np.ndarray, meta: dict[str, Any]
+    ) -> None:
+        base = self._ensure_dir()
+        if base is None:
+            return
+        max_single = min(self.max_bytes // 4, 256 * 1024 * 1024)
+        if arr.nbytes <= 0 or arr.nbytes > max_single:
+            return
+        target = self._entry_path(base, kind, key_parts, ext=".npz")
+        tmp: Path | None = None
+        try:
+            meta_arr = np.frombuffer(
+                json.dumps(meta, separators=(",", ":")).encode("utf-8"),
+                dtype=np.uint8,
+            )
+            tmp, fd = self._create_private_tmp(base, ".npz")
+            with os.fdopen(fd, "wb") as fh:
+                np.savez(fh, arr=np.ascontiguousarray(arr), meta=meta_arr)
+                written = fh.tell()
+            os.replace(tmp, target)
+            tmp = None
+            self._maybe_prune(base, written, target)
+        except Exception:
+            if tmp is not None:
+                try:
+                    tmp.unlink(missing_ok=True)
+                except OSError:
+                    pass
+
+    def _prune(self, base: Path, *, keep_path: Path | None = None) -> None:
+        try:
+            npz_files: list[tuple[float, int, Path]] = []
+            json_files: list[tuple[float, int, Path]] = []
+            total = 0
+            now = time.time()
+            keep_name = keep_path.name if keep_path is not None else None
+            with os.scandir(base) as it:
+                for entry in it:
+                    name = entry.name
+                    try:
+                        st = entry.stat(follow_symlinks=False)
+                        if not stat.S_ISREG(st.st_mode):
+                            continue
+                    except OSError:
+                        continue
+                    if name.startswith(".tmp_"):
+                        if (now - st.st_mtime) > _DISK_CACHE_STALE_TMP_SEC:
+                            try:
+                                Path(entry.path).unlink(missing_ok=True)
+                            except OSError:
+                                pass
+                        continue
+                    if name.startswith("."):
+                        continue
+                    if name.endswith(".npz"):
+                        total += st.st_size
+                        if name != keep_name:
+                            npz_files.append((st.st_mtime, st.st_size, Path(entry.path)))
+                    elif name.endswith(".json"):
+                        total += st.st_size
+                        if name != keep_name:
+                            json_files.append((st.st_mtime, st.st_size, Path(entry.path)))
+            if total > self.max_bytes:
+                # Evict oldest large array blobs first; keep tiny metadata JSONs longer.
+                npz_files.sort(key=lambda item: item[0])
+                json_files.sort(key=lambda item: item[0])
+                for group in (npz_files, json_files):
+                    for _, size, fpath in group:
+                        if total <= self.max_bytes:
+                            break
+                        try:
+                            fpath.unlink(missing_ok=True)
+                            total -= size
+                        except OSError:
+                            continue
+            now_mono = time.monotonic()
+            self._cached_total_bytes = max(0, total)
+            self._total_bytes_checked_at = now_mono
+            self._last_prune_at = now_mono
+        except OSError:
+            pass
+
+    def total_bytes(self) -> int:
+        base = self._ensure_dir()
+        if base is None:
+            return 0
+        now_mono = time.monotonic()
+        if (
+            self._total_bytes_checked_at > 0.0
+            and (now_mono - self._total_bytes_checked_at) < _DISK_CACHE_SIZE_TTL_SEC
+        ):
+            return self._cached_total_bytes
+        total = 0
+        try:
+            with os.scandir(base) as it:
+                for entry in it:
+                    name = entry.name
+                    if name.startswith(".") or not (
+                        name.endswith(".npz") or name.endswith(".json")
+                    ):
+                        continue
+                    try:
+                        st = entry.stat(follow_symlinks=False)
+                        if stat.S_ISREG(st.st_mode):
+                            total += st.st_size
+                    except OSError:
+                        continue
+        except OSError:
+            return 0
+        self._cached_total_bytes = total
+        self._total_bytes_checked_at = now_mono
+        return total
+
+    def clear(self) -> None:
+        base = self._ensure_dir()
+        if base is None:
+            return
+        now = time.time()
+        try:
+            with os.scandir(base) as it:
+                for entry in it:
+                    name = entry.name
+                    if name.startswith(".tmp_"):
+                        try:
+                            st = entry.stat(follow_symlinks=False)
+                            if (now - st.st_mtime) > _DISK_CACHE_STALE_TMP_SEC:
+                                Path(entry.path).unlink(missing_ok=True)
+                        except OSError:
+                            pass
+                        continue
+                    if name.startswith("."):
+                        continue
+                    if name.endswith(".npz") or name.endswith(".json"):
+                        try:
+                            Path(entry.path).unlink(missing_ok=True)
+                        except OSError:
+                            pass
+        except OSError:
+            pass
+        now_mono = time.monotonic()
+        self._cached_total_bytes = 0
+        self._total_bytes_checked_at = now_mono
+        self._last_prune_at = now_mono
+
+
+_ShmDiskCache = _RollingDiskCache
 
 
 def _close_run_obj(obj: Any) -> None:
+    if obj is None:
+        return
+    if isinstance(obj, _LazyRunCollection):
+        obj.close()
+        return
     for fa in getattr(obj, "files", ()):
         try:
             fa.close()
@@ -1154,13 +1743,33 @@ class EuxfelSession:
             "enabled": False,
             "frames": 10,
         }
-        self._dark_cache: dict[tuple[Any, ...], tuple[np.ndarray, int, str]] = {}
-        self._average_cache: dict[
+        self._dark_cache: OrderedDict[tuple[Any, ...], tuple[np.ndarray, int, str]] = (
+            OrderedDict()
+        )
+        self._average_cache: OrderedDict[
             tuple[Any, ...], tuple[np.ndarray, int, int, float, frozenset[int]]
-        ] = {}
+        ] = OrderedDict()
         self._shot_check_cache: dict[tuple[Any, ...], list[dict[str, Any]]] = {}
-        self._frame_cache: dict[tuple[Any, ...], tuple[np.ndarray, int]] = {}
-        self._sibling_runs_cache: tuple[tuple[str, str], float, list[dict[str, Any]]] | None = None
+        self._frame_cache: OrderedDict[tuple[Any, ...], tuple[np.ndarray, int]] = (
+            OrderedDict()
+        )
+        self._frame_index_cache: dict[
+            tuple[Any, ...],
+            tuple[
+                list[tuple[int, int | None, int, int | None]],
+                int,
+                bool,
+                dict[int, dict[str, Any]],
+            ],
+        ] = {}
+        self._run_cache: OrderedDict[tuple[Any, ...], _RunCacheEntry] = OrderedDict()
+        self._active_run_entry: _RunCacheEntry | None = None
+        self._run_cache_max: int = _RUN_CACHE_MAX
+        self._cache_max_bytes: int = _CACHE_MAX_BYTES
+        self._disk_cache: _RollingDiskCache = _RollingDiskCache()
+        self._last_cache_hit: bool = False
+        self._transient_pins: dict[int, int] = {}
+        self._sibling_runs_cache: tuple[tuple[str, str], tuple[float, ...], float, list[dict[str, Any]]] | None = None
         self.shot_checks_by_tid: dict[int, dict[str, Any]] = {}
         self.pp_no_shots: bool = False
         self.pulse_mode: str = "step"  # "step" | "mean" | "sum"
@@ -1172,10 +1781,6 @@ class EuxfelSession:
         self.current_frame: int = 0
         self.sibling_runs: list[dict[str, Any]] = []
         self._browse_run_cursor: dict[int, tuple[int | None, str, int]] = {}
-        self._companion_alt_runs: dict[
-            tuple[int, int, str],
-            tuple[Any, list[dict[str, Any]], list[dict[str, Any]], list[str]],
-        ] = {}
         self._inspect_cache: tuple[tuple[Any, ...], float, dict[str, Any]] | None = None
 
     def _snapshot_state(self) -> dict[str, Any]:
@@ -1207,10 +1812,13 @@ class EuxfelSession:
             "shot_checks_by_tid": dict(self.shot_checks_by_tid),
             "current_frame": self.current_frame,
             "sibling_runs": [dict(r) for r in self.sibling_runs],
-            "_dark_cache": dict(self._dark_cache),
-            "_average_cache": dict(self._average_cache),
-            "_shot_check_cache": dict(self._shot_check_cache),
-            "_frame_cache": dict(self._frame_cache),
+            "_active_run_entry": self._active_run_entry,
+            "_dark_cache": self._dark_cache,
+            "_average_cache": self._average_cache,
+            "_shot_check_cache": self._shot_check_cache,
+            "_frame_cache": self._frame_cache,
+            "_frame_index_cache": self._frame_index_cache,
+            "_last_cache_hit": self._last_cache_hit,
             "active_config": self.active_config,
             "_browse_run_cursor": dict(self._browse_run_cursor),
             "config_states": {
@@ -1251,10 +1859,13 @@ class EuxfelSession:
         self.shot_checks_by_tid = snap["shot_checks_by_tid"]
         self.current_frame = snap["current_frame"]
         self.sibling_runs = snap["sibling_runs"]
+        self._active_run_entry = snap.get("_active_run_entry")
         self._dark_cache = snap["_dark_cache"]
         self._average_cache = snap["_average_cache"]
         self._shot_check_cache = snap["_shot_check_cache"]
         self._frame_cache = snap["_frame_cache"]
+        self._frame_index_cache = snap.get("_frame_index_cache", {})
+        self._last_cache_hit = bool(snap.get("_last_cache_hit", False))
         self.active_config = snap["active_config"]
         self._browse_run_cursor = dict(snap.get("_browse_run_cursor", {}))
         self.config_states = snap["config_states"]
@@ -1423,6 +2034,370 @@ class EuxfelSession:
                 best_i = i
         return best_i
 
+    @staticmethod
+    def _make_run_cache_key(
+        proposal: int | None,
+        run_number: int | None,
+        loaded_data_type: str,
+        run_path: Path | None = None,
+    ) -> tuple[Any, ...] | None:
+        if proposal is not None and run_number is not None and run_path is None:
+            return ("prop", int(proposal), int(run_number), str(loaded_data_type))
+        if run_path is not None:
+            try:
+                resolved = os.path.realpath(run_path)
+            except OSError:
+                resolved = str(run_path)
+            return ("path", resolved, str(loaded_data_type))
+        return None
+
+    @staticmethod
+    def _run_dirs_for_cache(
+        prop_dir: Path | None,
+        run_int: int | None,
+        loaded_data_type: str,
+        run_path: Path | None = None,
+    ) -> list[Path]:
+        dirs: list[Path] = []
+        if run_path is not None:
+            dirs.append(run_path)
+            seen_real: set[str] = set()
+            try:
+                seen_real.add(os.path.realpath(run_path))
+            except OSError:
+                pass
+            for cand_proc in (Path(os.path.abspath(run_path)), Path(os.path.realpath(run_path))):
+                try:
+                    if cand_proc.parent.name == "proc":
+                        sib_raw = cand_proc.parent.parent / "raw" / cand_proc.name
+                        if sib_raw.is_dir():
+                            real_sib = os.path.realpath(sib_raw)
+                            if real_sib not in seen_real:
+                                seen_real.add(real_sib)
+                                dirs.append(sib_raw)
+                except OSError:
+                    pass
+            return dirs
+        if prop_dir is not None and run_int is not None:
+            rname = f"r{int(run_int):04d}"
+            subs = ("raw",) if loaded_data_type == "raw" else ("proc", "raw")
+            for sub in subs:
+                cand = prop_dir / sub / rname
+                if cand.is_dir():
+                    dirs.append(cand)
+        return dirs
+
+    def _is_run_cached(self, run_obj: Any) -> bool:
+        if run_obj is None:
+            return False
+        return any(entry.run_obj is run_obj for entry in self._run_cache.values())
+
+    def _close_if_uncached(self, run_obj: Any) -> None:
+        if run_obj is not None and not self._is_run_cached(run_obj):
+            _close_run_obj(run_obj)
+
+    def _bind_run_entry(self, entry: _RunCacheEntry | None) -> None:
+        self._active_run_entry = entry
+        if entry is not None:
+            self._dark_cache = entry.dark_cache
+            self._average_cache = entry.average_cache
+            self._shot_check_cache = entry.shot_check_cache
+            self._frame_cache = entry.frame_cache
+            self._frame_index_cache = entry.frame_index_cache
+        else:
+            self._dark_cache = OrderedDict()
+            self._average_cache = OrderedDict()
+            self._shot_check_cache = {}
+            self._frame_cache = OrderedDict()
+            self._frame_index_cache = {}
+
+    def _pin_run_obj(self, obj: Any) -> None:
+        if obj is not None:
+            oid = id(obj)
+            self._transient_pins[oid] = self._transient_pins.get(oid, 0) + 1
+
+    def _unpin_run_obj(self, obj: Any) -> None:
+        if obj is not None:
+            oid = id(obj)
+            cnt = self._transient_pins.get(oid, 0)
+            if cnt <= 1:
+                self._transient_pins.pop(oid, None)
+            else:
+                self._transient_pins[oid] = cnt - 1
+
+    def _pinned_run_obj_ids(self, extra: set[int] | None = None) -> set[int]:
+        pinned = set(extra or ())
+        pinned.update(self._transient_pins.keys())
+        if self.run_obj is not None:
+            pinned.add(id(self.run_obj))
+        if self._active_run_entry is not None and self._active_run_entry.run_obj is not None:
+            pinned.add(id(self._active_run_entry.run_obj))
+        return pinned
+
+    @staticmethod
+    def _make_prop_loader(
+        prop_int: int,
+        run_int: int,
+        data_type: str,
+        prop_dir: Path | None,
+        *,
+        fast_raw: bool = False,
+    ) -> Callable[[], Any]:
+        eff_dtype = "raw" if fast_raw else data_type
+
+        def _load() -> Any:
+            return _open_extra_data_run(prop_int, run_int, eff_dtype, prop_dir)
+
+        return _load
+
+    @staticmethod
+    def _make_path_loader(run_path: Path) -> Callable[[], Any]:
+        return lambda: extra_data.RunDirectory(str(run_path))
+
+    @staticmethod
+    def _canonical_run_dirs(run_dirs: list[Path]) -> list[str]:
+        out: list[str] = []
+        for d in run_dirs:
+            try:
+                out.append(os.path.realpath(d))
+            except OSError:
+                out.append(str(d))
+        return out
+
+    def _lookup_cached_run(
+        self,
+        key: tuple[Any, ...] | None,
+        run_dirs: list[Path],
+        *,
+        pin_run_objs: set[int] | None = None,
+        lazy_loader: Callable[[], Any] | None = None,
+    ) -> _RunCacheEntry | None:
+        if key is None:
+            return None
+        entry = self._run_cache.get(key)
+        if entry is not None:
+            now_mono = time.monotonic()
+            check_dirs = run_dirs if run_dirs else entry.run_dirs
+            dirs_match = self._canonical_run_dirs(check_dirs) == self._canonical_run_dirs(
+                entry.run_dirs
+            )
+            cur_dir_mtimes = _dir_mtimes(check_dirs) if check_dirs else ()
+            is_settled_fresh = (
+                dirs_match
+                and cur_dir_mtimes == entry.dir_mtimes
+                and entry.snapshot is not None
+                and (time.time() - entry.snapshot[2]) > _RUN_SETTLED_AGE_SEC
+                and (now_mono - entry.snapshot_checked_at) < _RUN_SETTLED_RECHECK_SEC
+            )
+            if not is_settled_fresh:
+                cur_snap = _combined_run_snapshot(check_dirs) if check_dirs else None
+                if not dirs_match or cur_snap != entry.snapshot:
+                    self._run_cache.pop(key, None)
+                    pinned = self._pinned_run_obj_ids(pin_run_objs)
+                    if id(entry.run_obj) not in pinned:
+                        _close_run_obj(entry.run_obj)
+                    entry = None
+                else:
+                    entry.dir_mtimes = cur_dir_mtimes
+                    entry.snapshot_checked_at = now_mono
+            if entry is not None:
+                self._run_cache.move_to_end(key)
+                return entry
+
+        # Tier 2: check persistent rolling disk cache for run metadata so refreshes,
+        # restarts, and cross-node sessions can serve cached runs without calling
+        # `extra_data.open_run()` until an uncached HDF5 frame is actually requested.
+        if lazy_loader is not None and run_dirs:
+            cur_snap = _combined_run_snapshot(run_dirs)
+            if cur_snap is not None:
+                disk_meta = self._disk_cache.get_json(
+                    "run_meta",
+                    [list(key), self._canonical_run_dirs(run_dirs), list(cur_snap)],
+                )
+                if (
+                    isinstance(disk_meta, dict)
+                    and disk_meta.get("v") == 1
+                    and isinstance(disk_meta.get("active_sources"), list)
+                ):
+                    return _RunCacheEntry(
+                        key=key,
+                        run_obj=_LazyRunCollection(lazy_loader),
+                        run_dirs=run_dirs,
+                        snapshot=cur_snap,
+                        active_sources=disk_meta["active_sources"],
+                        empty_sources=disk_meta.get("empty_sources") or [],
+                        pp_priority=disk_meta.get("pp_priority") or [],
+                        pp_other=disk_meta.get("pp_other") or [],
+                        persisted_meta=True,
+                    )
+        return None
+
+    def _store_cached_run(
+        self,
+        entry: _RunCacheEntry,
+        *,
+        pin_run_objs: set[int] | None = None,
+    ) -> _RunCacheEntry:
+        prev = self._run_cache.pop(entry.key, None)
+        pinned = self._pinned_run_obj_ids(pin_run_objs)
+        if (
+            prev is not None
+            and prev.run_obj is not entry.run_obj
+            and id(prev.run_obj) not in pinned
+        ):
+            _close_run_obj(prev.run_obj)
+        self._run_cache[entry.key] = entry
+        self._run_cache.move_to_end(entry.key)
+        if entry.snapshot is not None and not entry.persisted_meta:
+            self._disk_cache.put_json(
+                "run_meta",
+                [
+                    list(entry.key),
+                    self._canonical_run_dirs(entry.run_dirs),
+                    list(entry.snapshot),
+                ],
+                {
+                    "v": 1,
+                    "active_sources": entry.active_sources,
+                    "empty_sources": entry.empty_sources,
+                    "pp_priority": entry.pp_priority,
+                    "pp_other": entry.pp_other,
+                },
+            )
+            entry.persisted_meta = True
+        pinned.add(id(entry.run_obj))
+        self._enforce_cache_budgets(pin_run_objs=pinned)
+        return entry
+
+    def _total_cache_memory_bytes(self) -> int:
+        seen: set[int] = set()
+        total = 0
+        for entry in self._run_cache.values():
+            seen.add(id(entry))
+            total += entry.memory_bytes()
+        if self._active_run_entry is not None and id(self._active_run_entry) not in seen:
+            total += self._active_run_entry.memory_bytes()
+        return total
+
+    def _enforce_cache_budgets(
+        self, *, pin_run_objs: set[int] | None = None
+    ) -> None:
+        pinned = self._pinned_run_obj_ids(pin_run_objs)
+
+        # 1) Evict least-recently-used run objects beyond `_run_cache_max`.
+        while len(self._run_cache) > self._run_cache_max:
+            evict_key = next(
+                (
+                    k
+                    for k, e in self._run_cache.items()
+                    if id(e.run_obj) not in pinned
+                ),
+                None,
+            )
+            if evict_key is None:
+                break
+            evicted = self._run_cache.pop(evict_key)
+            _close_run_obj(evicted.run_obj)
+
+        # 2) Evict oldest cached numpy arrays when total RAM exceeds `_cache_max_bytes`.
+        # Prefer evicting raw frames from non-active runs before darks/averages (which
+        # are much slower to recompute from GPFS).
+        total = self._total_cache_memory_bytes()
+        if total <= self._cache_max_bytes:
+            return
+        non_active = [
+            e for e in self._run_cache.values() if id(e.run_obj) not in pinned
+        ]
+        active_list = [
+            e for e in self._run_cache.values() if id(e.run_obj) in pinned
+        ]
+        if (
+            self._active_run_entry is not None
+            and self._active_run_entry not in active_list
+        ):
+            active_list.append(self._active_run_entry)
+
+        for entries, attr in (
+            (non_active, "frame_cache"),
+            (non_active, "dark_cache"),
+            (non_active, "average_cache"),
+            (active_list, "frame_cache"),
+            (active_list, "dark_cache"),
+            (active_list, "average_cache"),
+        ):
+            for entry in entries:
+                cache_dict = getattr(entry, attr)
+                while cache_dict and total > self._cache_max_bytes:
+                    if entry is self._active_run_entry and len(cache_dict) <= 1:
+                        break
+                    _, val = cache_dict.popitem(last=False)
+                    arr = val[0]
+                    total -= int(arr.nbytes)
+                if total <= self._cache_max_bytes:
+                    return
+
+    def _disk_cache_scope(self) -> list[Any] | None:
+        entry = self._active_run_entry
+        if entry is None or entry.snapshot is None:
+            return None
+        return [
+            list(entry.key),
+            self._canonical_run_dirs(entry.run_dirs),
+            list(entry.snapshot),
+        ]
+
+    def _cache_stats(self, *, hit: bool | None = None) -> dict[str, Any]:
+        mem_mb = round(self._total_cache_memory_bytes() / (1024 * 1024), 1)
+        disk_enabled = self._disk_cache.dir is not None and self._disk_cache.max_bytes > 0
+        disk_mb = (
+            round(self._disk_cache.total_bytes() / (1024 * 1024), 1)
+            if disk_enabled
+            else 0.0
+        )
+        return {
+            "cachedRuns": len(self._run_cache),
+            "maxRuns": self._run_cache_max,
+            "memoryMb": mem_mb,
+            "maxMemoryMb": round(self._cache_max_bytes / (1024 * 1024)),
+            "diskMb": disk_mb,
+            "maxDiskMb": (
+                round(self._disk_cache.max_bytes / (1024 * 1024))
+                if disk_enabled
+                else 0
+            ),
+            "diskKind": self._disk_cache.kind if disk_enabled else None,
+            "hit": self._last_cache_hit if hit is None else bool(hit),
+        }
+
+    def clear_cache(self) -> dict[str, Any]:
+        pinned = self._pinned_run_obj_ids()
+        for key in list(self._run_cache.keys()):
+            entry = self._run_cache.get(key)
+            if entry is None:
+                continue
+            if id(entry.run_obj) in pinned:
+                entry.clear_arrays()
+                entry.persisted_meta = False
+                entry.snapshot_checked_at = 0.0
+                continue
+            self._run_cache.pop(key, None)
+            _close_run_obj(entry.run_obj)
+        if self._active_run_entry is not None:
+            self._active_run_entry.clear_arrays()
+            self._active_run_entry.persisted_meta = False
+            self._active_run_entry.snapshot_checked_at = 0.0
+        else:
+            self._dark_cache.clear()
+            self._average_cache.clear()
+            self._shot_check_cache.clear()
+            self._frame_cache.clear()
+            self._frame_index_cache.clear()
+        self._disk_cache.clear()
+        self._sibling_runs_cache = None
+        self._inspect_cache = None
+        self._last_cache_hit = False
+        return {"ok": True, "cache": self._cache_stats(hit=False)}
+
     def _sync_companion_configs(
         self,
         target_tid: int,
@@ -1441,6 +2416,7 @@ class EuxfelSession:
 
         saved_active = {
             "run_obj": self.run_obj,
+            "_active_run_entry": self._active_run_entry,
             "data_type": self.data_type,
             "_loaded_data_type": self._loaded_data_type,
             "sources": self.sources,
@@ -1463,8 +2439,10 @@ class EuxfelSession:
             "_average_cache": self._average_cache,
             "_shot_check_cache": self._shot_check_cache,
             "_frame_cache": self._frame_cache,
+            "_frame_index_cache": self._frame_index_cache,
         }
         base_run_obj = self.run_obj
+        base_entry = self._active_run_entry
         base_data_type = self.data_type
         base_loaded_data_type = self._loaded_data_type
         base_sources = self.sources
@@ -1475,24 +2453,39 @@ class EuxfelSession:
         warnings: list[str] = []
         cur_run_dir = str(self.run_dir) if self.run_dir else None
         # Lazily opened alternate data_type runs (e.g. proc when active config is raw-only),
-        # cached on the session for the active (proposal, run_number) so frame stepping
-        # does not reopen GPFS runs on every click.
+        # backed by the unified LRU `_run_cache` so companion runs & their dark/avg/frame
+        # caches persist across both frame stepping and run switches.
         alt_missing: set[str] = set()
+        pinned_objs: set[int] = {id(base_run_obj)}
+        self._pin_run_obj(base_run_obj)
 
-        def _get_alt_run(alt_dtype: str) -> tuple[Any, list[dict[str, Any]], list[dict[str, Any]], list[str]] | None:
+        def _get_alt_run(alt_dtype: str) -> _RunCacheEntry | None:
             if alt_dtype in alt_missing:
                 return None
             if self.proposal is None or self.run_number is None:
                 alt_missing.add(alt_dtype)
                 return None
-            key = (int(self.proposal), int(self.run_number), alt_dtype)
-            cached = self._companion_alt_runs.get(key)
+            prop_int = int(self.proposal)
+            run_int = int(self.run_number)
+            key = self._make_run_cache_key(prop_int, run_int, alt_dtype)
+            run_dirs = self._run_dirs_for_cache(self.proposal_dir, run_int, alt_dtype)
+            cached = self._lookup_cached_run(
+                key,
+                run_dirs,
+                pin_run_objs=pinned_objs,
+                lazy_loader=self._make_prop_loader(
+                    prop_int, run_int, alt_dtype, self.proposal_dir
+                ),
+            )
             if cached is not None:
+                if key is not None and key not in self._run_cache:
+                    self._store_cached_run(cached, pin_run_objs=pinned_objs)
+                pinned_objs.add(id(cached.run_obj))
                 return cached
             try:
                 alt_obj = _open_extra_data_run(
-                    int(self.proposal),
-                    int(self.run_number),
+                    prop_int,
+                    run_int,
                     alt_dtype,
                     self.proposal_dir,
                 )
@@ -1503,8 +2496,19 @@ class EuxfelSession:
                 alt_active, alt_empty, alt_pp_pri, alt_pp_oth = _discover_sources_from_run(
                     alt_obj, data_type=alt_dtype, include_pp=True
                 )
-                entry = (alt_obj, alt_active, alt_empty, alt_pp_pri + alt_pp_oth[:120])
-                self._companion_alt_runs[key] = entry
+                snap = _combined_run_snapshot(run_dirs) if run_dirs else None
+                entry = _RunCacheEntry(
+                    key=key if key is not None else ("alt", prop_int, run_int, alt_dtype),
+                    run_obj=alt_obj,
+                    run_dirs=run_dirs,
+                    snapshot=snap,
+                    active_sources=alt_active,
+                    empty_sources=alt_empty,
+                    pp_priority=alt_pp_pri,
+                    pp_other=alt_pp_oth,
+                )
+                self._store_cached_run(entry, pin_run_objs=pinned_objs)
+                pinned_objs.add(id(alt_obj))
                 return entry
             except Exception:
                 _close_run_obj(alt_obj)
@@ -1534,6 +2538,7 @@ class EuxfelSession:
                         continue
 
                 use_run_obj = base_run_obj
+                use_entry = base_entry
                 use_sources = base_sources
                 use_empty_sources = base_empty_sources
                 use_pp_channels = base_pp_channels
@@ -1547,14 +2552,17 @@ class EuxfelSession:
                     if alt_dtype:
                         alt_entry = _get_alt_run(alt_dtype)
                         if alt_entry is not None:
-                            alt_obj, alt_active, alt_empty, alt_pp = alt_entry
+                            alt_active = list(alt_entry.active_sources)
+                            alt_empty = list(alt_entry.empty_sources)
+                            alt_pp = alt_entry.pp_priority + alt_entry.pp_other[:120]
                             alt_real = [s for s in alt_active if not s.get("lazyProc")]
                             alt_match = next(
                                 (s for s in alt_real if s["dataset"] == cfg_src), None
                             )
                             if alt_match is not None:
                                 src_meta = alt_match
-                                use_run_obj = alt_obj
+                                use_run_obj = alt_entry.run_obj
+                                use_entry = alt_entry
                                 use_sources = alt_active
                                 use_empty_sources = alt_empty
                                 use_pp_channels = alt_pp
@@ -1602,16 +2610,15 @@ class EuxfelSession:
                     self.pp_channels = use_pp_channels
                     self._loaded_data_type = use_loaded_dtype
                     self.data_type = use_cfg_dtype
-                    if using_alt_run:
-                        self._dark_cache = {}
-                        self._average_cache = {}
-                        self._shot_check_cache = {}
-                        self._frame_cache = {}
+                    if using_alt_run and use_entry is not None:
+                        self._bind_run_entry(use_entry)
                     else:
+                        self._active_run_entry = saved_active["_active_run_entry"]
                         self._dark_cache = saved_active["_dark_cache"]
                         self._average_cache = saved_active["_average_cache"]
                         self._shot_check_cache = saved_active["_shot_check_cache"]
                         self._frame_cache = saved_active["_frame_cache"]
+                        self._frame_index_cache = saved_active["_frame_index_cache"]
 
                     self._apply_saved_config_fields(cfg)
                     if require_same_run:
@@ -1674,6 +2681,7 @@ class EuxfelSession:
                     lbl = str(cfg.get("locked_label") or cfg_src)
                     warnings.append(f"Config {cfg_idx + 1} ({lbl}): {exc}")
         finally:
+            self._unpin_run_obj(base_run_obj)
             self.run_obj = saved_active["run_obj"]
             self.data_type = saved_active["data_type"]
             self._loaded_data_type = saved_active["_loaded_data_type"]
@@ -1693,10 +2701,12 @@ class EuxfelSession:
             self.pp_no_shots = saved_active["pp_no_shots"]
             self.shot_checks_by_tid = saved_active["shot_checks_by_tid"]
             self.current_frame = saved_active["current_frame"]
+            self._active_run_entry = saved_active["_active_run_entry"]
             self._dark_cache = saved_active["_dark_cache"]
             self._average_cache = saved_active["_average_cache"]
             self._shot_check_cache = saved_active["_shot_check_cache"]
             self._frame_cache = saved_active["_frame_cache"]
+            self._frame_index_cache = saved_active["_frame_index_cache"]
 
         return companions, warnings
 
@@ -1773,8 +2783,6 @@ class EuxfelSession:
                     self.total_shots = 0
             else:
                 self._clear_active_detector_fields()
-            if not self._has_other_euxfel_configs():
-                self._clear_companion_alt_runs()
             return {"ok": True, "activeConfig": self.active_config}
         if action == "clear_config":
             idx = int(req.get("index", self.active_config))
@@ -1782,32 +2790,30 @@ class EuxfelSession:
             self._browse_run_cursor.pop(idx, None)
             if idx == self.active_config:
                 self._clear_active_detector_fields()
-            if not self._has_other_euxfel_configs():
-                self._clear_companion_alt_runs()
             return {"ok": True, "activeConfig": self.active_config}
         if action == "clear_all":
             self.config_states.clear()
             self._browse_run_cursor.clear()
             self.active_config = int(req.get("activeConfig", 0))
             self._clear_active_detector_fields()
-            self._clear_companion_alt_runs()
             return {"ok": True, "activeConfig": self.active_config}
         return {"ok": False, "error": f"Unknown sync_config action: {action}"}
 
-    def _clear_companion_alt_runs(
-        self, keep_keys: set[tuple[int, int, str]] | None = None
-    ) -> None:
-        for key in list(self._companion_alt_runs.keys()):
-            if keep_keys is not None and key in keep_keys:
-                continue
-            entry = self._companion_alt_runs.pop(key, None)
-            if entry is not None and entry[0] is not self.run_obj:
-                _close_run_obj(entry[0])
-
     def cleanup(self) -> None:
-        self._clear_companion_alt_runs()
+        closed_ids: set[int] = set()
+        for entry in list(self._run_cache.values()):
+            if id(entry.run_obj) not in closed_ids:
+                closed_ids.add(id(entry.run_obj))
+                _close_run_obj(entry.run_obj)
+        if self._active_run_entry is not None and id(self._active_run_entry.run_obj) not in closed_ids:
+            closed_ids.add(id(self._active_run_entry.run_obj))
+            _close_run_obj(self._active_run_entry.run_obj)
+        self._run_cache.clear()
+        self._transient_pins.clear()
+        self._bind_run_entry(None)
         if self.run_obj is not None:
-            _close_run_obj(self.run_obj)
+            if id(self.run_obj) not in closed_ids:
+                _close_run_obj(self.run_obj)
             self.run_obj = None
         if self.tmp_dir and self.tmp_dir.exists():
             shutil.rmtree(self.tmp_dir, ignore_errors=True)
@@ -1867,6 +2873,87 @@ class EuxfelSession:
             self.frame_entries = []
             self.total_shots = 0
             return
+
+        pp_enabled = bool(self.pp_config.get("enabled") and self.pp_config.get("channel"))
+        pp_ch = str(self.pp_config.get("channel") or "") if pp_enabled else ""
+        if pp_enabled and ("::" not in pp_ch or pp_ch not in self.pp_channels):
+            self.pp_config["enabled"] = False
+            pp_enabled = False
+            pp_ch = ""
+        pp_offset = (
+            _clamp_int(self.pp_config.get("offset", 0), -_MAX_PP_OFFSET, _MAX_PP_OFFSET, 0)
+            if pp_enabled
+            else 0
+        )
+        pp_window = (
+            _clamp_int(self.pp_config.get("window", 0), 0, _MAX_PP_WINDOW, 0)
+            if pp_enabled
+            else 0
+        )
+        pp_check = bool(self.pp_config.get("check", True)) if pp_enabled else False
+        idx_cache_key = (
+            self.selected_source,
+            pp_enabled,
+            pp_ch,
+            pp_offset,
+            pp_window,
+            pp_check,
+            self.pulse_mode,
+        )
+        cached_idx = self._frame_index_cache.get(idx_cache_key)
+        if cached_idx is not None:
+            entries_c, total_shots_c, pp_no_shots_c, checks_c = cached_idx
+            self.frame_entries = list(entries_c)
+            self.total_shots = total_shots_c
+            self.pp_no_shots = pp_no_shots_c
+            self.shot_checks_by_tid = dict(checks_c)
+            return
+
+        disk_scope = self._disk_cache_scope()
+        disk_idx_key = (
+            [disk_scope, list(idx_cache_key)] if disk_scope is not None else None
+        )
+        if disk_idx_key is not None:
+            disk_idx = self._disk_cache.get_json("frame_idx", disk_idx_key)
+            if (
+                isinstance(disk_idx, dict)
+                and disk_idx.get("v") == 1
+                and isinstance(disk_idx.get("entries"), list)
+            ):
+                try:
+                    entries_d: list[tuple[int, int | None, int, int | None]] = [
+                        (
+                            int(e[0]),
+                            None if e[1] is None else int(e[1]),
+                            int(e[2]),
+                            None if e[3] is None else int(e[3]),
+                        )
+                        for e in disk_idx["entries"]
+                    ]
+                    total_shots_d = int(disk_idx.get("total_shots", 0))
+                    pp_no_shots_d = bool(disk_idx.get("pp_no_shots", False))
+                    raw_checks = disk_idx.get("shot_checks") or {}
+                    checks_d = {
+                        int(k): v
+                        for k, v in raw_checks.items()
+                        if isinstance(v, dict)
+                    }
+                    self.frame_entries = entries_d
+                    self.total_shots = total_shots_d
+                    self.pp_no_shots = pp_no_shots_d
+                    self.shot_checks_by_tid = checks_d
+                    if len(self._frame_index_cache) >= 32:
+                        oldest_idx = next(iter(self._frame_index_cache))
+                        del self._frame_index_cache[oldest_idx]
+                    self._frame_index_cache[idx_cache_key] = (
+                        list(entries_d),
+                        total_shots_d,
+                        pp_no_shots_d,
+                        dict(checks_d),
+                    )
+                    return
+                except Exception:
+                    pass
 
         kd = self.run_obj[src_meta["source"], src_meta["key"]]
         source_tids = [int(t) for t in kd.train_ids]
@@ -1981,6 +3068,29 @@ class EuxfelSession:
             entries = _collect_entries(None)
 
         self.frame_entries = entries
+        if len(self._frame_index_cache) >= 32:
+            oldest_idx = next(iter(self._frame_index_cache))
+            del self._frame_index_cache[oldest_idx]
+        self._frame_index_cache[idx_cache_key] = (
+            list(entries),
+            self.total_shots,
+            self.pp_no_shots,
+            dict(self.shot_checks_by_tid),
+        )
+        if disk_idx_key is not None:
+            self._disk_cache.put_json(
+                "frame_idx",
+                disk_idx_key,
+                {
+                    "v": 1,
+                    "entries": [list(e) for e in entries],
+                    "total_shots": self.total_shots,
+                    "pp_no_shots": self.pp_no_shots,
+                    "shot_checks": {
+                        str(k): v for k, v in self.shot_checks_by_tid.items()
+                    },
+                },
+            )
 
     def _subsample_2d(self, arr: np.ndarray) -> np.ndarray | None:
         if arr.ndim == 2:
@@ -2390,7 +3500,35 @@ class EuxfelSession:
         cache_key = (self.selected_source, n_dark, pp_ch, pp_off)
         cached = self._dark_cache.get(cache_key)
         if cached is not None:
+            if isinstance(self._dark_cache, OrderedDict):
+                self._dark_cache.move_to_end(cache_key)
             return cached
+
+        disk_scope = self._disk_cache_scope()
+        disk_key = (
+            [disk_scope, self.selected_source, n_dark, pp_ch, pp_off]
+            if disk_scope is not None
+            else None
+        )
+        if disk_key is not None:
+            disk_hit = self._disk_cache.get_array("dark", disk_key)
+            if disk_hit is not None:
+                try:
+                    arr_d, meta_d = disk_hit
+                    if arr_d.ndim == 2:
+                        result = (
+                            arr_d,
+                            int(meta_d.get("used", 0)),
+                            str(meta_d.get("basis", "first")),
+                        )
+                        if len(self._dark_cache) >= _DARK_CACHE_MAX:
+                            oldest = next(iter(self._dark_cache))
+                            del self._dark_cache[oldest]
+                        self._dark_cache[cache_key] = result
+                        self._enforce_cache_budgets()
+                        return result
+                except Exception:
+                    pass
 
         kd = self.run_obj[src_meta["source"], src_meta["key"]]
         source_tids = [int(t) for t in kd.train_ids]
@@ -2461,6 +3599,11 @@ class EuxfelSession:
             oldest = next(iter(self._dark_cache))
             del self._dark_cache[oldest]
         self._dark_cache[cache_key] = result
+        if disk_key is not None:
+            self._disk_cache.put_array(
+                "dark", disk_key, dark2d, {"used": used, "basis": basis}
+            )
+        self._enforce_cache_budgets()
         return result
 
     @staticmethod
@@ -2619,7 +3762,37 @@ class EuxfelSession:
         cache_key = (self.selected_source, self.pulse_mode, tuple(selected_tids))
         cached = self._average_cache.get(cache_key)
         if cached is not None:
+            if isinstance(self._average_cache, OrderedDict):
+                self._average_cache.move_to_end(cache_key)
             return cached
+
+        disk_scope = self._disk_cache_scope()
+        disk_key = (
+            [disk_scope, self.selected_source, self.pulse_mode, selected_tids]
+            if disk_scope is not None
+            else None
+        )
+        if disk_key is not None:
+            disk_hit = self._disk_cache.get_array("avg", disk_key)
+            if disk_hit is not None:
+                try:
+                    arr_a, meta_a = disk_hit
+                    if arr_a.ndim == 2:
+                        result = (
+                            arr_a,
+                            int(meta_a.get("used_planes", 0)),
+                            int(meta_a.get("used_trains", 0)),
+                            float(meta_a.get("dark_scale", 1.0)),
+                            frozenset(int(t) for t in meta_a.get("contributing_tids", ())),
+                        )
+                        if len(self._average_cache) >= _AVERAGE_CACHE_MAX:
+                            oldest = next(iter(self._average_cache))
+                            del self._average_cache[oldest]
+                        self._average_cache[cache_key] = result
+                        self._enforce_cache_budgets()
+                        return result
+                except Exception:
+                    pass
 
         # Bound chunk reads by memory budget so high-pulse-count 4D trains (e.g.
         # 128 pulses/train float32) never exhaust JupyterHub memory.
@@ -2741,6 +3914,19 @@ class EuxfelSession:
             oldest = next(iter(self._average_cache))
             del self._average_cache[oldest]
         self._average_cache[cache_key] = result
+        if disk_key is not None:
+            self._disk_cache.put_array(
+                "avg",
+                disk_key,
+                avg2d,
+                {
+                    "used_planes": used_planes,
+                    "used_trains": used_trains,
+                    "dark_scale": dark_scale,
+                    "contributing_tids": sorted(contributing_tids),
+                },
+            )
+        self._enforce_cache_budgets()
         return result
 
     def _read_frame(self, frame_index: int) -> dict[str, Any]:
@@ -2777,52 +3963,90 @@ class EuxfelSession:
             frame_key = (self.selected_source, tid, pulse_idx, self.pulse_mode)
             cached_entry = self._frame_cache.get(frame_key)
             if cached_entry is not None:
+                if isinstance(self._frame_cache, OrderedDict):
+                    self._frame_cache.move_to_end(frame_key)
                 frame2d, summed_pulses = cached_entry
             else:
-                kd = self.run_obj[src_meta["source"], src_meta["key"]]
-                sub = kd.select_trains(extra_data.by_id[[tid]])
-                arr = np.asarray(sub.ndarray())
-                summed_pulses = 1
-
-                if arr.ndim == 2:
-                    frame2d = arr
-                elif arr.ndim == 3:
-                    if arr.shape[0] == 0:
-                        raise ValueError(f"Train {tid} contains 0 frames.")
-                    if pulse_idx is None:
-                        if self.pulse_mode == "sum":
-                            frame2d = np.sum(arr, axis=0, dtype=np.float32)
-                            summed_pulses = int(arr.shape[0])
-                        else:
-                            frame2d = np.mean(arr, axis=0, dtype=np.float32)
-                    else:
-                        p = min(max(0, pulse_idx), arr.shape[0] - 1)
-                        frame2d = arr[p]
-                elif arr.ndim == 4:
-                    if arr.shape[0] == 0 or arr.shape[1] == 0:
-                        raise ValueError(f"Train {tid} contains 0 frames.")
-                    block = arr.reshape(-1, arr.shape[-2], arr.shape[-1])
-                    if pulse_idx is None:
-                        if self.pulse_mode == "sum":
-                            frame2d = np.sum(block, axis=0, dtype=np.float32)
-                            summed_pulses = int(block.shape[0])
-                        else:
-                            frame2d = np.mean(block, axis=0, dtype=np.float32)
-                    else:
-                        p = min(max(0, pulse_idx), block.shape[0] - 1)
-                        frame2d = block[p]
+                disk_scope = self._disk_cache_scope()
+                disk_frame_key = (
+                    [disk_scope, self.selected_source, tid, pulse_idx, self.pulse_mode]
+                    if disk_scope is not None
+                    else None
+                )
+                disk_hit = (
+                    self._disk_cache.get_array("frame", disk_frame_key)
+                    if disk_frame_key is not None
+                    else None
+                )
+                disk_loaded: tuple[np.ndarray, int] | None = None
+                if disk_hit is not None:
+                    try:
+                        owned_frame, meta_f = disk_hit
+                        if owned_frame.ndim == 2:
+                            disk_loaded = (owned_frame, int(meta_f.get("summed_pulses", 1)))
+                    except Exception:
+                        disk_loaded = None
+                if disk_loaded is not None:
+                    owned_frame, summed_pulses = disk_loaded
+                    if len(self._frame_cache) >= _FRAME_CACHE_MAX:
+                        oldest = next(iter(self._frame_cache))
+                        del self._frame_cache[oldest]
+                    self._frame_cache[frame_key] = (owned_frame, summed_pulses)
+                    self._enforce_cache_budgets()
+                    frame2d = owned_frame
                 else:
-                    raise ValueError(f"Unsupported detector array shape {arr.shape}")
+                    kd = self.run_obj[src_meta["source"], src_meta["key"]]
+                    sub = kd.select_trains(extra_data.by_id[[tid]])
+                    arr = np.asarray(sub.ndarray())
+                    summed_pulses = 1
 
-                # Cache up to _FRAME_CACHE_MAX owned 2D planes (never retain views
-                # into multi-pulse train blocks) so toggling Auto Dark or stepping
-                # back doesn't re-read 16+ MB from GPFS/dCache.
-                owned_frame = frame2d.copy() if frame2d.base is not None else frame2d
-                if len(self._frame_cache) >= _FRAME_CACHE_MAX:
-                    oldest = next(iter(self._frame_cache))
-                    del self._frame_cache[oldest]
-                self._frame_cache[frame_key] = (owned_frame, summed_pulses)
-                frame2d = owned_frame
+                    if arr.ndim == 2:
+                        frame2d = arr
+                    elif arr.ndim == 3:
+                        if arr.shape[0] == 0:
+                            raise ValueError(f"Train {tid} contains 0 frames.")
+                        if pulse_idx is None:
+                            if self.pulse_mode == "sum":
+                                frame2d = np.sum(arr, axis=0, dtype=np.float32)
+                                summed_pulses = int(arr.shape[0])
+                            else:
+                                frame2d = np.mean(arr, axis=0, dtype=np.float32)
+                        else:
+                            p = min(max(0, pulse_idx), arr.shape[0] - 1)
+                            frame2d = arr[p]
+                    elif arr.ndim == 4:
+                        if arr.shape[0] == 0 or arr.shape[1] == 0:
+                            raise ValueError(f"Train {tid} contains 0 frames.")
+                        block = arr.reshape(-1, arr.shape[-2], arr.shape[-1])
+                        if pulse_idx is None:
+                            if self.pulse_mode == "sum":
+                                frame2d = np.sum(block, axis=0, dtype=np.float32)
+                                summed_pulses = int(block.shape[0])
+                            else:
+                                frame2d = np.mean(block, axis=0, dtype=np.float32)
+                        else:
+                            p = min(max(0, pulse_idx), block.shape[0] - 1)
+                            frame2d = block[p]
+                    else:
+                        raise ValueError(f"Unsupported detector array shape {arr.shape}")
+
+                    # Cache up to _FRAME_CACHE_MAX owned 2D planes (never retain views
+                    # into multi-pulse train blocks) so toggling Auto Dark or stepping
+                    # back doesn't re-read 16+ MB from GPFS/dCache.
+                    owned_frame = frame2d.copy() if frame2d.base is not None else frame2d
+                    if len(self._frame_cache) >= _FRAME_CACHE_MAX:
+                        oldest = next(iter(self._frame_cache))
+                        del self._frame_cache[oldest]
+                    self._frame_cache[frame_key] = (owned_frame, summed_pulses)
+                    if disk_frame_key is not None:
+                        self._disk_cache.put_array(
+                            "frame",
+                            disk_frame_key,
+                            owned_frame,
+                            {"summed_pulses": summed_pulses},
+                        )
+                    self._enforce_cache_budgets()
+                    frame2d = owned_frame
             dark_scale = float(summed_pulses)
 
         dark_used = 0
@@ -3014,6 +4238,7 @@ class EuxfelSession:
                 ],
                 "hasPrevRun": run_idx > 0,
                 "hasNextRun": run_idx >= 0 and run_idx + 1 < len(self.sibling_runs),
+                "cache": self._cache_stats(),
             },
         }
 
@@ -3153,20 +4378,75 @@ class EuxfelSession:
         self._inspect_cache = (cache_key, time.monotonic(), reply)
         return reply
 
+    def _store_sibling_runs_cache(
+        self, prop_dir: Path, data_type: str, runs: list[dict[str, Any]]
+    ) -> None:
+        key = (str(prop_dir), data_type)
+        subs = ("raw", "proc") if data_type == "all" else (data_type,)
+        parent_mtimes = tuple(_dir_mtime(prop_dir / sub) for sub in subs)
+        self._sibling_runs_cache = (key, parent_mtimes, time.monotonic(), runs)
+        if any(m > 0.0 for m in parent_mtimes):
+            try:
+                real_prop = os.path.realpath(prop_dir)
+            except OSError:
+                real_prop = str(prop_dir)
+            last_mtimes: list[float] = []
+            if runs:
+                last_name = str(runs[-1].get("name") or "")
+                if last_name:
+                    last_mtimes = [
+                        _dir_mtime(prop_dir / sub / last_name) for sub in subs
+                    ]
+            self._disk_cache.put_json(
+                "sibling_runs",
+                [real_prop, data_type, list(parent_mtimes)],
+                {"v": 1, "runs": runs, "last_mtimes": last_mtimes},
+            )
+
     def _get_cached_proposal_runs(
         self, prop_dir: Path, data_type: str, force_refresh: bool = False
     ) -> list[dict[str, Any]]:
         key = (str(prop_dir), data_type)
+        subs = ("raw", "proc") if data_type == "all" else (data_type,)
+        parent_mtimes = tuple(_dir_mtime(prop_dir / sub) for sub in subs)
         now = time.monotonic()
         if (
             not force_refresh
             and self._sibling_runs_cache is not None
             and self._sibling_runs_cache[0] == key
-            and (now - self._sibling_runs_cache[1]) < _SIBLING_RUNS_TTL_SEC
+            and self._sibling_runs_cache[1] == parent_mtimes
+            and (now - self._sibling_runs_cache[2]) < _SIBLING_RUNS_TTL_SEC
         ):
-            return self._sibling_runs_cache[2]
+            return self._sibling_runs_cache[3]
+        try:
+            real_prop = os.path.realpath(prop_dir)
+        except OSError:
+            real_prop = str(prop_dir)
+        disk_key = [real_prop, data_type, list(parent_mtimes)]
+        if not force_refresh and any(m > 0.0 for m in parent_mtimes):
+            cached = self._disk_cache.get_json("sibling_runs", disk_key)
+            if (
+                isinstance(cached, dict)
+                and cached.get("v") == 1
+                and isinstance(cached.get("runs"), list)
+            ):
+                runs_c = cached["runs"]
+                # Verify the newest run's own mtime so newly arriving HDF5 files inside
+                # the latest run directory immediately refresh its detector tags.
+                last_mtimes_ok = True
+                if runs_c:
+                    last_name = str(runs_c[-1].get("name") or "")
+                    cur_last = (
+                        [_dir_mtime(prop_dir / sub / last_name) for sub in subs]
+                        if last_name
+                        else []
+                    )
+                    last_mtimes_ok = cur_last == cached.get("last_mtimes")
+                if last_mtimes_ok:
+                    self._sibling_runs_cache = (key, parent_mtimes, now, runs_c)
+                    return runs_c
         runs = _list_proposal_runs(prop_dir, data_type)
-        self._sibling_runs_cache = (key, now, runs)
+        self._store_sibling_runs_cache(prop_dir, data_type, runs)
         return runs
 
     def open_run(self, req: dict[str, Any]) -> dict[str, Any]:
@@ -3197,6 +4477,7 @@ class EuxfelSession:
                         "error": f"Cannot locate proposal p{prop_int:06d} on GPFS.",
                     }
                 runs = _list_proposal_runs(prop_dir, data_type)
+                self._store_sibling_runs_cache(prop_dir, data_type, runs)
                 if not runs:
                     return {
                         "ok": False,
@@ -3260,48 +4541,109 @@ class EuxfelSession:
             )
             opened_fast_raw = False
             fallback_opened = False
+            cached_entry: _RunCacheEntry | None = None
+            cache_hit = False
+            cache_run_dirs: list[Path] = []
             new_display_label = f"p{prop_int:06d} / r{run_int:04d} ({data_type})"
-            try:
-                if prefer_raw_fast:
-                    try:
-                        run_obj = extra_data.open_run(proposal=prop_int, run=run_int, data="raw")
-                        opened_fast_raw = True
-                    except Exception:
-                        run_obj = _open_extra_data_run(prop_int, run_int, data_type, prop_dir)
-                else:
-                    run_obj = _open_extra_data_run(prop_int, run_int, data_type, prop_dir)
-            except Exception as open_exc:
-                # If a single-side data mode (e.g. proc) doesn't exist yet for this run
-                # while companion configurations exist (e.g. raw Varex), fall back to
-                # opening data="all" so companions can still sync cleanly.
-                if (
-                    data_type != "all"
-                    and req.get("_syncCompanions", True)
-                    and self._has_other_euxfel_configs()
-                    and not requested_detector_early
-                ):
-                    try:
-                        run_obj = _open_extra_data_run(prop_int, run_int, "all", prop_dir)
-                        fallback_opened = True
-                    except Exception:
-                        fallback_opened = False
-                if not fallback_opened:
+
+            # Check LRU run cache before touching GPFS / EXtra-data.
+            # If data="all" is already open in Tier-1 RAM cache, prefer it even when
+            # prefer_raw_fast would otherwise open a raw-only view (0 ms hit, full coverage).
+            if prefer_raw_fast and data_type == "all":
+                all_dirs = self._run_dirs_for_cache(prop_dir, run_int, "all")
+                all_key = self._make_run_cache_key(prop_int, run_int, "all")
+                if all_key in self._run_cache:
+                    cached_entry = self._lookup_cached_run(all_key, all_dirs)
+                    if cached_entry is not None:
+                        cache_hit = True
+                        cache_run_dirs = all_dirs
+            if cached_entry is None:
+                cand_dtype = "raw" if prefer_raw_fast else data_type
+                cand_dirs = self._run_dirs_for_cache(prop_dir, run_int, cand_dtype)
+                cand_key = self._make_run_cache_key(prop_int, run_int, cand_dtype)
+                cached_entry = self._lookup_cached_run(
+                    cand_key,
+                    cand_dirs,
+                    lazy_loader=self._make_prop_loader(
+                        prop_int,
+                        run_int,
+                        data_type,
+                        prop_dir,
+                        fast_raw=bool(prefer_raw_fast),
+                    ),
+                )
+                if cached_entry is not None:
+                    cache_hit = True
+                    cache_run_dirs = cand_dirs
+                    opened_fast_raw = bool(prefer_raw_fast)
+
+            if cached_entry is not None:
+                run_obj = cached_entry.run_obj
+            else:
+                try:
+                    if prefer_raw_fast:
+                        try:
+                            run_obj = extra_data.open_run(
+                                proposal=prop_int, run=run_int, data="raw"
+                            )
+                            opened_fast_raw = True
+                        except Exception:
+                            run_obj = _open_extra_data_run(
+                                prop_int, run_int, data_type, prop_dir
+                            )
+                    else:
+                        run_obj = _open_extra_data_run(
+                            prop_int, run_int, data_type, prop_dir
+                        )
+                except Exception as open_exc:
+                    # If a single-side data mode (e.g. proc) doesn't exist yet for this run
+                    # while companion configurations exist (e.g. raw Varex), fall back to
+                    # opening data="all" so companions can still sync cleanly.
                     if (
-                        data_type == "proc"
-                        and prop_dir is not None
-                        and (prop_dir / "raw" / f"r{run_int:04d}").is_dir()
+                        data_type != "all"
+                        and req.get("_syncCompanions", True)
+                        and self._has_other_euxfel_configs()
+                        and not requested_detector_early
                     ):
+                        try:
+                            fb_dirs = self._run_dirs_for_cache(prop_dir, run_int, "all")
+                            fb_key = self._make_run_cache_key(prop_int, run_int, "all")
+                            fb_cached = self._lookup_cached_run(
+                                fb_key,
+                                fb_dirs,
+                                lazy_loader=self._make_prop_loader(
+                                    prop_int, run_int, "all", prop_dir
+                                ),
+                            )
+                            if fb_cached is not None:
+                                cached_entry = fb_cached
+                                run_obj = fb_cached.run_obj
+                                cache_hit = True
+                                cache_run_dirs = fb_dirs
+                            else:
+                                run_obj = _open_extra_data_run(
+                                    prop_int, run_int, "all", prop_dir
+                                )
+                            fallback_opened = True
+                        except Exception:
+                            fallback_opened = False
+                    if not fallback_opened:
+                        if (
+                            data_type == "proc"
+                            and prop_dir is not None
+                            and (prop_dir / "raw" / f"r{run_int:04d}").is_dir()
+                        ):
+                            return {
+                                "ok": False,
+                                "error": (
+                                    f"No processed (proc) data found for p{prop_int:06d} / r{run_int:04d}. "
+                                    "Try switching Data to 'all' or 'raw'."
+                                ),
+                            }
                         return {
                             "ok": False,
-                            "error": (
-                                f"No processed (proc) data found for p{prop_int:06d} / r{run_int:04d}. "
-                                "Try switching Data to 'all' or 'raw'."
-                            ),
+                            "error": f"Could not open {new_display_label}: {open_exc}",
                         }
-                    return {
-                        "ok": False,
-                        "error": f"Could not open {new_display_label}: {open_exc}",
-                    }
             new_proposal: int | None = prop_int
             new_proposal_dir: Path | None = prop_dir
             new_run_number: int | None = run_int
@@ -3315,12 +4657,18 @@ class EuxfelSession:
                     cand = prop_dir / "raw" / f"r{run_int:04d}"
                 new_run_dir: Path | None = cand
                 new_sibling_runs = self._get_cached_proposal_runs(prop_dir, eff_dir_dtype)
+                if not any(r.get("run") == run_int for r in new_sibling_runs):
+                    new_sibling_runs = self._get_cached_proposal_runs(
+                        prop_dir, eff_dir_dtype, force_refresh=True
+                    )
             else:
                 new_run_dir = None
                 new_sibling_runs = []
         elif path:
             opened_fast_raw = False
             fallback_opened = False
+            cached_entry = None
+            cache_hit = False
             run_path = Path(path)
             if not _validate_within_root(run_path, root):
                 return _forbidden_reply()
@@ -3332,13 +4680,28 @@ class EuxfelSession:
             new_display_label = (
                 f"{run_path.parent.parent.name}/{run_path.name} ({new_data_type})"
             )
-            try:
-                run_obj = extra_data.RunDirectory(str(run_path))
-            except Exception as open_exc:
-                return {
-                    "ok": False,
-                    "error": f"Could not open {new_display_label}: {open_exc}",
-                }
+            cache_run_dirs = self._run_dirs_for_cache(
+                None, None, new_data_type, run_path=run_path
+            )
+            path_key = self._make_run_cache_key(
+                None, None, new_data_type, run_path=run_path
+            )
+            cached_entry = self._lookup_cached_run(
+                path_key,
+                cache_run_dirs,
+                lazy_loader=self._make_path_loader(run_path),
+            )
+            if cached_entry is not None:
+                run_obj = cached_entry.run_obj
+                cache_hit = True
+            else:
+                try:
+                    run_obj = extra_data.RunDirectory(str(run_path))
+                except Exception as open_exc:
+                    return {
+                        "ok": False,
+                        "error": f"Could not open {new_display_label}: {open_exc}",
+                    }
             new_run_dir = run_path
             m = _RUN_RE.match(run_path.name)
             new_run_number = int(m.group(1)) if m else None
@@ -3368,10 +4731,17 @@ class EuxfelSession:
             if opened_fast_raw
             else ("all" if fallback_opened else new_data_type)
         )
+        run_entry: _RunCacheEntry | None = cached_entry
         try:
-            active, empty_xrd, pp_priority, pp_other = _discover_sources_from_run(
-                run_obj, data_type=loaded_data_type, include_pp=True
-            )
+            if cached_entry is not None:
+                active = list(cached_entry.active_sources)
+                empty_xrd = list(cached_entry.empty_sources)
+                pp_priority = list(cached_entry.pp_priority)
+                pp_other = list(cached_entry.pp_other)
+            else:
+                active, empty_xrd, pp_priority, pp_other = _discover_sources_from_run(
+                    run_obj, data_type=loaded_data_type, include_pp=True
+                )
             # If the raw-only fast-path didn't contain the target source/detector,
             # transparently fall back to opening the full data="all" collection.
             if opened_fast_raw and new_proposal is not None and new_run_number is not None:
@@ -3382,15 +4752,48 @@ class EuxfelSession:
                     or (want_det and any(s.get("detector") == want_det for s in active))
                 )
                 if not found_in_raw:
-                    _close_run_obj(run_obj)
-                    run_obj = _open_extra_data_run(
-                        new_proposal, new_run_number, new_data_type, new_proposal_dir
+                    self._close_if_uncached(run_obj)
+                    all_dirs = self._run_dirs_for_cache(
+                        new_proposal_dir, new_run_number, new_data_type
                     )
-                    opened_fast_raw = False
-                    loaded_data_type = new_data_type
-                    active, empty_xrd, pp_priority, pp_other = _discover_sources_from_run(
-                        run_obj, data_type=new_data_type, include_pp=True
+                    all_key = self._make_run_cache_key(
+                        new_proposal, new_run_number, new_data_type
                     )
+                    all_cached = self._lookup_cached_run(
+                        all_key,
+                        all_dirs,
+                        lazy_loader=self._make_prop_loader(
+                            new_proposal, new_run_number, new_data_type, new_proposal_dir
+                        ),
+                    )
+                    if all_cached is not None:
+                        run_entry = all_cached
+                        cached_entry = all_cached
+                        run_obj = all_cached.run_obj
+                        cache_hit = True
+                        opened_fast_raw = False
+                        loaded_data_type = new_data_type
+                        active = list(all_cached.active_sources)
+                        empty_xrd = list(all_cached.empty_sources)
+                        pp_priority = list(all_cached.pp_priority)
+                        pp_other = list(all_cached.pp_other)
+                    else:
+                        run_obj = _open_extra_data_run(
+                            new_proposal,
+                            new_run_number,
+                            new_data_type,
+                            new_proposal_dir,
+                        )
+                        run_entry = None
+                        cached_entry = None
+                        cache_hit = False
+                        opened_fast_raw = False
+                        loaded_data_type = new_data_type
+                        active, empty_xrd, pp_priority, pp_other = (
+                            _discover_sources_from_run(
+                                run_obj, data_type=new_data_type, include_pp=True
+                            )
+                        )
                 elif proc_run_dir is not None:
                     # Keep processed detectors visible in the dropdown as lazy entries
                     # so switching to calibrated Jungfrau upgrades transparently.
@@ -3413,7 +4816,7 @@ class EuxfelSession:
                             }
                         )
         except Exception:
-            _close_run_obj(run_obj)
+            self._close_if_uncached(run_obj)
             raise
 
         if (
@@ -3426,43 +4829,78 @@ class EuxfelSession:
             and self._has_other_euxfel_configs()
             and not str(req.get("detector") or "").strip()
         ):
-            try:
-                alt_all_run = _open_extra_data_run(
+            alt_dirs = self._run_dirs_for_cache(new_proposal_dir, new_run_number, "all")
+            alt_key = self._make_run_cache_key(new_proposal, new_run_number, "all")
+            alt_cached = self._lookup_cached_run(
+                alt_key,
+                alt_dirs,
+                lazy_loader=self._make_prop_loader(
                     new_proposal, new_run_number, "all", new_proposal_dir
-                )
-            except Exception:
-                alt_all_run = None
-            if alt_all_run is not None:
-                try:
-                    alt_active, alt_empty, alt_pp_pri, alt_pp_oth = _discover_sources_from_run(
-                        alt_all_run, data_type="all", include_pp=True
+                ),
+            )
+            if alt_cached is not None:
+                self._close_if_uncached(run_obj)
+                run_entry = alt_cached
+                cached_entry = alt_cached
+                run_obj = alt_cached.run_obj
+                cache_hit = True
+                fallback_opened = True
+                loaded_data_type = "all"
+                active = list(alt_cached.active_sources)
+                empty_xrd = list(alt_cached.empty_sources)
+                pp_priority = list(alt_cached.pp_priority)
+                pp_other = list(alt_cached.pp_other)
+                if new_proposal_dir is not None:
+                    cand = new_proposal_dir / "proc" / f"r{new_run_number:04d}"
+                    if not cand.is_dir():
+                        cand = new_proposal_dir / "raw" / f"r{new_run_number:04d}"
+                    new_run_dir = cand
+                    new_sibling_runs = self._get_cached_proposal_runs(
+                        new_proposal_dir, "all"
                     )
-                    if alt_active:
-                        _close_run_obj(run_obj)
-                        run_obj = alt_all_run
-                        fallback_opened = True
-                        loaded_data_type = "all"
-                        active, empty_xrd, pp_priority, pp_other = (
-                            alt_active,
-                            alt_empty,
-                            alt_pp_pri,
-                            alt_pp_oth,
-                        )
-                        if new_proposal_dir is not None:
-                            cand = new_proposal_dir / "proc" / f"r{new_run_number:04d}"
-                            if not cand.is_dir():
-                                cand = new_proposal_dir / "raw" / f"r{new_run_number:04d}"
-                            new_run_dir = cand
-                            new_sibling_runs = self._get_cached_proposal_runs(
-                                new_proposal_dir, "all"
-                            )
-                    else:
-                        _close_run_obj(alt_all_run)
+            else:
+                try:
+                    alt_all_run = _open_extra_data_run(
+                        new_proposal, new_run_number, "all", new_proposal_dir
+                    )
                 except Exception:
-                    _close_run_obj(alt_all_run)
+                    alt_all_run = None
+                if alt_all_run is not None:
+                    try:
+                        alt_active, alt_empty, alt_pp_pri, alt_pp_oth = (
+                            _discover_sources_from_run(
+                                alt_all_run, data_type="all", include_pp=True
+                            )
+                        )
+                        if alt_active:
+                            self._close_if_uncached(run_obj)
+                            run_obj = alt_all_run
+                            run_entry = None
+                            cached_entry = None
+                            cache_hit = False
+                            fallback_opened = True
+                            loaded_data_type = "all"
+                            active, empty_xrd, pp_priority, pp_other = (
+                                alt_active,
+                                alt_empty,
+                                alt_pp_pri,
+                                alt_pp_oth,
+                            )
+                            if new_proposal_dir is not None:
+                                cand = new_proposal_dir / "proc" / f"r{new_run_number:04d}"
+                                if not cand.is_dir():
+                                    cand = new_proposal_dir / "raw" / f"r{new_run_number:04d}"
+                                new_run_dir = cand
+                                new_sibling_runs = self._get_cached_proposal_runs(
+                                    new_proposal_dir, "all"
+                                )
+                        else:
+                            _close_run_obj(alt_all_run)
+                    except Exception:
+                        _close_run_obj(alt_all_run)
 
         if not active:
-            _close_run_obj(run_obj)
+            self._close_if_uncached(run_obj)
             extra_hint = ""
             if new_data_type == "proc":
                 extra_hint = " Try switching data mode to 'all' or 'raw' (e.g. Varex lives in raw)."
@@ -3470,6 +4908,36 @@ class EuxfelSession:
                 "ok": False,
                 "error": f"No 2D detector frames found in {new_display_label}.{extra_hint}",
             }
+
+        # Build candidate cache entry (inserted into `_run_cache` only after commit succeeds
+        # so failed/rolled-back opens are always closed and never pollute the cache).
+        if run_entry is None:
+            entry_key = self._make_run_cache_key(
+                None if new_opened_by_path else new_proposal,
+                None if new_opened_by_path else new_run_number,
+                loaded_data_type,
+                run_path=new_run_dir if new_opened_by_path else None,
+            )
+            if entry_key is not None:
+                entry_dirs = self._run_dirs_for_cache(
+                    None if new_opened_by_path else new_proposal_dir,
+                    None if new_opened_by_path else new_run_number,
+                    loaded_data_type,
+                    run_path=new_run_dir if new_opened_by_path else None,
+                )
+                pure_active = [s for s in active if not s.get("lazyProc")]
+                run_entry = _RunCacheEntry(
+                    key=entry_key,
+                    run_obj=run_obj,
+                    run_dirs=entry_dirs,
+                    snapshot=(
+                        _combined_run_snapshot(entry_dirs) if entry_dirs else None
+                    ),
+                    active_sources=pure_active,
+                    empty_sources=empty_xrd,
+                    pp_priority=pp_priority,
+                    pp_other=pp_other,
+                )
 
         requested_source = req.get("source")
         requested_detector = str(req.get("detector") or "").strip().lower()
@@ -3481,6 +4949,17 @@ class EuxfelSession:
         strict_source = bool(req.get("strictSource", effective_lock))
         real_active = [s for s in active if not s.get("lazyProc")]
 
+        def _evict_new_cache_entries(
+            prev_entries: dict[tuple[Any, ...], int],
+        ) -> None:
+            for k in list(self._run_cache.keys()):
+                cur = self._run_cache.get(k)
+                if cur is None or prev_entries.get(k) == id(cur):
+                    continue
+                evicted = self._run_cache.pop(k, None)
+                if evicted is not None and id(evicted.run_obj) not in self._pinned_run_obj_ids():
+                    _close_run_obj(evicted.run_obj)
+
         def _try_companion_only_open(
             missing_src: str, missing_label: str
         ) -> dict[str, Any] | None:
@@ -3488,40 +4967,45 @@ class EuxfelSession:
                 return None
             snap_comp = self._snapshot_state()
             old_run_comp = self.run_obj
-            prev_alt_keys = set(self._companion_alt_runs.keys())
+            prev_cache_entries = {k: id(e) for k, e in self._run_cache.items()}
             saved_active_cfg = snap_comp["config_states"].get(self.active_config)
+            self._pin_run_obj(old_run_comp)
             try:
-                self.proposal = new_proposal
-                self.proposal_dir = new_proposal_dir
-                self.run_number = new_run_number
-                self.data_type = new_data_type
-                self._loaded_data_type = loaded_data_type
-                self.run_dir = new_run_dir
-                self.sibling_runs = new_sibling_runs
-                self.display_label = new_display_label
-                self.run_obj = run_obj
-                self.sources = active
-                self.empty_sources = empty_xrd
-                self.pp_channels = pp_priority + pp_other[:120]
-                self._dark_cache.clear()
-                self._average_cache.clear()
-                self._shot_check_cache.clear()
-                self._frame_cache.clear()
-                companions, comp_warnings = self._sync_companion_configs(
-                    0,
-                    None,
-                    int(req.get("frame", 0)),
-                    require_same_run=False,
-                )
-            except Exception:
-                self._restore_state(snap_comp)
-                self._clear_companion_alt_runs(keep_keys=prev_alt_keys)
-                return None
+                try:
+                    self.proposal = new_proposal
+                    self.proposal_dir = new_proposal_dir
+                    self.run_number = new_run_number
+                    self.data_type = new_data_type
+                    self._loaded_data_type = loaded_data_type
+                    self.run_dir = new_run_dir
+                    self.sibling_runs = new_sibling_runs
+                    self.display_label = new_display_label
+                    self.run_obj = run_obj
+                    self.sources = active
+                    self.empty_sources = empty_xrd
+                    self.pp_channels = pp_priority + pp_other[:120]
+                    self._bind_run_entry(run_entry)
+                    self._last_cache_hit = cache_hit
+                    companions, comp_warnings = self._sync_companion_configs(
+                        0,
+                        None,
+                        int(req.get("frame", 0)),
+                        require_same_run=False,
+                    )
+                except Exception:
+                    self._restore_state(snap_comp)
+                    _evict_new_cache_entries(prev_cache_entries)
+                    return None
 
-            if not companions:
-                self._restore_state(snap_comp)
-                self._clear_companion_alt_runs(keep_keys=prev_alt_keys)
-                return None
+                if not companions:
+                    self._restore_state(snap_comp)
+                    _evict_new_cache_entries(prev_cache_entries)
+                    return None
+
+                if run_entry is not None:
+                    self._store_cached_run(run_entry)
+            finally:
+                self._unpin_run_obj(old_run_comp)
 
             # Preserve the active configuration's truthful run/source metadata while
             # recording the browsed run cursor so +/- stepping keeps moving forward.
@@ -3558,17 +5042,7 @@ class EuxfelSession:
                 self._failed_runs.pop(self.run_number, None)
                 self._pending_snapshots.pop(self.run_number, None)
             if old_run_comp is not None and old_run_comp is not run_obj:
-                _close_run_obj(old_run_comp)
-            keep_comp_keys = {
-                key
-                for key in self._companion_alt_runs
-                if new_proposal is not None
-                and new_run_number is not None
-                and key[0] == int(new_proposal)
-                and key[1] == int(new_run_number)
-                and key[2] != loaded_data_type
-            }
-            self._clear_companion_alt_runs(keep_keys=keep_comp_keys)
+                self._close_if_uncached(old_run_comp)
 
             kept_run = self._format_kept_run(
                 saved_active_cfg.get("run_number")
@@ -3588,6 +5062,7 @@ class EuxfelSession:
                 "companionWarnings": all_warnings,
                 "euxfel": {
                     "companionWarnings": all_warnings,
+                    "cache": self._cache_stats(),
                 },
             }
 
@@ -3600,7 +5075,7 @@ class EuxfelSession:
             partial = _try_companion_only_open(missing_src, missing_label)
             if partial is not None:
                 return partial
-            _close_run_obj(run_obj)
+            self._close_if_uncached(run_obj)
             if (
                 new_data_type == "proc"
                 and new_proposal is not None
@@ -3647,7 +5122,7 @@ class EuxfelSession:
                     None,
                 )
             if match is None:
-                _close_run_obj(run_obj)
+                self._close_if_uncached(run_obj)
                 avail = ", ".join(s["label"] for s in active[:4])
                 return {
                     "ok": False,
@@ -3662,7 +5137,7 @@ class EuxfelSession:
             partial = _try_companion_only_open(str(requested_source), missing_label)
             if partial is not None:
                 return partial
-            _close_run_obj(run_obj)
+            self._close_if_uncached(run_obj)
             avail = ", ".join(s["label"] for s in active[:4])
             return {
                 "ok": False,
@@ -3680,7 +5155,7 @@ class EuxfelSession:
             partial = _try_companion_only_open(self.selected_source, missing_label)
             if partial is not None:
                 return partial
-            _close_run_obj(run_obj)
+            self._close_if_uncached(run_obj)
             avail = ", ".join(s["label"] for s in active[:4])
             return {
                 "ok": False,
@@ -3696,6 +5171,7 @@ class EuxfelSession:
         # or _read_frame rolls back cleanly with old_run still open and intact.
         snap = self._snapshot_state()
         old_run = self.run_obj
+        self._pin_run_obj(old_run)
         try:
             self.proposal = new_proposal
             self.proposal_dir = new_proposal_dir
@@ -3708,10 +5184,8 @@ class EuxfelSession:
             self.display_label = new_display_label
             self.run_obj = run_obj
             self.detector_lock = effective_lock
-            self._dark_cache.clear()
-            self._average_cache.clear()
-            self._shot_check_cache.clear()
-            self._frame_cache.clear()
+            self._bind_run_entry(run_entry)
+            self._last_cache_hit = cache_hit
             if isinstance(req.get("pulsePicker"), dict):
                 self._apply_pp_patch(req["pulsePicker"])
             if isinstance(req.get("autoDark"), dict):
@@ -3754,12 +5228,18 @@ class EuxfelSession:
             else:
                 reply = self._read_frame(int(req.get("frame") or 0))
         except Exception:
+            self._unpin_run_obj(old_run)
             if run_obj is not old_run:
-                _close_run_obj(run_obj)
+                self._close_if_uncached(run_obj)
             self._restore_state(snap)
             raise
+        self._unpin_run_obj(old_run)
 
-        # Commit succeeded: now advance latest_seen_run (resetting on scope change) and close previous run.
+        # Commit succeeded: store in LRU cache, advance latest_seen_run, and keep previous run cached.
+        if run_entry is not None:
+            self._store_cached_run(run_entry)
+        if isinstance(reply.get("euxfel"), dict):
+            reply["euxfel"]["cache"] = self._cache_stats()
         scope = (
             self.proposal,
             self.data_type,
@@ -3776,8 +5256,7 @@ class EuxfelSession:
             self._failed_runs.pop(self.run_number, None)
             self._pending_snapshots.pop(self.run_number, None)
         if old_run is not None and old_run is not run_obj:
-            _close_run_obj(old_run)
-        self._clear_companion_alt_runs()
+            self._close_if_uncached(old_run)
         self._browse_run_cursor.pop(self.active_config, None)
         self._save_active_config(force_run=True)
 
@@ -3796,6 +5275,8 @@ class EuxfelSession:
                 reply["companionWarnings"] = warnings
                 if isinstance(reply.get("euxfel"), dict):
                     reply["euxfel"]["companionWarnings"] = warnings
+        if isinstance(reply.get("euxfel"), dict):
+            reply["euxfel"]["cache"] = self._cache_stats()
         return reply
 
     def _reopen_saved_config_run(
@@ -3854,16 +5335,24 @@ class EuxfelSession:
         return self.open_run(open_req)
 
     def _handle_restore_session(self, req: dict[str, Any]) -> dict[str, Any]:
-        self._clear_companion_alt_runs()
+        closed_ids: set[int] = set()
+        for entry in list(self._run_cache.values()):
+            if id(entry.run_obj) not in closed_ids:
+                closed_ids.add(id(entry.run_obj))
+                _close_run_obj(entry.run_obj)
+        if self._active_run_entry is not None and id(self._active_run_entry.run_obj) not in closed_ids:
+            closed_ids.add(id(self._active_run_entry.run_obj))
+            _close_run_obj(self._active_run_entry.run_obj)
+        self._run_cache.clear()
+        self._transient_pins.clear()
         if self.run_obj is not None:
-            _close_run_obj(self.run_obj)
+            if id(self.run_obj) not in closed_ids:
+                _close_run_obj(self.run_obj)
             self.run_obj = None
         self.config_states.clear()
         self._browse_run_cursor.clear()
-        self._dark_cache.clear()
-        self._average_cache.clear()
-        self._shot_check_cache.clear()
-        self._frame_cache.clear()
+        self._bind_run_entry(None)
+        self._last_cache_hit = False
         self._pending_snapshots.clear()
         self._failed_runs.clear()
         self._latest_scope = None
@@ -4059,6 +5548,8 @@ class EuxfelSession:
                 self._handle_sync_config({"action": "select", "index": req_cfg})
         if op == "restore_session":
             return self._handle_restore_session(req)
+        if op == "clear_cache":
+            return self.clear_cache()
         if op == "probe":
             return {
                 "ok": True,
@@ -4081,6 +5572,7 @@ class EuxfelSession:
                     "error": f"Cannot locate proposal p{int(proposal):06d} on GPFS.",
                 }
             runs = _list_proposal_runs(prop_dir, data_type)
+            self._store_sibling_runs_cache(prop_dir, data_type, runs)
             return {
                 "ok": True,
                 "proposal": int(proposal),
@@ -4264,6 +5756,8 @@ class EuxfelSession:
                     reply["companionWarnings"] = warnings
                     if isinstance(reply.get("euxfel"), dict):
                         reply["euxfel"]["companionWarnings"] = warnings
+                if isinstance(reply.get("euxfel"), dict):
+                    reply["euxfel"]["cache"] = self._cache_stats()
                 return reply
             except Exception:
                 if not switching_source:
@@ -4403,6 +5897,7 @@ class EuxfelSession:
             if prop_dir is not None:
                 self.proposal_dir = prop_dir
                 runs = _list_proposal_runs(prop_dir, latest_data_type)
+                self._store_sibling_runs_cache(prop_dir, latest_data_type, runs)
 
         if not runs:
             parent_dir: Path | None = None

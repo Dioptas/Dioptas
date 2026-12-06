@@ -96,6 +96,18 @@ export interface EuxfelSiblingRun {
   hasJungfrau?: boolean;
 }
 
+export interface EuxfelCacheStats {
+  cachedRuns: number;
+  maxRuns: number;
+  memoryMb: number;
+  maxMemoryMb: number;
+  diskMb?: number;
+  maxDiskMb?: number;
+  diskKind?: "disk" | "shm" | null;
+  hit?: boolean;
+  seq?: number;
+}
+
 export interface EuxfelRunState {
   proposal: number | null;
   run: number | null;
@@ -128,6 +140,7 @@ export interface EuxfelRunState {
   hasPrevRun: boolean;
   hasNextRun: boolean;
   companionWarnings?: string[];
+  cache?: EuxfelCacheStats;
 }
 
 export interface EuxfelOpenRequest {
@@ -201,8 +214,19 @@ export function subscribeEuxfelState(listener: EuxfelListener): () => void {
 }
 
 function publishEuxfelState(next: EuxfelRunState | null) {
-  currentEuxfelState = next;
-  for (const listener of euxfelListeners) listener(next);
+  let effective = next;
+  if (
+    effective &&
+    currentEuxfelState?.cache &&
+    effective.cache &&
+    typeof effective.cache.seq === "number" &&
+    typeof currentEuxfelState.cache.seq === "number" &&
+    effective.cache.seq < currentEuxfelState.cache.seq
+  ) {
+    effective = { ...effective, cache: currentEuxfelState.cache };
+  }
+  currentEuxfelState = effective;
+  for (const listener of euxfelListeners) listener(effective);
 }
 
 export type EuxfelActionName =
@@ -211,6 +235,7 @@ export type EuxfelActionName =
   | "euxfel_step_run"
   | "euxfel_open_latest"
   | "euxfel_poll_latest"
+  | "euxfel_clear_cache"
   | "select_image_source"
   | "open_image";
 

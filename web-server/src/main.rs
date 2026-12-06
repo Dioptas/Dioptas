@@ -932,6 +932,7 @@ fn action_supersedes_progressive(action: &str) -> bool {
             | "integration_save_cake"
             | "mask_save"
             | "calibration_save_poni"
+            | "euxfel_clear_cache"
     )
 }
 
@@ -1896,6 +1897,13 @@ async fn run_euxfel_step(
                 }
             }
         };
+        if let Some(cache) = reply
+            .get("euxfel")
+            .and_then(|ex| ex.get("cache"))
+            .filter(|v| v.is_object())
+        {
+            let _ = euxfel_bridge.update_cache_stats(cache.clone());
+        }
         let mut active_meta = euxfel_bridge
             .meta_for(active_cfg)
             .unwrap_or_else(|| json!({}));
@@ -1986,6 +1994,11 @@ async fn run_euxfel_step(
         );
     }
 
+    if let Some(latest_cache) = euxfel_bridge.latest_cache()
+        && let Some(obj) = final_euxfel.as_object_mut()
+    {
+        obj.insert("cache".into(), latest_cache);
+    }
     let out = euxfel::inject_euxfel_metadata(&packet, final_euxfel).unwrap_or(packet);
     (out, Some(my_gen))
 }
@@ -2125,6 +2138,72 @@ async fn handle_socket(
                 let requested_products = payload.get("requested_products").cloned();
                 let mut euxfel_action: Option<EuxfelAction> = None;
                 match req.action.as_str() {
+                    "euxfel_clear_cache" => {
+                        if !euxfel_bridge.enabled() {
+                            let packet = metadata_packet(json!({
+                                "ok": false,
+                                "error": "EXtra-data integration is not enabled on this server."
+                            }));
+                            send_reply_frames(&out_tx, frame_reply(req.id, &packet, false, false))
+                                .await;
+                            continue;
+                        }
+                        let euxfel_bridge = euxfel_bridge.clone();
+                        let out_tx = out_tx.clone();
+                        let Ok(permit) = inflight_permits.clone().acquire_owned().await else {
+                            break;
+                        };
+                        tokio::spawn(async move {
+                            let _permit = permit;
+                            let step_guard = euxfel_bridge.step_lock.lock().await;
+                            let bridge_for_call = euxfel_bridge.clone();
+                            let call_res =
+                                tokio::task::spawn_blocking(move || bridge_for_call.clear_cache())
+                                    .await;
+                            let packet = match call_res {
+                                Ok(Ok(reply)) if reply["ok"].as_bool().unwrap_or(false) => {
+                                    let raw_cache =
+                                        reply.get("cache").cloned().unwrap_or(Value::Null);
+                                    let updated_meta = if raw_cache.is_object() {
+                                        euxfel_bridge.update_cache_stats(raw_cache)
+                                    } else {
+                                        euxfel_bridge.last_meta()
+                                    };
+                                    let stamped_cache =
+                                        euxfel_bridge.latest_cache().unwrap_or(Value::Null);
+                                    let mut obj = json!({
+                                        "ok": true,
+                                        "unchanged": true,
+                                        "cache": stamped_cache,
+                                    });
+                                    if let Some(meta) = updated_meta
+                                        && let Some(map) = obj.as_object_mut()
+                                    {
+                                        map.insert("euxfel".into(), meta);
+                                    }
+                                    metadata_packet(obj)
+                                }
+                                Ok(Ok(reply)) => metadata_packet(json!({
+                                    "ok": false,
+                                    "error": reply["error"]
+                                        .as_str()
+                                        .unwrap_or("Failed to clear EuXFEL cache.")
+                                })),
+                                Ok(Err(err)) => metadata_packet(json!({
+                                    "ok": false,
+                                    "error": err
+                                })),
+                                Err(err) => metadata_packet(json!({
+                                    "ok": false,
+                                    "error": format!("EuXFEL cache clear task failed: {err}")
+                                })),
+                            };
+                            drop(step_guard);
+                            send_reply_frames(&out_tx, frame_reply(req.id, &packet, false, false))
+                                .await;
+                        });
+                        continue;
+                    }
                     "euxfel_open_run" | "euxfel_configure" | "euxfel_step_run"
                     | "euxfel_open_latest" | "euxfel_poll_latest" => {
                         if !euxfel_bridge.enabled() {
