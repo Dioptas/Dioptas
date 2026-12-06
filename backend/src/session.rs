@@ -1436,7 +1436,26 @@ impl Session {
                             .into(),
                     );
                 }
-                self.patterns.edit_overlay(args, self.pattern.as_deref())?;
+                let is_capture = args["operation"].as_str() == Some("capture");
+                if is_capture
+                    && self.combination.patterns
+                    && self.combination.pattern.is_none()
+                    && self.combination_state()["ready"] == true
+                {
+                    #[cfg(feature = "dioptrin")]
+                    self.refresh_combination()?;
+                }
+                let (displayed, capture_name) = if self.combination.patterns {
+                    let count = self.combination_configurations().len();
+                    (
+                        self.combination.pattern.as_deref(),
+                        Some(format!("Combined ({count} detectors)")),
+                    )
+                } else {
+                    (self.pattern.as_deref(), None)
+                };
+                self.patterns
+                    .edit_overlay_with_name(args, displayed, capture_name.as_deref())?;
                 self.rebuild_pattern()?;
                 self.revision += 1;
                 return Ok(self.pattern_reply(false));
