@@ -2145,6 +2145,7 @@ export default function App() {
               ? (pattern?.combinationCurves ?? []).map((curve) => ({
                   ...curve,
                   foreground: true,
+                  dashed: true,
                 }))
               : []),
           ]

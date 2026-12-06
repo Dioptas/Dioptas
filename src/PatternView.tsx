@@ -784,11 +784,14 @@ export function PatternView<U extends PlotUnit = Unit>({
         curve: { x: number[]; y: (number | null)[] },
         color: string,
         width: number,
+        dashed = false,
       ) => {
         if (curveRecording) curveRecording.crispEdges = !antialias;
         curveContext.strokeStyle = color;
         curveContext.fillStyle = color;
         curveContext.lineWidth = width;
+        curveContext.setLineDash(dashed ? [6, 4] : []);
+        const useStroke = antialias || exporting || dashed;
         const pixelWidth = width > 2 ? Math.round(width) : 1;
         curveContext.beginPath();
         let previous: [number, number] | null = null;
@@ -809,7 +812,7 @@ export function PatternView<U extends PlotUnit = Unit>({
             left + ((x - xmin) / (xmax - xmin)) * w,
             top + h - ((transform(y) - ymin) / yspan) * h,
           ];
-          if (antialias || exporting) {
+          if (useStroke) {
             if (previous) curveContext.lineTo(...point);
             else curveContext.moveTo(...point);
           } else if (previous) {
@@ -849,7 +852,8 @@ export function PatternView<U extends PlotUnit = Unit>({
           }
           previous = point;
         }
-        if (antialias || exporting) curveContext.stroke();
+        if (useStroke) curveContext.stroke();
+        if (dashed) curveContext.setLineDash([]);
         if (curveRecording) curveRecording.crispEdges = false;
       };
       let usingGPU = false;
@@ -868,7 +872,7 @@ export function PatternView<U extends PlotUnit = Unit>({
           ordered.push({ ...curve, width: 2.4 });
         if (showPattern && emphasizePattern)
           ordered.push({ ...pattern, color: patternColor, width: 2.4 });
-        for (const curve of curves.filter((c) => c.foreground))
+        for (const curve of curves.filter((c) => c.foreground && !c.dashed))
           ordered.push({ ...curve, width: 1.6 });
         try {
           const frame: PatternFrame = {
@@ -901,9 +905,15 @@ export function PatternView<U extends PlotUnit = Unit>({
           drawCurve(curve, curve.color, 2.4);
         if (showPattern && emphasizePattern)
           drawCurve(pattern, patternColor, 2.4);
-        for (const curve of curves.filter((curve) => curve.foreground))
+        for (const curve of curves.filter(
+          (curve) => curve.foreground && !curve.dashed,
+        ))
           drawCurve(curve, curve.color, 1.6);
       }
+      // Dashed foreground curves (e.g. detector contributions) render on the 2D overlay layer
+      // so they always appear crisply dashed in front of both WebGL2 and Canvas2D curves.
+      for (const curve of curves.filter((curve) => curve.dashed))
+        drawCurve(curve, curve.color, 1.6, true);
       const phaseLineTops = scalePhaseLines(
         pattern,
         referenceLines,
