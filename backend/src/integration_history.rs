@@ -24,7 +24,7 @@ impl Snapshot {
         self.settings == other.settings
             && self.processing == other.processing
             && self.patterns == other.patterns
-            && self.phases == other.phases
+            && self.phases.same_user_state(&other.phases)
     }
 }
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
@@ -181,7 +181,7 @@ impl IntegrationHistory {
             before
         };
         self.redo.clear();
-        let phases_changed = before.phases != after.phases;
+        let phases_changed = !before.phases.same_user_state(&after.phases);
         let overlays_changed = before.patterns.overlays != after.patterns.overlays
             || before.patterns.separation != after.patterns.separation;
         self.undo.push(Arc::new(Entry {
@@ -310,6 +310,7 @@ impl Session {
                 self.calculate(false)?;
             }
         } else {
+            self.extend_phase_reflections_for_range();
             self.rebuild_pattern()?;
         }
         self.revision += 1;

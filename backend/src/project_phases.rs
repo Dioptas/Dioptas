@@ -136,6 +136,17 @@ pub(super) fn load(s: &mut Session, document: &Value) -> Result<(), String> {
             )?)
         };
         let q = state["reflection_q_max"].as_f64().unwrap_or(0.0);
+        let inferred_min = reflections
+            .iter()
+            .map(|r| r[3])
+            .filter(|d| d.is_finite() && *d > 0.0)
+            .reduce(f64::min);
+        let minimum = if q > 0.0 {
+            std::f64::consts::TAU / q
+        } else {
+            inferred_min.unwrap_or(0.5)
+        };
+        let auto_minimum = state["reflection_auto_minimum"].as_bool().unwrap_or(true);
         let mut p = Phase {
             uid,
             document: doc,
@@ -148,11 +159,8 @@ pub(super) fn load(s: &mut Session, document: &Value) -> Result<(), String> {
             reference,
             modified: state["modified"].as_bool().unwrap_or(false),
             reflections: Arc::new(reflections),
-            minimum: if q > 0.0 {
-                std::f64::consts::TAU / q
-            } else {
-                0.5
-            },
+            minimum,
+            auto_minimum,
             cutoff: state["reflection_intensity_cutoff"].as_f64().unwrap_or(0.5),
             current_volume: 0.,
             eos_cache: None,
@@ -209,7 +217,7 @@ pub(super) fn save(s: &Session, doc: &mut Value) -> Result<(), String> {
             "alpha0":c.alpha_deg,"beta0":c.beta_deg,"gamma0":c.gamma_deg,"v0":p.reference_volume(),"pressure":p.pressure,"temperature":p.temperature,
             "material_document":p.document,"material_origin":p.origin,"eos_records":phases::records(&p.document),"eos_current_index":p.reference.unwrap_or(0),
             "eos_default_index":phases::default_reference(&p.document).map(|i|i as i64).unwrap_or(-1),"eos_records_modified":p.modified,
-            "modified":p.modified,"reflection_q_max":std::f64::consts::TAU/p.minimum,"reflection_wavelength":s.settings.geometry.wavelength*1e10,
+            "modified":p.modified,"reflection_q_max":std::f64::consts::TAU/p.minimum,"reflection_auto_minimum":p.auto_minimum,"reflection_wavelength":s.settings.geometry.wavelength*1e10,
             "reflection_intensity_cutoff":p.cutoff,"zc":p.document["formula_units_per_cell"]}),
         );
         let coefficients = p.legacy_coefficients();

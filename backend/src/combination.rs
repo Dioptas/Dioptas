@@ -1647,6 +1647,7 @@ impl Session {
                         .into());
                 }
 
+                #[cfg_attr(not(feature = "dioptrin"), allow(unused_mut))]
                 let mut notice: Option<String> = None;
                 let mut factor_changed = false;
                 if let Some(new_factor) = next_factor
@@ -1799,12 +1800,12 @@ impl Session {
                 && ready_now
                 && !deferred
             {
-                let ref_idx = self
-                    .combination
-                    .match_reference
-                    .min(self.project.configurations.len().saturating_sub(1));
                 #[cfg(feature = "dioptrin")]
                 {
+                    let ref_idx = self
+                        .combination
+                        .match_reference
+                        .min(self.project.configurations.len().saturating_sub(1));
                     let prev_selected_factor = self.processing.factor;
                     match self.match_detector_factors(self.combination.match_method, ref_idx) {
                         Ok(_) => {
@@ -1846,7 +1847,24 @@ impl Session {
             }
         } else if self.combination_state()["ready"] == true {
             #[cfg(feature = "dioptrin")]
-            self.refresh_combination()?;
+            {
+                self.refresh_combination()?;
+                if self.combination.patterns
+                    && self.combination.pattern.is_some()
+                    && self.extend_phase_reflections_for_range()
+                {
+                    self.rebuild_pattern()?;
+                    let batch_lines = self
+                        .phases
+                        .lines("d_A", self.settings.geometry.wavelength * 1e10);
+                    if reply.result.get("batchPhaseLines").is_some() {
+                        reply.result["batchPhaseLines"] = batch_lines.clone();
+                    }
+                    if reply.result["batch"].is_object() {
+                        reply.result["batch"]["phaseLines"] = batch_lines;
+                    }
+                }
+            }
             #[cfg(not(feature = "dioptrin"))]
             return Err("Detector combination requires the native Dioptrin engine.".into());
         } else {
@@ -1864,10 +1882,14 @@ impl Session {
             let pattern = self.combination.pattern.as_ref().map(|combined| {
                 let mut p = combined.as_ref().clone();
                 if let Some(current) = self.pattern.as_ref() {
-                    for key in ["curves", "phaseLines"] {
-                        p[key] = current[key].clone();
-                    }
+                    p["curves"] = current["curves"].clone();
+                } else {
+                    p["curves"] = json!([]);
                 }
+                let unit = p["unit"].as_str().unwrap_or(&self.patterns.unit).to_owned();
+                p["phaseLines"] = self
+                    .phases
+                    .lines(&unit, self.settings.geometry.wavelength * 1e10);
                 p
             });
             reply.result["pattern"] = json!(pattern);
