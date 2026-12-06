@@ -862,12 +862,14 @@ export function PatternView<U extends PlotUnit = Unit>({
         const ordered: PatternCurve[] = [];
         if (showPattern && !emphasizePattern)
           ordered.push({ ...pattern, color: patternColor, width: 1.4 });
-        for (const curve of curves.filter((c) => !c.selected))
+        for (const curve of curves.filter((c) => !c.selected && !c.foreground))
           ordered.push({ ...curve, width: 1.2 });
-        for (const curve of curves.filter((c) => c.selected))
+        for (const curve of curves.filter((c) => c.selected && !c.foreground))
           ordered.push({ ...curve, width: 2.4 });
         if (showPattern && emphasizePattern)
           ordered.push({ ...pattern, color: patternColor, width: 2.4 });
+        for (const curve of curves.filter((c) => c.foreground))
+          ordered.push({ ...curve, width: 1.6 });
         try {
           const frame: PatternFrame = {
             curves: ordered,
@@ -889,12 +891,18 @@ export function PatternView<U extends PlotUnit = Unit>({
           drawCurve(pattern, patternColor, 1.4);
         // Measured curves and background inspection share the same axes and drawing mode.
         // Draw the selected overlay last so it remains identifiable where curves overlap.
-        for (const curve of curves.filter((curve) => !curve.selected))
+        for (const curve of curves.filter(
+          (curve) => !curve.selected && !curve.foreground,
+        ))
           drawCurve(curve, curve.color, 1.2);
-        for (const curve of curves.filter((curve) => curve.selected))
+        for (const curve of curves.filter(
+          (curve) => curve.selected && !curve.foreground,
+        ))
           drawCurve(curve, curve.color, 2.4);
         if (showPattern && emphasizePattern)
           drawCurve(pattern, patternColor, 2.4);
+        for (const curve of curves.filter((curve) => curve.foreground))
+          drawCurve(curve, curve.color, 1.6);
       }
       const phaseLineTops = scalePhaseLines(
         pattern,

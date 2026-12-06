@@ -82,6 +82,7 @@ export interface Pattern {
     x: number[];
     y: (number | null)[];
     selected?: boolean;
+    foreground?: boolean;
   }[];
   phaseLines?: {
     phaseIndex?: number;

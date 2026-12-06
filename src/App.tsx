@@ -2141,7 +2141,12 @@ export default function App() {
                   inspectedOriginal ? 1 : 0,
                 )
               : []),
-            ...(showContributions ? (pattern?.combinationCurves ?? []) : []),
+            ...(showContributions
+              ? (pattern?.combinationCurves ?? []).map((curve) => ({
+                  ...curve,
+                  foreground: true,
+                }))
+              : []),
           ]
         : undefined,
     [
