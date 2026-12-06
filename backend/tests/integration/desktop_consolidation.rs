@@ -256,6 +256,255 @@ fn native_combination_scales_raw_contributions_keeps_masks_and_roundtrips() {
 }
 
 #[test]
+fn combination_outer_edge_trim_and_auto_match_factors_work_end_to_end() {
+    let temp = tempfile::tempdir().unwrap();
+    let a = temp.path().join("det_a.tif");
+    let b = temp.path().join("det_b.tif");
+    image(&a, [32, 32], 100);
+    // Detector B has 100 counts/px at 2x distance (1/4 solid angle -> 4x brightness in Config-1 scale)
+    // plus a 600x hot pixel in its farthest radial corner (row 0, col 0 -> pyFAI row 31, col 0),
+    // which falls inside Detector A's overlap.
+    let mut b_pixels = vec![100u16; 32 * 32];
+    b_pixels[0] = 60_000;
+    let mut encoder = tiff::encoder::TiffEncoder::new(std::fs::File::create(&b).unwrap()).unwrap();
+    encoder
+        .write_image::<tiff::encoder::colortype::Gray16>(32, 32, &b_pixels)
+        .unwrap();
+    drop(encoder);
+
+    let mut s = Session::new(root());
+    call(&mut s, "open_image", json!({"path":a}));
+    call(
+        &mut s,
+        "manual_geometry",
+        json!({"convention":"pyfai","values":{
+            "dist":0.15,"poni1":0.0012,"poni2":0.0016,"rot1":0.,"rot2":0.,"rot3":0.,
+            "wavelength":4e-11,"pixel1":0.0001,"pixel2":0.0001,"polarization_factor":0.99
+        }}),
+    );
+    call(
+        &mut s,
+        "integration_settings",
+        json!({"bins":40,"cake_bins":12}),
+    );
+    call(&mut s, "configuration", json!({"operation":"duplicate"}));
+    call(&mut s, "open_image", json!({"path":b}));
+    // Place Detector B farther from the sample so its outer corner (31, 31) falls inside
+    // Detector A's overlap rather than at the far end of the full combined pattern.
+    call(
+        &mut s,
+        "manual_geometry",
+        json!({"convention":"pyfai","values":{
+            "dist":0.30,"poni1":0.0012,"poni2":0.0016,"rot1":0.,"rot2":0.,"rot3":0.,
+            "wavelength":4e-11,"pixel1":0.0001,"pixel2":0.0001,"polarization_factor":0.99
+        }}),
+    );
+
+    // Default edge trim (5%) excludes Detector B's far corner hot pixel inside the overlap
+    // without cutting the beginning or end of the full combined pattern, whereas 0% exposes it.
+    let trimmed = call(
+        &mut s,
+        "combination_settings",
+        json!({"patterns":true,"outer_edge_trim":0.05}),
+    );
+    let untrimmed = call(
+        &mut s,
+        "combination_settings",
+        json!({"outer_edge_trim":0.0}),
+    );
+    let max_trimmed = y(&trimmed).into_iter().fold(0.0_f64, f64::max);
+    let max_untrimmed = y(&untrimmed).into_iter().fold(0.0_f64, f64::max);
+    assert!(
+        max_untrimmed > max_trimmed * 5.0,
+        "expected 0% trim to expose overlap corner spike ({max_untrimmed}) vs 5% trim ({max_trimmed})"
+    );
+    let trimmed_x: Vec<f64> = trimmed.result["pattern"]["x"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_f64().unwrap())
+        .collect();
+    let untrimmed_x: Vec<f64> = untrimmed.result["pattern"]["x"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_f64().unwrap())
+        .collect();
+    assert!(
+        (trimmed_x.first().unwrap() - untrimmed_x.first().unwrap()).abs() < 1e-12
+            && (trimmed_x.last().unwrap() - untrimmed_x.last().unwrap()).abs() < 1e-12,
+        "edge trim must not cut the start or end of the full combined pattern"
+    );
+
+    // Re-enable 5% outer trim and test all 4 factor matching algorithms (even starting from factor=0)
+    call(
+        &mut s,
+        "combination_settings",
+        json!({"outer_edge_trim":0.05,"factor":0.0}),
+    );
+    for method in ["median_ratio", "huber", "integral", "weighted_lsq"] {
+        let matched = call(
+            &mut s,
+            "combination_settings",
+            json!({"match_factors":true,"match_method":method,"match_reference":0}),
+        );
+        let f1 = matched.result["state"]["combination"]["configurations"][1]["factor"]
+            .as_f64()
+            .unwrap();
+        assert!(
+            (f1 - 0.25).abs() < 0.02,
+            "method {method} expected ~0.25, got {f1}"
+        );
+        assert!(
+            matched.result["combinationNotice"]
+                .as_str()
+                .unwrap()
+                .contains("Matched factors")
+        );
+        assert_eq!(
+            matched.result["state"]["combination"]["lastMatch"]["method"],
+            method
+        );
+    }
+
+    // Continuous auto-match: stays active across image reloads, persists in .dio projects,
+    // and automatically turns off if the user manually overrides a non-reference factor.
+    let auto_on = call(
+        &mut s,
+        "combination_settings",
+        json!({"auto_match":true,"match_method":"median_ratio","match_reference":0,"outer_edge_trim":0.05}),
+    );
+    assert_eq!(auto_on.result["state"]["combination"]["autoMatch"], true);
+    let f1_auto = auto_on.result["state"]["combination"]["configurations"][1]["factor"]
+        .as_f64()
+        .unwrap();
+    assert!(
+        (f1_auto - 0.25).abs() < 0.02,
+        "expected ~0.25, got {f1_auto}"
+    );
+
+    // Load a 2x brighter image on Config 2 (still selected) -> auto-match re-runs automatically!
+    let b2 = temp.path().join("det_b_brighter.tif");
+    image(&b2, [32, 32], 200);
+    let reloaded = call(&mut s, "open_image", json!({"path": b2}));
+    assert_eq!(reloaded.result["state"]["combination"]["autoMatch"], true);
+    let f1_reloaded = reloaded.result["state"]["combination"]["configurations"][1]["factor"]
+        .as_f64()
+        .unwrap();
+    assert!(
+        (f1_reloaded - 0.125).abs() < 0.01,
+        "continuous auto-match should rescale on reload to ~0.125, got {f1_reloaded}"
+    );
+
+    // Verify outer_edge_trim, match_method, and auto_match round-trip through .dio project save/open
+    let dio = temp.path().join("combo_settings.dio");
+    call(
+        &mut s,
+        "combination_settings",
+        json!({"outer_edge_trim":0.12,"match_method":"integral"}),
+    );
+    call(&mut s, "save_project", json!({"path":dio}));
+    let mut restored = Session::new(root());
+    let opened = call(&mut restored, "open_project", json!({"path":dio}));
+    assert!(
+        (opened.result["state"]["combination"]["outerEdgeTrim"]
+            .as_f64()
+            .unwrap()
+            - 0.12)
+            .abs()
+            < 1e-12
+    );
+    assert_eq!(
+        opened.result["state"]["combination"]["matchMethod"],
+        "integral"
+    );
+    assert_eq!(opened.result["state"]["combination"]["autoMatch"], true);
+
+    // Manually editing a non-reference detector's factor turns off continuous auto-match.
+    let manual_override = call(
+        &mut restored,
+        "combination_settings",
+        json!({"factor": 0.77}),
+    );
+    assert_eq!(
+        manual_override.result["state"]["combination"]["autoMatch"],
+        false
+    );
+
+    // Combined pattern and per-detector contribution curves share Config 1's single-detector
+    // intensity scale at the same 2theta coordinate, not raw steradian-divided values (~10^8).
+    let combined_now = call(
+        &mut s,
+        "combination_settings",
+        json!({"patterns":true,"outer_edge_trim":0.05}),
+    );
+    call(&mut s, "combination_settings", json!({"patterns":false}));
+    let single_cfg0 = call(
+        &mut s,
+        "configuration",
+        json!({"operation":"select","index":0}),
+    );
+    let single_x: Vec<f64> = single_cfg0.result["pattern"]["x"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_f64().unwrap())
+        .collect();
+    let single_vals = y(&single_cfg0);
+
+    let combined_xs: Vec<f64> = combined_now.result["pattern"]["x"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_f64().unwrap())
+        .collect();
+    let combined_vals = y(&combined_now);
+    let probe = 4usize.min(combined_vals.len() - 1);
+    let target_x = combined_xs[probe];
+    let nearest_single_idx = single_x
+        .iter()
+        .enumerate()
+        .min_by(|(_, a), (_, b)| (*a - target_x).abs().total_cmp(&(*b - target_x).abs()))
+        .map(|(i, _)| i)
+        .unwrap();
+    let single_at_target = single_vals[nearest_single_idx];
+    let combined_at_probe = combined_vals[probe];
+    assert!(
+        (combined_at_probe - single_at_target).abs() <= 0.15 * single_at_target.abs().max(1.0),
+        "expected Config 1 scale (~{single_at_target} at x={target_x:.2}), got {combined_at_probe}"
+    );
+    let contrib = combined_now.result["pattern"]["combinationCurves"]
+        .as_array()
+        .unwrap();
+    assert_eq!(contrib.len(), 2);
+    for (idx, c) in contrib.iter().enumerate() {
+        let cx: Vec<f64> = c["x"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_f64().unwrap())
+            .collect();
+        let cy: Vec<Option<f64>> = c["y"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(Value::as_f64)
+            .collect();
+        let c_idx = cx
+            .iter()
+            .enumerate()
+            .min_by(|(_, a), (_, b)| (*a - target_x).abs().total_cmp(&(*b - target_x).abs()))
+            .map(|(i, _)| i)
+            .unwrap();
+        let cat = cy[c_idx].expect("finite contribution at probe x");
+        assert!(
+            (cat - combined_at_probe).abs() <= 0.05 * combined_at_probe.abs().max(1.0),
+            "contribution {idx} should match combined scale (~{combined_at_probe}), got {cat}"
+        );
+    }
+}
+
+#[test]
 fn unequal_detectors_and_combined_units_keep_independent_geometry() {
     let temp = tempfile::tempdir().unwrap();
     let a = temp.path().join("first.tif");
@@ -498,4 +747,155 @@ fn combined_pattern_and_cake_caches_invalidate_on_mask_errors_and_geometry_chang
         );
         assert_ne!(moved_geom.result["pattern"]["x"], before_x);
     }
+}
+
+#[test]
+fn combined_unequal_geometry_scale_contributions_inactive_match_and_deadlock_fix() {
+    let temp = tempfile::tempdir().unwrap();
+    let source_a = temp.path().join("det_near.tif");
+    let source_b = temp.path().join("det_far.tif");
+    image(&source_a, [24, 32], 100);
+    image(&source_b, [24, 32], 50);
+
+    let mut s = Session::new(root());
+    call(&mut s, "open_image", json!({"path": source_a}));
+    call(
+        &mut s,
+        "manual_geometry",
+        json!({"convention":"pyfai","values":{
+            "dist":0.15,"poni1":0.0012,"poni2":0.0016,"rot1":0.,"rot2":0.,"rot3":0.,
+            "wavelength":4e-11,"pixel1":0.0001,"pixel2":0.0001,"polarization_factor":0.99
+        }}),
+    );
+    call(
+        &mut s,
+        "integration_settings",
+        json!({"bins":40,"cake_bins":12,"method":"pyfai","poisson_errors":false}),
+    );
+
+    // Config 2 at 2x distance -> 1/4 solid angle -> 50 counts/px corresponds to ~200 in Config-1 scale.
+    call(&mut s, "configuration", json!({"operation":"duplicate"}));
+    call(&mut s, "open_image", json!({"path": source_b}));
+    call(
+        &mut s,
+        "manual_geometry",
+        json!({"convention":"pyfai","values":{
+            "dist":0.30,"poni1":0.0012,"poni2":0.0016,"rot1":0.,"rot2":0.,"rot3":0.,
+            "wavelength":4e-11,"pixel1":0.0001,"pixel2":0.0001,"polarization_factor":0.99
+        }}),
+    );
+
+    // Switch back to Config 1 so Config 2 is INACTIVE when we match factors.
+    call(
+        &mut s,
+        "configuration",
+        json!({"operation":"select","index":0}),
+    );
+    let combined = call(
+        &mut s,
+        "combination_settings",
+        json!({"patterns":true,"cakes":true,"outer_edge_trim":0.05}),
+    );
+    let curves = combined.result["pattern"]["combinationCurves"]
+        .as_array()
+        .unwrap();
+    assert_eq!(curves.len(), 2);
+    let mean_defined = |curve: &Value| -> f64 {
+        let vals: Vec<f64> = curve["y"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_f64)
+            .collect();
+        vals.iter().sum::<f64>() / vals.len() as f64
+    };
+    let c0_before = mean_defined(&curves[0]);
+    let c1_before = mean_defined(&curves[1]);
+    // Both curves stay on Config 1's natural intensity scale (not ~1e9 sr^-1).
+    assert!((c0_before - 100.0).abs() < 15.0, "c0_before={c0_before}");
+    assert!((c1_before - 200.0).abs() < 25.0, "c1_before={c1_before}");
+
+    // Capturing 1D pattern background while Combine patterns is on must return a clear error.
+    let bkg_capture = invoke(
+        &mut s,
+        "integration_overlay",
+        json!({"operation":"capture_background"}),
+    );
+    assert_eq!(bkg_capture.result["ok"], false);
+
+    // Match factors with Config 1 as reference while Config 2 is inactive.
+    let matched = call(
+        &mut s,
+        "combination_settings",
+        json!({"match_factors":true,"match_method":"median_ratio","match_reference":0}),
+    );
+    let configs = matched.result["state"]["combination"]["configurations"]
+        .as_array()
+        .unwrap();
+    let f0 = configs[0]["factor"].as_f64().unwrap();
+    let f1 = configs[1]["factor"].as_f64().unwrap();
+    assert!((f0 - 1.0).abs() < 1e-12);
+    assert!((f1 - 0.5).abs() < 0.05, "expected ~0.5, got {f1}");
+
+    let curves_after = matched.result["pattern"]["combinationCurves"]
+        .as_array()
+        .unwrap();
+    let c0_after = mean_defined(&curves_after[0]);
+    let c1_after = mean_defined(&curves_after[1]);
+    assert!(
+        (c0_after - c1_after).abs() < 5.0,
+        "matched contributions should align: c0={c0_after}, c1={c1_after}"
+    );
+
+    // Switching to Config 2 and turning off Combine patterns must show the updated matched factor!
+    call(
+        &mut s,
+        "configuration",
+        json!({"operation":"select","index":1}),
+    );
+    let single_c2 = call(&mut s, "combination_settings", json!({"patterns":false}));
+    let single_y: Vec<f64> = single_c2.result["pattern"]["y"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_f64)
+        .filter(|&v| v > 0.0)
+        .collect();
+    let mean_single = single_y.iter().sum::<f64>() / single_y.len() as f64;
+    assert!(
+        (mean_single - 25.0).abs() < 5.0,
+        "inactive config single pattern must reflect matched factor ~0.5 (50*0.5=25), got {mean_single}"
+    );
+
+    // Deadlock regression test: enable both patterns & cakes, make a 3rd config unready (no image),
+    // and verify turning off patterns / cakes individually succeeds while turning them on still fails.
+    call(
+        &mut s,
+        "combination_settings",
+        json!({"patterns":true,"cakes":true}),
+    );
+    let poni = temp.path().join("det_far.poni");
+    call(&mut s, "save_calibration", json!({"path": poni}));
+    call(&mut s, "configuration", json!({"operation":"duplicate"}));
+    let unready = call(
+        &mut s,
+        "open_calibration",
+        json!({"path": poni, "clear_image": true}),
+    );
+    assert_eq!(unready.result["state"]["combination"]["ready"], false);
+    let disable_patterns = call(&mut s, "combination_settings", json!({"patterns":false}));
+    assert_eq!(
+        disable_patterns.result["state"]["combination"]["patterns"],
+        false
+    );
+    assert_eq!(
+        disable_patterns.result["state"]["combination"]["cakes"],
+        true
+    );
+
+    let enable_while_unready = invoke(&mut s, "combination_settings", json!({"patterns":true}));
+    assert_eq!(enable_while_unready.result["ok"], false);
+
+    let disable_cakes = call(&mut s, "combination_settings", json!({"cakes":false}));
+    assert_eq!(disable_cakes.result["state"]["combination"]["cakes"], false);
 }

@@ -72,6 +72,11 @@ export interface CombinationPayload {
   patterns?: boolean;
   cakes?: boolean;
   factor?: number;
+  outer_edge_trim?: number;
+  match_factors?: boolean;
+  match_method?: string;
+  match_reference?: number;
+  auto_match?: boolean;
 }
 
 export interface ConfigurationSelectPayload {

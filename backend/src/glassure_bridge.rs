@@ -1061,11 +1061,12 @@ impl Session {
             })
             .collect::<Result<Vec<_>, _>>()?;
 
-        let sub_res = plans.integrate_pattern(&sub_images, &masks, false)?;
+        let outer_trim = self.combination.outer_edge_trim;
+        let sub_res = plans.integrate_pattern(&sub_images, &masks, false, outer_trim)?;
         let (unsub_intensity, bkg_intensity) = if bkg_entries.is_empty() {
             (sub_res.intensity.clone(), None)
         } else {
-            let unsub_res = plans.integrate_pattern(&unsub_images, &masks, false)?;
+            let unsub_res = plans.integrate_pattern(&unsub_images, &masks, false, outer_trim)?;
             if unsub_res.radial != sub_res.radial {
                 return Err("Combined Glassure radial grids diverged.".into());
             }
@@ -1079,7 +1080,7 @@ impl Session {
                         (plane, state.shape, empty_var.clone())
                     })
                     .collect();
-                let res = plans.integrate_pattern(&bkg_images, &masks, false)?;
+                let res = plans.integrate_pattern(&bkg_images, &masks, false, outer_trim)?;
                 if res.radial != sub_res.radial {
                     return Err("Combined Glassure background radial grids diverged.".into());
                 }

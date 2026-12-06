@@ -280,8 +280,11 @@ impl Session {
         let unit = self.patterns.unit.clone();
         let imported = self.patterns.imported;
         if entry.calculate {
+            let current_factor = self.processing.factor;
             self.settings = snap.settings;
             self.processing = snap.processing;
+            self.processing.factor = current_factor;
+            self.processed_values = None;
         }
         let global_patterns = self.patterns.clone();
         self.patterns = snap.patterns;

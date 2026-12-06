@@ -91,6 +91,8 @@ export function commandCompletion(
     notice(result.rot3Notice);
   if (command === "apply_distortion" && result.distortionNotice)
     notice(result.distortionNotice);
+  if (command === "combination_settings" && result.combinationNotice)
+    notice(result.combinationNotice);
   if (command === "open_calibration" && !result.cancelled)
     notice(
       `Loaded calibration: ${result.state?.calibrationName ?? "PONI"}${result.calibrantNotice ? ` · ${result.calibrantNotice}` : ""}${result.orientationNotice ? ` · ${result.orientationNotice}` : ""}${result.state?.hasImage ? "" : " · Load a matching detector image"}`,

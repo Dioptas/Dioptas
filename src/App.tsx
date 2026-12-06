@@ -273,6 +273,8 @@ export default function App() {
     null,
   );
   const [inspectBackground, setInspectBackground] = useState(false);
+  const [showCombinationContributions, setShowCombinationContributions] =
+    useState(false);
   const [cakeShift, setCakeShift] = useState(0);
   const [correctedImage, setCorrectedImage] = useState(true);
   const correctedImageRef = useRef(true);
@@ -1001,11 +1003,14 @@ export default function App() {
                     );
                     if (command === "new_project") {
                       setCleanScxrdRevision(0);
-                    } else if (
-                      command === "open_project" &&
-                      Object.prototype.hasOwnProperty.call(result, "scxrd")
-                    ) {
-                      setCleanScxrdRevision(result.scxrd?.revision ?? 0);
+                      setShowCombinationContributions(false);
+                    } else if (command === "open_project") {
+                      setShowCombinationContributions(false);
+                      if (
+                        Object.prototype.hasOwnProperty.call(result, "scxrd")
+                      ) {
+                        setCleanScxrdRevision(result.scxrd?.revision ?? 0);
+                      }
                     }
                   } else if (
                     !result.cancelled &&
@@ -1067,9 +1072,15 @@ export default function App() {
           "combination_settings",
           { patterns: false, cakes: false },
           "Disabling configurations…",
-          () => setShowConfigurationControls(false),
+          () => {
+            setShowCombinationContributions(false);
+            setShowConfigurationControls(false);
+          },
         );
-      } else setShowConfigurationControls(show);
+      } else {
+        if (!show) setShowCombinationContributions(false);
+        setShowConfigurationControls(show);
+      }
     },
     [busy, integrationDraft.dirty, run],
   );
@@ -2113,6 +2124,10 @@ export default function App() {
         : pattern,
     [pattern, inspectedOriginal],
   );
+  const showContributions =
+    mode === "integration" &&
+    showCombinationContributions &&
+    !!state?.combination?.patterns;
   const displayedCurves = useMemo(
     () =>
       mode === "integration"
@@ -2126,15 +2141,18 @@ export default function App() {
                   inspectedOriginal ? 1 : 0,
                 )
               : []),
+            ...(showContributions ? (pattern?.combinationCurves ?? []) : []),
           ]
         : undefined,
     [
       mode,
       pattern?.curves,
       pattern?.backgroundCurves,
+      pattern?.combinationCurves,
       selectedOverlayIndex,
       !!inspectedBackground,
       !!inspectedOriginal,
+      showContributions,
     ],
   );
   const patternPlot = displayedPattern
@@ -2157,7 +2175,10 @@ export default function App() {
         curves: displayedCurves,
         referenceLines:
           mode === "integration" ? pattern?.phaseLines : undefined,
-        legendCurves: pattern?.curves ?? [],
+        legendCurves: [
+          ...(pattern?.curves ?? []),
+          ...(showContributions ? (pattern?.combinationCurves ?? []) : []),
+        ],
         showLegend: mode === "integration",
         linked: shownLinked,
         localPatternClick: linkedClicks ? localPatternClick : undefined,
@@ -2827,6 +2848,12 @@ export default function App() {
                   !integrationDraft.dirty
                 }
                 run={run}
+                showContributions={showCombinationContributions}
+                onToggleContributions={
+                  mode === "integration"
+                    ? () => setShowCombinationContributions((v) => !v)
+                    : undefined
+                }
               />
             </div>
           )}

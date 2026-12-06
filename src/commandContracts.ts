@@ -36,6 +36,7 @@ export type WorkspaceDelta = Pick<
   | "nextRing"
   | "noPeakFound"
   | "correctionNotice"
+  | "combinationNotice"
   | "preparedCorrections"
 >;
 type BatchDelta = WorkspaceDelta &
