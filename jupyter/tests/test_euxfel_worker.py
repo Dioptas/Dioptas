@@ -65,6 +65,18 @@ class _FakeRun:
 
 
 class TestEuxfelWorker(unittest.TestCase):
+    def setUp(self) -> None:
+        self._orig_disk_cache_env = os.environ.get("DIOPTAS_EUXFEL_DISK_CACHE")
+        # Isolate unit tests from the user's real ~/.cache/dioptas/euxfel-cache;
+        # dedicated cache tests attach an explicit temporary `_RollingDiskCache`.
+        os.environ["DIOPTAS_EUXFEL_DISK_CACHE"] = "0"
+
+    def tearDown(self) -> None:
+        if self._orig_disk_cache_env is None:
+            os.environ.pop("DIOPTAS_EUXFEL_DISK_CACHE", None)
+        else:
+            os.environ["DIOPTAS_EUXFEL_DISK_CACHE"] = self._orig_disk_cache_env
+
     def test_pulse_picker_transition_detection(self):
         tids = list(range(100, 111))
         vals = [1, 1, 1, 1, 2, 2, 2, 3, 3, 3, 3]
@@ -2073,8 +2085,8 @@ class TestEuxfelWorker(unittest.TestCase):
                 )
                 self.assertTrue(r_back["ok"])
                 self.assertEqual(len(r_back.get("companionFrames", [])), 1)
-                self.assertIn((9999, 100, "proc"), session._companion_alt_runs)
-                cached_r100_proc = session._companion_alt_runs[(9999, 100, "proc")][0]
+                self.assertIn(("prop", 9999, 100, "proc"), session._run_cache)
+                cached_r100_proc = session._run_cache[("prop", 9999, 100, "proc")].run_obj
 
                 # Stepping frames on config 0 must reuse the cached proc alt run (zero extra open_run calls).
                 calls_before_steps = len(open_calls)
@@ -2099,15 +2111,15 @@ class TestEuxfelWorker(unittest.TestCase):
                     }
                 )
                 self.assertFalse(fail_r101["ok"])
-                self.assertNotIn((9999, 101, "proc"), session._companion_alt_runs)
-                self.assertIn((9999, 100, "proc"), session._companion_alt_runs)
+                self.assertNotIn(("prop", 9999, 101, "proc"), session._run_cache)
+                self.assertIn(("prop", 9999, 100, "proc"), session._run_cache)
                 self.assertFalse(cached_r100_proc._test_file.closed)
                 # The failed run 101 proc run handle should have been closed on rollback.
                 failed_r101_proc = opened_runs[-1]
                 self.assertTrue(failed_r101_proc._test_file.closed)
 
-                # Once run 101 proc becomes available, retrying opens fresh from disk, keeps run 101 proc
-                # cached, and closes run 100's stale proc alt run.
+                # Once run 101 proc becomes available, retrying opens fresh from disk and caches
+                # run 101 proc alongside run 100 proc in the unified LRU run cache.
                 fail_run2_proc_jf["empty"] = False
                 ok_r101 = session.handle(
                     {
@@ -2122,18 +2134,17 @@ class TestEuxfelWorker(unittest.TestCase):
                 )
                 self.assertTrue(ok_r101["ok"])
                 self.assertTrue(ok_r101.get("keepActiveImage"))
-                self.assertTrue(cached_r100_proc._test_file.closed)
-                self.assertIn((9999, 101, "proc"), session._companion_alt_runs)
-                cached_r101_proc = session._companion_alt_runs[(9999, 101, "proc")][0]
+                self.assertIn(("prop", 9999, 101, "proc"), session._run_cache)
+                self.assertIn(("prop", 9999, 100, "proc"), session._run_cache)
+                cached_r101_proc = session._run_cache[("prop", 9999, 101, "proc")].run_obj
                 self.assertFalse(cached_r101_proc._test_file.closed)
+                self.assertFalse(cached_r100_proc._test_file.closed)
 
-                # _clear_companion_alt_runs must not close self.run_obj if aliased.
-                session._companion_alt_runs[(9999, 999, "raw")] = (session.run_obj, [], [], [])
-                session.handle(
-                    {"op": "sync_config", "action": "remove", "removedIndex": 1, "newIndex": 0}
-                )
-                self.assertEqual(session._companion_alt_runs, {})
+                # clear_cache must close non-active cached runs while keeping active self.run_obj open.
+                cleared = session.handle({"op": "clear_cache"})
+                self.assertTrue(cleared["ok"])
                 self.assertTrue(cached_r101_proc._test_file.closed)
+                self.assertTrue(cached_r100_proc._test_file.closed)
                 self.assertFalse(session.run_obj._test_file.closed)
             finally:
                 session.cleanup()
@@ -2343,6 +2354,319 @@ class TestEuxfelWorker(unittest.TestCase):
                 self.assertTrue(direct_restore["ok"])
                 self.assertTrue(direct_restore["activeRunRestored"])
                 self.assertEqual(run_dir_calls, [str(direct_dir)])
+            finally:
+                session.cleanup()
+                ew.extra_data = orig_ed
+                ew._find_proposal_dir = orig_find
+
+    def test_run_lru_cache_reuses_runs_invalidates_on_change_and_persists_to_shm_cache(self) -> None:
+        orig_ed = ew.extra_data
+        orig_find = ew._find_proposal_dir
+        open_calls: list[tuple[int, str]] = []
+        ndarray_reads: dict[int, int] = {}
+        opened_objs: dict[int, list[object]] = {}
+
+        with tempfile.TemporaryDirectory() as tmp:
+            prop_dir = Path(tmp) / "p011658"
+            disk_cache_dir = Path(tmp) / "shm_cache"
+            for rnum in (10, 11, 12):
+                rdir = prop_dir / "raw" / f"r{rnum:04d}"
+                rdir.mkdir(parents=True)
+                (rdir / f"RAW-R{rnum:04d}-VAREX-S00000.h5").write_bytes(b"h5data" * 10)
+
+            class _TrackedFile:
+                def __init__(self) -> None:
+                    self.closed = False
+
+                def close(self) -> None:
+                    self.closed = True
+
+            class _CountingKeyData(_FakeKeyData):
+                def __init__(self, rnum: int, tids: list[int], arr: np.ndarray) -> None:
+                    super().__init__(tids, arr, (16, 16))
+                    self._rnum = rnum
+
+                def ndarray(self) -> np.ndarray:
+                    ndarray_reads[self._rnum] = ndarray_reads.get(self._rnum, 0) + 1
+                    return super().ndarray()
+
+            def _make_run(rnum: int):
+                tids = [rnum * 100 + i for i in range(6)]
+                arr = np.full((6, 16, 16), float(rnum * 10), dtype=np.float32)
+                kd = _CountingKeyData(rnum, tids, arr)
+                run_obj = _FakeRun(
+                    instrument={"HED_EXP_VAREX/CAM/1:daqOutput": {"data.image.pixels": kd}},
+                    control={},
+                )
+                tf = _TrackedFile()
+                run_obj.files = [tf]
+                run_obj._test_file = tf
+                opened_objs.setdefault(rnum, []).append(run_obj)
+                return run_obj
+
+            def _fake_open_run(proposal=None, run=None, data="all"):
+                open_calls.append((int(run), str(data)))
+                return _make_run(int(run))
+
+            ew.extra_data = types.SimpleNamespace(
+                __version__="test",
+                open_run=_fake_open_run,
+                by_id=type("_ById", (), {"__getitem__": staticmethod(lambda ids: ids)})(),
+            )
+            ew._find_proposal_dir = lambda p: prop_dir
+            session = ew.EuxfelSession()
+            session._run_cache_max = 2
+            session._disk_cache = ew._RollingDiskCache(
+                cache_dir=disk_cache_dir, max_bytes=32 * 1024 * 1024
+            )
+            try:
+                # 1) Cold open run 10 and run 11 (with Auto Dark + Average).
+                r10 = session.handle(
+                    {
+                        "op": "open_run",
+                        "proposal": 11658,
+                        "run": 10,
+                        "data": "raw",
+                        "autoDark": {"enabled": True, "frames": 2},
+                        "averageRun": True,
+                    }
+                )
+                self.assertTrue(r10["ok"])
+                self.assertFalse(r10["euxfel"]["cache"]["hit"])
+                r11 = session.handle(
+                    {
+                        "op": "open_run",
+                        "proposal": 11658,
+                        "run": 11,
+                        "data": "raw",
+                        "autoDark": {"enabled": True, "frames": 2},
+                        "averageRun": True,
+                    }
+                )
+                self.assertTrue(r11["ok"])
+                self.assertEqual(len(open_calls), 2)
+                reads_before = dict(ndarray_reads)
+
+                # 2) Bouncing back to run 10 and forward to run 11 must be 100% cache hits
+                # with ZERO extra open_run calls and ZERO extra HDF5 ndarray() reads.
+                r10_again = session.handle(
+                    {"op": "open_run", "proposal": 11658, "run": 10, "data": "raw"}
+                )
+                self.assertTrue(r10_again["ok"])
+                self.assertTrue(r10_again["euxfel"]["cache"]["hit"])
+                r11_again = session.handle(
+                    {"op": "open_run", "proposal": 11658, "run": 11, "data": "raw"}
+                )
+                self.assertTrue(r11_again["ok"])
+                self.assertTrue(r11_again["euxfel"]["cache"]["hit"])
+                self.assertEqual(len(open_calls), 2)
+                self.assertEqual(ndarray_reads, reads_before)
+
+                # 3) Opening run 12 exceeds _run_cache_max=2 and evicts LRU (run 10), closing its handle.
+                r12 = session.handle(
+                    {"op": "open_run", "proposal": 11658, "run": 12, "data": "raw"}
+                )
+                self.assertTrue(r12["ok"])
+                self.assertEqual(len(session._run_cache), 2)
+                self.assertNotIn(("prop", 11658, 10, "raw"), session._run_cache)
+                self.assertTrue(opened_objs[10][0]._test_file.closed)
+
+                # 4) Updating an .h5 file on disk invalidates cached run 11 cleanly.
+                h5_11 = prop_dir / "raw" / "r0011" / "RAW-R0011-VAREX-S00000.h5"
+                h5_11.write_bytes(b"updated_h5_data" * 20)
+                r11_refreshed = session.handle(
+                    {"op": "open_run", "proposal": 11658, "run": 11, "data": "raw"}
+                )
+                self.assertTrue(r11_refreshed["ok"])
+                self.assertFalse(r11_refreshed["euxfel"]["cache"]["hit"])
+                self.assertTrue(opened_objs[11][0]._test_file.closed)
+
+                # 5) Brand-new session (restart) hits the rolling disk cache for run 10's
+                # metadata, frame index, dark & average with ZERO extra_data.open_run() calls
+                # and ZERO HDF5 ndarray() reads!
+                session2 = ew.EuxfelSession()
+                session2._disk_cache = ew._RollingDiskCache(
+                    cache_dir=disk_cache_dir, max_bytes=32 * 1024 * 1024
+                )
+                try:
+                    reads_r10_before = ndarray_reads.get(10, 0)
+                    opens_before = len(open_calls)
+                    r10_restart = session2.handle(
+                        {
+                            "op": "open_run",
+                            "proposal": 11658,
+                            "run": 10,
+                            "data": "raw",
+                            "autoDark": {"enabled": True, "frames": 2},
+                            "averageRun": True,
+                        }
+                    )
+                    self.assertTrue(r10_restart["ok"])
+                    self.assertTrue(r10_restart["euxfel"]["cache"]["hit"])
+                    self.assertEqual(
+                        len(open_calls),
+                        opens_before,
+                        "expected lazy rolling-cache hit to skip extra_data.open_run()",
+                    )
+                    self.assertEqual(
+                        ndarray_reads.get(10, 0),
+                        reads_r10_before,
+                        "expected dark & average arrays to be served from disk cache across restart",
+                    )
+
+                    # Stepping to an uncached single frame transparently materializes the
+                    # lazy DataCollection exactly once and serves real data.
+                    r10_frame = session2.handle(
+                        {"op": "configure", "averageRun": False}
+                    )
+                    self.assertTrue(r10_frame["ok"])
+                    self.assertEqual(len(open_calls), opens_before + 1)
+
+                    # Clearing the cache removes both .npz and .json files on disk.
+                    cleared = session2.handle({"op": "clear_cache"})
+                    self.assertTrue(cleared["ok"])
+                    self.assertEqual(cleared["cache"]["diskMb"], 0.0)
+                    self.assertNotIn("diskDir", cleared["cache"])
+                    remaining = [
+                        p.name
+                        for p in disk_cache_dir.iterdir()
+                        if p.name.endswith((".npz", ".json"))
+                    ]
+                    self.assertEqual(remaining, [])
+                finally:
+                    session2.cleanup()
+            finally:
+                session.cleanup()
+                ew.extra_data = orig_ed
+                ew._find_proposal_dir = orig_find
+
+    def test_rolling_cache_hardening_proc_arrival_tmp_preservation_and_pins(self) -> None:
+        # 1) Disabled disk cache accurately reports maxDiskMb=0, diskKind=None, no diskDir.
+        sess_disabled = ew.EuxfelSession()
+        try:
+            stats = sess_disabled._cache_stats()
+            self.assertEqual(stats["maxDiskMb"], 0)
+            self.assertIsNone(stats["diskKind"])
+            self.assertNotIn("diskDir", stats)
+        finally:
+            sess_disabled.cleanup()
+
+        # 2) Rolling disk cache preserves active .tmp_* files during clear(), cleans stale .tmp_*,
+        # and evicts .npz array blobs before .json metadata under pressure.
+        with tempfile.TemporaryDirectory() as tmp:
+            cache_dir = Path(tmp) / "rolling"
+            dc = ew._RollingDiskCache(cache_dir=cache_dir, max_bytes=4096)
+            dc.put_json("run_meta", ["k1"], {"v": 1, "active_sources": []})
+            dc.put_array("frame", ["k1"], np.ones((16, 16), dtype=np.float32), {"summed_pulses": 1})
+            dc.put_array("frame", ["k2"], np.ones((16, 16), dtype=np.float32), {"summed_pulses": 1})
+            dc.put_array("frame", ["k3"], np.ones((16, 16), dtype=np.float32), {"summed_pulses": 1})
+            dc._prune(cache_dir)
+            # Metadata JSON must survive while older .npz blobs are evicted first.
+            self.assertIsNotNone(dc.get_json("run_meta", ["k1"]))
+
+            active_tmp = cache_dir / ".tmp_99999_12345_abcdef.npz"
+            stale_tmp = cache_dir / ".tmp_99999_12345_000000.npz"
+            active_tmp.write_bytes(b"in-flight")
+            stale_tmp.write_bytes(b"crashed")
+            old_ts = ew.time.time() - 600.0
+            os.utime(stale_tmp, (old_ts, old_ts))
+            dc.clear()
+            self.assertTrue(active_tmp.exists(), "clear() must not delete concurrent active .tmp_ files")
+            self.assertFalse(stale_tmp.exists(), "clear() should remove stale .tmp_ files")
+
+        # 3) Newly arriving proc/ dir invalidates a settled raw-only data="all" entry immediately,
+        # and transient pins protect active base_run_obj even when _run_cache_max == 1.
+        orig_ed = ew.extra_data
+        orig_find = ew._find_proposal_dir
+        with tempfile.TemporaryDirectory() as tmp:
+            prop_dir = Path(tmp) / "p011658"
+            raw_r20 = prop_dir / "raw" / "r0020"
+            raw_r20.mkdir(parents=True)
+            h5_raw = raw_r20 / "RAW-R0020-VAREX-S00000.h5"
+            h5_raw.write_bytes(b"raw" * 16)
+            old_ts = ew.time.time() - 600.0
+            os.utime(h5_raw, (old_ts, old_ts))
+            os.utime(raw_r20, (old_ts, old_ts))
+
+            opened_runs: list[str] = []
+            closed_flags: list[bool] = []
+
+            class _CloseTrack:
+                def __init__(self, idx: int) -> None:
+                    self._idx = idx
+
+                def close(self) -> None:
+                    closed_flags[self._idx] = True
+
+            def _fake_open_run(proposal=None, run=None, data="all"):
+                idx = len(closed_flags)
+                closed_flags.append(False)
+                opened_runs.append(f"{run}:{data}")
+                tids = [2000, 2001]
+                inst = {
+                    "HED_EXP_VAREX/CAM/1:daqOutput": {
+                        "data.image.pixels": _FakeKeyData(
+                            tids, np.ones((2, 16, 16), dtype=np.float32), (16, 16)
+                        )
+                    }
+                }
+                if (prop_dir / "proc" / f"r{int(run):04d}").is_dir() and data != "raw":
+                    inst["HED_IA1_JF500K3/DET/JNGFR03:daqOutput"] = {
+                        "data.adc": _FakeKeyData(
+                            tids, np.full((2, 1, 16, 16), 5.0, dtype=np.float32), (1, 16, 16)
+                        )
+                    }
+                ro = _FakeRun(instrument=inst, control={})
+                ro.files = [_CloseTrack(idx)]
+                return ro
+
+            ew.extra_data = types.SimpleNamespace(
+                __version__="test",
+                open_run=_fake_open_run,
+                by_id=type("_ById", (), {"__getitem__": staticmethod(lambda ids: ids)})(),
+            )
+            ew._find_proposal_dir = lambda p: prop_dir
+            session = ew.EuxfelSession()
+            session._run_cache_max = 1
+            try:
+                r_raw_only = session.handle(
+                    {"op": "open_run", "proposal": 11658, "run": 20, "data": "all"}
+                )
+                self.assertTrue(r_raw_only["ok"])
+                self.assertEqual(len(r_raw_only["euxfel"]["sources"]), 1)
+
+                # Now proc/r0020 arrives while the raw-only entry is still settled-fresh (< 30s).
+                proc_r20 = prop_dir / "proc" / "r0020"
+                proc_r20.mkdir(parents=True)
+                (proc_r20 / "CORR-R0020-JNGFR03-S00000.h5").write_bytes(b"proc" * 16)
+
+                r_with_proc = session.handle(
+                    {"op": "open_run", "proposal": 11658, "run": 20, "data": "all"}
+                )
+                self.assertTrue(r_with_proc["ok"])
+                self.assertFalse(r_with_proc["euxfel"]["cache"]["hit"])
+                self.assertEqual(len(r_with_proc["euxfel"]["sources"]), 2)
+
+                # Even with _run_cache_max=1, transient pin keeps base_run_obj open while
+                # a companion alt-run opens during _sync_companion_configs.
+                base_idx = len(closed_flags) - 1
+                self.assertFalse(closed_flags[base_idx])
+                session.handle({"op": "sync_config", "action": "add", "activeConfig": 1, "fromConfig": 0})
+                r_cfg1 = session.handle(
+                    {
+                        "op": "open_run",
+                        "proposal": 11658,
+                        "run": 20,
+                        "data": "raw",
+                        "detector": "varex",
+                    }
+                )
+                self.assertTrue(r_cfg1["ok"])
+                session.handle({"op": "sync_config", "action": "select", "activeConfig": 0})
+                r_step = session.handle({"op": "get_frame", "frame": 1})
+                self.assertTrue(r_step["ok"])
+                # Active run handle must NOT have been closed during companion sync!
+                self.assertFalse(session.run_obj.files[0]._idx >= 0 and closed_flags[session.run_obj.files[0]._idx])
             finally:
                 session.cleanup()
                 ew.extra_data = orig_ed

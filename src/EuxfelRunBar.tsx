@@ -43,6 +43,7 @@ export function EuxfelRunBar() {
   const pollInFlight = useRef(false);
   const busyRef = useRef(false);
   const latestFrameRef = useRef(0);
+  const lastRunStateKeyRef = useRef<string | null>(null);
   const skipFrameBlurRef = useRef(false);
   const selectOnMouseUpRef = useRef(false);
   const hasState = state !== null;
@@ -52,13 +53,27 @@ export function EuxfelRunBar() {
     return subscribeEuxfelState((next) => {
       setState(next);
       if (next) {
-        latestFrameRef.current = next.frame;
-        setOffsetDraft(String(next.pulsePicker.offset));
-        setWindowDraft(String(next.pulsePicker.window));
-        setDarkFramesDraft(String(next.autoDark?.frames ?? 5));
-        setFrameDraft(String(next.frame + 1));
-        setPendingRun(null);
+        const nextKey = [
+          next.proposal,
+          next.run,
+          next.data,
+          next.selectedSource,
+          next.frame,
+          next.pulsePicker.offset,
+          next.pulsePicker.window,
+          next.autoDark?.frames ?? 5,
+        ].join("|");
+        if (nextKey !== lastRunStateKeyRef.current) {
+          lastRunStateKeyRef.current = nextKey;
+          latestFrameRef.current = next.frame;
+          setOffsetDraft(String(next.pulsePicker.offset));
+          setWindowDraft(String(next.pulsePicker.window));
+          setDarkFramesDraft(String(next.autoDark?.frames ?? 5));
+          setFrameDraft(String(next.frame + 1));
+          setPendingRun(null);
+        }
       } else {
+        lastRunStateKeyRef.current = null;
         reportEuxfelError(null);
         setPendingRun(null);
         setAutoLatest(false);
@@ -214,6 +229,24 @@ export function EuxfelRunBar() {
       if (patch.averageRun !== undefined) payload.averageRun = patch.averageRun;
       const res = await runEuxfelAction("euxfel_configure", payload);
       if (!res.ok) reportEuxfelError(res.error ?? "Could not update EuXFEL settings.");
+    } catch (err) {
+      reportEuxfelError(err instanceof Error ? err.message : String(err));
+    } finally {
+      busyRef.current = false;
+      setBusy(false);
+      setBusyLabel("Loading…");
+    }
+  };
+
+  const handleClearCache = async () => {
+    if (busyRef.current) return;
+    busyRef.current = true;
+    setBusyLabel("Clearing…");
+    setBusy(true);
+    reportEuxfelError(null);
+    try {
+      const res = await runEuxfelAction("euxfel_clear_cache", {});
+      if (!res.ok) reportEuxfelError(res.error ?? "Could not clear EuXFEL cache.");
     } catch (err) {
       reportEuxfelError(err instanceof Error ? err.message : String(err));
     } finally {
@@ -999,6 +1032,43 @@ export function EuxfelRunBar() {
                   <option value="mean">Train mean</option>
                   <option value="sum">Train sum</option>
                 </Select>
+              </div>
+            </>
+          )}
+
+          {state.cache && (
+            <>
+              <div className="euxfel-settings-divider" />
+              <div className="euxfel-settings-heading">Run Cache</div>
+              <div className="euxfel-settings-row">
+                <span
+                  className="euxfel-run-meta euxfel-cache-stats"
+                  title={
+                    `In-memory LRU: ${state.cache.cachedRuns}/${state.cache.maxRuns} runs, ` +
+                    `${state.cache.memoryMb}/${state.cache.maxMemoryMb} MB RAM` +
+                    ((state.cache.maxDiskMb ?? 0) > 0 && state.cache.diskKind
+                      ? `, ${state.cache.diskMb ?? 0}/${state.cache.maxDiskMb} MB ` +
+                        (state.cache.diskKind === "shm" ? "/dev/shm" : "disk")
+                      : ", disk cache off")
+                  }
+                >
+                  {state.cache.cachedRuns}/{state.cache.maxRuns} runs ·{" "}
+                  {state.cache.memoryMb} MB
+                  {(state.cache.diskMb ?? 0) > 0 && state.cache.diskKind
+                    ? ` (+${state.cache.diskMb} MB ${state.cache.diskKind === "shm" ? "shm" : "disk"})`
+                    : ""}
+                </span>
+                <Button
+                  type="button"
+                  variant="quiet"
+                  className="euxfel-cache-clear-btn"
+                  aria-label="Clear EuXFEL run cache"
+                  disabled={busy}
+                  title="Release cached runs, metadata, darks, averages, and rolling disk cache entries"
+                  onClick={() => void handleClearCache()}
+                >
+                  {busy && busyLabel === "Clearing…" ? "Clearing…" : "Clear"}
+                </Button>
               </div>
             </>
           )}
