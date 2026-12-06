@@ -144,7 +144,7 @@ pub(super) fn save_overlays(
     Ok(())
 }
 pub(super) fn desktop_metadata(s: &Session) -> Value {
-    json!({"version":1,"combination":{"patterns":s.combination.patterns,"cakes":s.combination.cakes,"cake_source_unit":s.combination.cake.as_ref().and_then(|c|c.metadata["unit"].as_str()).or(s.combination.cake_source_unit.as_deref())},"calibrant":s.calibration.reference.name,"fit_dirty":s.calibration.dirty,"rms_degrees":s.calibration.rms,
+    json!({"version":1,"combination":{"patterns":s.combination.patterns,"cakes":s.combination.cakes,"outer_edge_trim":s.combination.outer_edge_trim,"auto_match":s.combination.auto_match,"match_method":s.combination.match_method.as_str(),"match_reference":s.combination.match_reference,"cake_source_unit":s.combination.cake.as_ref().and_then(|c|c.metadata["unit"].as_str()).or(s.combination.cake_source_unit.as_deref())},"calibrant":s.calibration.reference.name,"fit_dirty":s.calibration.dirty,"rms_degrees":s.calibration.rms,
         "custom_calibrant":s.calibration.custom.as_ref().map(|r|json!({"name":r.name,"content":r.content,"format":if r.is_cif { "cif" } else { "d" }})),"setup_confirmed":s.calibration.confirmed,"calibrant_chosen":s.calibration.reference_chosen,
         "workflow":s.workflow,"geometry_source":s.calibration.source})
 }

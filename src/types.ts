@@ -70,12 +70,20 @@ export interface Pattern {
     x: number[];
     y: (number | null)[];
   }[];
+  combinationCurves?: {
+    name: string;
+    color: string;
+    x: number[];
+    y: (number | null)[];
+  }[];
   curves?: {
     name: string;
     color: string;
     x: number[];
     y: (number | null)[];
     selected?: boolean;
+    foreground?: boolean;
+    dashed?: boolean;
   }[];
   phaseLines?: {
     phaseIndex?: number;
@@ -189,6 +197,21 @@ export interface State {
   combination?: {
     patterns: boolean;
     cakes: boolean;
+    outerEdgeTrim?: number;
+    autoMatch?: boolean;
+    matchMethod?: "median_ratio" | "huber" | "integral" | "weighted_lsq";
+    matchReference?: number;
+    lastMatch?: {
+      method: "median_ratio" | "huber" | "integral" | "weighted_lsq";
+      methodLabel: string;
+      referenceIndex: number;
+      factors: number[];
+      overlapBins: number;
+      overlapRange: [number, number] | null;
+      residualPct: number | null;
+      unit: string;
+    } | null;
+    lastMatchError?: string | null;
     ready: boolean;
     reason: string | null;
     factor: number;
@@ -337,6 +360,7 @@ export interface Response {
   autoCalibrateNotice?: string;
   rot3Notice?: string;
   distortionNotice?: string;
+  combinationNotice?: string;
   distortionPreview?: DistortionPreview;
   detectedModules?: DetectedModules;
   wavelengthHint?: {

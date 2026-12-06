@@ -926,6 +926,7 @@ fn action_supersedes_progressive(action: &str) -> bool {
             | "batch_glassure_profiles"
             | "display_products"
             | "save_project"
+            | "save_combined_pattern"
             | "integration_save_pattern"
             | "integration_save_image"
             | "integration_save_cake"

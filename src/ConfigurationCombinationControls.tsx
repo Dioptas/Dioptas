@@ -1,9 +1,43 @@
-import { useEffect, useState } from "react";
-import { Save } from "lucide-react";
-import { Button, Input, Select } from "./ui";
+import { useEffect, useId, useRef, useState } from "react";
+import { ChevronDown, Eye, Save, Wand2 } from "lucide-react";
+import { Button, Input, Popover, Portal, Select } from "./ui";
 import type { State } from "./types";
 import type { IntegrationRun } from "./integration";
 import "./configurationCombination.css";
+
+type FactorMatchMethod = "median_ratio" | "huber" | "integral" | "weighted_lsq";
+
+const MATCH_METHODS: readonly {
+  id: FactorMatchMethod;
+  label: string;
+  description: string;
+}[] = [
+  {
+    id: "median_ratio",
+    label: "Median ratio",
+    description: "Coverage-weighted median of I₁/I₂ (robust to outliers & peaks)",
+  },
+  {
+    id: "integral",
+    label: "Integrated area",
+    description: "Matches total integrated overlap flux (shift-invariant on Bragg peaks)",
+  },
+  {
+    id: "huber",
+    label: "Robust Huber",
+    description: "Huber-IRLS in log-intensity (high precision for diffuse / liquid PDF)",
+  },
+  {
+    id: "weighted_lsq",
+    label: "Weighted LSQ",
+    description: "Coverage-weighted linear least squares (handles near-zero tails)",
+  },
+];
+
+function formatTrimPercent(fraction: number | undefined): string {
+  const pct = Math.round(((fraction ?? 0.05) * 100) * 10) / 10;
+  return String(pct);
+}
 
 /** Qt's configuration factor and combined-result controls; images stay separate. */
 export function ConfigurationCombinationControls({
@@ -11,28 +45,203 @@ export function ConfigurationCombinationControls({
   ready,
   run,
   showSelector = true,
+  showContributions = false,
+  onToggleContributions,
 }: {
   state: State | null;
   ready: boolean;
   run: IntegrationRun;
   showSelector?: boolean;
+  showContributions?: boolean;
+  onToggleContributions?: () => void;
 }) {
   const combination = state?.combination;
   const [factor, setFactor] = useState(String(combination?.factor ?? 1));
+  const [edgeTrimPct, setEdgeTrimPct] = useState(
+    formatTrimPercent(combination?.outerEdgeTrim),
+  );
+  const [matchMenuOpen, setMatchMenuOpen] = useState(false);
+  const [matchReference, setMatchReference] = useState(0);
+  const [popoverPos, setPopoverPos] = useState<{ top: number; left: number } | null>(
+    null,
+  );
+  const matchMenuId = useId();
+  const matchGroupRef = useRef<HTMLDivElement>(null);
+  const chevronBtnRef = useRef<HTMLButtonElement>(null);
+  const popoverRef = useRef<HTMLDivElement>(null);
+
   useEffect(
     () => setFactor(String(combination?.factor ?? 1)),
     [combination?.factor, state?.configurationIndex],
   );
+  useEffect(
+    () => setEdgeTrimPct(formatTrimPercent(combination?.outerEdgeTrim)),
+    [combination?.outerEdgeTrim],
+  );
+  useEffect(() => {
+    setMatchReference(combination?.matchReference ?? 0);
+  }, [state?.configurationContext, combination?.matchReference]);
+  useEffect(() => {
+    const refIdx = combination?.lastMatch?.referenceIndex;
+    if (refIdx != null && refIdx >= 0) {
+      setMatchReference(refIdx);
+    }
+  }, [combination?.lastMatch?.referenceIndex]);
+  useEffect(() => {
+    const count = combination?.configurations.length ?? 0;
+    if (count > 0 && matchReference >= count) {
+      setMatchReference(0);
+    }
+  }, [combination?.configurations.length, matchReference]);
+  useEffect(() => {
+    if (!ready || !combination?.ready) {
+      setMatchMenuOpen(false);
+    }
+  }, [ready, combination?.ready]);
+
+  useEffect(() => {
+    if (!matchMenuOpen) {
+      setPopoverPos(null);
+      return;
+    }
+    const positionPopover = () => {
+      const anchor = matchGroupRef.current;
+      if (!anchor) return;
+      const rect = anchor.getBoundingClientRect();
+      const width = 310;
+      const maxLeft = Math.max(8, window.innerWidth - width - 8);
+      setPopoverPos({
+        top: rect.bottom + 4,
+        left: Math.min(Math.max(8, rect.left), maxLeft),
+      });
+    };
+    positionPopover();
+    const raf = window.requestAnimationFrame(() => {
+      const firstFocusable = popoverRef.current?.querySelector<HTMLElement>(
+        "button:not(:disabled), select:not(:disabled), input:not(:disabled), [tabindex]:not([tabindex='-1'])",
+      );
+      firstFocusable?.focus();
+    });
+    const onPointerDown = (event: MouseEvent) => {
+      const target = event.target as Node | null;
+      if (!target) return;
+      if (
+        matchGroupRef.current?.contains(target) ||
+        popoverRef.current?.contains(target)
+      ) {
+        return;
+      }
+      setMatchMenuOpen(false);
+    };
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") {
+        event.stopPropagation();
+        setMatchMenuOpen(false);
+        chevronBtnRef.current?.focus();
+      }
+    };
+    window.addEventListener("resize", positionPopover);
+    window.addEventListener("scroll", positionPopover, true);
+    document.addEventListener("mousedown", onPointerDown);
+    document.addEventListener("keydown", onKeyDown);
+    return () => {
+      window.cancelAnimationFrame(raf);
+      window.removeEventListener("resize", positionPopover);
+      window.removeEventListener("scroll", positionPopover, true);
+      document.removeEventListener("mousedown", onPointerDown);
+      document.removeEventListener("keydown", onKeyDown);
+    };
+  }, [matchMenuOpen]);
+
   if (!state || !combination || state.configurationCount < 2) return null;
+
+  const activeMethod: FactorMatchMethod =
+    combination.matchMethod ?? "median_ratio";
+  const activeMethodInfo =
+    MATCH_METHODS.find((m) => m.id === activeMethod) ?? MATCH_METHODS[0];
+
+  const configLabel = (index: number) =>
+    state.configurationLabels?.[index]?.trim() || `Config ${index + 1}`;
+
   const update = (
     args: import("./commandContracts").CommandPayload<"combination_settings">,
-  ) => void run("combination_settings", args, "Combining detectors…");
+    label = "Combining detectors…",
+    onFailure?: () => void,
+  ) => {
+    let succeeded = false;
+    void run("combination_settings", args, label, () => {
+      succeeded = true;
+    }).finally(() => {
+      if (!succeeded) onFailure?.();
+    });
+  };
+
   const commit = () => {
     const value = Number(factor);
-    if (factor.trim() && Number.isFinite(value) && value !== combination.factor)
-      update({ factor: value });
-    else setFactor(String(combination.factor));
+    const currentFactor = combination.factor;
+    if (factor.trim() && Number.isFinite(value) && value !== currentFactor) {
+      update({ factor: value }, "Combining detectors…", () =>
+        setFactor(String(currentFactor)),
+      );
+    } else {
+      setFactor(String(currentFactor));
+    }
   };
+
+  const commitEdgeTrim = () => {
+    const parsed = Number(edgeTrimPct);
+    const currentFraction = combination.outerEdgeTrim ?? 0.05;
+    if (edgeTrimPct.trim() && Number.isFinite(parsed)) {
+      const clampedPct = Math.max(0, Math.min(50, parsed));
+      const roundedPct = Math.round(clampedPct * 10) / 10;
+      const fraction = roundedPct / 100;
+      setEdgeTrimPct(String(roundedPct));
+      if (Math.abs(fraction - currentFraction) > 1e-9) {
+        update(
+          { outer_edge_trim: fraction },
+          "Updating outer edge trim…",
+          () => setEdgeTrimPct(formatTrimPercent(currentFraction)),
+        );
+      }
+    } else {
+      setEdgeTrimPct(formatTrimPercent(currentFraction));
+    }
+  };
+
+  const runMatch = (method: FactorMatchMethod = activeMethod, ref = matchReference) => {
+    setMatchMenuOpen(false);
+    update(
+      {
+        match_factors: true,
+        match_method: method,
+        match_reference: ref,
+      },
+      `Matching detector factors (${MATCH_METHODS.find((m) => m.id === method)?.label ?? method})…`,
+    );
+  };
+
+  const autoMatchActive = Boolean(combination.autoMatch);
+  const lastMatch = combination.lastMatch ?? null;
+  const lastMatchError = combination.lastMatchError ?? null;
+  const contributionsActive =
+    showContributions && combination.patterns && combination.ready;
+
+  const toggleAutoMatch = () => {
+    setMatchMenuOpen(false);
+    if (autoMatchActive) {
+      update({ auto_match: false }, "Disabling continuous auto-match…");
+    } else {
+      update(
+        {
+          auto_match: true,
+          match_method: activeMethod,
+          match_reference: matchReference,
+        },
+        `Auto-matching detector factors (${activeMethodInfo.label})…`,
+      );
+    }
+  };
+
   return (
     <div
       className="configuration-combination"
@@ -80,6 +289,163 @@ export function ConfigurationCombinationControls({
             }}
           />
         </label>
+        <div
+          className={`configuration-match-group${autoMatchActive ? " is-auto-active" : ""}${lastMatchError ? " has-match-warning" : ""}`}
+          ref={matchGroupRef}
+        >
+          <Button
+            className="configuration-match-btn"
+            aria-pressed={autoMatchActive}
+            disabled={!ready || (!combination.ready && !autoMatchActive)}
+            title={
+              lastMatchError
+                ? `Auto-match ON (${activeMethodInfo.label}) · waiting for match: ${lastMatchError}`
+                : autoMatchActive
+                  ? `Continuous auto-match ON (${activeMethodInfo.label}, ref: ${configLabel(matchReference)}${
+                      lastMatch?.residualPct != null
+                        ? ` · ${lastMatch.residualPct.toFixed(1)}% residual`
+                        : ""
+                    }) — click to turn off`
+                  : (combination.reason ??
+                    `Continuously auto-match detector factors on every reload using ${activeMethodInfo.label} (ref: ${configLabel(matchReference)})`)
+            }
+            onClick={toggleAutoMatch}
+          >
+            {autoMatchActive && (
+              <span
+                className="configuration-match-dot"
+                aria-hidden="true"
+              />
+            )}
+            <Wand2 size={14} aria-hidden="true" />
+            Auto match
+          </Button>
+          <Button
+            ref={chevronBtnRef}
+            className="configuration-match-chevron"
+            aria-label="Factor matching options"
+            aria-haspopup="dialog"
+            aria-expanded={matchMenuOpen}
+            aria-controls={matchMenuId}
+            disabled={!ready || !combination.ready}
+            title="Choose factor matching algorithm and reference detector"
+            onClick={() => setMatchMenuOpen((open) => !open)}
+          >
+            <ChevronDown size={14} aria-hidden="true" />
+          </Button>
+          {matchMenuOpen && popoverPos && (
+            <Portal>
+              <Popover
+                ref={popoverRef}
+                id={matchMenuId}
+                className="configuration-match-menu"
+                role="dialog"
+                aria-label="Factor matching options"
+                style={{
+                  top: `${popoverPos.top}px`,
+                  left: `${popoverPos.left}px`,
+                }}
+              >
+                <div className="configuration-match-menu-header">
+                  Factor matching algorithm
+                </div>
+                <div
+                  className="configuration-match-options"
+                  role="radiogroup"
+                  aria-label="Factor matching algorithm"
+                >
+                  {MATCH_METHODS.map((m) => (
+                    <Button
+                      key={m.id}
+                      type="button"
+                      variant="quiet"
+                      role="radio"
+                      aria-checked={activeMethod === m.id}
+                      disabled={!ready || !combination.ready}
+                      className={`configuration-match-option${activeMethod === m.id ? " is-active" : ""}`}
+                      onClick={() => runMatch(m.id)}
+                    >
+                      <span className="configuration-match-option-title">
+                        {m.label}
+                      </span>
+                      <span className="configuration-match-option-desc">
+                        {m.description}
+                      </span>
+                    </Button>
+                  ))}
+                </div>
+                <div className="configuration-match-divider" />
+                <label className="configuration-match-ref">
+                  <span>Reference</span>
+                  <Select
+                    aria-label="Reference detector"
+                    disabled={!ready || !combination.ready}
+                    value={matchReference}
+                    onChange={(e) => {
+                      const nextRef = Number(e.target.value);
+                      setMatchReference(nextRef);
+                      update(
+                        { match_reference: nextRef },
+                        autoMatchActive
+                          ? "Re-matching detector factors…"
+                          : "Updating reference detector…",
+                      );
+                    }}
+                  >
+                    {combination.configurations.map((c) => (
+                      <option key={c.index} value={c.index}>
+                        {configLabel(c.index)}
+                        {c.imageName ? ` · ${c.imageName}` : ""}
+                      </option>
+                    ))}
+                  </Select>
+                </label>
+                <div className="configuration-match-status">
+                  {autoMatchActive
+                    ? "Continuous: active on every image/frame reload"
+                    : "Click Auto match to re-match automatically on every reload"}
+                </div>
+                {lastMatch && (
+                  <div className="configuration-match-summary">
+                    Last ({lastMatch.methodLabel}): {lastMatch.overlapBins} overlap
+                    bins
+                    {lastMatch.residualPct != null
+                      ? ` · ${lastMatch.residualPct.toFixed(1)}% residual`
+                      : ""}
+                  </div>
+                )}
+                {lastMatchError && (
+                  <div className="configuration-match-warning">
+                    {lastMatchError}
+                  </div>
+                )}
+              </Popover>
+            </Portal>
+          )}
+        </div>
+        <label
+          className="configuration-edge-trim"
+          title="Trim inner and outer % (and sparse corner tails) of each detector inside overlapping regions without cutting the start or end of the full combined pattern. Set 0% to disable."
+        >
+          Edge
+          <Input
+            aria-label="Outer edge trim percent"
+            type="number"
+            min={0}
+            max={50}
+            step="any"
+            value={edgeTrimPct}
+            disabled={!ready}
+            onChange={(e) => setEdgeTrimPct(e.target.value)}
+            onBlur={commitEdgeTrim}
+            onKeyDown={(e) => {
+              if (e.key === "Enter") e.currentTarget.blur();
+              if (e.key === "Escape")
+                setEdgeTrimPct(formatTrimPercent(combination.outerEdgeTrim));
+            }}
+          />
+          <span className="configuration-edge-unit">%</span>
+        </label>
         <Button
           aria-pressed={combination.patterns}
           disabled={!ready || (!combination.ready && !combination.patterns)}
@@ -91,6 +457,22 @@ export function ConfigurationCombinationControls({
         >
           Combine patterns
         </Button>
+        {onToggleContributions && (
+          <Button
+            className="configuration-save"
+            aria-label="Show detector contributions"
+            aria-pressed={contributionsActive}
+            disabled={!ready || !combination.ready || !combination.patterns}
+            title={
+              contributionsActive
+                ? "Hide individual detector contributions on the combined plot"
+                : "Show each detector's scaled contribution on the combined pattern scale"
+            }
+            onClick={onToggleContributions}
+          >
+            <Eye size={16} aria-hidden="true" />
+          </Button>
+        )}
         <Button
           aria-label="Save combined pattern"
           title="Save combined pattern"

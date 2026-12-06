@@ -21,10 +21,14 @@ export function ConfigurationControls({
   state,
   ready,
   run,
+  showContributions = false,
+  onToggleContributions,
 }: {
   state: State;
   ready: boolean;
   run: IntegrationRun;
+  showContributions?: boolean;
+  onToggleContributions?: () => void;
 }) {
   const [editing, setEditing] = useState(false);
   const [confirmRemove, setConfirmRemove] = useState(false);
@@ -277,6 +281,8 @@ export function ConfigurationControls({
         ready={ready}
         run={run}
         showSelector={false}
+        showContributions={showContributions}
+        onToggleContributions={onToggleContributions}
       />
     </div>
   );

@@ -200,6 +200,26 @@
         "factor": {
           "type": "number",
           "optional": true
+        },
+        "outer_edge_trim": {
+          "type": "number",
+          "optional": true
+        },
+        "match_factors": {
+          "type": "boolean",
+          "optional": true
+        },
+        "match_method": {
+          "type": "string",
+          "optional": true
+        },
+        "match_reference": {
+          "type": "number",
+          "optional": true
+        },
+        "auto_match": {
+          "type": "boolean",
+          "optional": true
         }
       }
     },

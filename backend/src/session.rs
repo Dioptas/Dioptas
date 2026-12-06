@@ -536,6 +536,7 @@ impl Session {
                         || request.action == "open_project"
                         || request.action == "save_project"
                         || request.action == "configuration"
+                        || request.action == "combination_settings"
                         || request.action == "mask_edit"
                         || request.action == "image_transform"
                         || request.action == "integration_batch"
@@ -1427,6 +1428,14 @@ impl Session {
                 return Ok(self.pattern_reply(true));
             }
             "integration_overlay" => {
+                if self.combination.patterns
+                    && args["operation"].as_str() == Some("capture_background")
+                {
+                    return Err(
+                        "Turn off Combine patterns to capture a 1D pattern background, or use image background per configuration."
+                            .into(),
+                    );
+                }
                 self.patterns.edit_overlay(args, self.pattern.as_deref())?;
                 self.rebuild_pattern()?;
                 self.revision += 1;

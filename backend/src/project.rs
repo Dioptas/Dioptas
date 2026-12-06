@@ -357,6 +357,7 @@ impl Session {
                             format!("Configuration {}", self.project.configurations.len() + 1);
                         target.id = next_id();
                         self.project.configurations.push(Some(Rc::new(target)));
+                        self.combination.last_match = None;
                         self.select_configuration(self.project.configurations.len() - 1)?;
                     }
                     "remove" => {
@@ -376,6 +377,17 @@ impl Session {
                             {
                                 self.pending_distortion = None;
                             }
+                            self.combination.last_match = None;
+                            self.combination.last_match_error = None;
+                            if self.combination.match_reference == index {
+                                self.combination.match_reference = 0;
+                            } else if self.combination.match_reference > index {
+                                self.combination.match_reference -= 1;
+                            }
+                            self.combination.match_reference = self
+                                .combination
+                                .match_reference
+                                .min(self.project.configurations.len().saturating_sub(1));
                             if self.project.configurations.len() < 2 {
                                 self.combination = Default::default();
                                 #[cfg(feature = "dioptrin")]
@@ -493,6 +505,21 @@ impl Session {
             .as_bool()
             .unwrap_or(false);
         candidate.combination.cakes = desktop["combination"]["cakes"].as_bool().unwrap_or(false);
+        candidate.combination.outer_edge_trim = desktop["combination"]["outer_edge_trim"]
+            .as_f64()
+            .filter(|v| v.is_finite() && (0.0..=0.5).contains(v))
+            .unwrap_or(combination::DEFAULT_OUTER_EDGE_TRIM);
+        candidate.combination.auto_match = desktop["combination"]["auto_match"]
+            .as_bool()
+            .unwrap_or(false);
+        candidate.combination.match_method = desktop["combination"]["match_method"]
+            .as_str()
+            .and_then(|s| combination::FactorMatchMethod::parse(s).ok())
+            .unwrap_or_default();
+        candidate.combination.match_reference = desktop["combination"]["match_reference"]
+            .as_u64()
+            .map(|i| (i as usize).min(docs.len().saturating_sub(1)))
+            .unwrap_or(0);
         candidate.combination.cake_source_unit = desktop["combination"]["cake_source_unit"]
             .as_str()
             .filter(|unit| ["2th_deg", "q_A^-1"].contains(unit))
