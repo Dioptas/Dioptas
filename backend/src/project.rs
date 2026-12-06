@@ -214,7 +214,20 @@ impl Session {
             "development_restore" => self.restore_development_checkpoint(args).map(Some),
             "configuration_navigation" => self.navigate_configurations(args).map(Some),
             "save_project" => {
-                check_keys(args, &["path", "defer_integration"])?;
+                check_keys(args, &["path", "defer_integration", "euxfel"])?;
+                let euxfel = match args.get("euxfel") {
+                    None => None,
+                    Some(Value::Null) => Some(&Value::Null),
+                    Some(v) if v.is_object() => {
+                        if v.to_string().len() > 256 * 1024 {
+                            return Err("EuXFEL project metadata exceeds size limit.".into());
+                        }
+                        Some(v)
+                    }
+                    Some(_) => {
+                        return Err("EuXFEL project metadata must be a JSON object or null.".into());
+                    }
+                };
                 let mut file = path(args)?.to_path_buf();
                 if !file
                     .extension()
@@ -222,7 +235,7 @@ impl Session {
                 {
                     file = PathBuf::from(format!("{}.dio", file.display()));
                 }
-                self.save_native_project(&file)?;
+                self.save_native_project_with_options(&file, None, euxfel)?;
                 self.project.path = Some(file.clone());
                 self.revision += 1;
                 let mut reply = self.snapshot(false);
@@ -255,8 +268,13 @@ impl Session {
                 Ok(Some(reply))
             }
             "open_project" => {
-                check_keys(args, &["path", "defer_integration"])?;
-                self.open_native_project(path(args)?)?;
+                check_keys(args, &["path", "defer_integration", "include_euxfel"])?;
+                let include_euxfel = match args.get("include_euxfel") {
+                    None => false,
+                    Some(Value::Bool(b)) => *b,
+                    Some(_) => return Err("include_euxfel must be a boolean.".into()),
+                };
+                let project_euxfel = self.open_native_project_with_euxfel(path(args)?)?;
                 let legacy = self.project.document["configurations"]
                     .as_array()
                     .is_some_and(|docs| {
@@ -268,6 +286,9 @@ impl Session {
                         })
                     });
                 let mut reply = self.configuration_reply();
+                if include_euxfel && let Some(euxfel) = project_euxfel {
+                    reply.result["projectEuxfel"] = euxfel;
+                }
                 let legacy_detector = self.project.document["configurations"]
                     .as_array()
                     .is_some_and(|docs| {
@@ -442,6 +463,9 @@ impl Session {
         }
     }
     fn open_native_project(&mut self, path: &Path) -> Result<(), String> {
+        self.open_native_project_with_euxfel(path).map(|_| ())
+    }
+    fn open_native_project_with_euxfel(&mut self, path: &Path) -> Result<Option<Value>, String> {
         let path = dunce::canonicalize(path).map_err(|e| e.to_string())?;
         let source_identity = crate::image::FileIdentity::read(&path)?;
         let mut archive = snapshot_file(&path, &self.control)?;
@@ -477,6 +501,10 @@ impl Session {
         let phases = candidate.phases.clone();
         let global_patterns = candidate.patterns.clone();
         let desktop = read_json_attr(&file, "react_desktop")?.unwrap_or(json!({}));
+        let project_euxfel = desktop
+            .get("euxfel")
+            .filter(|v| v.is_object() && v.to_string().len() <= 256 * 1024)
+            .cloned();
         let mut configurations = Vec::new();
         for (i, doc) in docs.iter().enumerate() {
             self.control.check()?;
@@ -564,15 +592,24 @@ impl Session {
             std::mem::swap(&mut self.engine, &mut candidate.engine);
             self.combination_plans = None;
         }
-        Ok(())
+        Ok(project_euxfel)
     }
+    #[cfg(any(test, debug_assertions))]
     fn save_native_project(&self, path: &Path) -> Result<(), String> {
-        self.save_native_project_with_recovery(path, None)
+        self.save_native_project_with_options(path, None, None)
     }
     fn save_native_project_with_recovery(
         &self,
         path: &Path,
         recovery: Option<&Value>,
+    ) -> Result<(), String> {
+        self.save_native_project_with_options(path, recovery, None)
+    }
+    fn save_native_project_with_options(
+        &self,
+        path: &Path,
+        recovery: Option<&Value>,
+        euxfel: Option<&Value>,
     ) -> Result<(), String> {
         let temp = crate::output::StagedOutput::new(path)?;
         let working = tempfile::NamedTempFile::new().map_err(|e| e.to_string())?;
@@ -674,6 +711,38 @@ impl Session {
         }
         let mut metadata = read_json_attr(&file, "react_desktop")?.unwrap_or(json!({}));
         merge(&mut metadata, &config::desktop_metadata(self));
+        if let Some(obj) = metadata.as_object_mut() {
+            match euxfel {
+                Some(v) if v.is_object() => {
+                    obj.insert("euxfel".into(), v.clone());
+                }
+                Some(Value::Null) => {
+                    obj.remove("euxfel");
+                }
+                None => {
+                    // When saving without an active EuXFEL host (e.g. Desktop Tauri or
+                    // non-EuXFEL web server), reconcile any inherited `euxfel` metadata
+                    // against the current configurations so deleted/reordered configs or
+                    // replaced local images never retain stale EuXFEL bindings.
+                    if let Some(existing) = obj.get("euxfel").cloned() {
+                        match reconcile_inherited_euxfel(
+                            &existing,
+                            &configs,
+                            &config_documents,
+                            self.project.selected,
+                        ) {
+                            Some(reconciled) => {
+                                obj.insert("euxfel".into(), reconciled);
+                            }
+                            None => {
+                                obj.remove("euxfel");
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
         write_text_attr(&file, "react_desktop", &metadata.to_string())?;
         series::save_active_extensions(self, &file)?;
         arrays.finish(&file)?;
@@ -693,6 +762,75 @@ impl Session {
             copy_file(working.path(), temp.path(), &self.control)?;
         }
         finish_project(temp, path, &self.control, MAX_PROJECT_BYTES)
+    }
+}
+
+fn reconcile_inherited_euxfel(
+    existing: &Value,
+    configs: &[Option<Rc<Configuration>>],
+    config_documents: &[Value],
+    selected_config: usize,
+) -> Option<Value> {
+    const MAX_EUXFEL_BYTES: usize = 256 * 1024;
+    let old_configs = existing.get("configs").and_then(Value::as_object)?;
+    let mut new_configs = serde_json::Map::new();
+    for (new_idx, (cfg_opt, doc)) in configs.iter().zip(config_documents.iter()).enumerate() {
+        let Some(cfg) = cfg_opt.as_ref() else {
+            continue;
+        };
+        let Some(old_idx) = cfg.source_index else {
+            continue;
+        };
+        let Some(entry) = old_configs.get(&old_idx.to_string()) else {
+            continue;
+        };
+        let expected_display = entry
+            .pointer("/active/displayPath")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let saved_filename = doc
+            .pointer("/img/filename")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        if !expected_display.is_empty() && expected_display == saved_filename {
+            new_configs.insert(new_idx.to_string(), entry.clone());
+        }
+    }
+    if new_configs.is_empty() {
+        return None;
+    }
+    let mut out = existing.as_object()?.clone();
+    out.insert("selectedConfig".into(), json!(selected_config));
+    out.insert("configCount".into(), json!(config_documents.len()));
+    out.insert("configs".into(), Value::Object(new_configs));
+    let mut val = Value::Object(out);
+    if val.to_string().len() <= MAX_EUXFEL_BYTES {
+        return Some(val);
+    }
+    // If duplicating configurations pushed inherited metadata over 256 KiB,
+    // compact optional UI lists before giving up (mirroring `recovery_snapshot`).
+    if let Some(cfgs) = val.get_mut("configs").and_then(Value::as_object_mut) {
+        for entry in cfgs.values_mut() {
+            if let Some(meta) = entry.get_mut("meta").and_then(Value::as_object_mut) {
+                meta.insert("siblingRuns".into(), json!([]));
+            }
+        }
+    }
+    if val.to_string().len() <= MAX_EUXFEL_BYTES {
+        return Some(val);
+    }
+    if let Some(cfgs) = val.get_mut("configs").and_then(Value::as_object_mut) {
+        for entry in cfgs.values_mut() {
+            if let Some(meta) = entry.get_mut("meta").and_then(Value::as_object_mut) {
+                meta.insert("pulsePickerChannels".into(), json!([]));
+                meta.insert("sources".into(), json!([]));
+            }
+        }
+    }
+    if val.to_string().len() <= MAX_EUXFEL_BYTES {
+        Some(val)
+    } else {
+        None
     }
 }
 
@@ -771,5 +909,141 @@ mod tests {
         });
         assert_eq!(opened.result["ok"], json!(true));
         assert_eq!(session.settings.bins, 320);
+    }
+
+    #[test]
+    fn save_and_open_project_roundtrip_and_clear_euxfel_metadata() {
+        let temporary = tempfile::tempdir().unwrap();
+        let path = temporary.path().join("shared_euxfel.dio");
+        let mut session = Session::new(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(".."));
+        let euxfel_snap = json!({
+            "version": 1,
+            "selectedConfig": 0,
+            "configCount": 2,
+            "configs": {
+                "0": {
+                    "active": {
+                        "displayPath": "/gpfs/exfel/exp/HED/202601/p011658/raw/r0309",
+                        "selectedSource": "HED_EXP_VAREX/CAM/1:daqOutput::data.image.pixels",
+                        "frame": 0,
+                        "frames": 1
+                    },
+                    "meta": {
+                        "proposal": 11658,
+                        "run": 309,
+                        "data": "raw",
+                        "hasNextRun": false
+                    }
+                }
+            }
+        });
+
+        // Reject invalid non-object euxfel payload.
+        let invalid = session.invoke(&Request {
+            id: 1,
+            action: "save_project".into(),
+            payload: json!({"path": path, "euxfel": "bad"}),
+            cached_buffers: vec![],
+        });
+        assert_eq!(invalid.result["ok"], json!(false));
+
+        // Save with EuXFEL metadata and verify open_project returns `projectEuxfel`.
+        let saved = session.invoke(&Request {
+            id: 2,
+            action: "save_project".into(),
+            payload: json!({"path": path, "euxfel": euxfel_snap}),
+            cached_buffers: vec![],
+        });
+        assert_eq!(saved.result["ok"], json!(true));
+
+        let mut other_user = Session::new(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(".."));
+        // Default open_project (e.g. Desktop Tauri) omits internal projectEuxfel.
+        let opened_desktop = other_user.invoke(&Request {
+            id: 3,
+            action: "open_project".into(),
+            payload: json!({"path": path}),
+            cached_buffers: vec![],
+        });
+        assert_eq!(opened_desktop.result["ok"], json!(true));
+        assert!(opened_desktop.result.get("projectEuxfel").is_none());
+
+        // Web host opt-in (`include_euxfel: true`) receives `projectEuxfel`.
+        let opened = other_user.invoke(&Request {
+            id: 4,
+            action: "open_project".into(),
+            payload: json!({"path": path, "include_euxfel": true}),
+            cached_buffers: vec![],
+        });
+        assert_eq!(opened.result["ok"], json!(true));
+        assert_eq!(opened.result["projectEuxfel"], euxfel_snap);
+
+        // Re-saving without `euxfel` when image filename no longer matches drops stale metadata.
+        let resaved_path = temporary.path().join("resaved_desktop.dio");
+        let resaved = other_user.invoke(&Request {
+            id: 5,
+            action: "save_project".into(),
+            payload: json!({"path": resaved_path}),
+            cached_buffers: vec![],
+        });
+        assert_eq!(resaved.result["ok"], json!(true));
+        let mut check_resaved = Session::new(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(".."));
+        let opened_resaved = check_resaved.invoke(&Request {
+            id: 6,
+            action: "open_project".into(),
+            payload: json!({"path": resaved_path, "include_euxfel": true}),
+            cached_buffers: vec![],
+        });
+        assert_eq!(opened_resaved.result["ok"], json!(true));
+        assert!(opened_resaved.result.get("projectEuxfel").is_none());
+
+        // Payloads > 64 KiB (up to 256 KiB) round-trip cleanly through HDF5 VarLenUnicode;
+        // payloads > 256 KiB are rejected.
+        let large_snap = json!({
+            "version": 1,
+            "pad": "x".repeat(120 * 1024),
+        });
+        let large_path = temporary.path().join("large_euxfel.dio");
+        let saved_large = session.invoke(&Request {
+            id: 7,
+            action: "save_project".into(),
+            payload: json!({"path": large_path, "euxfel": large_snap}),
+            cached_buffers: vec![],
+        });
+        assert_eq!(saved_large.result["ok"], json!(true));
+        let opened_large = check_resaved.invoke(&Request {
+            id: 8,
+            action: "open_project".into(),
+            payload: json!({"path": large_path, "include_euxfel": true}),
+            cached_buffers: vec![],
+        });
+        assert_eq!(opened_large.result["ok"], json!(true));
+        assert_eq!(opened_large.result["projectEuxfel"], large_snap);
+
+        let too_large = session.invoke(&Request {
+            id: 9,
+            action: "save_project".into(),
+            payload: json!({"path": large_path, "euxfel": {"pad": "x".repeat(260 * 1024)}}),
+            cached_buffers: vec![],
+        });
+        assert_eq!(too_large.result["ok"], json!(false));
+
+        // Re-saving with `euxfel: null` explicitly removes EuXFEL metadata.
+        let cleared = check_resaved.invoke(&Request {
+            id: 10,
+            action: "save_project".into(),
+            payload: json!({"path": large_path, "euxfel": Value::Null}),
+            cached_buffers: vec![],
+        });
+        assert_eq!(cleared.result["ok"], json!(true));
+
+        let mut reopened = Session::new(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(".."));
+        let opened2 = reopened.invoke(&Request {
+            id: 11,
+            action: "open_project".into(),
+            payload: json!({"path": large_path, "include_euxfel": true}),
+            cached_buffers: vec![],
+        });
+        assert_eq!(opened2.result["ok"], json!(true));
+        assert!(opened2.result.get("projectEuxfel").is_none());
     }
 }
