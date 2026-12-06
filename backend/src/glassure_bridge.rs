@@ -78,6 +78,100 @@ fn display_file_name(path: &str) -> String {
 }
 
 #[cfg(feature = "dioptrin")]
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct EuxfelRunInfo {
+    proposal: Option<u64>,
+    run: u64,
+    is_avg: bool,
+}
+
+#[cfg(feature = "dioptrin")]
+fn parse_euxfel_run_info(path: &Path) -> Option<EuxfelRunInfo> {
+    let raw = path.to_string_lossy();
+    if raw.starts_with("/gpfs/exfel/") {
+        let parts: Vec<&str> = raw.split('/').filter(|s| !s.is_empty()).collect();
+        let last = *parts.last()?;
+        let (run_part, is_avg) = match last.strip_suffix("_avg") {
+            Some(stripped) => (stripped, true),
+            None => (last, false),
+        };
+        let run_digits = run_part.strip_prefix('r')?;
+        if run_digits.is_empty() || !run_digits.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        let run = run_digits.parse::<u64>().ok().filter(|&v| v > 0)?;
+        let proposal = parts.iter().find_map(|seg| {
+            let digits = seg.strip_prefix('p')?;
+            if (4..=6).contains(&digits.len()) && digits.bytes().all(|b| b.is_ascii_digit()) {
+                digits.parse::<u64>().ok().filter(|&v| v > 0)
+            } else {
+                None
+            }
+        });
+        return Some(EuxfelRunInfo {
+            proposal,
+            run,
+            is_avg,
+        });
+    }
+
+    // Fallback for EuXFEL display labels when run_dir was unavailable
+    // (e.g. "p011658 / r0095 (raw)", "p011658 / r0095 (proc)_avg", "p011658 r0095").
+    // Reject filesystem paths so local paths like "/data/p1234/r0095/img.tif" never match.
+    if raw.starts_with('/') || raw.contains('\\') {
+        return None;
+    }
+    let is_avg = raw.ends_with("_avg");
+    let trimmed = raw.strip_suffix("_avg").unwrap_or(&raw);
+    let mut tokens = trimmed
+        .split(|c: char| c.is_whitespace() || c == '/')
+        .filter(|t| !t.is_empty());
+    let first_token = tokens.next()?;
+    let prop_digits = first_token.strip_prefix('p')?;
+    if !(4..=6).contains(&prop_digits.len()) || !prop_digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let proposal = prop_digits.parse::<u64>().ok().filter(|&v| v > 0)?;
+    let run_token = tokens.next()?;
+    let run_digits = run_token.strip_prefix('r')?;
+    if run_digits.is_empty() || !run_digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let run = run_digits.parse::<u64>().ok().filter(|&v| v > 0)?;
+    Some(EuxfelRunInfo {
+        proposal: Some(proposal),
+        run,
+        is_avg,
+    })
+}
+
+#[cfg(feature = "dioptrin")]
+fn combined_glassure_name(paths: &[&Path], frame_index: Option<usize>) -> String {
+    if !paths.is_empty() {
+        let infos: Option<Vec<EuxfelRunInfo>> =
+            paths.iter().map(|p| parse_euxfel_run_info(p)).collect();
+        if let Some(infos) = infos {
+            let first = &infos[0];
+            let same_run = infos
+                .iter()
+                .all(|info| info.run == first.run && info.proposal == first.proposal);
+            if same_run {
+                let run_label = format!("r{:04}", first.run);
+                let all_avg = infos.iter().all(|info| info.is_avg);
+                return if all_avg {
+                    format!("{run_label}_avg_combined")
+                } else if let Some(fi) = frame_index {
+                    format!("{run_label}_{fi:05}_combined")
+                } else {
+                    format!("{run_label}_combined")
+                };
+            }
+        }
+    }
+    format!("Combined ({} detectors)", paths.len())
+}
+
+#[cfg(feature = "dioptrin")]
 fn validate_wavelength(wavelength: f64, calibrated: bool, error: &str) -> Result<f64, String> {
     if !calibrated || !wavelength.is_finite() || wavelength <= 0.0 {
         return Err(error.into());
@@ -1140,13 +1234,21 @@ impl Session {
         let max_q = unsubtracted.q.last().copied().unwrap_or(0.0);
         let image = self.image.as_ref().ok_or("Open an image first.")?;
         let (_, _, frame_index) = self.glassure_image_metadata(image);
-        let name = format!("Combined ({} detectors)", states.len());
+        let detector_paths: Vec<&Path> = states
+            .iter()
+            .filter_map(|s| s.checkpoint.image.as_ref())
+            .map(|img| img.path.as_path())
+            .collect();
+        let name = if detector_paths.len() == states.len() {
+            combined_glassure_name(&detector_paths, frame_index)
+        } else {
+            format!("Combined ({} detectors)", states.len())
+        };
         let source_path = Some(format!(
             "combined:{}",
-            states
+            detector_paths
                 .iter()
-                .filter_map(|s| s.checkpoint.image.as_ref())
-                .map(|img| img.path.to_string_lossy().into_owned())
+                .map(|p| p.to_string_lossy().into_owned())
                 .collect::<Vec<_>>()
                 .join("|")
         ));
@@ -1744,5 +1846,70 @@ mod tests {
             json!({"indices": [0, 2], "count": 1}),
         );
         assert_eq!(mixed.result["ok"], false);
+    }
+
+    #[cfg(feature = "dioptrin")]
+    #[test]
+    fn combined_glassure_name_uses_shared_euxfel_run_number() {
+        let raw_r95 = Path::new("/gpfs/exfel/exp/HED/202601/p011658/raw/r0095");
+        let proc_r95 = Path::new("/gpfs/exfel/exp/HED/202601/p011658/proc/r0095");
+        assert_eq!(
+            combined_glassure_name(&[raw_r95, proc_r95], None),
+            "r0095_combined"
+        );
+        assert_eq!(
+            combined_glassure_name(&[raw_r95, proc_r95], Some(3)),
+            "r0095_00003_combined"
+        );
+
+        let raw_avg = Path::new("/gpfs/exfel/exp/HED/202601/p011658/raw/r0095_avg");
+        let proc_avg = Path::new("/gpfs/exfel/exp/HED/202601/p011658/proc/r0095_avg");
+        assert_eq!(
+            combined_glassure_name(&[raw_avg, proc_avg], None),
+            "r0095_avg_combined"
+        );
+
+        // Display label fallback
+        let lbl_a = Path::new("p011658 / r0123 (raw)");
+        let lbl_b = Path::new("p011658 / r0123 (proc)");
+        assert_eq!(
+            combined_glassure_name(&[lbl_a, lbl_b], None),
+            "r0123_combined"
+        );
+
+        // Different runs fall back to generic combined label
+        let raw_r96 = Path::new("/gpfs/exfel/exp/HED/202601/p011658/raw/r0096");
+        assert_eq!(
+            combined_glassure_name(&[raw_r95, raw_r96], None),
+            "Combined (2 detectors)"
+        );
+
+        // Different proposals fall back to generic combined label
+        let other_prop = Path::new("/gpfs/exfel/exp/HED/202601/p007316/raw/r0095");
+        assert_eq!(
+            combined_glassure_name(&[raw_r95, other_prop], None),
+            "Combined (2 detectors)"
+        );
+
+        // Non-EuXFEL paths (even containing p####/r#### segments) fall back to generic combined label
+        let local_a = Path::new("/tmp/img_a.npy");
+        let local_b = Path::new("/tmp/img_b.npy");
+        assert_eq!(
+            combined_glassure_name(&[local_a, local_b], None),
+            "Combined (2 detectors)"
+        );
+        let local_pr_a = Path::new("/data/p1234/r0095/det_a.tif");
+        let local_pr_b = Path::new("/data/p1234/r0095/det_b.tif");
+        assert_eq!(
+            combined_glassure_name(&[local_pr_a, local_pr_b], None),
+            "Combined (2 detectors)"
+        );
+
+        // One path with proposal and one without must not merge
+        let no_prop = Path::new("/gpfs/exfel/scratch/r0095");
+        assert_eq!(
+            combined_glassure_name(&[raw_r95, no_prop], None),
+            "Combined (2 detectors)"
+        );
     }
 }
