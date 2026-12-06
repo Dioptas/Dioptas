@@ -178,3 +178,13 @@
   background: var(--border);
   margin: 2px 0;
 }
+
+.euxfel-cache-stats {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.euxfel-cache-clear-btn {
+  flex-shrink: 0;
+}

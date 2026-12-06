@@ -217,6 +217,8 @@ struct BridgeState {
     config_count: usize,
     configs: HashMap<usize, ConfigEuxfel>,
     worker_hydrated: bool,
+    latest_cache: Option<Value>,
+    cache_seq: u64,
 }
 
 pub struct EuxfelSessionBridge {
@@ -242,6 +244,8 @@ impl EuxfelSessionBridge {
                 config_count: 1,
                 configs: HashMap::new(),
                 worker_hydrated: true,
+                latest_cache: None,
+                cache_seq: 0,
             }),
             step_lock: tokio::sync::Mutex::new(()),
         }
@@ -283,6 +287,7 @@ impl EuxfelSessionBridge {
                 let mut meta = cfg.meta.clone();
                 if let Some(obj) = meta.as_object_mut() {
                     obj.remove("companionWarnings");
+                    obj.remove("cache");
                     if let Some(cal) = locked_calibrated {
                         obj.insert("lockedCalibrated".into(), json!(cal));
                     }
@@ -555,21 +560,51 @@ impl EuxfelSessionBridge {
             .map(|c| c.active.clone())
     }
 
+    fn meta_with_latest_cache(guard: &BridgeState, mut meta: Value) -> Value {
+        if let Some(cache) = &guard.latest_cache
+            && let Some(obj) = meta.as_object_mut()
+        {
+            obj.insert("cache".into(), cache.clone());
+        }
+        meta
+    }
+
     pub fn last_meta(&self) -> Option<Value> {
         let guard = self.state.lock().unwrap();
         guard
             .configs
             .get(&guard.selected_config)
-            .map(|c| c.meta.clone())
+            .map(|c| Self::meta_with_latest_cache(&guard, c.meta.clone()))
     }
 
     pub fn meta_for(&self, config_index: usize) -> Option<Value> {
-        self.state
-            .lock()
-            .unwrap()
+        let guard = self.state.lock().unwrap();
+        guard
             .configs
             .get(&config_index)
-            .map(|c| c.meta.clone())
+            .map(|c| Self::meta_with_latest_cache(&guard, c.meta.clone()))
+    }
+
+    pub fn latest_cache(&self) -> Option<Value> {
+        self.state.lock().unwrap().latest_cache.clone()
+    }
+
+    pub fn update_cache_stats(&self, mut cache: Value) -> Option<Value> {
+        let mut guard = self.state.lock().unwrap();
+        if let Some(cache_obj) = cache.as_object_mut() {
+            guard.cache_seq = guard.cache_seq.wrapping_add(1).max(1);
+            cache_obj.insert("seq".into(), json!(guard.cache_seq));
+            guard.latest_cache = Some(cache.clone());
+            for cfg in guard.configs.values_mut() {
+                if let Some(obj) = cfg.meta.as_object_mut() {
+                    obj.insert("cache".into(), cache.clone());
+                }
+            }
+        }
+        guard
+            .configs
+            .get(&guard.selected_config)
+            .map(|c| Self::meta_with_latest_cache(&guard, c.meta.clone()))
     }
 
     pub fn set_config_if_generation(
@@ -577,11 +612,30 @@ impl EuxfelSessionBridge {
         expected_gen: u64,
         config_index: usize,
         active: ActiveEuxfel,
-        meta: Value,
+        mut meta: Value,
     ) -> bool {
         let mut guard = self.state.lock().unwrap();
         if guard.generation != expected_gen {
             return false;
+        }
+        if let Some(mut cache) = meta.get("cache").filter(|v| v.is_object()).cloned() {
+            guard.cache_seq = guard.cache_seq.wrapping_add(1).max(1);
+            if let Some(cache_obj) = cache.as_object_mut() {
+                cache_obj.insert("seq".into(), json!(guard.cache_seq));
+            }
+            guard.latest_cache = Some(cache.clone());
+            if let Some(obj) = meta.as_object_mut() {
+                obj.insert("cache".into(), cache.clone());
+            }
+            for cfg in guard.configs.values_mut() {
+                if let Some(obj) = cfg.meta.as_object_mut() {
+                    obj.insert("cache".into(), cache.clone());
+                }
+            }
+        } else if let Some(cache) = &guard.latest_cache
+            && let Some(obj) = meta.as_object_mut()
+        {
+            obj.insert("cache".into(), cache.clone());
         }
         guard
             .configs
@@ -596,7 +650,10 @@ impl EuxfelSessionBridge {
         }
         guard.selected_config = new_index;
         guard.config_count = new_count.max(1);
-        guard.configs.get(&new_index).map(|c| c.meta.clone())
+        guard
+            .configs
+            .get(&new_index)
+            .map(|c| Self::meta_with_latest_cache(&guard, c.meta.clone()))
     }
 
     pub fn on_config_added(
@@ -614,7 +671,10 @@ impl EuxfelSessionBridge {
         }
         guard.selected_config = new_index;
         guard.config_count = new_count.max(1);
-        guard.configs.get(&new_index).map(|c| c.meta.clone())
+        guard
+            .configs
+            .get(&new_index)
+            .map(|c| Self::meta_with_latest_cache(&guard, c.meta.clone()))
     }
 
     pub fn on_config_removed(
@@ -640,7 +700,10 @@ impl EuxfelSessionBridge {
             guard.worker_hydrated = true;
         }
         (
-            guard.configs.get(&new_index).map(|c| c.meta.clone()),
+            guard
+                .configs
+                .get(&new_index)
+                .map(|c| Self::meta_with_latest_cache(&guard, c.meta.clone())),
             actually_removed,
         )
     }
@@ -668,6 +731,34 @@ impl EuxfelSessionBridge {
         self.clear_active();
         let _ = self.worker.lock().unwrap().take();
         self.worker_alive.store(false, Ordering::Release);
+        self.state.lock().unwrap().latest_cache = None;
+    }
+
+    /// Clear in-memory and rolling disk caches. If a persistent worker is already
+    /// alive, forwards `clear_cache` directly; otherwise runs a short-lived one-shot
+    /// worker so clearing a restored or idle session never leaves an unhydrated
+    /// worker resident.
+    pub fn clear_cache(&self) -> Result<Value, String> {
+        let mut req = json!({"op": "clear_cache"});
+        if let Some(root) = &self.root
+            && let Some(obj) = req.as_object_mut()
+        {
+            obj.insert("root".into(), json!(root.to_string_lossy()));
+        }
+        let mut guard = self.worker.lock().unwrap();
+        if let Some(worker) = guard.as_mut() {
+            match worker.call(&req) {
+                Ok(val) => Ok(val),
+                Err(err) => {
+                    *guard = None;
+                    self.worker_alive.store(false, Ordering::Release);
+                    Err(err)
+                }
+            }
+        } else {
+            let mut one_shot = EuxfelWorker::spawn(&self.config)?;
+            one_shot.call(&req)
+        }
     }
 
     fn build_worker_restore_request(&self, open_active_run: bool) -> Option<(u64, bool, Value)> {
@@ -736,9 +827,11 @@ impl EuxfelSessionBridge {
             .and_then(Value::as_str)
             .unwrap_or("")
             .to_owned();
-        let skip_hydrate = matches!(op.as_str(), "probe" | "list_proposals" | "list_runs")
-            || (op == "sync_config"
-                && request.get("action").and_then(Value::as_str) == Some("clear_all"));
+        let skip_hydrate = matches!(
+            op.as_str(),
+            "probe" | "list_proposals" | "list_runs" | "clear_cache"
+        ) || (op == "sync_config"
+            && request.get("action").and_then(Value::as_str) == Some("clear_all"));
         let mut guard = self.worker.lock().unwrap();
         if guard.is_none() {
             *guard = Some(EuxfelWorker::spawn(&self.config)?);
@@ -810,6 +903,7 @@ fn normalize_restored_meta(meta: &mut Value) {
         return;
     };
     obj.remove("companionWarnings");
+    obj.remove("cache");
     if !obj.get("pulsePickerChannels").is_some_and(Value::is_array) {
         obj.insert("pulsePickerChannels".into(), json!([]));
     }
@@ -1549,5 +1643,90 @@ mod tests {
         pkt.extend_from_slice(&(hdr.len() as u32).to_le_bytes());
         pkt.extend_from_slice(&hdr);
         assert!(!packet_committed_replacement(&pkt));
+    }
+
+    #[test]
+    fn update_cache_stats_updates_all_configs_and_recovery_strips_cache() {
+        let cfg = EuxfelConfig {
+            python: None,
+            worker_script: None,
+            enabled: false,
+        };
+        let bridge = EuxfelSessionBridge::new(cfg, None);
+        let generation = bridge.generation();
+        bridge.sync_configuration_state(0, 2);
+        assert!(bridge.set_config_if_generation(
+            generation,
+            0,
+            ActiveEuxfel {
+                display_path: "/gpfs/exfel/exp/HED/202601/p011658/proc/r0476".into(),
+                selected_source: "JF".into(),
+                frame: 0,
+                frames: 10,
+            },
+            json!({
+                "proposal": 11658,
+                "run": 476,
+                "cache": { "cachedRuns": 4, "maxRuns": 16, "memoryMb": 120.5, "maxMemoryMb": 1024 }
+            }),
+        ));
+        assert!(bridge.set_config_if_generation(
+            generation,
+            1,
+            ActiveEuxfel {
+                display_path: "/gpfs/exfel/exp/HED/202601/p011658/raw/r0476".into(),
+                selected_source: "Varex".into(),
+                frame: 0,
+                frames: 10,
+            },
+            json!({
+                "proposal": 11658,
+                "run": 476,
+                "cache": { "cachedRuns": 4, "maxRuns": 16, "memoryMb": 120.5, "maxMemoryMb": 1024 }
+            }),
+        ));
+
+        let snap = bridge.recovery_snapshot().expect("snapshot");
+        assert!(snap["configs"]["0"]["meta"].get("cache").is_none());
+        assert!(snap["configs"]["1"]["meta"].get("cache").is_none());
+
+        // normalize_restored_meta strips foreign/stale `cache` from restored `.dio`/checkpoints.
+        let mut restored_meta = json!({
+            "proposal": 11658,
+            "run": 476,
+            "data": "all",
+            "openedByPath": false,
+            "cache": { "cachedRuns": 9, "diskDir": "/home/other/.cache" }
+        });
+        normalize_restored_meta(&mut restored_meta);
+        assert!(restored_meta.get("cache").is_none());
+
+        // Switching to Config 1 propagates the latest cache stats (with monotonic seq).
+        let cfg1_meta = bridge.on_config_selected(1, 2).expect("config 1 meta");
+        let seq_before = cfg1_meta["cache"]["seq"].as_u64().expect("seq");
+        assert_eq!(cfg1_meta["cache"]["cachedRuns"], json!(4));
+
+        let cleared = json!({
+            "cachedRuns": 1,
+            "maxRuns": 16,
+            "memoryMb": 0.0,
+            "maxMemoryMb": 1024,
+            "diskMb": 0.0,
+            "maxDiskMb": 4096,
+            "diskKind": "disk",
+            "hit": false
+        });
+        let updated = bridge.update_cache_stats(cleared).expect("selected meta");
+        let seq_after = updated["cache"]["seq"].as_u64().expect("seq after");
+        assert!(seq_after > seq_before);
+        assert_eq!(updated["cache"]["cachedRuns"], json!(1));
+        assert_eq!(
+            bridge.meta_for(0).unwrap()["cache"]["seq"],
+            json!(seq_after)
+        );
+        assert_eq!(
+            bridge.meta_for(1).unwrap()["cache"]["seq"],
+            json!(seq_after)
+        );
     }
 }
