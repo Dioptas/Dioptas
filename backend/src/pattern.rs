@@ -781,6 +781,15 @@ impl Patterns {
         self.extracted = None;
     }
     pub fn edit_overlay(&mut self, args: &Value, current: Option<&Value>) -> Result<(), String> {
+        self.edit_overlay_with_name(args, current, None)
+    }
+
+    pub fn edit_overlay_with_name(
+        &mut self,
+        args: &Value,
+        current: Option<&Value>,
+        capture_name: Option<&str>,
+    ) -> Result<(), String> {
         let op = args["operation"]
             .as_str()
             .ok_or("Choose an overlay operation.")?;
@@ -819,7 +828,11 @@ impl Patterns {
                 if curve.x.is_empty() {
                     return Err("Load or integrate a pattern first.".into());
                 }
-                self.add(curve, self.name.clone());
+                let name = capture_name
+                    .filter(|s| !s.trim().is_empty())
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| self.name.clone());
+                self.add(curve, name);
                 if op == "capture_background" {
                     self.set_background(self.overlays.last().map(|o| o.uid.clone()));
                 }
