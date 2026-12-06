@@ -935,3 +935,299 @@ fn combined_unequal_geometry_scale_contributions_inactive_match_and_deadlock_fix
     let disable_cakes = call(&mut s, "combination_settings", json!({"cakes":false}));
     assert_eq!(disable_cakes.result["state"]["combination"]["cakes"], false);
 }
+
+#[test]
+fn combined_patterns_phase_lines_cover_full_combined_range() {
+    let temp = tempfile::tempdir().unwrap();
+    let source_low = temp.path().join("det_low.tif");
+    let source_high = temp.path().join("det_high.tif");
+    image(&source_low, [32, 32], 100);
+    image(&source_high, [32, 32], 100);
+
+    let mut s = Session::new(root());
+    // Config 1: low-2theta detector (~0..15 deg at wavelength 0.4 A).
+    call(&mut s, "open_image", json!({"path": source_low}));
+    call(
+        &mut s,
+        "manual_geometry",
+        json!({"convention":"pyfai","values":{
+            "dist":0.16,"poni1":0.032,"poni2":0.032,"rot1":0.,"rot2":0.,"rot3":0.,
+            "wavelength":4e-11,"pixel1":0.002,"pixel2":0.002,"polarization_factor":0.99
+        }}),
+    );
+    call(
+        &mut s,
+        "integration_settings",
+        json!({"bins":60,"cake_bins":12,"method":"pyfai","poisson_errors":false}),
+    );
+
+    // Config 2: tilted high-2theta detector extending past 30 deg.
+    call(&mut s, "configuration", json!({"operation":"duplicate"}));
+    call(&mut s, "open_image", json!({"path": source_high}));
+    call(
+        &mut s,
+        "manual_geometry",
+        json!({"convention":"pyfai","values":{
+            "dist":0.16,"poni1":0.032,"poni2":0.032,"rot1":0.35,"rot2":0.,"rot3":0.,
+            "wavelength":4e-11,"pixel1":0.002,"pixel2":0.002,"polarization_factor":0.99
+        }}),
+    );
+
+    // Switch back to Config 1 (low-2theta) with Combine patterns OFF.
+    let cfg1 = call(
+        &mut s,
+        "configuration",
+        json!({"operation":"select","index":0}),
+    );
+    let cfg1_x_max = cfg1.result["pattern"]["x"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_f64)
+        .fold(0.0, f64::max);
+    assert!(
+        cfg1_x_max < 20.0,
+        "expected low-angle Config 1, got {cfg1_x_max}"
+    );
+
+    // Find a crystal-structure phase from the bundled catalog (e.g. Au / MgO).
+    let catalog = call(&mut s, "integration_phase_catalog", json!({"query":"Au"}));
+    let entry = catalog.result["phaseCatalog"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["diffraction"] == true && e["defaultReference"].as_i64().unwrap_or(-1) >= 0)
+        .expect("bundled crystal phase");
+    let mat_id = entry["id"].as_str().unwrap().to_owned();
+    let ref_idx = entry["defaultReference"].as_i64().unwrap();
+
+    // 1) Load phase while Config 1 is active and Combine patterns is OFF.
+    let loaded_single = call(
+        &mut s,
+        "integration_phase",
+        json!({"operation":"load_database","material_id":mat_id,"reference":ref_idx}),
+    );
+    let single_max_line = loaded_single.result["pattern"]["phaseLines"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|l| l["x"].as_f64())
+        .fold(0.0, f64::max);
+    assert!(
+        single_max_line < cfg1_x_max + 3.0,
+        "expected initial reflections limited near Config 1 ({cfg1_x_max}), got {single_max_line}"
+    );
+
+    // 2) Turn Combine patterns ON while Config 1 (low-2theta) remains selected:
+    //    existing phase reflections must automatically extend across Config 2's range.
+    let combined = call(&mut s, "combination_settings", json!({"patterns":true}));
+    let combined_x_max = combined.result["pattern"]["x"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_f64)
+        .fold(0.0, f64::max);
+    assert!(
+        combined_x_max > cfg1_x_max + 10.0,
+        "expected combined pattern ({combined_x_max}) wider than Config 1 ({cfg1_x_max})"
+    );
+    let combined_max_line = combined.result["pattern"]["phaseLines"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|l| l["x"].as_f64())
+        .fold(0.0, f64::max);
+    assert!(
+        combined_max_line > cfg1_x_max + 8.0,
+        "expected combined phase lines ({combined_max_line}) to cover Config 2 beyond Config 1 ({cfg1_x_max})"
+    );
+
+    // 3) Suggesting minimumDSpacing for file import while Config 1 is selected with Combine
+    //    patterns ON must also reflect the combined pattern's high-2theta range, and loading
+    //    a second phase must immediately include reflections across the full combined range.
+    let import_info = call(
+        &mut s,
+        "integration_phase_files",
+        json!({"paths":[temp.path().join("dummy.cif")]}),
+    );
+    let suggested_d_min = import_info.result["phaseImport"]["minimumDSpacing"]
+        .as_f64()
+        .unwrap();
+    let cfg1_d_min = 0.4 / (2.0 * (cfg1_x_max.to_radians() / 2.0).sin());
+    assert!(
+        suggested_d_min < cfg1_d_min * 0.7,
+        "expected combined minimumDSpacing ({suggested_d_min}) << Config 1 d_min ({cfg1_d_min})"
+    );
+
+    let catalog2 = call(&mut s, "integration_phase_catalog", json!({"query":"MgO"}));
+    let entry2 = catalog2.result["phaseCatalog"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["diffraction"] == true && e["defaultReference"].as_i64().unwrap_or(-1) >= 0)
+        .expect("bundled MgO phase");
+    let loaded_combined = call(
+        &mut s,
+        "integration_phase",
+        json!({
+            "operation":"load_database",
+            "material_id":entry2["id"],
+            "reference":entry2["defaultReference"]
+        }),
+    );
+    let second_phase_max_line = loaded_combined.result["pattern"]["phaseLines"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|l| l["phaseIndex"] == 1)
+        .filter_map(|l| l["x"].as_f64())
+        .fold(0.0, f64::max);
+    assert!(
+        second_phase_max_line > cfg1_x_max + 8.0,
+        "expected newly loaded phase ({second_phase_max_line}) to span combined range beyond Config 1 ({cfg1_x_max})"
+    );
+
+    // 4) Switching to q_A^-1 and editing pressure while Combine patterns is ON keeps
+    //    combined phase lines covering the full Q range.
+    let q_combined = call(&mut s, "integration_settings", json!({"unit":"q_A^-1"}));
+    let q_max = q_combined.result["pattern"]["x"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_f64)
+        .fold(0.0, f64::max);
+    let q_edited = call(
+        &mut s,
+        "integration_phase",
+        json!({"operation":"update","index":0,"pressure":10.0}),
+    );
+    let q_max_line = q_edited.result["pattern"]["phaseLines"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|l| l["phaseIndex"] == 0)
+        .filter_map(|l| l["x"].as_f64())
+        .fold(0.0, f64::max);
+    assert!(
+        q_max_line > q_max * 0.85,
+        "expected Q-space combined phase lines ({q_max_line}) near combined Q max ({q_max})"
+    );
+
+    // 5) Manual reflection edits on an editable copy must NOT be overwritten when
+    //    turning Combine patterns off and back on, nor across .dio save/open.
+    call(&mut s, "combination_settings", json!({"patterns":false}));
+    call(&mut s, "integration_settings", json!({"unit":"2th_deg"}));
+    call(
+        &mut s,
+        "integration_phase",
+        json!({"operation":"editor_copy","index":0}),
+    );
+    let custom_idx = 2;
+    call(
+        &mut s,
+        "integration_phase",
+        json!({"operation":"reflection","index":custom_idx,"action":"clear"}),
+    );
+    call(
+        &mut s,
+        "integration_phase",
+        json!({"operation":"reflection","index":custom_idx,"action":"add"}),
+    );
+    let recombined = call(&mut s, "combination_settings", json!({"patterns":true}));
+    let custom_lines_after: Vec<_> = recombined.result["pattern"]["phaseLines"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|l| l["phaseIndex"] == custom_idx)
+        .collect();
+    assert_eq!(
+        custom_lines_after.len(),
+        1,
+        "manual reflection edit must not be wiped by auto range extension"
+    );
+
+    // Save & reopen .dio project: manual reflection phase keeps auto_minimum=false.
+    let proj_path = temp.path().join("phase_range.dio");
+    call(&mut s, "save_project", json!({"path": proj_path}));
+    let mut s_reopen = Session::new(root());
+    let reopened = call(&mut s_reopen, "open_project", json!({"path": proj_path}));
+    let custom_lines_reopened: Vec<_> = reopened.result["pattern"]["phaseLines"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|l| l["phaseIndex"] == custom_idx)
+        .collect();
+    assert_eq!(
+        custom_lines_reopened.len(),
+        1,
+        "manual reflection edit must persist auto_minimum=false across .dio save/load"
+    );
+
+    // 6) Shared undo history in Config 1 survives auto range extension in Config 2.
+    let mut s_hist = Session::new(root());
+    call(&mut s_hist, "open_image", json!({"path": source_low}));
+    call(
+        &mut s_hist,
+        "manual_geometry",
+        json!({"convention":"pyfai","values":{
+            "dist":0.16,"poni1":0.032,"poni2":0.032,"rot1":0.,"rot2":0.,"rot3":0.,
+            "wavelength":4e-11,"pixel1":0.002,"pixel2":0.002,"polarization_factor":0.99
+        }}),
+    );
+    call(
+        &mut s_hist,
+        "integration_phase",
+        json!({"operation":"load_database","material_id":mat_id,"reference":ref_idx}),
+    );
+    call(
+        &mut s_hist,
+        "configuration",
+        json!({"operation":"duplicate"}),
+    );
+    call(&mut s_hist, "open_image", json!({"path": source_high}));
+    call(
+        &mut s_hist,
+        "manual_geometry",
+        json!({"convention":"pyfai","values":{
+            "dist":0.16,"poni1":0.032,"poni2":0.032,"rot1":0.35,"rot2":0.,"rot3":0.,
+            "wavelength":4e-11,"pixel1":0.002,"pixel2":0.002,"polarization_factor":0.99
+        }}),
+    );
+    // Switch back to Config 1: its phase load undo entry must still be available and undoable!
+    let back_c1 = call(
+        &mut s_hist,
+        "configuration",
+        json!({"operation":"select","index":0}),
+    );
+    assert_eq!(
+        back_c1.result["state"]["calibration"]["canUndo"], true,
+        "auto phase range extension in Config 2 must not wipe Config 1's shared undo history"
+    );
+    let undone = call(&mut s_hist, "undo_calibration", json!({}));
+    assert_eq!(
+        undone.result["state"]["integration"]["phases"]
+            .as_array()
+            .unwrap()
+            .len(),
+        0,
+        "undoing Config 1's preserved phase load entry should remove the phase"
+    );
+
+    // 7) Long-wavelength Cu K-alpha (1.5406 A) without a pattern still loads phases cleanly
+    //    (d_floor > lambda/2).
+    let mut s_cu = Session::new(root());
+    call(
+        &mut s_cu,
+        "manual_geometry",
+        json!({"convention":"pyfai","values":{
+            "dist":0.16,"poni1":0.032,"poni2":0.032,"rot1":0.,"rot2":0.,"rot3":0.,
+            "wavelength":1.5406e-10,"pixel1":0.002,"pixel2":0.002,"polarization_factor":0.99
+        }}),
+    );
+    let cu_loaded = call(
+        &mut s_cu,
+        "integration_phase",
+        json!({"operation":"load_database","material_id":mat_id,"reference":ref_idx}),
+    );
+    assert_eq!(cu_loaded.result["ok"], true);
+}

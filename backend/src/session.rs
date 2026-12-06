@@ -458,7 +458,7 @@ impl Session {
                         request.action.as_str(),
                         "development_restore" | "recovery_restore"
                     )
-                    && (self.phases != shared_before.0
+                    && (!self.phases.same_user_state(&shared_before.0)
                         || self.patterns.overlays != shared_before.1
                         || self.patterns.separation != shared_before.2)
                 {
@@ -1511,6 +1511,7 @@ impl Session {
                     Some(file.to_string_lossy().into_owned()),
                     true,
                 );
+                self.extend_phase_reflections_for_range();
                 self.rebuild_pattern()?;
             }
             "integration_pattern_navigation" => {
@@ -2305,6 +2306,12 @@ impl Session {
             if self.combination.cakes {
                 if self.combination.cake.is_none() && self.combination_state()["ready"] == true {
                     self.refresh_combination()?;
+                    if self.combination.patterns
+                        && self.combination.pattern.is_some()
+                        && self.extend_phase_reflections_for_range()
+                    {
+                        self.rebuild_pattern()?;
+                    }
                 }
                 return Ok(());
             }
@@ -2341,6 +2348,7 @@ impl Session {
         self.prepare_processing()?;
         self.refresh_masks(&self.control.clone())?;
         if self.image.is_none() && self.patterns.imported && !defer {
+            self.extend_phase_reflections_for_range();
             return self.rebuild_pattern();
         }
         self.pattern = None;
@@ -2424,6 +2432,7 @@ impl Session {
                     None,
                     false,
                 );
+                self.extend_phase_reflections_for_range();
                 self.rebuild_pattern()?;
                 self.cake = cake;
                 self.cake_values = cake_values;

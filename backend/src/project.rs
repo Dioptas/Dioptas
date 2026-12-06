@@ -175,6 +175,7 @@ impl Session {
         } else {
             self.inspection = None;
         }
+        self.extend_phase_reflections_for_range();
         self.rebuild_pattern()?;
         if shared_overlays_changed && let Some(scan) = &mut self.scan {
             let refit =
@@ -558,6 +559,9 @@ impl Session {
         candidate.combination.patterns = desktop["combination"]["patterns"]
             .as_bool()
             .unwrap_or(false);
+        if candidate.extend_phase_reflections_for_range() {
+            candidate.rebuild_pattern()?;
+        }
         candidate.combination.cakes = desktop["combination"]["cakes"].as_bool().unwrap_or(false);
         candidate.combination.outer_edge_trim = desktop["combination"]["outer_edge_trim"]
             .as_f64()
