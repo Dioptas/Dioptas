@@ -220,6 +220,11 @@ struct NativeDetector {
 }
 
 #[cfg(feature = "dioptrin")]
+pub(super) type PerDetectorPatternResult = (Vec<f64>, Vec<f64>, Vec<DetectorPatternRaw>);
+#[cfg(feature = "dioptrin")]
+pub(super) type PatternContributions = Vec<Vec<Option<f64>>>;
+
+#[cfg(feature = "dioptrin")]
 #[derive(Clone)]
 pub(super) struct DetectorPatternRaw {
     pub sum_signal: Vec<f64>,
@@ -1000,7 +1005,7 @@ impl Plans {
         images: &[DetectorImage],
         masks: &[&[u8]],
         errors: bool,
-    ) -> Result<(Vec<f64>, Vec<f64>, Vec<DetectorPatternRaw>), String> {
+    ) -> Result<PerDetectorPatternResult, String> {
         use dioptrin::{
             integration::{IntegrationGrid2d, PixelSplitMode},
             lut::{integrate1d_raw, integrate1d_raw_with_variance},
@@ -1102,7 +1107,7 @@ impl Plans {
         masks: &[&[u8]],
         errors: bool,
         outer_edge_trim: f64,
-    ) -> Result<(dioptrin::multi::Multi2dResult, Vec<Vec<Option<f64>>>), String> {
+    ) -> Result<(dioptrin::multi::Multi2dResult, PatternContributions), String> {
         use dioptrin::lut::IntermediateResult2d;
         let (radial, azimuthal, mut per_det) =
             self.integrate_pattern_per_detector(images, masks, errors)?;
@@ -1503,7 +1508,7 @@ impl Session {
 
         let format_factor = |f: f64| -> String {
             let abs = f.abs();
-            if abs >= 0.01 && abs < 10_000.0 {
+            if (0.01..10_000.0).contains(&abs) {
                 format!("{f:.4}")
             } else {
                 format!("{f:.3e}")
@@ -2118,7 +2123,7 @@ impl Session {
                             .unwrap_or((None, 1.0));
                         let factor_suffix = if (factor - 1.0).abs() > 1e-9 {
                             let abs = factor.abs();
-                            if abs >= 0.01 && abs < 10_000.0 {
+                            if (0.01..10_000.0).contains(&abs) {
                                 format!(" (×{factor:.4})")
                             } else {
                                 format!(" (×{factor:.3e})")
@@ -2346,12 +2351,12 @@ mod tests {
         // Shifted sharp Bragg peak inside the overlap: Integral conserves total peak flux.
         let mut y0_peak = vec![0.0; n];
         let mut y1_peak = vec![0.0; n];
-        for b in 0..80 {
-            y0_peak[b] = 10.0 + 500.0 * (-((b as f64 - 55.0) / 1.0).powi(2)).exp();
+        for (b, slot) in y0_peak.iter_mut().enumerate().take(80) {
+            *slot = 10.0 + 500.0 * (-((b as f64 - 55.0) / 1.0).powi(2)).exp();
         }
-        for b in 40..120 {
+        for (b, slot) in y1_peak.iter_mut().enumerate().take(120).skip(40) {
             // Same peak shifted by 2 bins and 5x brighter
-            y1_peak[b] = 5.0 * (10.0 + 500.0 * (-((b as f64 - 57.0) / 1.0).powi(2)).exp());
+            *slot = 5.0 * (10.0 + 500.0 * (-((b as f64 - 57.0) / 1.0).powi(2)).exp());
         }
         let dets_peak = [make_raw(&y0_peak, &c0), make_raw(&y1_peak, &c1)];
         let area_summary = match_factors_from_detectors(
@@ -2450,12 +2455,12 @@ mod tests {
         // Active bin count of Det 0 is 11 -> round(11 * 0.05) = 1 outermost active bin trimmed (bin 99).
         assert_eq!(trimmed[0].count[99], 0.0);
         // Core active bins 90..=98 must survive rather than being wiped by the masked gap span.
-        for b in 90..=98 {
-            assert_eq!(trimmed[0].count[b], 100.0, "bin {b} should survive");
+        for (b, &cnt) in trimmed[0].count.iter().enumerate().take(99).skip(90) {
+            assert_eq!(cnt, 100.0, "bin {b} should survive");
         }
         // Det 1's far outer end (115..120) is NOT covered by Det 0, so it must stay intact.
-        for b in 115..120 {
-            assert_eq!(trimmed[1].count[b], 100.0, "outer end bin {b} must survive");
+        for (b, &cnt) in trimmed[1].count.iter().enumerate().take(120).skip(115) {
+            assert_eq!(cnt, 100.0, "outer end bin {b} must survive");
         }
     }
 
