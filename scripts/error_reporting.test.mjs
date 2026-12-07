@@ -140,6 +140,56 @@ test("SC hover misses from older workers clear the readout without hiding other 
   dismissFailure();
 });
 
+test("detector hover misses from older workers clear the readout without hiding invalid-input failures", async () => {
+  globalThis.window = new EventTarget();
+  dismissFailure();
+  for (const error of [
+    "x must be finite and between 0 and 512.",
+    "y must be finite and between 0 and 1024.",
+    "Pixel is outside the detector.",
+    "Open an image first.",
+  ]) {
+    const original = {
+      ok: false,
+      error,
+      errorContext: { stale: true },
+    };
+    const copy = structuredClone(original);
+    const result = await withErrorReporting(async () => original)("pixel", {
+      x: 1664,
+      y: 1386,
+    });
+    assert.notEqual(result, original);
+    assert.deepEqual(result, { ok: true, pixel: null });
+    assert.deepEqual(original, copy);
+    assert.equal(currentFailure(), null);
+  }
+  await withErrorReporting(async () => ({
+    ok: false,
+    error: "x must be finite and between 0 and 512.",
+  }))("pixel", { x: -1, y: 0 });
+  assert.equal(
+    currentFailure().details,
+    "x must be finite and between 0 and 512.",
+  );
+  dismissFailure();
+  await withErrorReporting(async () => ({
+    ok: false,
+    error: "x must be finite and non-negative.",
+  }))("pixel", { x: -1, y: 0 });
+  assert.equal(currentFailure().details, "x must be finite and non-negative.");
+  dismissFailure();
+  await withErrorReporting(async () => ({
+    ok: false,
+    error: "x must be finite and between 0 and 512.",
+  }))("validation_position", { x: 1664, y: 1386 });
+  assert.equal(
+    currentFailure().details,
+    "x must be finite and between 0 and 512.",
+  );
+  dismissFailure();
+});
+
 test("background server outages show clear guidance without bug-report dumps and suppress repeat hover/poll spam", async () => {
   globalThis.window = new EventTarget();
   dismissFailure();

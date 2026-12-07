@@ -263,7 +263,7 @@ export function withErrorReporting(invoke: Invoke): Invoke {
     ) {
       serverConnectionNotified = false;
     }
-    response = normalizeCompatibilityResult<A[0]>(action, response);
+    response = normalizeCompatibilityResult<A[0]>(action, response, args);
     if (entry)
       entry.status = response.cancelled
         ? "cancelled"

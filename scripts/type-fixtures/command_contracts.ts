@@ -119,7 +119,8 @@ run("integration_phase_editor", { editor_uid: "a" }, "", (result) => {
 invoke("pixel", { x: 1, y: 2 }).then((result) => {
   if (result.ok) {
     // @ts-expect-error A cancellation or decision is not an applied pixel read.
-    const pixel: NonNullable<CommandResult<"pixel">["pixel"]> = result.pixel;
+    const pixel: NonNullable<CommandResult<"pixel">["pixel"]> | null =
+      result.pixel;
     void pixel;
   }
   if (
@@ -129,7 +130,7 @@ invoke("pixel", { x: 1, y: 2 }).then((result) => {
     !result.calibrationChange &&
     !result.hdf5SourceRequest
   ) {
-    const intensity: number | null = result.pixel.value;
+    const intensity: number | null | undefined = result.pixel?.value;
     void intensity;
   }
 });

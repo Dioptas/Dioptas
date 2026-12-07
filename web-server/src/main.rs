@@ -942,6 +942,41 @@ fn action_supersedes_progressive(action: &str) -> bool {
     )
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum NonEuxfelLockMode {
+    None,
+    ConfigReadLock,
+    StepLock,
+}
+
+fn non_euxfel_lock_mode(
+    action: &str,
+    always_step_lock: bool,
+    euxfel_active: bool,
+) -> NonEuxfelLockMode {
+    if matches!(action, "progress" | "cancel_refinement") {
+        return NonEuxfelLockMode::None;
+    }
+    if always_step_lock {
+        return NonEuxfelLockMode::StepLock;
+    }
+    let is_read_only_query = matches!(
+        action,
+        "pixel"
+            | "scxrd_pixel"
+            | "validation_position"
+            | "integration_diagnostics"
+            | "integration_phase_guides"
+            | "integration_correction_preview"
+            | "integration_correction_preload"
+    );
+    if euxfel_active && !is_read_only_query {
+        NonEuxfelLockMode::StepLock
+    } else {
+        NonEuxfelLockMode::ConfigReadLock
+    }
+}
+
 /// Escape JSON for safe inline `<script>` embedding (prevents `</script>` breakout).
 fn safe_inline_json(value: &Value) -> String {
     value
@@ -1753,6 +1788,11 @@ async fn run_euxfel_step(
     if let Some(companions) = reply["companionFrames"].as_array()
         && !companions.is_empty()
     {
+        // Hold write guard across the temporary companion configuration switch so
+        // concurrent read-only queries (`pixel`, `validation_position`, etc.) wait
+        // until the user's active configuration is restored instead of hitting a
+        // companion detector with a different shape or geometry.
+        let _swap_guard = euxfel_bridge.config_swap_lock.write().await;
         for comp in companions {
             let Some(comp_idx) = comp["configIndex"].as_u64().map(|v| v as usize) else {
                 continue;
@@ -2410,21 +2450,17 @@ async fn handle_socket(
                 // processor calls with `step_lock` so edits (masks, calibration,
                 // integration settings, etc.) cannot interleave while `run_euxfel_step`
                 // temporarily selects a companion configuration.
-                let needs_step_lock = replaces_image
-                    || replaces_project
-                    || req.action == "save_project"
-                    || is_config_cmd
-                    || (!matches!(
-                        req.action.as_str(),
-                        "progress"
-                            | "cancel_refinement"
-                            | "pixel"
-                            | "validation_position"
-                            | "integration_diagnostics"
-                            | "integration_phase_guides"
-                            | "integration_correction_preview"
-                            | "integration_correction_preload"
-                    ) && (euxfel_bridge.has_any_config() || euxfel_bridge.has_worker()));
+                // Read-only config-dependent queries take `config_swap_lock.read()`
+                // instead so they remain unblocked during slow GPFS worker reads while
+                // still never observing a temporarily selected companion configuration.
+                let lock_mode = non_euxfel_lock_mode(
+                    &req.action,
+                    replaces_image
+                        || replaces_project
+                        || req.action == "save_project"
+                        || is_config_cmd,
+                    euxfel_bridge.has_any_config() || euxfel_bridge.has_worker(),
+                );
 
                 let session = session.clone();
                 let live_for_task = live.clone();
@@ -2458,8 +2494,13 @@ async fn handle_socket(
                 tokio::spawn(async move {
                     let _permit = permit;
                     let t_start = std::time::Instant::now();
-                    let _step_guard = if needs_step_lock {
+                    let _step_guard = if lock_mode == NonEuxfelLockMode::StepLock {
                         Some(euxfel_bridge_for_task.step_lock.lock().await)
+                    } else {
+                        None
+                    };
+                    let _config_read_guard = if lock_mode == NonEuxfelLockMode::ConfigReadLock {
+                        Some(euxfel_bridge_for_task.config_swap_lock.read().await)
                     } else {
                         None
                     };
@@ -2629,6 +2670,7 @@ async fn handle_socket(
                                 .unwrap_or(packet);
                         }
                     }
+                    drop(_config_read_guard);
                     drop(_step_guard);
                     send_encoded_reply(
                         req.id,
@@ -3624,6 +3666,78 @@ mod tests {
         assert!(
             check_ws_origin(&headers, &auth, AuthSource::Cookie).is_err(),
             "Cookie auth in TCP mode must still reject non-allowlisted external origins"
+        );
+    }
+
+    #[tokio::test]
+    async fn pixel_uses_config_read_lock_to_avoid_companion_swap_race_without_blocking_on_gpfs() {
+        assert_eq!(
+            non_euxfel_lock_mode("progress", false, true),
+            NonEuxfelLockMode::None
+        );
+        assert_eq!(
+            non_euxfel_lock_mode("cancel_refinement", false, true),
+            NonEuxfelLockMode::None
+        );
+        assert_eq!(
+            non_euxfel_lock_mode("pixel", false, true),
+            NonEuxfelLockMode::ConfigReadLock
+        );
+        assert_eq!(
+            non_euxfel_lock_mode("scxrd_pixel", false, true),
+            NonEuxfelLockMode::ConfigReadLock
+        );
+        assert_eq!(
+            non_euxfel_lock_mode("validation_position", false, true),
+            NonEuxfelLockMode::ConfigReadLock
+        );
+        assert_eq!(
+            non_euxfel_lock_mode("integration_settings", false, true),
+            NonEuxfelLockMode::StepLock
+        );
+        assert_eq!(
+            non_euxfel_lock_mode("integration_settings", false, false),
+            NonEuxfelLockMode::ConfigReadLock
+        );
+        assert_eq!(
+            non_euxfel_lock_mode("pixel", false, false),
+            NonEuxfelLockMode::ConfigReadLock
+        );
+        assert_eq!(
+            non_euxfel_lock_mode("save_project", true, false),
+            NonEuxfelLockMode::StepLock
+        );
+        assert_eq!(
+            non_euxfel_lock_mode("configuration", true, false),
+            NonEuxfelLockMode::StepLock
+        );
+
+        let bridge = euxfel::EuxfelSessionBridge::new(
+            euxfel::EuxfelConfig {
+                python: None,
+                worker_script: None,
+                enabled: false,
+            },
+            None,
+        );
+        // Holding step_lock alone (e.g. during a slow GPFS worker read) must NOT block
+        // read-only pixel queries.
+        let _step_guard = bridge.step_lock.lock().await;
+        assert!(
+            bridge.config_swap_lock.try_read().is_ok(),
+            "config_swap_lock read must succeed while only step_lock is held"
+        );
+        // Holding config_swap_lock write (during temporary companion-config switch) MUST
+        // block read-only pixel queries until the active configuration is restored.
+        let swap_guard = bridge.config_swap_lock.write().await;
+        assert!(
+            bridge.config_swap_lock.try_read().is_err(),
+            "config_swap_lock read must wait while companion config swap is active"
+        );
+        drop(swap_guard);
+        assert!(
+            bridge.config_swap_lock.try_read().is_ok(),
+            "config_swap_lock read must proceed once active config is restored"
         );
     }
 }

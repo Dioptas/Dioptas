@@ -229,6 +229,11 @@ pub struct EuxfelSessionBridge {
     state: Mutex<BridgeState>,
     /// Serializes (worker frame write -> processor open_external_frame) and local file opens per WS session.
     pub step_lock: tokio::sync::Mutex<()>,
+    /// Held for writing only while `run_euxfel_step` temporarily selects a companion
+    /// configuration in `dioptas-processor`. Read-only config-dependent commands
+    /// (such as `pixel` hover) take a read guard so they never observe a companion
+    /// detector while staying unblocked during slow GPFS worker reads.
+    pub config_swap_lock: tokio::sync::RwLock<()>,
 }
 
 impl EuxfelSessionBridge {
@@ -248,6 +253,7 @@ impl EuxfelSessionBridge {
                 cache_seq: 0,
             }),
             step_lock: tokio::sync::Mutex::new(()),
+            config_swap_lock: tokio::sync::RwLock::new(()),
         }
     }
 

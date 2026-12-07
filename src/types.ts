@@ -424,7 +424,7 @@ export interface Response {
     value: number | null;
     twoTheta?: number;
     twoThetaResolution?: number;
-  };
+  } | null;
   nextRing?: number;
   noPeakFound?: boolean;
   levels?: [number, number] | null;

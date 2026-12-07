@@ -1603,14 +1603,24 @@ impl Session {
                 ));
             }
             "pixel" => {
-                let image = self.image.as_ref().ok_or("Open an image first.")?;
-                let x = finite(&args["x"], "x", 0.0, image.shape[1] as f64 - f64::EPSILON)?.floor()
-                    as usize;
-                let y = finite(&args["y"], "y", 0.0, image.shape[0] as f64 - f64::EPSILON)?.floor()
-                    as usize;
-                if x >= image.shape[1] || y >= image.shape[0] {
-                    return Err("Pixel is outside the detector.".into());
+                let x = args["x"]
+                    .as_f64()
+                    .filter(|v| v.is_finite() && *v >= 0.0)
+                    .ok_or("x must be finite and non-negative.")?;
+                let y = args["y"]
+                    .as_f64()
+                    .filter(|v| v.is_finite() && *v >= 0.0)
+                    .ok_or("y must be finite and non-negative.")?;
+                let Some(image) = self.image.as_ref() else {
+                    return Ok(Reply::metadata(json!({"ok":true,"pixel":null})));
+                };
+                let xf = x.floor();
+                let yf = y.floor();
+                if xf >= image.shape[1] as f64 || yf >= image.shape[0] as f64 {
+                    return Ok(Reply::metadata(json!({"ok":true,"pixel":null})));
                 }
+                let x = xf as usize;
+                let y = yf as usize;
                 let pixel = if args["source"] == "geometry" {
                     json!({"x":x,"y":y,"value":null})
                 } else {

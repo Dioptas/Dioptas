@@ -781,3 +781,55 @@ fn snapshots_carry_custom_action_inputs() {
             .ends_with("session.dio")
     );
 }
+
+#[test]
+fn pixel_returns_null_when_empty_or_out_of_bounds_and_rejects_negative_coordinates() {
+    let mut session = Session::new(root());
+    // Before any image is loaded, hover probes clear cleanly instead of failing.
+    let empty = call(&mut session, "pixel", json!({"x": 10, "y": 20}));
+    assert!(empty.result["pixel"].is_null());
+
+    let temp = tempfile::tempdir().unwrap();
+    let img = temp.path().join("small.npy");
+    npy(&img, &[8, 12], &[42.0; 96]);
+    call(&mut session, "open_image", json!({"path": img}));
+
+    let valid = call(&mut session, "pixel", json!({"x": 11.9, "y": 7.9}));
+    assert_eq!(valid.result["pixel"]["x"], 11);
+    assert_eq!(valid.result["pixel"]["y"], 7);
+    assert_eq!(valid.result["pixel"]["value"], 42.0);
+
+    let neg_zero = call(&mut session, "pixel", json!({"x": -0.0, "y": -0.0}));
+    assert_eq!(neg_zero.result["pixel"]["x"], 0);
+    assert_eq!(neg_zero.result["pixel"]["y"], 0);
+
+    for (x, y) in [(12.0, 0.0), (1664.0, 4.0), (0.0, 8.0), (1e30, 0.0)] {
+        let oob = call(&mut session, "pixel", json!({"x": x, "y": y}));
+        assert!(
+            oob.result["pixel"].is_null(),
+            "expected null pixel for out-of-bounds ({x}, {y}), got {}",
+            oob.result
+        );
+    }
+
+    let oob_geom = call(
+        &mut session,
+        "pixel",
+        json!({"x": 1664.0, "y": 4.0, "source": "geometry"}),
+    );
+    assert!(oob_geom.result["pixel"].is_null());
+
+    for invalid in [
+        json!({"x": -1, "y": 0}),
+        json!({"x": 0, "y": -1}),
+        json!({"x": "bad", "y": 0}),
+        json!({"y": 0}),
+    ] {
+        let bad = session.invoke(&request("pixel", invalid.clone()));
+        assert_eq!(
+            bad.result["ok"], false,
+            "expected error for invalid payload {invalid}, got {}",
+            bad.result
+        );
+    }
+}
