@@ -300,7 +300,7 @@ export interface CommandContracts {
   >;
   pixel: Spec<
     NativePayloadContracts["pixel"] & { raw?: boolean },
-    { pixel: NonNullable<Response["pixel"]> }
+    { pixel: NonNullable<Response["pixel"]> | null }
   >;
   image_levels: Spec<
     P.LevelsPayload & { source?: "detector" | "raw_detector" | "cake" },

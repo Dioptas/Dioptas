@@ -474,12 +474,26 @@ export function decodeRaster(raster: Raster): Float32Array | Uint8Array {
   return values;
 }
 
+function hasNonNegativeFinitePixelCoords(args: unknown): boolean {
+  if (!args || typeof args !== "object") return false;
+  const { x, y } = args as { x?: unknown; y?: unknown };
+  return (
+    typeof x === "number" &&
+    Number.isFinite(x) &&
+    x >= 0 &&
+    typeof y === "number" &&
+    Number.isFinite(y) &&
+    y >= 0
+  );
+}
+
 /** Compatibility-only expected misses from older workers. Keep normalization at the wire
  * boundary: the original error response is untouched and no stale fields leak
  * into the historical minimal success shape. */
 export function normalizeCompatibilityResult<C extends CommandName>(
   action: C,
   response: CommandResult<C>,
+  args?: unknown,
 ): CommandResult<C> {
   if (
     action === "pick_peak" &&
@@ -494,6 +508,16 @@ export function normalizeCompatibilityResult<C extends CommandName>(
     response.error === "Pixel outside SCXRD detector."
   )
     return { ok: true, scxrdPixel: null } as CommandResult<C>;
+  if (
+    action === "pixel" &&
+    !response.ok &&
+    hasNonNegativeFinitePixelCoords(args) &&
+    typeof response.error === "string" &&
+    (response.error === "Pixel is outside the detector." ||
+      response.error === "Open an image first." ||
+      /^[xy] must be finite and between 0 and /.test(response.error))
+  )
+    return { ok: true, pixel: null } as CommandResult<C>;
   return response;
 }
 
