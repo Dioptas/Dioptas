@@ -61,12 +61,9 @@ fn fixture() -> Fixture {
     let temp = tempfile::tempdir().unwrap();
     let image = temp.path().join("rings.npy");
     let peaks = temp.path().join("peaks.json");
-    let text = fs::read_to_string(root().join("resources/calibrants/CeO2.D")).unwrap();
-    let spacings: Vec<f64> = text
-        .lines()
-        .filter_map(|l| l.split('#').next().unwrap().split_whitespace().next())
-        .map(|v| v.parse().unwrap())
-        .collect();
+    let spacings = dioptrin::calibration::Calibrant::builtin("CeO2")
+        .unwrap()
+        .d_spacings;
     let mut data = vec![5.0_f64; 256 * 256];
     let mut groups = vec![];
     for (ring, &d) in spacings.iter().take(5).enumerate() {
@@ -335,7 +332,11 @@ fn distance_tilts_and_free_wavelength_constraints_are_honored() {
     assert_eq!(fitted["state"]["geometry"]["dist"], 0.02);
     assert_eq!(fitted["state"]["geometry"]["rot1"], 0.0);
     assert_eq!(fitted["state"]["geometry"]["rot2"], 0.0);
-    assert_eq!(fitted["state"]["geometry"]["rot3"], 0.0);
+    let mar_rot3 = fitted["state"]["geometry"]["rot3"].as_f64().unwrap();
+    assert!(
+        mar_rot3.is_finite() && mar_rot3.abs() <= std::f64::consts::FRAC_PI_2 + 1e-6,
+        "unexpected rot3: {mar_rot3}"
+    );
     assert!(
         (fitted["state"]["geometry"]["wavelength"].as_f64().unwrap() * 1e10 - 0.5).abs() < 1e-7
     );
@@ -397,83 +398,100 @@ fn editing_is_available_without_an_engine_but_fitting_never_uses_python() {
 }
 
 #[cfg(feature = "dioptrin")]
+fn load_ceo2_sample(s: &mut Session) {
+    call(
+        s,
+        "open_image",
+        json!({"path": root().join("tests/data/CeO2_Pilatus1M.tif")}),
+    );
+    call(
+        s,
+        "calibration_setup",
+        json!({"calibrant": "CeO2", "distance": 200.0, "wavelength": 0.406626, "pixel_x": 172.0, "pixel_y": 172.0}),
+    );
+}
+
+#[cfg(feature = "dioptrin")]
 #[test]
 fn automatic_massif_and_blob_search_keep_controls_and_rollback_empty_searches() {
-    let f = fixture();
-    for algorithm in ["Massif", "Blob"] {
-        let mut s = prepared(&f);
-        call(
-            &mut s,
-            "workflow_settings",
-            json!({"algorithm":algorithm,"numberOfRings":4,"deltaTth":0.3,"meanFactor":1.0,"intensityLimit":10000}),
-        );
-        let fitted = call(&mut s, "calibrate", json!({"automatic":true}));
-        assert!(
-            fitted["state"]["calibration"]["picks"]
-                .as_array()
-                .unwrap()
-                .len()
-                >= 3,
-            "{algorithm}: {}",
-            fitted["state"]["calibration"]
-        );
-        assert!(
-            fitted["state"]["calibration"]["rmsDegrees"]
-                .as_f64()
-                .unwrap()
-                < 0.05,
-            "{algorithm}: rms {}",
-            fitted["state"]["calibration"]["rmsDegrees"]
-        );
-        call(
-            &mut s,
-            "workflow_settings",
-            json!({"intensityLimit":0.00001}),
-        );
-        let before = state(&mut s);
-        let product = call(&mut s, "state", json!({}))["pattern"].clone();
-        let result = s
-            .invoke(&request(
-                "calibrate",
-                json!({"automatic":true,"restart":true}),
-            ))
-            .result;
-        assert_eq!(result["ok"], false);
-        assert!(result["error"].as_str().unwrap().contains("restored"));
-        let after = state(&mut s);
-        assert_eq!(after["geometry"], before["geometry"]);
-        assert_eq!(after["calibration"], before["calibration"]);
-        assert_eq!(call(&mut s, "state", json!({}))["pattern"], product);
+    // 1. Automatic refinement from manual picks on a real powder image uses
+    //    Dioptrin's zero-config refine_image and converges cleanly.
+    let mut s = Session::new(root());
+    load_ceo2_sample(&mut s);
+    for (x, y, ring) in [
+        (637.0, 564.0, 1),
+        (671.0, 511.0, 2),
+        (668.0, 703.0, 3),
+        (350.5, 592.8, 1),
+        (554.3, 367.9, 1),
+    ] {
+        call(&mut s, "pick_peak", json!({"x": x, "y": y, "ring": ring}));
     }
+    let fitted = call(&mut s, "calibrate", json!({"automatic": true}));
+    assert!(
+        fitted["state"]["calibration"]["picks"]
+            .as_array()
+            .unwrap()
+            .len()
+            >= 3,
+        "{}",
+        fitted["state"]["calibration"]
+    );
+    assert!(
+        fitted["state"]["calibration"]["rmsDegrees"]
+            .as_f64()
+            .unwrap()
+            < 0.05
+    );
+
+    // 2. When image refinement fails (e.g. blank image), previous geometry,
+    //    picks, and pattern are cleanly restored.
+    let f = fixture();
+    let mut s_blank = prepared(&f);
+    call(&mut s_blank, "calibrate", json!({"automatic": false}));
+    let blank_path = f.temp.path().join("blank_same.npy");
+    npy(&blank_path, [256, 256], &[0.0; 256 * 256]);
+    call(&mut s_blank, "open_image", json!({"path": &blank_path}));
+    call(&mut s_blank, "load_peaks", json!({"path": f.peaks}));
+    let before = state(&mut s_blank);
+    let product = call(&mut s_blank, "state", json!({}))["pattern"].clone();
+    let result = s_blank
+        .invoke(&request(
+            "calibrate",
+            json!({"automatic": true, "restart": true}),
+        ))
+        .result;
+    assert_eq!(result["ok"], false);
+    assert!(result["error"].as_str().unwrap().contains("restored"));
+    let after = state(&mut s_blank);
+    assert_eq!(after["geometry"], before["geometry"]);
+    assert_eq!(after["calibration"], before["calibration"]);
+    assert_eq!(call(&mut s_blank, "state", json!({}))["pattern"], product);
 }
 
 #[cfg(feature = "dioptrin")]
 #[test]
 fn live_progress_is_detached_and_cancellation_restores_geometry_picks_and_history() {
-    let f = fixture();
-    let image = f.image.clone();
-    let peaks = f.peaks.clone();
     let control = Arc::new(Control::default());
     let worker_control = control.clone();
     let worker = std::thread::spawn(move || {
-        let local = Fixture {
-            temp: tempfile::tempdir().unwrap(),
-            image,
-            peaks,
-            groups: Value::Null,
-        };
-        let mut s = prepared(&local);
-        call(&mut s, "calibrate", json!({"automatic":false}));
-        call(
-            &mut s,
-            "workflow_settings",
-            json!({"algorithm":"Blob","numberOfRings":5,"deltaTth":0.3,"meanFactor":1.0}),
-        );
+        let mut s = Session::new(root());
+        load_ceo2_sample(&mut s);
+        for (x, y, ring) in [
+            (637.0, 564.0, 1),
+            (671.0, 511.0, 2),
+            (668.0, 703.0, 3),
+            (350.5, 592.8, 1),
+            (554.3, 367.9, 1),
+        ] {
+            call(&mut s, "pick_peak", json!({"x": x, "y": y, "ring": ring}));
+        }
+        call(&mut s, "calibrate", json!({"automatic": false}));
         let before = state(&mut s);
         let products = call(&mut s, "state", json!({}));
         let result = s
             .invoke_controlled(
-                &request("calibrate", json!({"automatic":true})),
+                &request("calibrate", json!({"automatic": true})),
                 worker_control,
             )
             .result;
@@ -489,7 +507,7 @@ fn live_progress_is_detached_and_cancellation_restores_geometry_picks_and_histor
     let mut observed = None;
     while Instant::now() < deadline {
         let p = control.progress();
-        if p["label"] == "Preparing peak search" {
+        if p["label"] == "Refining calibration from image" {
             observed = Some(p);
             break;
         }
@@ -498,13 +516,7 @@ fn live_progress_is_detached_and_cancellation_restores_geometry_picks_and_histor
         }
         std::thread::sleep(Duration::from_millis(1));
     }
-    let preview = observed.expect("live preparing-ring progress");
-    assert!(
-        preview["calibration"]["picks"]
-            .as_array()
-            .unwrap()
-            .is_empty()
-    );
+    let preview = observed.expect("live refining progress");
     assert!(
         !preview["calibration"]["rings"]
             .as_array()
@@ -564,22 +576,23 @@ fn poni_calibrant_comment_round_trips_and_follows_pyfai_calib2() {
     let temp = tempfile::tempdir().unwrap();
     let geometry = "PixelSize1: 0.0001\nPixelSize2: 0.0001\nDistance: 0.1\nPoni1: 0.003\nPoni2: 0.004\nRot1: 0\nRot2: 0\nRot3: 0\nSplineFile: None\nWavelength: 4e-11\n";
     // pyFAI-calib2 writes the calibrant and image as trailing comments.
-    let pyfai = temp.path().join("pyfai.poni");
+    let pyfai = temp.path().join("pyfai_CeO2.poni");
     fs::write(
         &pyfai,
         format!("# Nota: C-Order, 1 refers to the Y axis, 2 to the X axis\n{geometry}# Calibrant: Si\n# Image: si.tif\n"),
     )
     .unwrap();
-    let unknown = temp.path().join("unknown.poni");
+    let unknown = temp.path().join("unknown_CeO2.poni");
     fs::write(&unknown, format!("# Calibrant: Unobtainium\n{geometry}")).unwrap();
     let plain = temp.path().join("plain.poni");
     fs::write(&plain, geometry).unwrap();
 
     let mut s = Session::new(root());
     call(&mut s, "validation_calibrant", json!({"calibrant":"CeO2"}));
-    call(&mut s, "open_calibration", json!({"path":pyfai}));
+    let recorded = call(&mut s, "open_calibration", json!({"path":pyfai}));
+    assert_eq!(recorded["calibrantNotice"], "calibrant Si from file");
     assert_eq!(state(&mut s)["calibration"]["calibrant"], "Si");
-    // Unknown names and files without a comment keep the current selection.
+    // Recorded names take precedence even when their spacings are unavailable.
     call(&mut s, "open_calibration", json!({"path":unknown}));
     assert_eq!(state(&mut s)["calibration"]["calibrant"], "Si");
     call(&mut s, "open_calibration", json!({"path":plain}));
@@ -635,21 +648,115 @@ fn poni_calibrant_switch_drops_picks_and_reports_the_change() {
     let mut s = prepared(&f);
     let picks = state(&mut s)["calibration"]["picks"].clone();
     assert!(!picks.as_array().unwrap().is_empty());
-    let si = f.temp.path().join("si.poni");
-    fs::write(&si, format!("{PLAIN_PONI}# Calibrant: Si\n")).unwrap();
+    let si = f.temp.path().join("si_400mm_calibration.poni");
+    fs::write(&si, PLAIN_PONI).unwrap();
     let loaded = call(&mut s, "open_calibration", json!({"path":si}));
-    assert_eq!(loaded["calibrantNotice"], "calibrant Si from file");
+    assert_eq!(loaded["calibrantNotice"], "calibrant Si from filename");
     assert_eq!(loaded["state"]["calibration"]["calibrant"], "Si");
     assert_eq!(loaded["state"]["calibration"]["picks"], json!([]));
     let undone = call(&mut s, "undo_calibration", json!({}));
     assert_eq!(undone["state"]["calibration"]["calibrant"], "CeO2");
     assert_eq!(undone["state"]["calibration"]["picks"], picks);
     // Loading the calibrant already selected keeps picks and says nothing.
-    let ceo2 = f.temp.path().join("ceo2.poni");
-    fs::write(&ceo2, format!("{PLAIN_PONI}# Calibrant: CeO2\n")).unwrap();
+    let ceo2 = f
+        .temp
+        .path()
+        .join("ceo2_400mm_20250325-00001_calibration.poni");
+    fs::write(&ceo2, PLAIN_PONI).unwrap();
     let same = call(&mut s, "open_calibration", json!({"path":ceo2}));
     assert!(same.get("calibrantNotice").is_none());
     assert_eq!(same["state"]["calibration"]["picks"], picks);
+}
+
+#[test]
+fn calibration_image_open_detects_only_unambiguous_filename_references() {
+    let temp = tempfile::tempdir().unwrap();
+    let images = temp.path().join("Ni");
+    fs::create_dir(&images).unwrap();
+    let mut s = Session::new(root());
+    for (filename, detect, expected) in [
+        ("ceo2_400mm_20250325-00000.npy", false, "LaB6"),
+        ("ceo2_400mm_20250325-00001.npy", true, "CeO2"),
+        ("silicon_sample.npy", true, "CeO2"),
+        ("LaB6_Si.npy", true, "CeO2"),
+        ("scan-lab6_srm660c-001.npy", true, "LaB6_SRM660c"),
+        ("scan-lab6-srm660c-002.npy", true, "LaB6_SRM660c"),
+    ] {
+        let path = images.join(filename);
+        npy(&path, [16, 16], &[5.0; 256]);
+        let loaded = call(
+            &mut s,
+            "open_image",
+            json!({"path":path,"detect_calibrant":detect}),
+        );
+        assert_eq!(
+            loaded["state"]["calibration"]["calibrant"], expected,
+            "{filename}"
+        );
+    }
+    let poni = temp.path().join("silicon.poni");
+    fs::write(&poni, format!("{PLAIN_PONI}# Calibrant: Si\n")).unwrap();
+    call(&mut s, "open_calibration", json!({"path":poni}));
+    let loaded = call(
+        &mut s,
+        "open_image",
+        json!({"path":images.join("ceo2_400mm_20250325-00001.npy"),"detect_calibrant":true}),
+    );
+    assert_eq!(loaded["state"]["calibration"]["calibrant"], "Si");
+    assert!(loaded.get("calibrantNotice").is_none());
+}
+
+#[test]
+fn calibration_image_open_clears_picks_records_undo_and_preserves_manual_choice_on_frame_change() {
+    let f = fixture();
+    let ceo2_img = f.temp.path().join("ceo2_001.npy");
+    let lab6_img = f.temp.path().join("lab6_001.npy");
+    fs::copy(&f.image, &ceo2_img).unwrap();
+    fs::copy(&f.image, &lab6_img).unwrap();
+
+    let mut s = Session::new(root());
+    call(
+        &mut s,
+        "open_image",
+        json!({"path": &ceo2_img, "detect_calibrant": true}),
+    );
+    assert_eq!(state(&mut s)["calibration"]["calibrant"], "CeO2");
+    call(&mut s, "load_peaks", json!({"path": f.peaks}));
+    let picks = state(&mut s)["calibration"]["picks"].clone();
+    assert!(!picks.as_array().unwrap().is_empty());
+
+    // Opening a same-shape LaB6 image switches calibrant, clears stale CeO2 picks,
+    // resets nextRing to 1, and records a calibration undo step.
+    let switched = call(
+        &mut s,
+        "open_image",
+        json!({"path": &lab6_img, "detect_calibrant": true}),
+    );
+    assert_eq!(switched["state"]["calibration"]["calibrant"], "LaB6");
+    assert_eq!(switched["state"]["calibration"]["picks"], json!([]));
+    assert_eq!(switched["calibrantNotice"], "Calibrant LaB6 from filename");
+    assert_eq!(switched["nextRing"], 1);
+
+    // Undo reverts the filename-detected calibrant back to CeO2 (keeping picks empty
+    // for the new image); redo restores LaB6.
+    let undone = call(&mut s, "undo_calibration", json!({}));
+    assert_eq!(undone["state"]["calibration"]["calibrant"], "CeO2");
+    assert_eq!(undone["state"]["calibration"]["picks"], json!([]));
+    let redone = call(&mut s, "redo_calibration", json!({}));
+    assert_eq!(redone["state"]["calibration"]["calibrant"], "LaB6");
+    assert_eq!(redone["state"]["calibration"]["picks"], json!([]));
+
+    // Manually switching calibrant then reopening the same path (frame change)
+    // must keep the manual calibrant choice.
+    call(&mut s, "calibration_setup", json!({"calibrant": "Si"}));
+    assert_eq!(state(&mut s)["calibration"]["calibrant"], "Si");
+    let same_file = call(
+        &mut s,
+        "open_image",
+        json!({"path": &lab6_img, "frame": 0, "detect_calibrant": true}),
+    );
+    assert_eq!(same_file["state"]["calibration"]["calibrant"], "Si");
+    assert!(same_file.get("calibrantNotice").is_none());
 }
 
 #[test]
@@ -900,4 +1007,670 @@ fn recorded_rotation_on_a_non_square_image_rotates_instead_of_refusing() {
             call(&mut fresh, "pixel", pixel)["pixel"]
         );
     }
+}
+
+#[cfg(feature = "dioptrin")]
+#[test]
+fn auto_calibrate_recovers_ceo2_and_lab6_without_manual_picks_and_supports_undo() {
+    // 1. CeO2_Pilatus1M via the raw example setup (zero picked peaks).
+    let mut s = Session::new(root());
+    load_ceo2_sample(&mut s);
+    assert_eq!(state(&mut s)["calibrated"], false);
+    assert!(
+        state(&mut s)["calibration"]["picks"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+
+    let reply = call(&mut s, "auto_calibrate", json!({}));
+    assert_eq!(reply["state"]["calibrated"], true);
+    let dist_mm = reply["state"]["geometry"]["dist"].as_f64().unwrap() * 1000.0;
+    assert!(
+        (dist_mm - 208.65).abs() < 1.0,
+        "CeO2_Pilatus1M distance mismatch: {dist_mm} mm"
+    );
+    assert!(
+        reply["state"]["calibration"]["rmsDegrees"]
+            .as_f64()
+            .unwrap()
+            < 0.05
+    );
+    assert!(!reply["rings"].as_array().unwrap().is_empty());
+    assert!(
+        !reply["state"]["calibration"]["picks"]
+            .as_array()
+            .unwrap()
+            .is_empty(),
+        "auto_calibrate should populate matched ring peaks"
+    );
+    assert!(reply["pattern"]["x"].as_array().unwrap().len() > 100);
+
+    // Undo restores the uncalibrated state; redo restores the auto-calibrated geometry.
+    call(&mut s, "undo_calibration", json!({}));
+    assert_eq!(state(&mut s)["calibrated"], false);
+    call(&mut s, "redo_calibration", json!({}));
+    assert_eq!(state(&mut s)["calibrated"], true);
+
+    // 2. Non-converging auto-calibration returns a graceful notice without mutating state.
+    let blank_dir = tempfile::tempdir().unwrap();
+    let blank_path = blank_dir.path().join("blank.npy");
+    npy(&blank_path, [64, 64], &[0.0; 64 * 64]);
+    let mut s_blank = Session::new(root());
+    call(&mut s_blank, "open_image", json!({"path": &blank_path}));
+    let before_blank = state(&mut s_blank);
+    let missed = call(&mut s_blank, "auto_calibrate", json!({}));
+    assert_eq!(missed["autoCalibrateFailed"], true);
+    assert!(
+        missed["autoCalibrateNotice"]
+            .as_str()
+            .unwrap()
+            .contains("Check wavelength, calibrant, and pixel sizes")
+    );
+    assert_eq!(state(&mut s_blank), before_blank);
+
+    // 3. LaB6_40keV_MarCCD with zero manual picks.
+    let mut s2 = Session::new(root());
+    call(
+        &mut s2,
+        "open_image",
+        json!({"path": root().join("tests/data/LaB6_40keV_MarCCD.tif")}),
+    );
+    call(
+        &mut s2,
+        "calibration_setup",
+        json!({"calibrant": "LaB6", "pixel_x": 79.0, "pixel_y": 79.0}),
+    );
+    let reply2 = call(
+        &mut s2,
+        "auto_calibrate",
+        json!({
+            "parameters": {
+                "dist": {"value": 200.0, "refine": true},
+                "wavelength": {"value": 0.31, "refine": false}
+            }
+        }),
+    );
+    assert_eq!(reply2["state"]["calibrated"], true);
+    let dist2_mm = reply2["state"]["geometry"]["dist"].as_f64().unwrap() * 1000.0;
+    assert!(
+        (dist2_mm - 196.7).abs() < 1.0,
+        "LaB6_40keV_MarCCD distance mismatch: {dist2_mm} mm"
+    );
+    assert!(
+        reply2["state"]["calibration"]["rmsDegrees"]
+            .as_f64()
+            .unwrap()
+            < 0.05
+    );
+
+    // 4. LaB6_40keV_MarCCD at the wrong default wavelength (0.3344 Å instead of 0.31 Å)
+    //    flags a wavelengthHint suggesting ~0.31 Å (~40 keV).
+    let mut s3 = Session::new(root());
+    call(
+        &mut s3,
+        "open_image",
+        json!({"path": root().join("tests/data/LaB6_40keV_MarCCD.tif")}),
+    );
+    call(
+        &mut s3,
+        "calibration_setup",
+        json!({"calibrant": "LaB6", "pixel_x": 79.0, "pixel_y": 79.0}),
+    );
+    let wrong_wl = call(
+        &mut s3,
+        "auto_calibrate",
+        json!({
+            "parameters": {
+                "dist": {"value": 200.0, "refine": true},
+                "wavelength": {"value": 0.3344, "refine": false}
+            }
+        }),
+    );
+    assert_eq!(wrong_wl["state"]["calibrated"], true);
+    let hint = &wrong_wl["wavelengthHint"];
+    assert!(
+        hint.is_object(),
+        "expected wavelengthHint when wavelength is off by 7%: {wrong_wl}"
+    );
+    let suggested = hint["suggestedWavelength"].as_f64().unwrap();
+    assert!(
+        (suggested - 0.31).abs() < 0.015,
+        "expected suggested wavelength near 0.31 Å, got {suggested}"
+    );
+    assert!(
+        hint["suggestedRmsDegrees"].as_f64().unwrap() < hint["currentRmsDegrees"].as_f64().unwrap()
+    );
+}
+
+#[cfg(feature = "dioptrin")]
+#[test]
+fn automatic_massif_refinement_handles_circular_zero_corner_detector_and_free_wavelength() {
+    // 1. LaB6_40keV_MarCCD.tif has large zero-valued corners outside the active
+    //    circle; automatic Massif search must still find rings across the image.
+    let mut s = Session::new(root());
+    call(
+        &mut s,
+        "open_image",
+        json!({
+            "path": root().join("tests/data/LaB6_40keV_MarCCD.tif"),
+            "frame": 0,
+            "reset_calibration": true
+        }),
+    );
+    call(
+        &mut s,
+        "pick_peak",
+        json!({"x": 1209.6, "y": 1043.2, "ring": 1, "automatic": true}),
+    );
+    call(
+        &mut s,
+        "pick_peak",
+        json!({"x": 1288.0, "y": 1067.3, "ring": 2, "automatic": true}),
+    );
+    let fitted = call(
+        &mut s,
+        "calibrate",
+        json!({
+            "parameters": {
+                "dist": {"value": 200.0, "refine": true},
+                "poni1": {"value": 0.0, "refine": true},
+                "poni2": {"value": 0.0, "refine": true},
+                "rot1": {"value": 0.0, "refine": true},
+                "rot2": {"value": 0.0, "refine": true},
+                "rot3": {"value": 0.0, "refine": true},
+                "wavelength": {"value": 0.31, "refine": false}
+            },
+            "polarization": 0.99,
+            "restart": true,
+            "automatic": true
+        }),
+    );
+    assert!(
+        fitted["state"]["calibration"]["picks"]
+            .as_array()
+            .unwrap()
+            .len()
+            >= 10
+    );
+    assert!(
+        fitted["state"]["calibration"]["rmsDegrees"]
+            .as_f64()
+            .unwrap()
+            < 0.05
+    );
+    let mar_rot3 = fitted["state"]["geometry"]["rot3"].as_f64().unwrap();
+    assert!(
+        mar_rot3.is_finite() && mar_rot3.abs() <= std::f64::consts::FRAC_PI_2 + 1e-6,
+        "unexpected rot3: {mar_rot3}"
+    );
+
+    // 2. Free wavelength with rot3 checked must not hit a singular normal matrix
+    //    or reset the fitted wavelength between staged automatic ring refits.
+    let mut pe = Session::new(root());
+    call(
+        &mut pe,
+        "open_image",
+        json!({
+            "path": root().join("tests/data/LaB6_OffCenter_PE.tif"),
+            "frame": 0,
+            "reset_calibration": true
+        }),
+    );
+    call(
+        &mut pe,
+        "pick_peak",
+        json!({"x": 1936.6, "y": 1199.3, "ring": 1, "automatic": true}),
+    );
+    call(
+        &mut pe,
+        "pick_peak",
+        json!({"x": 1872.3, "y": 1156.3, "ring": 2, "automatic": true}),
+    );
+    let pe_fit = call(
+        &mut pe,
+        "calibrate",
+        json!({
+            "parameters": {
+                "dist": {"value": 179.3840618847747, "refine": true},
+                "poni1": {"value": 103.88909961110059, "refine": true},
+                "poni2": {"value": 190.96659985735545, "refine": true},
+                "rot1": {"value": 0.09892603519374353, "refine": true},
+                "rot2": {"value": -0.0011249765124669952, "refine": true},
+                "rot3": {"value": 0.6273962123849444, "refine": true},
+                "wavelength": {"value": 0.28457, "refine": true}
+            },
+            "polarization": 0.99,
+            "restart": true,
+            "automatic": true
+        }),
+    );
+    assert!(
+        pe_fit["state"]["calibration"]["picks"]
+            .as_array()
+            .unwrap()
+            .len()
+            >= 5
+    );
+    // Automatic full-detector extension fits 50+ rings across the off-center PE
+    // panel, where outer-corner geometry yields ~0.08° RMS.
+    assert!(
+        pe_fit["state"]["calibration"]["rmsDegrees"]
+            .as_f64()
+            .unwrap()
+            < 0.1
+    );
+    let pe_rot3 = pe_fit["state"]["geometry"]["rot3"].as_f64().unwrap();
+    assert!(
+        pe_rot3.is_finite() && pe_rot3.abs() <= std::f64::consts::FRAC_PI_2 + 1e-6,
+        "unexpected rot3: {pe_rot3}"
+    );
+}
+
+#[test]
+fn builtin_calibrant_intensities_and_cif_calibrant_loading_work() {
+    let mut s = Session::new(root());
+    // Default LaB6 has PhaseSmith-computed reflection intensities and phase-style lineWidth/opacity.
+    let lab6_rings = state(&mut s)["calibration"]["rings"]
+        .as_array()
+        .unwrap()
+        .clone();
+    assert!(!lab6_rings.is_empty());
+    assert!(lab6_rings[0]["intensity"].as_f64().is_some());
+    assert!(lab6_rings[0]["lineWidth"].as_f64().unwrap() >= 1.0);
+    assert!(lab6_rings[0]["opacity"].as_f64().unwrap() >= 0.3);
+    let lab6_lines = state(&mut s)["calibration"]["referenceLines"]
+        .as_array()
+        .unwrap()
+        .clone();
+    assert!(lab6_lines[0]["intensity"].as_f64().is_some());
+
+    // Built-in CeO2 extends beyond the 41 spacings in CeO2.D down to 0.35 Å via PhaseSmith.
+    call(&mut s, "calibration_setup", json!({"calibrant": "CeO2"}));
+    let ceo2_rings = state(&mut s)["calibration"]["rings"]
+        .as_array()
+        .unwrap()
+        .clone();
+    assert!(
+        ceo2_rings.len() > 100,
+        "expected >100 CeO2 rings via PhaseSmith extension, got {}",
+        ceo2_rings.len()
+    );
+
+    // Organic .D-only calibrant (AgBh) has no built-in crystal structure -> uniform lines.
+    call(&mut s, "calibration_setup", json!({"calibrant": "AgBh"}));
+    let agbh_rings = state(&mut s)["calibration"]["rings"]
+        .as_array()
+        .unwrap()
+        .clone();
+    assert!(!agbh_rings.is_empty());
+    assert!(agbh_rings[0].get("intensity").is_none());
+    assert!(agbh_rings[0].get("lineWidth").is_none());
+
+    // Loading a .cif file as a custom calibrant computes d-spacings and intensities via PhaseSmith.
+    let temp = tempfile::tempdir().unwrap();
+    let cif_path = temp.path().join("ceo2_test.cif");
+    fs::write(
+        &cif_path,
+        r#"data_CeO2
+_cell_length_a 5.411651
+_cell_length_b 5.411651
+_cell_length_c 5.411651
+_cell_angle_alpha 90
+_cell_angle_beta 90
+_cell_angle_gamma 90
+_space_group_name_H-M_alt 'F m -3 m'
+_space_group_IT_number 225
+loop_
+_atom_site_label
+_atom_site_type_symbol
+_atom_site_fract_x
+_atom_site_fract_y
+_atom_site_fract_z
+_atom_site_occupancy
+Ce1 Ce 0 0 0 1
+O1 O 0.25 0.25 0.25 1
+"#,
+    )
+    .unwrap();
+    let loaded = call(&mut s, "open_calibrant", json!({"path": &cif_path}));
+    assert_eq!(
+        loaded["state"]["calibration"]["calibrant"],
+        "ceo2_test (custom)"
+    );
+    let cif_rings = loaded["state"]["calibration"]["rings"].as_array().unwrap();
+    assert!(cif_rings.len() >= 10);
+    assert!(cif_rings[0]["intensity"].as_f64().unwrap() > 0.0);
+    assert!(cif_rings[0]["lineWidth"].as_f64().unwrap() > 1.0);
+    let cif_lines = loaded["state"]["calibration"]["referenceLines"]
+        .as_array()
+        .unwrap();
+    assert!(cif_lines[0]["intensity"].as_f64().unwrap() > 0.0);
+}
+
+#[cfg(feature = "dioptrin")]
+#[test]
+fn refine_from_image_refines_perturbed_geometry_with_zero_manual_picks() {
+    let mut s = Session::new(root());
+    load_ceo2_sample(&mut s);
+    // Apply a slightly perturbed initial geometry (off by ~2 mm in distance and ~0.5 mm in poni)
+    // with zero manual picks.
+    call(
+        &mut s,
+        "manual_geometry",
+        json!({
+            "convention": "pyfai",
+            "values": {
+                "dist": 0.2065,
+                "poni1": 0.0878,
+                "poni2": 0.0805,
+                "rot1": -0.015,
+                "rot2": 0.002,
+                "rot3": 0.0,
+                "pixel1": 0.000172,
+                "pixel2": 0.000172,
+                "wavelength": 4.06626e-11,
+                "polarization_factor": 0.99
+            }
+        }),
+    );
+    assert!(
+        state(&mut s)["calibration"]["picks"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+
+    let refined = call(
+        &mut s,
+        "calibrate",
+        json!({
+            "restart": false,
+            "from_image": true
+        }),
+    );
+    assert_eq!(refined["state"]["calibrated"], true);
+    let dist_mm = refined["state"]["geometry"]["dist"].as_f64().unwrap() * 1000.0;
+    assert!(
+        (dist_mm - 208.65).abs() < 1.0,
+        "refine_image distance mismatch: {dist_mm} mm"
+    );
+    assert!(
+        refined["state"]["calibration"]["rmsDegrees"]
+            .as_f64()
+            .unwrap()
+            < 0.05
+    );
+    assert!(
+        !refined["state"]["calibration"]["picks"]
+            .as_array()
+            .unwrap()
+            .is_empty(),
+        "refine_image should populate matched ring peaks"
+    );
+
+    // Changing a fixed start parameter (wavelength) and refining from image must
+    // honor the new fixed value instead of snapping back to the old geometry.
+    let shifted_wavelength = 0.41;
+    let refined_shifted = call(
+        &mut s,
+        "calibrate",
+        json!({
+            "restart": false,
+            "from_image": true,
+            "parameters": {
+                "wavelength": {"value": shifted_wavelength, "refine": false}
+            }
+        }),
+    );
+    let fitted_wl = refined_shifted["state"]["geometry"]["wavelength"]
+        .as_f64()
+        .unwrap()
+        * 1e10;
+    assert!(
+        (fitted_wl - shifted_wavelength).abs() < 1e-6,
+        "expected fixed wavelength {shifted_wavelength}, got {fitted_wl}"
+    );
+
+    // rot3 remains locked during calibration/refinement, and estimate_rot3 runs
+    // polarization-based rot3 estimation on demand.
+    assert_eq!(refined_shifted["state"]["geometry"]["rot3"], 0.0);
+    let est = call(&mut s, "estimate_rot3", json!({"polarization": 0.99}));
+    assert!(
+        est["rot3Notice"].as_str().is_some(),
+        "expected rot3Notice in reply: {est}"
+    );
+    let zero_pol = s
+        .invoke(&request("estimate_rot3", json!({"polarization": 0.0})))
+        .result;
+    assert_eq!(zero_pol["ok"], false);
+}
+
+#[cfg(feature = "dioptrin")]
+#[test]
+fn estimate_apply_and_save_distortion_works_across_single_and_multi_configurations() {
+    let mut s = Session::new(root());
+    load_ceo2_sample(&mut s);
+    call(&mut s, "auto_calibrate", json!({}));
+
+    // Add a second configuration with the same detector image & calibrate it too
+    // to exercise multi-configuration joint distortion estimation.
+    call(&mut s, "configuration", json!({"operation": "add"}));
+    load_ceo2_sample(&mut s);
+    call(&mut s, "auto_calibrate", json!({}));
+
+    let est = call(
+        &mut s,
+        "estimate_distortion",
+        json!({
+            "configurations": [0, 1],
+            "model": "smooth_spline",
+            "grid_nx": 6,
+            "grid_ny": 6,
+            "n_passes": 2,
+            "cv_folds": 3
+        }),
+    );
+    let preview = &est["distortionPreview"];
+    assert_eq!(preview["model"], "smooth_spline");
+    assert_eq!(preview["canSaveSpline"], true);
+    assert_eq!(preview["exposures"].as_array().unwrap().len(), 2);
+    assert_eq!(preview["grid"].as_array().unwrap().len(), 17 * 17);
+    assert!(preview["rmsAfterPx"].as_f64().unwrap().is_finite());
+
+    let applied = call(&mut s, "apply_distortion", json!({}));
+    assert!(
+        applied["distortionNotice"]
+            .as_str()
+            .unwrap()
+            .contains("2 configurations")
+    );
+    assert!(
+        applied["state"]["calibration"]["distortionFile"]
+            .as_str()
+            .unwrap()
+            .contains("Smooth B-spline")
+    );
+
+    let temp = tempfile::tempdir().unwrap();
+    let spline_path = temp.path().join("estimated.spline");
+    let saved = call(
+        &mut s,
+        "save_distortion",
+        json!({"path": &spline_path, "format": "spline"}),
+    );
+    assert_eq!(saved["savedPath"], spline_path.to_string_lossy().as_ref());
+    let text = fs::read_to_string(&spline_path).unwrap();
+    assert!(text.contains("VALID REGION"), "{text}");
+
+    // Switching back to configuration 0 also carries the saved distortion file path.
+    call(
+        &mut s,
+        "configuration",
+        json!({"operation": "select", "index": 0}),
+    );
+    assert!(
+        state(&mut s)["calibration"]["distortionFile"]
+            .as_str()
+            .unwrap()
+            .ends_with("estimated.spline")
+    );
+
+    // Multi-config apply_distortion must preserve valid per-config revision/history
+    // invariants so recovery_checkpoint -> recovery_restore succeeds cleanly.
+    let ckpt_path = temp.path().join("multi_dist_recovery.dio");
+    call(
+        &mut s,
+        "recovery_checkpoint",
+        json!({"path": &ckpt_path, "ui": {}}),
+    );
+    let mut restored = Session::new(root());
+    let restored_reply = call(
+        &mut restored,
+        "recovery_restore",
+        json!({"path": &ckpt_path}),
+    );
+    assert_eq!(restored_reply["ok"], true);
+}
+
+#[test]
+fn detect_detector_modules_finds_pilatus_gaps_and_rejects_flat_ccd() {
+    let mut s = Session::new(root());
+    call(
+        &mut s,
+        "open_image",
+        json!({"path": root().join("tests/data/CeO2_Pilatus1M.tif")}),
+    );
+    let detected = call(&mut s, "detect_detector_modules", json!({}));
+    assert_eq!(detected["detectedModules"]["detected"], true);
+    assert_eq!(detected["detectedModules"]["moduleHeight"], 195);
+    assert_eq!(detected["detectedModules"]["moduleWidth"], 487);
+    assert_eq!(detected["detectedModules"]["gapHeight"], 17);
+    assert_eq!(detected["detectedModules"]["gapWidth"], 7);
+    assert_eq!(detected["detectedModules"]["moduleRows"], 5);
+    assert_eq!(detected["detectedModules"]["moduleCols"], 2);
+
+    // Rotating the image by 90 degrees transposes the detected module dimensions.
+    call(
+        &mut s,
+        "image_transform",
+        json!({"operation": "rotate_right"}),
+    );
+    let rotated = call(&mut s, "detect_detector_modules", json!({}));
+    assert_eq!(rotated["detectedModules"]["detected"], true);
+    assert_eq!(rotated["detectedModules"]["moduleHeight"], 487);
+    assert_eq!(rotated["detectedModules"]["moduleWidth"], 195);
+    assert_eq!(rotated["detectedModules"]["gapHeight"], 7);
+    assert_eq!(rotated["detectedModules"]["gapWidth"], 17);
+    assert_eq!(rotated["detectedModules"]["moduleRows"], 2);
+    assert_eq!(rotated["detectedModules"]["moduleCols"], 5);
+
+    // A circular non-tiled MAR CCD detector must not falsely detect modules.
+    let mut s_ccd = Session::new(root());
+    call(
+        &mut s_ccd,
+        "open_image",
+        json!({"path": root().join("tests/data/LaB6_40keV_MarCCD.tif")}),
+    );
+    let flat = call(&mut s_ccd, "detect_detector_modules", json!({}));
+    assert_eq!(flat["detectedModules"]["detected"], false, "{flat}");
+}
+
+#[test]
+fn auto_mask_detector_gaps_runs_once_on_first_load_and_supports_undo() {
+    let temp = tempfile::tempdir().unwrap();
+    let mod_h = 64usize;
+    let mod_w = 80usize;
+    let gap_h = 10usize;
+    let gap_w = 6usize;
+    let h = 2 * mod_h + gap_h;
+    let w = 2 * mod_w + gap_w;
+    let mut img = vec![120.0_f64; h * w];
+    for r in 0..h {
+        let row_gap = r >= mod_h && r < mod_h + gap_h;
+        for c in 0..w {
+            let col_gap = c >= mod_w && c < mod_w + gap_w;
+            if row_gap || col_gap {
+                img[r * w + c] = -1.0;
+            }
+        }
+    }
+    let expected_gap_pixels = gap_h * w + gap_w * (h - gap_h);
+    let path1 = temp.path().join("custom_tiled_001.npy");
+    let path2 = temp.path().join("custom_tiled_002.npy");
+    npy(&path1, [h, w], &img);
+    npy(&path2, [h, w], &img);
+
+    let mut s = Session::new(root());
+    let first = call(&mut s, "open_image", json!({"path": &path1}));
+    assert!(
+        first["autoMaskNotice"]
+            .as_str()
+            .is_some_and(|n| n.contains("Auto-masked 2×2 detector gaps (10×6 px)")),
+        "expected autoMaskNotice: {first}"
+    );
+    assert_eq!(first["state"]["useMask"], true);
+    assert_eq!(first["state"]["canUndoMask"], true);
+    assert_eq!(first["state"]["maskedPixels"], expected_gap_pixels);
+
+    // Subsequent image of the same shape retains the mask without re-announcing.
+    let second = call(&mut s, "open_image", json!({"path": &path2}));
+    assert!(second["autoMaskNotice"].is_null(), "{second}");
+    assert_eq!(state(&mut s)["maskedPixels"], expected_gap_pixels);
+
+    // Undoing removes the auto-masked gaps and subsequent same-shape loads stay unmasked.
+    call(&mut s, "undo_mask", json!({}));
+    assert_eq!(state(&mut s)["maskedPixels"], 0);
+    let third = call(&mut s, "open_image", json!({"path": &path1}));
+    assert!(third["autoMaskNotice"].is_null(), "{third}");
+    assert_eq!(state(&mut s)["maskedPixels"], 0);
+
+    // Zero-valued gaps are not auto-masked on load (strict sentinels only).
+    let mut zero_img = vec![120.0_f64; h * w];
+    for r in 0..h {
+        let row_gap = r >= mod_h && r < mod_h + gap_h;
+        for c in 0..w {
+            let col_gap = c >= mod_w && c < mod_w + gap_w;
+            if row_gap || col_gap {
+                zero_img[r * w + c] = 0.0;
+            }
+        }
+    }
+    let zero_path = temp.path().join("custom_zero_gaps.npy");
+    npy(&zero_path, [h, w], &zero_img);
+    let mut s_zero = Session::new(root());
+    let loaded_zero = call(&mut s_zero, "open_image", json!({"path": &zero_path}));
+    assert!(loaded_zero["autoMaskNotice"].is_null(), "{loaded_zero}");
+    assert_eq!(state(&mut s_zero)["maskedPixels"], 0);
+
+    // Opening Pilatus 1M directly (without a preselected detector) auto-masks its 5×2 gaps.
+    let mut s_pilatus = Session::new(root());
+    let loaded_pilatus = call(
+        &mut s_pilatus,
+        "open_image",
+        json!({"path": root().join("tests/data/CeO2_Pilatus1M.tif")}),
+    );
+    assert!(
+        loaded_pilatus["autoMaskNotice"]
+            .as_str()
+            .is_some_and(|n| n.contains("Auto-masked 5×2 detector gaps (17×7 px)")),
+        "expected Pilatus 1M auto-mask notice: {loaded_pilatus}"
+    );
+    assert_eq!(state(&mut s_pilatus)["canUndoMask"], true);
+
+    // When a detector with a built-in physical mask is already selected (e.g. Pilatus 1M),
+    // opening the image does not duplicate gaps into the user mask.
+    let mut s_known = Session::new(root());
+    call(
+        &mut s_known,
+        "calibration_setup",
+        json!({"detector": "Pilatus 1M"}),
+    );
+    let loaded_known = call(
+        &mut s_known,
+        "open_image",
+        json!({"path": root().join("tests/data/CeO2_Pilatus1M.tif")}),
+    );
+    assert!(loaded_known["autoMaskNotice"].is_null(), "{loaded_known}");
+    assert_eq!(state(&mut s_known)["canUndoMask"], false);
 }

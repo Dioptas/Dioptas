@@ -312,13 +312,14 @@ export function PhaseEditorStructure({
           <Button disabled={locked}>Add site</Button>
         </form>
       )}
-      {pickElement !== null && (
+      {pickElement !== null &&
+        (pickElement === "new" || structure.sites[pickElement]) && (
         <PhaseElementPicker
           elements={structure.elements}
           value={
             pickElement === "new"
               ? newSite.element
-              : String(structure.sites[pickElement].element || "")
+              : String(structure.sites[pickElement]?.element || "")
           }
           onClose={() => setPickElement(null)}
           onChoose={(value) => {

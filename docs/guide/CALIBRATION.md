@@ -4,50 +4,12 @@
 
 ## Calibrate first
 
-1. Open a calibrant image, or explore the raw CeO2 example.
-2. In **Image**, check image orientation, detector and pixel sizes.
-   Valid pixel-size edits apply when leaving the field or pressing Enter;
-   there is no separate Apply button and the selected tab stays unchanged.
-   Previous/next arrows sit beside **Open image**. Detector definitions and
-   distortion files follow the transformation buttons, separated by a divider.
-   **Load .poni** and **Enter manually** stay available as quiet footer actions;
-   mask use, transparency and mask loading are directly below the detector
-   tools. Processing uses the native Rust/Dioptrin backend.
-3. The shared strip above the tabs shows **Ring**, **Auto advance** and **Pick peaks**.
-   Previous/next buttons step through rings; the ring menu shows picked-point totals
-   and supports number entry followed by Enter to jump to a ring. Clicking a
-   peak-table row selects that group and updates the active ring. Auto advance
-   increases the ring number after each selection. With Pick peaks enabled,
-   stationary detector clicks pick peaks in any calibration tab; turn it off
-   to navigate without adding peaks. **Peaks** holds automatic/single peak search,
-   search size and the group table. Pick bright
-   positions around the ring; use the group table to inspect or reassign picks.
-4. Open **Fit**: distance, wavelength, PONI 1/2 and rotations 1/2/3
-   each have a value and an independent fit checkbox. The defaults match Qt:
-   geometry parameters free, wavelength fixed. The folder button beside the
-   calibrant selector loads custom `.D` spacings. Wavelength/energy, starting
-   distance, polarization and fit constraints live here, not on the Image step.
-   Calibrate uses the current parameter values and fit checkboxes
-   directly; there is no separate Apply step. The example supplies its own known
-   fixture values. Select enough
-   peaks for the free parameters and spread them across several rings.
-5. In **Fit**, press the fixed **Calibrate** action at
-   the bottom of the task panel. The **Refinement** controls below Parameters configure automatic
-   ring searches using the selected Massif/Blob settings; its progress is shown and it can
-   be cancelled. Numeric options apply on blur or Enter, without an Apply button.
-   Disable it to fit only the manually selected points.
-   **Calibrate** and **Refine** are available together on both
-   Fit and Validate, with short explanatory tooltips. Calibrate starts a fresh
-   geometry from the current peak selections, distance/wavelength start values
-   and fixed parameters. Refine continues from the existing geometry and is
-   enabled once a geometry has been fitted, loaded or entered manually.
-6. Validate the ring overlays, cake, integrated pattern, and RMS residual.
-   Linked click inspection is shared by Integration and Map. Change
-   **Validation calibrant** to inspect a different reference without changing
-   the geometry. Use the peak table to reassign groups, select/delete several
-   groups, or undo/redo edits; refine again after editing selections.
-7. Inspect or edit complete geometry through the visible **pyFAI / Fit2D** tabs,
-   then save a `.poni` calibration with the general footer action, available on
+1. Open a calibrant image in **Calibrate** (for example `tests/data/CeO2_Pilatus1M.tif`).
+2. In **Calibrate**, check the calibrant (auto-detected from the filename when possible; supports built-in and custom `.D` or `.cif` files), detector / pixel sizes, wavelength/energy, and starting distance. Valid edits apply when leaving the field or pressing Enter. **Load .poni**, **Enter manually**, and **Save .poni** stay available as footer actions. Processing uses the native Rust/Dioptrin backend.
+3. Click **Auto calibrate** to find rings, identify indices, and refine the full geometry across all visible detector rings in one step (with live progress, cancellation, and wavelength-mismatch diagnostics).
+4. For manual picking or fine-tuning, open **Manual** (or press **P** to jump to Manual with picking enabled). The **Ring / Auto / Pick peaks** strip lives in **Manual** alongside peak-search settings, the peak group table, image transforms, detector/distortion files, mask overlay controls, and per-parameter fit checkboxes.
+5. Open **Validate** to inspect ring overlays, cake, integrated pattern (with a resizable divider between images and pattern), RMS residual, **Estimate rot3**, and **Distortion correction…**. Linked click inspection is shared by Integration and Map. Change **Calibrant** in Validate to inspect a different reference without changing the geometry.
+6. Inspect or edit complete geometry through the **pyFAI / Fit2D** view, then save a `.poni` calibration with the footer action.
    every tab. Geometry and fit drafts persist while switching tabs; apply
    geometry edits or refit changed selections before saving.
    Alternatively, use **Load .poni** or **Enter manually** from any tab, without

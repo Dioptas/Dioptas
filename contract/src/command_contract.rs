@@ -26,6 +26,11 @@ pub fn execution(action: &str) -> CommandExecution {
         | "scxrd_settings"
         | "scxrd_file"
         | "calibrate"
+        | "auto_calibrate"
+        | "estimate_rot3"
+        | "estimate_distortion"
+        | "apply_distortion"
+        | "save_distortion"
         | "pick_peak"
         | "calibration_setup"
         | "image_transform"
@@ -35,11 +40,12 @@ pub fn execution(action: &str) -> CommandExecution {
         | "undo_mask"
         | "redo_mask"
         | "mask_plugin"
-        | "example"
         | "open_image"
+        | "open_external_frame"
         | "next_image"
         | "select_image_source"
         | "integrate"
+        | "integration_glassure_patterns"
         | "open_calibration"
         | "reset_calibration"
         | "manual_geometry"
@@ -75,6 +81,7 @@ pub fn execution(action: &str) -> CommandExecution {
         | "batch_folder"
         | "integration_batch"
         | "batch_folder_step"
+        | "batch_glassure_profiles"
         | "map_load"
         | "map_folder"
         | "map_batch"
@@ -84,6 +91,7 @@ pub fn execution(action: &str) -> CommandExecution {
         | "map_mask"
         | "map_poll"
         | "process_image_batch"
+        | "new_project"
         | "open_project"
         | "save_project"
         | "recovery_checkpoint"
@@ -117,6 +125,8 @@ mod tests {
             "map_select",
             "map_refresh",
             "batch_select",
+            "batch_glassure_profiles",
+            "integration_glassure_patterns",
         ] {
             assert_eq!(execution(action), CommandExecution::Cancellable, "{action}");
         }

@@ -128,14 +128,6 @@
         "step": 20,
         "description": "Number of angular bins to divide the 2-theta range into. More bins give finer angular resolution but fewer pixels per bin for statistics."
       },
-      "iterations": {
-        "type": "int",
-        "default": 1,
-        "label": "Iterations",
-        "min": 1,
-        "max": 5,
-        "description": "Number of sigma-clipping iterations. More iterations improve robustness when many outliers are present in a bin, but each iteration roughly doubles computation time. Only used with Python fallback (C extension always uses single pass)."
-      },
       "smooth_sigma": {
         "type": "float",
         "default": 1.0,

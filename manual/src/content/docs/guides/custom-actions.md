@@ -20,6 +20,7 @@ Open **Settings → Custom actions** and press **Add action**.
 | **Program or executable script** | The executable, for example the full path of a Python interpreter |
 | **Arguments · one per line** | One argument per line. For a Python script, the first line is the script's full path. Paths with spaces need no quotes |
 | **Show button in sidebar** | Untick to keep the action but hide its button |
+| **Start detached** | Launch the program in its own window without capturing output or waiting for it to finish |
 
 For a script that looks up motor positions, the arguments could be:
 

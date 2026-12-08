@@ -31,7 +31,7 @@ Below the filename, one line shows the full path, the image size and whether the
 
 For multi-frame files a **Frame** row appears with previous/next arrows, its own **Frame step** and a field for the frame number, counted from 1. Frame steps stop at the first and last frame of the file; the file arrows always open frame 1 of the next file.
 
-HDF5 files additionally show an **Image source** selector that lists the image datasets in the file with their frame counts and dimensions. The same selector is in Calibration → Image.
+HDF5 files additionally show an **Image source** selector that lists the image datasets in the file with their frame counts and dimensions. The same selector is in **Calibration → Calibrate**.
 
 ### Several files at once: Batch mode
 

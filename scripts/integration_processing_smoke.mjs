@@ -155,7 +155,7 @@ async function capture(name) {
 }
 try {
   for (const [a, p] of [
-    ["example", {}],
+    ["open_image", { path: root + "/tests/data/CeO2_Pilatus1M.tif" }],
     ["open_calibration", { path: root + "/tests/data/CeO2_Pilatus1M.poni" }],
   ]) {
     const r = await invoke(a, p);

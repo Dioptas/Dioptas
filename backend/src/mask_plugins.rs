@@ -154,6 +154,9 @@ impl Plugins {
             {
                 let spec = &catalog[index]["schema"][key];
                 if spec.is_null() {
+                    if name == "Spot Mask" && key == "iterations" {
+                        continue;
+                    }
                     return Err(format!("Unknown plugin setting: {key}."));
                 }
                 let valid = match spec["type"].as_str().unwrap() {

@@ -5,6 +5,10 @@ use std::{
     path::Path,
     sync::{Arc, OnceLock},
 };
+fn default_auto_minimum() -> bool {
+    true
+}
+
 #[derive(Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub(crate) struct Phase {
     pub uid: String,
@@ -20,6 +24,8 @@ pub(crate) struct Phase {
     #[serde(with = "crate::history_transfer::arc")]
     pub reflections: Arc<Vec<[f64; 5]>>,
     pub minimum: f64,
+    #[serde(default = "default_auto_minimum")]
+    pub auto_minimum: bool,
     pub cutoff: f64,
     pub current_volume: f64,
     #[serde(skip)]
@@ -421,6 +427,7 @@ impl Phases {
             modified: false,
             reflections: Arc::new(vec![]),
             minimum,
+            auto_minimum: true,
             cutoff,
             current_volume: 0.0,
             eos_cache: None,
@@ -453,6 +460,18 @@ impl Phases {
     pub fn details(&self) -> Value {
         json!(self.items.iter().map(|p|json!({"uid":p.uid,"name":p.display_name(),"pressure":p.pressure,"temperature":p.temperature,"thermal":p.has_thermal(),"fileBacked":!p.filename.is_empty()&&Path::new(&p.filename).is_file(),"visible":p.visible,"color":p.color,"references":records(&p.document).iter().map(label).collect::<Vec<_>>(),"reference":p.reference.unwrap_or(0),"referenceDetails":reference_details(&p.document)})).collect::<Vec<_>>())
     }
+    pub fn same_user_state(&self, other: &Self) -> bool {
+        self.same_conditions == other.same_conditions
+            && self.cold_pressure == other.cold_pressure
+            && self.dac_fraction == other.dac_fraction
+            && self.next_uid == other.next_uid
+            && self.items.len() == other.items.len()
+            && self
+                .items
+                .iter()
+                .zip(&other.items)
+                .all(|(a, b)| a.same_user_state(b))
+    }
     pub fn lines(&self, unit: &str, wavelength: f64) -> Value {
         json!(self.items.iter().enumerate().filter(|(_,p)|p.visible).flat_map(|(i,p)|{
             let scale=(p.current_volume/p.reference_volume()).cbrt();
@@ -473,6 +492,29 @@ impl Phases {
     }
 }
 impl Phase {
+    pub fn same_user_state(&self, other: &Self) -> bool {
+        let same_meta = self.uid == other.uid
+            && self.document == other.document
+            && self.filename == other.filename
+            && self.origin == other.origin
+            && self.pressure == other.pressure
+            && self.temperature == other.temperature
+            && self.visible == other.visible
+            && self.color == other.color
+            && self.reference == other.reference
+            && self.modified == other.modified
+            && self.auto_minimum == other.auto_minimum
+            && self.cutoff == other.cutoff
+            && self.current_volume == other.current_volume;
+        if !same_meta {
+            return false;
+        }
+        if self.auto_minimum && other.auto_minimum {
+            true
+        } else {
+            self.minimum == other.minimum && self.reflections == other.reflections
+        }
+    }
     pub fn legacy_coefficients(&self) -> [f64; 4] {
         let r = self.reference.and_then(|i| records(&self.document).get(i));
         let old =
@@ -562,14 +604,6 @@ impl Phase {
     ) -> Result<(), String> {
         let c = crystal::cell(&self.document)?;
         let v0 = crystal::volume(c)?;
-        if structure {
-            self.reflections = Arc::new(crystal::reflections(
-                &self.document,
-                self.minimum,
-                self.cutoff,
-                wavelength,
-            )?);
-        }
         if self.document["source"]["assumed_structure"]["normalize_to_eos_v0"] == true {
             let reference = self.reference_volume();
             let factor = (reference / v0).cbrt();
@@ -578,10 +612,21 @@ impl Phase {
                     let value = self.document["lattice"][axis].as_f64().unwrap() * factor;
                     self.document["lattice"][axis] = json!(value);
                 }
-                for row in Arc::make_mut(&mut self.reflections) {
-                    row[3] *= factor;
+                if !structure {
+                    self.minimum *= factor;
+                    for row in Arc::make_mut(&mut self.reflections) {
+                        row[3] *= factor;
+                    }
                 }
             }
+        }
+        if structure {
+            self.reflections = Arc::new(crystal::reflections(
+                &self.document,
+                self.minimum,
+                self.cutoff,
+                wavelength,
+            )?);
         }
         let temperature = if self.temperature == 0.0 {
             298.0

@@ -10,7 +10,7 @@ use std::{
     sync::Arc,
 };
 #[path = "../common/hdf5_master_fixtures.rs"]
-mod fixtures;
+pub(crate) mod fixtures;
 fn root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("..")
 }
@@ -314,7 +314,7 @@ fn compressed_master_keeps_only_external_acquisition_identities_on_reopen() {
     let source_request = &pending.result["hdf5SourceRequest"];
     assert_eq!(
         source_request["path"],
-        json!(master.canonicalize().unwrap())
+        json!(dunce::canonicalize(&master).unwrap())
     );
     let mut options = source_request["options"].clone();
     let mut bindings = choices(temp.path());

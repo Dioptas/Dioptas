@@ -8,6 +8,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 import { chromium, webkit } from "playwright";
+import { withWebkit } from "./ui_browsers.mjs";
 import { nativeClient, root } from "./native_backend_client.mjs";
 import { runExample } from "./test_fixtures.mjs";
 import { selectIntegrationDisplay } from "./integration_display.mjs";
@@ -32,10 +33,7 @@ for (let i = 0; i < 768; i++)
 await writeFile(flat, flatBytes);
 const results = [];
 try {
-  for (const [name, type] of [
-    ["chromium", chromium],
-    ["webkit", webkit],
-  ]) {
+  for (const [name, type] of [["chromium", chromium], ...withWebkit(webkit)]) {
     const native = nativeClient();
     let browser;
     try {
@@ -86,12 +84,32 @@ try {
       );
       let previewRequests = 0;
       let profileRequests = 0;
+      let savedProfiles = 0;
+      let inFlight = 0;
+      let lastActivity = performance.now();
+      await context.exposeBinding("__detectorIdleFor", () =>
+        inFlight === 0 ? performance.now() - lastActivity : 0,
+      );
       await context.exposeBinding("__nativeInvoke", async (_, a, p = {}) => {
-        if (a === "integration_correction_preview") previewRequests++;
-        if (a === "cake_profile") profileRequests++;
-        if (a === "save_cake_profile")
-          p = { ...p, path: path.join(temporary, `${name}-profile.xy`) };
-        return native.browserResult(await native.invoke(a, p));
+        const tracked = !["progress", "pixel"].includes(a);
+        if (tracked) {
+          inFlight++;
+          lastActivity = performance.now();
+        }
+        try {
+          if (a === "integration_correction_preview") previewRequests++;
+          if (a === "cake_profile") profileRequests++;
+          if (a === "save_cake_profile")
+            p = { ...p, path: path.join(temporary, `${name}-profile.xy`) };
+          const result = await native.invoke(a, p);
+          if (a === "save_cake_profile") savedProfiles++;
+          return native.browserResult(result);
+        } finally {
+          if (tracked) {
+            inFlight--;
+            lastActivity = performance.now();
+          }
+        }
       });
       await context.addInitScript(() => {
         window.pywebview = {
@@ -102,8 +120,19 @@ try {
       page.setDefaultTimeout(20000);
       await page.goto(pathToFileURL(path.join(root, "dist/index.html")).href);
       const ready = async () => {
-        await page.waitForFunction(() => !document.querySelector(".spin"));
-        await page.waitForTimeout(180);
+        // Wait for a continuous quiet period so effect- or timer-scheduled
+        // follow-up commands (such as 25 ms correction-preview polls) settle.
+        await page.waitForFunction(
+          async () =>
+            !document.querySelector(".spin") &&
+            (await window.__detectorIdleFor()) >= 90,
+        );
+        await page.evaluate(
+          () =>
+            new Promise((resolve) =>
+              requestAnimationFrame(() => requestAnimationFrame(resolve)),
+            ),
+        );
       };
       await page
         .getByRole("button", { name: "Integration", exact: true })
@@ -193,14 +222,11 @@ try {
           throw error;
         });
       await child.getByRole("button", { name: "Image", exact: true }).click();
+      await profile.waitFor({ state: "hidden" });
+      await child
+        .getByRole("button", { name: "Azimuthal profile", exact: true })
+        .waitFor({ state: "detached" });
       await ready();
-      assert.equal(await profile.isVisible(), false);
-      assert.equal(
-        await child
-          .getByRole("button", { name: "Azimuthal profile", exact: true })
-          .count(),
-        0,
-      );
       const hiddenProfileReads = profileRequests;
       await child.getByTestId("detector-canvas").click();
       await ready();
@@ -209,10 +235,18 @@ try {
       await ready();
       await profile.getByTestId("cake-profile-canvas").waitFor();
       assert.equal((await native.invoke("state")).state.unit, "q_A^-1");
+      const savesBefore = savedProfiles;
       await profile
         .getByRole("button", { name: "Save azimuthal profile", exact: true })
         .click();
       await ready();
+      // The save shows no spinner; read the file only after its command returned.
+      for (
+        const deadline = Date.now() + 10_000;
+        savedProfiles === savesBefore && Date.now() < deadline;
+      )
+        await page.waitForTimeout(50);
+      assert.ok(savedProfiles > savesBefore, "The profile save completed");
       assert.match(
         await readFile(path.join(temporary, `${name}-profile.xy`), "utf8"),
         /[0-9]/,
@@ -401,15 +435,13 @@ try {
         .click();
       await ready();
       await child.getByRole("button", { name: "Image", exact: true }).click();
+      await profile.waitFor({ state: "hidden" });
       await ready();
-      assert.equal(await profile.isVisible(), false);
       await page.getByRole("tab", { name: "Image", exact: true }).click();
       await page
         .getByRole("button", { name: "Calibration", exact: true })
         .click();
-      await page
-        .getByRole("tab", { name: "Step 1: Image & setup", exact: true })
-        .click();
+      await page.getByRole("tab", { name: "Calibrate", exact: true }).click();
       await ready();
       await page
         .getByRole("button", { name: "Rotate image +90°", exact: true })

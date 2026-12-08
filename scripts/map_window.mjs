@@ -109,7 +109,14 @@ const click = async (name) => {
 };
 try {
   assert.equal((await native.invoke("__host__")).runtime, "rust");
-  assert.equal((await invoke("example")).ok, true);
+  assert.equal(
+    (
+      await invoke("open_image", {
+        path: path.join(root, "tests/data/CeO2_Pilatus1M.tif"),
+      })
+    ).ok,
+    true,
+  );
   assert.equal(
     (
       await invoke("open_calibration", {

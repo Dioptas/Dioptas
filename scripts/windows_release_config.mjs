@@ -7,6 +7,22 @@ export const windowsConfig = JSON.parse(
   ),
 );
 
+export const SIGNPATH_CONFIG = Object.freeze({
+  organizationId: "418d37a7-af54-4102-b5e1-a46215a7538b",
+  projectSlug: "Dioptas",
+  binariesArtifactSlug: "portable-binary",
+  installerArtifactSlug: "nsis-installer",
+});
+
+export function signPathSigningMode(policy) {
+  if (policy === "unsigned") return "unsigned-test";
+  if (policy === "test-signing") return "signpath-test";
+  if (policy === "release-signing") return "authenticode";
+  throw new assert.AssertionError({
+    message: `Unsupported Windows signing policy: ${policy}`,
+  });
+}
+
 export function windowsSigning(unsigned, environment) {
   if (unsigned) return { certificateThumbprint: null, signCommand: null };
   const thumbprint = environment.DIOPTAS_WINDOWS_SIGNER_THUMBPRINT;

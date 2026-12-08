@@ -119,7 +119,8 @@ run("integration_phase_editor", { editor_uid: "a" }, "", (result) => {
 invoke("pixel", { x: 1, y: 2 }).then((result) => {
   if (result.ok) {
     // @ts-expect-error A cancellation or decision is not an applied pixel read.
-    const pixel: NonNullable<CommandResult<"pixel">["pixel"]> = result.pixel;
+    const pixel: NonNullable<CommandResult<"pixel">["pixel"]> | null =
+      result.pixel;
     void pixel;
   }
   if (
@@ -129,7 +130,7 @@ invoke("pixel", { x: 1, y: 2 }).then((result) => {
     !result.calibrationChange &&
     !result.hdf5SourceRequest
   ) {
-    const intensity: number | null = result.pixel.value;
+    const intensity: number | null | undefined = result.pixel?.value;
     void intensity;
   }
 });
@@ -155,3 +156,20 @@ wrapped("pixel", { x: 1, y: 2 }).then((result) => {
 forwardInvoke(invoke, ["pixel", { x: 1, y: 2, typo: true }]);
 const payload: CommandPayload<"processing_workers"> = { workers: null };
 void payload;
+
+invoke("integration_glassure_patterns");
+invoke("integration_glassure_patterns", { include_background: false });
+// @ts-expect-error Glassure pattern queries reject unknown arguments.
+invoke("integration_glassure_patterns", { includeBackground: false });
+
+invoke("batch_glassure_profiles");
+invoke("batch_glassure_profiles", {
+  start_index: 0,
+  count: 50,
+  apply_batch_background: false,
+});
+invoke("batch_glassure_profiles", { indices: [0, 2, 4] });
+// @ts-expect-error Batch Glassure frame indices must be numeric.
+invoke("batch_glassure_profiles", { indices: ["0"] });
+// @ts-expect-error Batch Glassure payload rejects unknown fields.
+invoke("batch_glassure_profiles", { applyBatchBackground: true });

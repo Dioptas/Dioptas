@@ -1,0 +1,3743 @@
+//! `dioptas-web`: lightweight HTTP + binary WebSocket host for Dioptas.
+//!
+//! Serves the built React/WebGL2 frontend (`dist/`) and bridges each browser
+//! tab to its own native Rust/Dioptrin `dioptas-processor` subprocess over
+//! binary WebSocket frames, plus a server-side filesystem API for Open/Save
+//! dialogs. Works standalone or behind `jupyter-server-proxy`.
+
+mod euxfel;
+mod fs_api;
+mod processor;
+
+use axum::{
+    Json, Router,
+    body::Body,
+    extract::{
+        DefaultBodyLimit, Path as AxumPath, Query, Request, State, WebSocketUpgrade,
+        ws::{Message, WebSocket},
+    },
+    http::{HeaderMap, HeaderValue, StatusCode, header},
+    middleware::{self, Next},
+    response::{Html, IntoResponse, Response},
+    routing::{get, post},
+};
+use dioptas_contract::{command_contract::MAX_REQUEST_BYTES, file_choices};
+use flate2::{Compression, write::DeflateEncoder};
+use futures_util::{SinkExt, StreamExt};
+use processor::{ProcessorConfig, ProcessorSession, metadata_packet, resolve_default_processor};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use std::{
+    collections::HashMap,
+    io::Write,
+    net::SocketAddr,
+    path::{Path, PathBuf},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicUsize, Ordering},
+    },
+    time::{Duration, Instant},
+};
+use tokio::sync::mpsc;
+
+const MAX_SESSIONS: usize = 8;
+const SESSION_IDLE_TTL: Duration = Duration::from_secs(30 * 60);
+const SESSION_SWEEP_INTERVAL: Duration = Duration::from_secs(60);
+const CHECKPOINT_MAX_FILES: usize = 24;
+const CHECKPOINT_MAX_AGE: Duration = Duration::from_secs(7 * 24 * 60 * 60);
+const WS_MAX_INFLIGHT_REQUESTS: usize = 16;
+const SESSION_COOKIE_NAME: &str = "dioptas_web_token";
+
+struct LiveSession {
+    processor: Arc<ProcessorSession>,
+    euxfel: Arc<euxfel::EuxfelSessionBridge>,
+    checkpoint_path: Option<PathBuf>,
+    checkpoint_lock: Arc<tokio::sync::Mutex<()>>,
+    recovery_protected: std::sync::atomic::AtomicBool,
+    active_connections: AtomicUsize,
+    last_activity: Mutex<Instant>,
+}
+
+impl LiveSession {
+    fn touch(&self) {
+        if let Ok(mut guard) = self.last_activity.lock() {
+            *guard = Instant::now();
+        }
+    }
+
+    fn is_disconnected(&self) -> bool {
+        self.active_connections.load(Ordering::SeqCst) == 0
+    }
+
+    fn last_activity(&self) -> Instant {
+        self.last_activity
+            .lock()
+            .map(|guard| *guard)
+            .unwrap_or_else(|_| Instant::now())
+    }
+}
+
+struct SessionLease {
+    session: Arc<LiveSession>,
+}
+
+impl SessionLease {
+    fn acquire(session: Arc<LiveSession>) -> Self {
+        session.active_connections.fetch_add(1, Ordering::SeqCst);
+        session.touch();
+        Self { session }
+    }
+}
+
+impl Drop for SessionLease {
+    fn drop(&mut self) {
+        self.session
+            .active_connections
+            .fetch_sub(1, Ordering::SeqCst);
+        self.session.touch();
+    }
+}
+
+struct SessionPool {
+    sessions: Mutex<HashMap<String, Arc<LiveSession>>>,
+    checkpoint_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    checkpoint_dir: Option<PathBuf>,
+}
+
+impl SessionPool {
+    fn new(checkpoint_dir: Option<PathBuf>) -> Self {
+        if let Some(dir) = &checkpoint_dir {
+            Self::prune_checkpoints(dir);
+        }
+        Self {
+            sessions: Mutex::new(HashMap::new()),
+            checkpoint_locks: Mutex::new(HashMap::new()),
+            checkpoint_dir,
+        }
+    }
+
+    fn checkpoint_lock_for(&self, key: &str) -> Arc<tokio::sync::Mutex<()>> {
+        let mut locks = self.checkpoint_locks.lock().unwrap();
+        locks
+            .entry(key.to_owned())
+            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+            .clone()
+    }
+
+    fn sweep_idle(&self) {
+        let evicted = {
+            let mut map = self.sessions.lock().unwrap();
+            Self::sweep_map(&mut map, SESSION_IDLE_TTL)
+        };
+        Self::close_evicted_async(evicted, true);
+        if let Ok(mut locks) = self.checkpoint_locks.lock() {
+            locks.retain(|_, lock| Arc::strong_count(lock) > 1);
+        }
+    }
+
+    fn prune_checkpoints(dir: &Path) {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return;
+        };
+        let now = std::time::SystemTime::now();
+        let mut files: Vec<(PathBuf, std::time::SystemTime)> = Vec::new();
+        let mut history_files: Vec<(PathBuf, std::time::SystemTime)> = Vec::new();
+        for entry in entries.filter_map(|e| e.ok()) {
+            let path = entry.path();
+            let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            let modified = entry
+                .metadata()
+                .ok()
+                .and_then(|m| m.modified().ok())
+                .unwrap_or(now);
+            if name.starts_with("session_") && name.ends_with(".dio") {
+                files.push((path, modified));
+            } else if name.starts_with(".dioptas-recovery-history-") && name.ends_with(".h5") {
+                history_files.push((path, modified));
+            }
+        }
+        files.sort_by_key(|a| std::cmp::Reverse(a.1));
+        for (idx, (path, modified)) in files.into_iter().enumerate() {
+            let too_old = now
+                .duration_since(modified)
+                .map(|age| age > CHECKPOINT_MAX_AGE)
+                .unwrap_or(false);
+            if idx >= CHECKPOINT_MAX_FILES || too_old {
+                let _ = std::fs::remove_file(&path);
+                let history = path.with_extension("dio.history");
+                let _ = std::fs::remove_file(history);
+            }
+        }
+        history_files.sort_by_key(|a| std::cmp::Reverse(a.1));
+        for (idx, (path, modified)) in history_files.into_iter().enumerate() {
+            let too_old = now
+                .duration_since(modified)
+                .map(|age| age > CHECKPOINT_MAX_AGE)
+                .unwrap_or(false);
+            if idx >= CHECKPOINT_MAX_FILES || too_old {
+                let _ = std::fs::remove_file(&path);
+            }
+        }
+    }
+
+    fn checkpoint_path_for(&self, key: &str) -> Option<PathBuf> {
+        let dir = self.checkpoint_dir.as_ref()?;
+        Some(dir.join(format!("session_{key}.dio")))
+    }
+
+    fn close_evicted_async(evicted: Vec<Arc<LiveSession>>, checkpoint: bool) {
+        for live in evicted {
+            tokio::spawn(async move {
+                if checkpoint && live.processor.is_alive() {
+                    Self::checkpoint_session(&live).await;
+                }
+                let _ = tokio::task::spawn_blocking(move || {
+                    live.processor.close();
+                    live.euxfel.close_worker();
+                })
+                .await;
+            });
+        }
+    }
+
+    fn sweep_map(
+        map: &mut HashMap<String, Arc<LiveSession>>,
+        idle_ttl: Duration,
+    ) -> Vec<Arc<LiveSession>> {
+        let now = Instant::now();
+        let stale_keys: Vec<String> = map
+            .iter()
+            .filter_map(|(k, v)| {
+                let dead = !v.processor.is_alive();
+                let idle_expired = v.is_disconnected()
+                    && now.saturating_duration_since(v.last_activity()) >= idle_ttl;
+                (dead || idle_expired).then(|| k.clone())
+            })
+            .collect();
+        let mut evicted = Vec::with_capacity(stale_keys.len());
+        for k in stale_keys {
+            if let Some(v) = map.remove(&k) {
+                evicted.push(v);
+            }
+        }
+        evicted
+    }
+
+    fn evict_lru_disconnected(
+        map: &mut HashMap<String, Arc<LiveSession>>,
+    ) -> Option<Arc<LiveSession>> {
+        let lru_key = map
+            .iter()
+            .filter(|(_, v)| v.is_disconnected())
+            .min_by_key(|(_, v)| v.last_activity())
+            .map(|(k, _)| k.clone())?;
+        map.remove(&lru_key)
+    }
+
+    async fn get_or_spawn(
+        &self,
+        key: &str,
+        processor_cfg: &ProcessorConfig,
+        euxfel_cfg: &euxfel::EuxfelConfig,
+        root: Option<PathBuf>,
+    ) -> Result<SessionLease, String> {
+        let mut evicted = Vec::new();
+        {
+            let mut map = self.sessions.lock().unwrap();
+            if let Some(existing) = map.get(key).cloned() {
+                if existing.processor.is_alive() {
+                    let lease = SessionLease::acquire(existing);
+                    evicted.extend(Self::sweep_map(&mut map, SESSION_IDLE_TTL));
+                    drop(map);
+                    Self::close_evicted_async(evicted, true);
+                    return Ok(lease);
+                }
+                if let Some(dead) = map.remove(key) {
+                    evicted.push(dead);
+                }
+            }
+            evicted.extend(Self::sweep_map(&mut map, SESSION_IDLE_TTL));
+        }
+        Self::close_evicted_async(evicted, true);
+
+        let checkpoint_path = self.checkpoint_path_for(key);
+        let checkpoint_lock = self.checkpoint_lock_for(key);
+        let cfg = processor_cfg.clone();
+        let processor = tokio::task::spawn_blocking(move || ProcessorSession::spawn(&cfg))
+            .await
+            .map_err(|e| e.to_string())??;
+        let processor = Arc::new(processor);
+
+        // Restore persisted recovery checkpoint if present, serialized against any
+        // in-flight eviction or disconnect checkpoint for the same session key.
+        // If restore fails, protect the existing file from being overwritten by an
+        // empty workspace on disconnect.
+        let mut recovery_failed = false;
+        let mut recovered_euxfel_ui: Option<Value> = None;
+        let mut recovered_state: Option<Value> = None;
+        if let Some(path) = &checkpoint_path {
+            let _guard = checkpoint_lock.lock().await;
+            if path.is_file() {
+                let restored = processor
+                    .call(
+                        "recovery_restore",
+                        json!({ "path": path.to_string_lossy() }),
+                        Vec::new(),
+                        None,
+                    )
+                    .await;
+                let parsed_hdr = restored.ok().and_then(|pkt| {
+                    if pkt.len() < 4 {
+                        return None;
+                    }
+                    let len = u32::from_le_bytes(pkt[..4].try_into().ok()?) as usize;
+                    serde_json::from_slice::<Value>(pkt.get(4..4 + len)?).ok()
+                });
+                let ok = parsed_hdr
+                    .as_ref()
+                    .and_then(|hdr| hdr["result"]["ok"].as_bool())
+                    .unwrap_or(false);
+                if ok {
+                    if let Some(hdr) = parsed_hdr {
+                        let eu = &hdr["result"]["recoveryUi"]["euxfel"];
+                        if eu.is_object() {
+                            recovered_euxfel_ui = Some(eu.clone());
+                        }
+                        if hdr["result"]["state"].is_object() {
+                            recovered_state = Some(hdr["result"]["state"].clone());
+                        }
+                    }
+                } else {
+                    recovery_failed = true;
+                }
+            }
+        }
+
+        let euxfel = Arc::new(euxfel::EuxfelSessionBridge::new(euxfel_cfg.clone(), root));
+        if euxfel.enabled() {
+            let restored_from_ui = recovered_euxfel_ui
+                .as_ref()
+                .is_some_and(|snap| euxfel.restore_recovery_snapshot(snap));
+            if restored_from_ui {
+                if let Some(st) = recovered_state.as_ref()
+                    && let (Some(idx), Some(count)) = (
+                        st.get("configurationIndex")
+                            .and_then(Value::as_u64)
+                            .and_then(|v| usize::try_from(v).ok()),
+                        st.get("configurationCount")
+                            .and_then(Value::as_u64)
+                            .and_then(|v| usize::try_from(v).ok()),
+                    )
+                {
+                    euxfel.sync_configuration_state(idx, count);
+                }
+            } else if let Some(st) = recovered_state.as_ref() {
+                let _ = euxfel.restore_from_processor_state(st);
+            }
+            if euxfel.has_any_config() {
+                let b = euxfel.clone();
+                let _ =
+                    tokio::task::spawn_blocking(move || b.prune_inaccessible_restored_configs())
+                        .await;
+            }
+        }
+        let live = Arc::new(LiveSession {
+            processor,
+            euxfel,
+            checkpoint_path,
+            checkpoint_lock,
+            recovery_protected: std::sync::atomic::AtomicBool::new(recovery_failed),
+            active_connections: AtomicUsize::new(0),
+            last_activity: Mutex::new(Instant::now()),
+        });
+
+        let mut evicted_on_insert = Vec::new();
+        let mut discarded_uninserted = Vec::new();
+        let result = {
+            let mut map = self.sessions.lock().unwrap();
+            if let Some(existing) = map.get(key).cloned() {
+                if existing.processor.is_alive() {
+                    // Another concurrent connect won the race; drop our newly spawned duplicate
+                    // without checkpointing so it cannot overwrite `session_<key>.dio`.
+                    discarded_uninserted.push(live);
+                    Ok(SessionLease::acquire(existing))
+                } else {
+                    if let Some(dead) = map.remove(key) {
+                        evicted_on_insert.push(dead);
+                    }
+                    let lease = SessionLease::acquire(live.clone());
+                    map.insert(key.to_owned(), live);
+                    Ok(lease)
+                }
+            } else {
+                evicted_on_insert.extend(Self::sweep_map(&mut map, SESSION_IDLE_TTL));
+                while map.len() >= MAX_SESSIONS {
+                    if let Some(lru) = Self::evict_lru_disconnected(&mut map) {
+                        evicted_on_insert.push(lru);
+                    } else {
+                        break;
+                    }
+                }
+                if map.len() >= MAX_SESSIONS {
+                    discarded_uninserted.push(live);
+                    Err(format!(
+                        "Maximum concurrent sessions ({MAX_SESSIONS}) reached."
+                    ))
+                } else {
+                    let lease = SessionLease::acquire(live.clone());
+                    map.insert(key.to_owned(), live);
+                    Ok(lease)
+                }
+            }
+        };
+        Self::close_evicted_async(evicted_on_insert, true);
+        Self::close_evicted_async(discarded_uninserted, false);
+        result
+    }
+
+    async fn checkpoint_session(live: &Arc<LiveSession>) {
+        if !live.processor.is_alive() || live.recovery_protected.load(Ordering::Acquire) {
+            return;
+        }
+        let Some(path) = &live.checkpoint_path else {
+            return;
+        };
+        let _guard = live.checkpoint_lock.lock().await;
+        // Serialize with in-flight EuXFEL steps and image/project replacements so
+        // `ui["euxfel"]` and the processor's `.dio` checkpoint describe the same state.
+        let Ok(_step_guard) =
+            tokio::time::timeout(Duration::from_secs(10), live.euxfel.step_lock.lock()).await
+        else {
+            return;
+        };
+        if !live.processor.is_alive() || live.recovery_protected.load(Ordering::Acquire) {
+            return;
+        }
+        if let Some(parent) = path.parent() {
+            let _ = tokio::fs::create_dir_all(parent).await;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
+            }
+        }
+        let mut ui = serde_json::Map::new();
+        if let Some(euxfel_snap) = live.euxfel.recovery_snapshot() {
+            ui.insert("euxfel".into(), euxfel_snap);
+        }
+        let saved = live
+            .processor
+            .call(
+                "recovery_checkpoint",
+                json!({ "path": path.to_string_lossy(), "ui": Value::Object(ui) }),
+                Vec::new(),
+                None,
+            )
+            .await;
+        if saved.is_ok() && path.is_file() {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+            }
+            if let Some(parent) = path.parent() {
+                Self::prune_checkpoints(parent);
+            }
+        }
+    }
+
+    async fn checkpoint_and_close_all(&self) {
+        let sessions: Vec<Arc<LiveSession>> = {
+            let mut map = self.sessions.lock().unwrap();
+            map.drain().map(|(_, v)| v).collect()
+        };
+        for live in sessions {
+            Self::checkpoint_session(&live).await;
+            let _ = tokio::task::spawn_blocking(move || {
+                live.processor.close();
+                live.euxfel.close_worker();
+            })
+            .await;
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+struct AuthConfig {
+    tcp_mode: bool,
+    token: Option<String>,
+    allowed_hosts: Vec<String>,
+}
+
+#[derive(Clone)]
+struct AppState {
+    dist_dir: PathBuf,
+    processor: ProcessorConfig,
+    fs: fs_api::FsConfig,
+    euxfel: euxfel::EuxfelConfig,
+    euxfel_meta: Arc<euxfel::EuxfelMetaWorker>,
+    glassure_url: Option<String>,
+    sessions: Arc<SessionPool>,
+    auth: AuthConfig,
+    allow_custom_commands: bool,
+}
+
+impl axum::extract::FromRef<AppState> for fs_api::FsConfig {
+    fn from_ref(state: &AppState) -> Self {
+        state.fs.clone()
+    }
+}
+
+impl axum::extract::FromRef<AppState> for euxfel::EuxfelConfig {
+    fn from_ref(state: &AppState) -> Self {
+        state.euxfel.clone()
+    }
+}
+
+impl axum::extract::FromRef<AppState> for Arc<euxfel::EuxfelMetaWorker> {
+    fn from_ref(state: &AppState) -> Self {
+        state.euxfel_meta.clone()
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct WsRequest {
+    id: u64,
+    action: String,
+    #[serde(default)]
+    payload: Value,
+    #[serde(default)]
+    cached_buffers: Vec<String>,
+    #[serde(default)]
+    cached_products: Option<Value>,
+}
+
+const FLAG_RAW: u8 = 0;
+const FLAG_DEFLATE_RAW: u8 = 1;
+const FLAG_CHUNK_RAW: u8 = 2;
+const FLAG_CHUNK_DEFLATE_RAW: u8 = 3;
+const FLAG_PROG_RAW: u8 = 4;
+const FLAG_PROG_DEFLATE_RAW: u8 = 5;
+const FLAG_PROG_CHUNK_RAW: u8 = 6;
+const FLAG_PROG_CHUNK_DEFLATE_RAW: u8 = 7;
+const COMPRESS_MIN_BYTES: usize = 64 * 1024;
+const PROGRESSIVE_MIN_BYTES: usize = 256 * 1024;
+/// Bound progressive eligibility per raster so a single reply's in-flight
+/// buffers never exceed the client's 128 MiB progressive buffer budget.
+const PROGRESSIVE_MAX_BYTES: usize = 64 * 1024 * 1024;
+/// Keep every WebSocket frame well below Tornado / jupyter-server-proxy's 10 MiB limit
+/// (and typical nginx/JupyterHub proxy caps), even for 33-64 MiB Varex/Eiger frames.
+const MAX_WS_CHUNK_BYTES: usize = 2 * 1024 * 1024;
+
+#[derive(Deserialize, Default)]
+struct WsQuery {
+    compress: Option<String>,
+    bf16: Option<String>,
+    progressive: Option<String>,
+    session: Option<String>,
+}
+
+#[derive(Clone)]
+struct ProgressiveRasterSpec {
+    buffer_id: String,
+    width: usize,
+    height: usize,
+    offset: usize,
+    length: usize,
+}
+
+#[inline]
+fn f32_bits_to_bf16(bits: u32) -> u16 {
+    if (bits & 0x7f80_0000) == 0x7f80_0000 && (bits & 0x007f_ffff) != 0 {
+        0x7fc0 // canonical quiet NaN
+    } else {
+        let round = bits.wrapping_add(0x7fff + ((bits >> 16) & 1));
+        (round >> 16) as u16
+    }
+}
+
+fn collect_f32_rasters(
+    value: &Value,
+    rasters: &mut std::collections::HashMap<String, Option<(usize, usize)>>,
+) {
+    match value {
+        Value::Object(map) => {
+            if matches!(
+                map.get("dtype").and_then(Value::as_str),
+                Some("f32" | "f32le")
+            ) && let Some(id) = map.get("bufferId").and_then(Value::as_str)
+            {
+                let dims = map
+                    .get("width")
+                    .and_then(Value::as_u64)
+                    .zip(map.get("height").and_then(Value::as_u64))
+                    .map(|(w, h)| (w as usize, h as usize));
+                rasters
+                    .entry(id.to_owned())
+                    .and_modify(|existing| {
+                        if existing.is_none() {
+                            *existing = dims;
+                        }
+                    })
+                    .or_insert(dims);
+            }
+            for v in map.values() {
+                collect_f32_rasters(v, rasters);
+            }
+        }
+        Value::Array(arr) => {
+            for v in arr {
+                collect_f32_rasters(v, rasters);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Convert large `f32` display raster buffers in a `dioptas-processor` packet to
+/// BFloat16 (`bf16`, top 16 bits of IEEE-754 float32) on the web wire.
+/// When `progressive` is true, large 2D rasters emit only Pass 1 (stride 4x4, 1/16
+/// of pixels) inline and return `ProgressiveRasterSpec` entries for Passes 2 & 3
+/// (3/16 and 12/16 of pixels, zero duplicates). Desktop Tauri IPC never runs this path.
+fn encode_bf16_packet_with_mode(
+    packet: &[u8],
+    progressive: bool,
+) -> Option<(Vec<u8>, Vec<ProgressiveRasterSpec>)> {
+    if packet.len() < 4 {
+        return None;
+    }
+    let header_len = u32::from_le_bytes(packet[..4].try_into().ok()?) as usize;
+    if 4 + header_len > packet.len() {
+        return None;
+    }
+    let mut header: Value = serde_json::from_slice(&packet[4..4 + header_len]).ok()?;
+    let mut f32_rasters = std::collections::HashMap::new();
+    let mut progressive_ids = std::collections::HashSet::new();
+    let mut primary_image_id: Option<String> = None;
+    if let Some(result) = header.get("result") {
+        collect_f32_rasters(result, &mut f32_rasters);
+        // Restrict 3-pass progressive streaming to primary detector images
+        // rendered by RasterView (which observes progressive updates). Batch
+        // matrices, shifted cakes, and small previews stay single-shot bf16.
+        for key in ["image", "rawImage"] {
+            if let Some(id) = result
+                .get(key)
+                .and_then(|v| v.get("bufferId"))
+                .and_then(Value::as_str)
+            {
+                if key == "image" {
+                    primary_image_id = Some(id.to_owned());
+                }
+                progressive_ids.insert(id.to_owned());
+            }
+        }
+    }
+    if f32_rasters.is_empty() {
+        return None;
+    }
+    let buffers = header.get_mut("buffers")?.as_array_mut()?;
+    let mut any_encoded = false;
+    let mut progressive_specs = Vec::new();
+    let mut src_offset = 4 + header_len;
+    let mut out_payload = Vec::with_capacity(if progressive {
+        (packet.len() - src_offset) / 16 + 4096
+    } else {
+        (packet.len() - src_offset) / 2 + 1024
+    });
+
+    for entry in buffers.iter_mut() {
+        let id = entry.get("id").and_then(Value::as_str)?.to_owned();
+        let len = entry.get("length").and_then(Value::as_u64)? as usize;
+        if src_offset + len > packet.len() {
+            return None;
+        }
+        let slice_start = src_offset;
+        let slice = &packet[src_offset..src_offset + len];
+        src_offset += len;
+
+        let dims = f32_rasters.get(&id).copied().flatten();
+        if progressive
+            && progressive_ids.contains(&id)
+            && let Some((w, h)) = dims
+            && w >= 64
+            && h >= 64
+            && w.checked_mul(h).and_then(|n| n.checked_mul(4)) == Some(len)
+            && (PROGRESSIVE_MIN_BYTES..=PROGRESSIVE_MAX_BYTES).contains(&len)
+        {
+            any_encoded = true;
+            let p1_start = out_payload.len();
+            let row_bytes = w * 4;
+            for r in (0..h).step_by(4) {
+                let row = &slice[r * row_bytes..(r + 1) * row_bytes];
+                for c in (0..w).step_by(4) {
+                    let off = c * 4;
+                    let bits =
+                        u32::from_le_bytes([row[off], row[off + 1], row[off + 2], row[off + 3]]);
+                    out_payload.extend_from_slice(&f32_bits_to_bf16(bits).to_le_bytes());
+                }
+            }
+            let p1_len = out_payload.len() - p1_start;
+            if let Some(obj) = entry.as_object_mut() {
+                obj.insert("length".into(), json!(p1_len));
+                obj.insert("wireEncoding".into(), json!("bf16-p1"));
+                obj.insert("width".into(), json!(w));
+                obj.insert("height".into(), json!(h));
+            }
+            progressive_specs.push(ProgressiveRasterSpec {
+                buffer_id: id,
+                width: w,
+                height: h,
+                offset: slice_start,
+                length: len,
+            });
+        } else if f32_rasters.contains_key(&id) && len >= 65_536 && len.is_multiple_of(4) {
+            any_encoded = true;
+            for chunk in slice.as_chunks::<4>().0 {
+                let bits = u32::from_le_bytes(*chunk);
+                out_payload.extend_from_slice(&f32_bits_to_bf16(bits).to_le_bytes());
+            }
+            if let Some(obj) = entry.as_object_mut() {
+                obj.insert("length".into(), json!(len / 2));
+                obj.insert("wireEncoding".into(), json!("bf16"));
+            }
+        } else {
+            out_payload.extend_from_slice(slice);
+        }
+    }
+
+    if !any_encoded {
+        return None;
+    }
+    if let Some(primary_id) = primary_image_id.as_deref()
+        && let Some(pos) = progressive_specs
+            .iter()
+            .position(|spec| spec.buffer_id == primary_id)
+        && pos > 0
+    {
+        let primary = progressive_specs.remove(pos);
+        progressive_specs.insert(0, primary);
+    }
+    let new_header = serde_json::to_vec(&header).ok()?;
+    let mut out = Vec::with_capacity(4 + new_header.len() + out_payload.len());
+    out.extend_from_slice(&(new_header.len() as u32).to_le_bytes());
+    out.extend_from_slice(&new_header);
+    out.extend_from_slice(&out_payload);
+    Some((out, progressive_specs))
+}
+
+#[cfg(test)]
+fn encode_bf16_packet(packet: &[u8]) -> Option<Vec<u8>> {
+    encode_bf16_packet_with_mode(packet, false).map(|(out, _)| out)
+}
+
+fn encode_progressive_pass(spec: &ProgressiveRasterSpec, packet: &[u8], pass: u8) -> Vec<u8> {
+    let slice = &packet[spec.offset..spec.offset + spec.length];
+    let w = spec.width;
+    let h = spec.height;
+    let row_bytes = w * 4;
+    let id_bytes = spec.buffer_id.as_bytes();
+    let est_pixels = match pass {
+        2 => (w.div_ceil(2) * h.div_ceil(2)).saturating_sub(w.div_ceil(4) * h.div_ceil(4)),
+        _ => (w * h).saturating_sub(w.div_ceil(2) * h.div_ceil(2)),
+    };
+    let mut out = Vec::with_capacity(11 + id_bytes.len() + est_pixels * 2);
+    out.push(pass);
+    out.extend_from_slice(&(w as u32).to_le_bytes());
+    out.extend_from_slice(&(h as u32).to_le_bytes());
+    out.extend_from_slice(&(id_bytes.len() as u16).to_le_bytes());
+    out.extend_from_slice(id_bytes);
+    if pass == 2 {
+        for r in (0..h).step_by(2) {
+            let row = &slice[r * row_bytes..(r + 1) * row_bytes];
+            let r_mod4 = r & 3;
+            for c in (0..w).step_by(2) {
+                if r_mod4 == 0 && (c & 3) == 0 {
+                    continue;
+                }
+                let off = c * 4;
+                let bits = u32::from_le_bytes([row[off], row[off + 1], row[off + 2], row[off + 3]]);
+                out.extend_from_slice(&f32_bits_to_bf16(bits).to_le_bytes());
+            }
+        }
+    } else {
+        for r in 0..h {
+            let row = &slice[r * row_bytes..(r + 1) * row_bytes];
+            let even_row = (r & 1) == 0;
+            for c in 0..w {
+                if even_row && (c & 1) == 0 {
+                    continue;
+                }
+                let off = c * 4;
+                let bits = u32::from_le_bytes([row[off], row[off + 1], row[off + 2], row[off + 3]]);
+                out.extend_from_slice(&f32_bits_to_bf16(bits).to_le_bytes());
+            }
+        }
+    }
+    out
+}
+
+fn frame_body_timed(
+    stream_id: u64,
+    effective: &[u8],
+    allow_deflate: bool,
+    is_progressive: bool,
+) -> (Vec<Vec<u8>>, f64, usize) {
+    let t1 = std::time::Instant::now();
+    let mut compressed_buf: Option<Vec<u8>> = None;
+    if allow_deflate && effective.len() >= COMPRESS_MIN_BYTES {
+        let mut encoder =
+            DeflateEncoder::new(Vec::with_capacity(effective.len() / 2), Compression::fast());
+        if encoder.write_all(effective).is_ok()
+            && let Ok(compressed) = encoder.finish()
+            && compressed.len() < (effective.len() * 9) / 10
+        {
+            compressed_buf = Some(compressed);
+        }
+    }
+    let deflate_ms = t1.elapsed().as_secs_f64() * 1000.0;
+
+    let (is_deflate, body): (bool, &[u8]) = match compressed_buf.as_deref() {
+        Some(c) => (true, c),
+        None => (false, effective),
+    };
+    let wire_bytes = body.len();
+
+    let (raw_flag, deflate_flag, chunk_raw_flag, chunk_deflate_flag) = if is_progressive {
+        (
+            FLAG_PROG_RAW,
+            FLAG_PROG_DEFLATE_RAW,
+            FLAG_PROG_CHUNK_RAW,
+            FLAG_PROG_CHUNK_DEFLATE_RAW,
+        )
+    } else {
+        (
+            FLAG_RAW,
+            FLAG_DEFLATE_RAW,
+            FLAG_CHUNK_RAW,
+            FLAG_CHUNK_DEFLATE_RAW,
+        )
+    };
+
+    if body.len() <= MAX_WS_CHUNK_BYTES {
+        let mut out = Vec::with_capacity(9 + body.len());
+        out.extend_from_slice(&stream_id.to_le_bytes());
+        out.push(if is_deflate { deflate_flag } else { raw_flag });
+        out.extend_from_slice(body);
+        return (vec![out], deflate_ms, wire_bytes);
+    }
+
+    let flag = if is_deflate {
+        chunk_deflate_flag
+    } else {
+        chunk_raw_flag
+    };
+    let total_chunks = body.len().div_ceil(MAX_WS_CHUNK_BYTES) as u32;
+    let frames = body
+        .chunks(MAX_WS_CHUNK_BYTES)
+        .enumerate()
+        .map(|(index, chunk)| {
+            let mut out = Vec::with_capacity(17 + chunk.len());
+            out.extend_from_slice(&stream_id.to_le_bytes());
+            out.push(flag);
+            out.extend_from_slice(&(index as u32).to_le_bytes());
+            out.extend_from_slice(&total_chunks.to_le_bytes());
+            out.extend_from_slice(chunk);
+            out
+        })
+        .collect();
+    (frames, deflate_ms, wire_bytes)
+}
+
+fn frame_reply_timed(
+    client_id: u64,
+    packet: &[u8],
+    allow_deflate: bool,
+    allow_bf16: bool,
+    allow_progressive: bool,
+) -> (Vec<Vec<u8>>, Vec<ProgressiveRasterSpec>, f64, f64, usize) {
+    let t0 = std::time::Instant::now();
+    let encoded = if allow_bf16 {
+        encode_bf16_packet_with_mode(packet, allow_progressive)
+    } else {
+        None
+    };
+    let bf16_ms = t0.elapsed().as_secs_f64() * 1000.0;
+    let (bf16_buf, progressive_specs) = match encoded {
+        Some((buf, specs)) => (Some(buf), specs),
+        None => (None, Vec::new()),
+    };
+    let effective = bf16_buf.as_deref().unwrap_or(packet);
+    let (frames, deflate_ms, wire_bytes) =
+        frame_body_timed(client_id, effective, allow_deflate, false);
+    (frames, progressive_specs, bf16_ms, deflate_ms, wire_bytes)
+}
+
+fn frame_reply(
+    client_id: u64,
+    packet: &[u8],
+    allow_deflate: bool,
+    allow_bf16: bool,
+) -> Vec<Vec<u8>> {
+    frame_reply_timed(client_id, packet, allow_deflate, allow_bf16, false).0
+}
+
+async fn send_reply_frames(out_tx: &mpsc::Sender<Message>, frames: Vec<Vec<u8>>) {
+    for frame in frames {
+        if out_tx.send(Message::Binary(frame.into())).await.is_err() {
+            break;
+        }
+    }
+}
+
+async fn send_reply_frames_cancellable(
+    out_tx: &mpsc::Sender<Message>,
+    frames: Vec<Vec<u8>>,
+    generation: &std::sync::atomic::AtomicU64,
+    expected_gen: u64,
+) -> bool {
+    for frame in frames {
+        if generation.load(std::sync::atomic::Ordering::Acquire) != expected_gen {
+            return false;
+        }
+        if out_tx.send(Message::Binary(frame.into())).await.is_err() {
+            return false;
+        }
+    }
+    true
+}
+
+fn action_supersedes_progressive(action: &str) -> bool {
+    // Only explicit read-only / non-image-replacing queries keep an in-flight
+    // progressive refinement alive; everything else supersedes it.
+    !matches!(
+        action,
+        "progress"
+            | "pixel"
+            | "integrate"
+            | "validation_position"
+            | "image_levels"
+            | "map_levels"
+            | "batch_levels"
+            | "map_display"
+            | "map_snapshot"
+            | "batch_snapshot"
+            | "integration_diagnostics"
+            | "integration_phase_guides"
+            | "integration_correction_preview"
+            | "integration_correction_preload"
+            | "integration_glassure_patterns"
+            | "batch_glassure_profiles"
+            | "display_products"
+            | "save_project"
+            | "save_combined_pattern"
+            | "integration_save_pattern"
+            | "integration_save_image"
+            | "integration_save_cake"
+            | "mask_save"
+            | "calibration_save_poni"
+            | "euxfel_clear_cache"
+    )
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum NonEuxfelLockMode {
+    None,
+    ConfigReadLock,
+    StepLock,
+}
+
+fn non_euxfel_lock_mode(
+    action: &str,
+    always_step_lock: bool,
+    euxfel_active: bool,
+) -> NonEuxfelLockMode {
+    if matches!(action, "progress" | "cancel_refinement") {
+        return NonEuxfelLockMode::None;
+    }
+    if always_step_lock {
+        return NonEuxfelLockMode::StepLock;
+    }
+    let is_read_only_query = matches!(
+        action,
+        "pixel"
+            | "scxrd_pixel"
+            | "validation_position"
+            | "integration_diagnostics"
+            | "integration_phase_guides"
+            | "integration_correction_preview"
+            | "integration_correction_preload"
+    );
+    if euxfel_active && !is_read_only_query {
+        NonEuxfelLockMode::StepLock
+    } else {
+        NonEuxfelLockMode::ConfigReadLock
+    }
+}
+
+/// Escape JSON for safe inline `<script>` embedding (prevents `</script>` breakout).
+fn safe_inline_json(value: &Value) -> String {
+    value
+        .to_string()
+        .replace('&', "\\u0026")
+        .replace('<', "\\u003c")
+        .replace('>', "\\u003e")
+        .replace('\u{2028}', "\\u2028")
+        .replace('\u{2029}', "\\u2029")
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AuthSource {
+    Exempt,
+    Header,
+    Query,
+    Cookie,
+}
+
+fn ct_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+fn generate_random_token() -> String {
+    let mut bytes = [0u8; 32];
+    #[cfg(unix)]
+    {
+        use std::io::Read;
+        let mut f = std::fs::File::open("/dev/urandom")
+            .expect("Cannot open /dev/urandom to generate dioptas-web access token");
+        f.read_exact(&mut bytes)
+            .expect("Cannot read /dev/urandom to generate dioptas-web access token");
+    }
+    #[cfg(windows)]
+    {
+        #[link(name = "bcrypt")]
+        unsafe extern "system" {
+            fn BCryptGenRandom(
+                h_algorithm: *mut std::ffi::c_void,
+                pb_buffer: *mut u8,
+                cb_buffer: u32,
+                dw_flags: u32,
+            ) -> i32;
+        }
+        const BCRYPT_USE_SYSTEM_PREFERRED_RNG: u32 = 0x0000_0002;
+        let status = unsafe {
+            BCryptGenRandom(
+                std::ptr::null_mut(),
+                bytes.as_mut_ptr(),
+                bytes.len() as u32,
+                BCRYPT_USE_SYSTEM_PREFERRED_RNG,
+            )
+        };
+        assert_eq!(
+            status, 0,
+            "BCryptGenRandom failed while generating dioptas-web access token"
+        );
+    }
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0f) as usize] as char);
+    }
+    out
+}
+
+/// Extract a lowercased hostname (preserving brackets for IPv6 literals, stripping `:port`).
+fn extract_hostname(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed
+            .bytes()
+            .any(|b| b.is_ascii_whitespace() || matches!(b, b'/' | b'\\' | b'@' | b'?' | b'#'))
+    {
+        return None;
+    }
+    if let Some(rest) = trimmed.strip_prefix('[') {
+        let (addr, after) = rest.split_once(']')?;
+        if addr.is_empty() {
+            return None;
+        }
+        if !after.is_empty() {
+            let port = after.strip_prefix(':')?;
+            if port.is_empty() || !port.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+        }
+        return Some(format!("[{}]", addr.to_ascii_lowercase()));
+    }
+    let host = match trimmed.rsplit_once(':') {
+        Some((h, port)) if !h.contains(':') => {
+            if port.is_empty() || !port.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            h
+        }
+        _ => trimmed,
+    };
+    if host.is_empty() {
+        return None;
+    }
+    Some(host.to_ascii_lowercase())
+}
+
+fn is_loopback_host(raw_host: &str) -> bool {
+    extract_hostname(raw_host)
+        .is_some_and(|hostname| matches!(hostname.as_str(), "127.0.0.1" | "localhost" | "[::1]"))
+}
+
+/// Normalize a `host[:port]` authority for comparison, stripping `:80` / `:443`
+/// when it matches `default_port`.
+fn normalize_authority(raw: &str, default_port: u16) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed
+            .bytes()
+            .any(|b| b.is_ascii_whitespace() || matches!(b, b'/' | b'\\' | b'@' | b'?' | b'#'))
+    {
+        return None;
+    }
+    if let Some(rest) = trimmed.strip_prefix('[') {
+        let (addr, after) = rest.split_once(']')?;
+        if addr.is_empty() {
+            return None;
+        }
+        let host = format!("[{}]", addr.to_ascii_lowercase());
+        if after.is_empty() {
+            return Some(host);
+        }
+        let port_str = after.strip_prefix(':')?;
+        let port: u16 = port_str.parse().ok()?;
+        return if port == default_port {
+            Some(host)
+        } else {
+            Some(format!("{host}:{port}"))
+        };
+    }
+    if let Some((h, port_str)) = trimmed.rsplit_once(':')
+        && !h.contains(':')
+    {
+        if h.is_empty() {
+            return None;
+        }
+        let port: u16 = port_str.parse().ok()?;
+        let host = h.to_ascii_lowercase();
+        return if port == default_port {
+            Some(host)
+        } else {
+            Some(format!("{host}:{port}"))
+        };
+    }
+    Some(trimmed.to_ascii_lowercase())
+}
+
+fn is_host_allowed(raw_host: &str, allowed_hosts: &[String]) -> bool {
+    let Some(hostname) = extract_hostname(raw_host) else {
+        return false;
+    };
+    if matches!(hostname.as_str(), "127.0.0.1" | "localhost" | "[::1]") {
+        return true;
+    }
+    allowed_hosts
+        .iter()
+        .any(|allowed| allowed.eq_ignore_ascii_case(&hostname))
+}
+
+fn validate_tcp_host(headers: &HeaderMap, auth: &AuthConfig) -> Result<(), (StatusCode, String)> {
+    if !auth.tcp_mode {
+        return Ok(());
+    }
+    let Some(host) = headers.get(header::HOST).and_then(|v| v.to_str().ok()) else {
+        return Err((
+            StatusCode::FORBIDDEN,
+            "Rejected request without Host header.".into(),
+        ));
+    };
+    if !is_host_allowed(host, &auth.allowed_hosts) {
+        return Err((
+            StatusCode::FORBIDDEN,
+            format!("Rejected request with disallowed Host header: {host}"),
+        ));
+    }
+    Ok(())
+}
+
+fn query_token(query: Option<&str>) -> Option<&str> {
+    let q = query?;
+    for pair in q.split('&') {
+        if let Some((k, v)) = pair.split_once('=')
+            && k == "token"
+            && !v.is_empty()
+        {
+            return Some(v);
+        }
+    }
+    None
+}
+
+fn cookie_token(headers: &HeaderMap) -> Option<&str> {
+    for raw in headers.get_all(header::COOKIE) {
+        let Ok(s) = raw.to_str() else { continue };
+        for part in s.split(';') {
+            let part = part.trim();
+            if let Some((name, value)) = part.split_once('=')
+                && name.trim() == SESSION_COOKIE_NAME
+            {
+                let v = value.trim();
+                if !v.is_empty() {
+                    return Some(v);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn check_auth(
+    headers: &HeaderMap,
+    query: Option<&str>,
+    auth: &AuthConfig,
+) -> Result<AuthSource, (StatusCode, String)> {
+    if !auth.tcp_mode {
+        return Ok(AuthSource::Exempt);
+    }
+    let Some(expected) = auth.token.as_deref() else {
+        return Ok(AuthSource::Exempt);
+    };
+    let expected_bytes = expected.as_bytes();
+
+    if let Some(auth_hdr) = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        && let Some(bearer) = auth_hdr
+            .strip_prefix("Bearer ")
+            .or_else(|| auth_hdr.strip_prefix("bearer "))
+        && ct_eq(bearer.trim().as_bytes(), expected_bytes)
+    {
+        return Ok(AuthSource::Header);
+    }
+    if let Some(hdr_token) = headers.get("x-dioptas-token").and_then(|v| v.to_str().ok())
+        && ct_eq(hdr_token.trim().as_bytes(), expected_bytes)
+    {
+        return Ok(AuthSource::Header);
+    }
+    if let Some(q_tok) = query_token(query)
+        && ct_eq(q_tok.as_bytes(), expected_bytes)
+    {
+        return Ok(AuthSource::Query);
+    }
+    if let Some(c_tok) = cookie_token(headers)
+        && ct_eq(c_tok.as_bytes(), expected_bytes)
+    {
+        return Ok(AuthSource::Cookie);
+    }
+    Err((
+        StatusCode::UNAUTHORIZED,
+        "Unauthorized: valid dioptas-web token required.".into(),
+    ))
+}
+
+async fn tcp_security_middleware(
+    State(state): State<AppState>,
+    req: Request,
+    next: Next,
+) -> Response {
+    if !state.auth.tcp_mode {
+        return next.run(req).await;
+    }
+    if let Err(err) = validate_tcp_host(req.headers(), &state.auth) {
+        return err.into_response();
+    }
+    let path = req.uri().path().to_owned();
+    if matches!(
+        path.as_str(),
+        "/api/health" | "/favicon.ico" | "/favicon.svg"
+    ) {
+        return next.run(req).await;
+    }
+    let auth_source = match check_auth(req.headers(), req.uri().query(), &state.auth) {
+        Ok(src) => src,
+        Err(err) => return err.into_response(),
+    };
+    let set_cookie = matches!(path.as_str(), "/" | "/index.html")
+        && auth_source == AuthSource::Query
+        && state.auth.token.is_some();
+    let mut response = next.run(req).await;
+    if set_cookie && let Some(token) = &state.auth.token {
+        let cookie_val =
+            format!("{SESSION_COOKIE_NAME}={token}; HttpOnly; SameSite=Strict; Path=/");
+        if let Ok(hdr) = HeaderValue::from_str(&cookie_val) {
+            response.headers_mut().append(header::SET_COOKIE, hdr);
+        }
+    }
+    response
+}
+
+/// Verify that a browser WebSocket upgrade's `Origin` matches the request's `Host`
+/// (or `X-Forwarded-Host` behind JupyterHub) to block Cross-Site WebSocket Hijacking
+/// and DNS rebinding.
+fn check_ws_origin(
+    headers: &HeaderMap,
+    auth: &AuthConfig,
+    auth_source: AuthSource,
+) -> Result<(), (StatusCode, String)> {
+    let Some(origin) = headers.get(header::ORIGIN).and_then(|v| v.to_str().ok()) else {
+        if auth.tcp_mode && auth_source == AuthSource::Cookie {
+            return Err((
+                StatusCode::FORBIDDEN,
+                "Rejected WebSocket without Origin header.".into(),
+            ));
+        }
+        return Ok(());
+    };
+    let Some((scheme, rest)) = origin.split_once("://") else {
+        return Err((
+            StatusCode::FORBIDDEN,
+            format!("Rejected malformed Origin header: {origin}"),
+        ));
+    };
+    let default_port = if scheme.eq_ignore_ascii_case("http") {
+        80
+    } else if scheme.eq_ignore_ascii_case("https") {
+        443
+    } else {
+        return Err((
+            StatusCode::FORBIDDEN,
+            format!("Rejected cross-origin WebSocket from {origin}"),
+        ));
+    };
+    let raw_origin_host = rest.split('/').next().unwrap_or("");
+    let Some(origin_host) = normalize_authority(raw_origin_host, default_port) else {
+        return Err((
+            StatusCode::FORBIDDEN,
+            format!("Rejected cross-origin WebSocket from {origin}"),
+        ));
+    };
+
+    if auth.tcp_mode {
+        // Server-to-server proxies (such as `jupyter-server-proxy` over TCP on Windows
+        // or with DIOPTAS_WEB_TCP=1) authenticate with an explicit header token
+        // (`X-Dioptas-Token` / `Authorization: Bearer`) and forward the browser's
+        // Origin alongside X-Forwarded-Host.
+        let header_forwarded_matches = auth_source == AuthSource::Header
+            && headers
+                .get("x-forwarded-host")
+                .and_then(|v| v.to_str().ok())
+                .is_some_and(|raw| {
+                    raw.split(',').any(|h| {
+                        normalize_authority(h, default_port).is_some_and(|norm| norm == origin_host)
+                    })
+                });
+        if header_forwarded_matches {
+            return Ok(());
+        }
+        if !is_host_allowed(&origin_host, &auth.allowed_hosts) {
+            return Err((
+                StatusCode::FORBIDDEN,
+                format!("Rejected WebSocket Origin outside allowed hosts: {origin}"),
+            ));
+        }
+        let host_matches = headers
+            .get(header::HOST)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|raw| normalize_authority(raw, default_port))
+            .is_some_and(|h| h == origin_host);
+        let forwarded_matches = headers
+            .get("x-forwarded-host")
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|raw| {
+                raw.split(',').any(|h| {
+                    normalize_authority(h, default_port).is_some_and(|norm| {
+                        norm == origin_host && is_host_allowed(&norm, &auth.allowed_hosts)
+                    })
+                })
+            });
+        // Server-to-server proxies (such as `jupyter-server-proxy` over TCP) authenticate
+        // with an explicit header token (`X-Dioptas-Token` / `Authorization: Bearer`) and
+        // rewrite `Host` to `127.0.0.1:<ephemeral>`, while forwarding the browser's
+        // loopback `Origin` (e.g. `http://localhost:8888`).
+        let header_proxy_loopback =
+            auth_source == AuthSource::Header && is_loopback_host(&origin_host);
+        if host_matches || forwarded_matches || header_proxy_loopback {
+            return Ok(());
+        }
+        return Err((
+            StatusCode::FORBIDDEN,
+            format!("Rejected cross-origin WebSocket from {origin}"),
+        ));
+    }
+
+    let host_matches = |header_name: &str| -> bool {
+        headers
+            .get(header_name)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|raw| {
+                raw.split(',')
+                    .any(|h| normalize_authority(h, default_port).is_some_and(|n| n == origin_host))
+            })
+    };
+
+    if host_matches("host") || host_matches("x-forwarded-host") {
+        return Ok(());
+    }
+    Err((
+        StatusCode::FORBIDDEN,
+        format!("Rejected cross-origin WebSocket from {origin}"),
+    ))
+}
+
+fn is_blocked_custom_command(action: &str, payload: &Value, allow_custom_commands: bool) -> bool {
+    if allow_custom_commands || action != "custom_command" {
+        return false;
+    }
+    matches!(
+        payload["operation"].as_str(),
+        Some("save" | "run" | "delete")
+    )
+}
+
+fn is_blocked_ws_action(action: &str) -> bool {
+    action.starts_with("recovery_") || action.starts_with("development_")
+}
+
+async fn index_html(State(state): State<AppState>) -> Result<Html<String>, (StatusCode, String)> {
+    let index_path = state.dist_dir.join("index.html");
+    let raw = tokio::fs::read_to_string(&index_path).await.map_err(|e| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!(
+                "Cannot read {}: {e}. Run `npm run build` first or pass --dist <dir>.",
+                index_path.display()
+            ),
+        )
+    })?;
+    let bootstrap = json!({
+        "version": env!("CARGO_PKG_VERSION"),
+        "startDir": state.fs.start_dir.to_string_lossy(),
+        "rootDir": state.fs.root.as_ref().map(|r| r.to_string_lossy().into_owned()),
+        "euxfel": state.euxfel.enabled,
+        "glassureUrl": state.glassure_url,
+    });
+    let snippet = format!(
+        "<script>window.__DIOPTAS_WEB__={};</script>",
+        safe_inline_json(&bootstrap)
+    );
+    let html = if let Some(pos) = raw.find("</head>") {
+        format!("{}{snippet}{}", &raw[..pos], &raw[pos..])
+    } else {
+        format!("{snippet}{raw}")
+    };
+    Ok(Html(html))
+}
+
+async fn license_asset(
+    State(state): State<AppState>,
+    AxumPath(rel): AxumPath<String>,
+) -> Result<Response, (StatusCode, String)> {
+    let rel_path = Path::new(&rel);
+    if rel.is_empty()
+        || !rel_path
+            .components()
+            .all(|c| matches!(c, std::path::Component::Normal(_)))
+    {
+        return Err((StatusCode::BAD_REQUEST, "Invalid asset path".into()));
+    }
+    let path = state.dist_dir.join("licenses").join(rel_path);
+    let bytes = tokio::fs::read(&path)
+        .await
+        .map_err(|_| (StatusCode::NOT_FOUND, "Asset not found".into()))?;
+    let mut response = Response::new(Body::from(bytes));
+    let content_type = if rel.ends_with(".html") {
+        "text/html; charset=utf-8"
+    } else if rel.ends_with(".json") {
+        "application/json; charset=utf-8"
+    } else {
+        "text/plain; charset=utf-8"
+    };
+    response
+        .headers_mut()
+        .insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
+    Ok(response.into_response())
+}
+
+async fn favicon_svg() -> Response {
+    let mut response = Response::new(Body::from(include_str!("../../src-tauri/icons/icon.svg")));
+    response.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("image/svg+xml; charset=utf-8"),
+    );
+    response.headers_mut().insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("public, max-age=86400"),
+    );
+    response
+}
+
+async fn health() -> Json<Value> {
+    Json(json!({ "ok": true, "version": env!("CARGO_PKG_VERSION") }))
+}
+
+async fn ws_upgrade(
+    ws: WebSocketUpgrade,
+    uri: axum::http::Uri,
+    headers: HeaderMap,
+    State(state): State<AppState>,
+    Query(query): Query<WsQuery>,
+) -> Result<impl IntoResponse, (StatusCode, String)> {
+    let auth_source = check_auth(&headers, uri.query(), &state.auth)?;
+    check_ws_origin(&headers, &state.auth, auth_source)?;
+    let allow_deflate = query.compress.as_deref() == Some("deflate-raw");
+    let allow_bf16 = query.bf16.as_deref() == Some("1");
+    let allow_progressive = allow_bf16 && query.progressive.as_deref() == Some("1");
+    let session_key = query
+        .session
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| {
+            !s.is_empty()
+                && s.len() <= 64
+                && s.chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+        })
+        .unwrap_or("default")
+        .to_owned();
+    Ok(ws
+        .max_message_size(MAX_REQUEST_BYTES)
+        .max_frame_size(MAX_REQUEST_BYTES)
+        .on_upgrade(move |socket| {
+            handle_socket(
+                socket,
+                state,
+                allow_deflate,
+                allow_bf16,
+                allow_progressive,
+                session_key,
+            )
+        }))
+}
+
+enum EuxfelAction {
+    Direct(Value),
+    StepFrame { direction: i64, step: i64 },
+    JumpFrame { frame: u64 },
+    SelectSource { dataset: String },
+    StepRun { direction: i64 },
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn send_encoded_reply(
+    req_id: u64,
+    action: &str,
+    packet: Vec<u8>,
+    proc_ms: f64,
+    allow_deflate: bool,
+    allow_bf16: bool,
+    use_progressive: bool,
+    pass_gen: u64,
+    out_tx: &mpsc::Sender<Message>,
+    progressive_gen: &std::sync::atomic::AtomicU64,
+    progressive_msg_id: &std::sync::atomic::AtomicU64,
+    progressive_send_lock: &tokio::sync::Mutex<()>,
+    trace: bool,
+) {
+    let raw_bytes = packet.len();
+    let packet = Arc::new(packet);
+    let packet_for_p1 = packet.clone();
+    let (framed, progressive_specs, bf16_ms, deflate_ms, wire_bytes) =
+        tokio::task::spawn_blocking(move || {
+            frame_reply_timed(
+                req_id,
+                &packet_for_p1,
+                allow_deflate,
+                allow_bf16,
+                use_progressive,
+            )
+        })
+        .await
+        .unwrap_or_else(|_| {
+            (
+                frame_reply(
+                    req_id,
+                    &metadata_packet(json!({ "ok": false, "error": "Compression worker failed" })),
+                    false,
+                    false,
+                ),
+                Vec::new(),
+                0.0,
+                0.0,
+                0,
+            )
+        });
+    let chunks = framed.len();
+    let t_send = std::time::Instant::now();
+    send_reply_frames(out_tx, framed).await;
+    let send_ms = t_send.elapsed().as_secs_f64() * 1000.0;
+    if trace && raw_bytes >= 32 * 1024 {
+        eprintln!(
+            "[dioptas-web] action={} proc={:.1}ms bf16={:.1}ms deflate={:.1}ms queue={:.1}ms raw={:.2}MB wire={:.2}MB chunks={} prog={}",
+            action,
+            proc_ms,
+            bf16_ms,
+            deflate_ms,
+            send_ms,
+            raw_bytes as f64 / (1024.0 * 1024.0),
+            wire_bytes as f64 / (1024.0 * 1024.0),
+            chunks,
+            !progressive_specs.is_empty(),
+        );
+    }
+    if !progressive_specs.is_empty() {
+        // Serialize progressive sends per socket so chunked passes
+        // from concurrent replies can never interleave on `out_tx`.
+        let _send_guard = progressive_send_lock.lock().await;
+        'passes: for pass in [2u8, 3u8] {
+            if progressive_gen.load(std::sync::atomic::Ordering::Acquire) != pass_gen {
+                if trace {
+                    eprintln!(
+                        "[dioptas-web] progressive pass={} cancelled (superseded)",
+                        pass
+                    );
+                }
+                break;
+            }
+            for spec in &progressive_specs {
+                if progressive_gen.load(std::sync::atomic::Ordering::Acquire) != pass_gen {
+                    break 'passes;
+                }
+                let spec_c = spec.clone();
+                let pkt_c = packet.clone();
+                let stream_id =
+                    progressive_msg_id.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let Ok((p_frames, p_deflate_ms, p_wire)) = tokio::task::spawn_blocking(move || {
+                    let body = encode_progressive_pass(&spec_c, &pkt_c, pass);
+                    frame_body_timed(stream_id, &body, allow_deflate, true)
+                })
+                .await
+                else {
+                    break 'passes;
+                };
+                let p_chunks = p_frames.len();
+                if !send_reply_frames_cancellable(out_tx, p_frames, progressive_gen, pass_gen).await
+                {
+                    break 'passes;
+                }
+                if trace {
+                    eprintln!(
+                        "[dioptas-web] progressive pass={} deflate={:.1}ms wire={:.2}MB chunks={}",
+                        pass,
+                        p_deflate_ms,
+                        p_wire as f64 / (1024.0 * 1024.0),
+                        p_chunks,
+                    );
+                }
+            }
+        }
+    }
+}
+
+fn packet_error_message(packet: &[u8]) -> Option<String> {
+    if packet.len() < 4 {
+        return None;
+    }
+    let header_len = u32::from_le_bytes(packet[..4].try_into().ok()?) as usize;
+    let end = 4usize.checked_add(header_len)?;
+    let header: Value = serde_json::from_slice(packet.get(4..end)?).ok()?;
+    header["result"]["error"].as_str().map(str::to_owned)
+}
+
+fn merge_companion_warnings(meta: &mut Value, extra: &[String]) {
+    if extra.is_empty() {
+        return;
+    }
+    if !meta.is_object() {
+        *meta = json!({});
+    }
+    let Some(obj) = meta.as_object_mut() else {
+        return;
+    };
+    let mut merged: Vec<String> = obj
+        .get("companionWarnings")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|v| v.as_str().map(str::to_owned))
+                .collect()
+        })
+        .unwrap_or_default();
+    for warn in extra {
+        if !merged.contains(warn) {
+            merged.push(warn.clone());
+        }
+    }
+    obj.insert("companionWarnings".to_owned(), json!(merged));
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_euxfel_step(
+    euxfel_bridge: Arc<euxfel::EuxfelSessionBridge>,
+    session: Arc<ProcessorSession>,
+    progressive_gen: Arc<std::sync::atomic::AtomicU64>,
+    action: EuxfelAction,
+    expected_gen: u64,
+    defer_integration: bool,
+    requested_products: Option<Value>,
+    cached_buffers: Vec<String>,
+    cached_products: Option<Value>,
+) -> (Vec<u8>, Option<u64>) {
+    // Hold per-session lock across (worker temp write -> processor open_external_frame)
+    // so rapid clicks compute from the latest frame and never unlink an unread temp file.
+    let _guard = euxfel_bridge.step_lock.lock().await;
+    if euxfel_bridge.generation() != expected_gen {
+        return (
+            metadata_packet(json!({ "ok": true, "cancelled": true })),
+            None,
+        );
+    }
+
+    let active_cfg = euxfel_bridge.selected_config();
+    let mut worker_req = match action {
+        EuxfelAction::Direct(val) => val,
+        EuxfelAction::StepFrame { direction, step } => {
+            let Some(act) = euxfel_bridge.active() else {
+                return (
+                    metadata_packet(json!({ "ok": false, "error": "No EuXFEL run is active." })),
+                    None,
+                );
+            };
+            let target =
+                (act.frame as i64 + direction * step).clamp(0, act.frames.saturating_sub(1) as i64);
+            json!({ "op": "get_frame", "source": act.selected_source, "frame": target })
+        }
+        EuxfelAction::JumpFrame { frame } => {
+            let Some(act) = euxfel_bridge.active() else {
+                return (
+                    metadata_packet(json!({ "ok": false, "error": "No EuXFEL run is active." })),
+                    None,
+                );
+            };
+            json!({ "op": "get_frame", "source": act.selected_source, "frame": frame })
+        }
+        EuxfelAction::SelectSource { dataset } => {
+            let Some(act) = euxfel_bridge.active() else {
+                return (
+                    metadata_packet(json!({ "ok": false, "error": "No EuXFEL run is active." })),
+                    None,
+                );
+            };
+            let source = if dataset.is_empty() {
+                act.selected_source
+            } else {
+                dataset
+            };
+            json!({ "op": "get_frame", "source": source, "frame": act.frame })
+        }
+        EuxfelAction::StepRun { direction } => {
+            json!({ "op": "step_run", "direction": direction })
+        }
+    };
+    if let Some(obj) = worker_req.as_object_mut() {
+        obj.insert("activeConfig".to_owned(), json!(active_cfg));
+    }
+
+    let bridge_clone = euxfel_bridge.clone();
+    let reply = match tokio::task::spawn_blocking(move || bridge_clone.call(worker_req)).await {
+        Ok(Ok(val)) => val,
+        Ok(Err(error)) => {
+            return (
+                metadata_packet(json!({ "ok": false, "error": error })),
+                None,
+            );
+        }
+        Err(error) => {
+            return (
+                metadata_packet(json!({ "ok": false, "error": error.to_string() })),
+                None,
+            );
+        }
+    };
+
+    if reply["ok"].as_bool() != Some(true) || reply["unchanged"].as_bool() == Some(true) {
+        return (metadata_packet(reply), None);
+    }
+    // Re-check generation right before mutating dioptas-processor so a slow poll
+    // can never overwrite a local file or project opened while GPFS was busy.
+    if euxfel_bridge.generation() != expected_gen {
+        return (
+            metadata_packet(json!({ "ok": true, "cancelled": true })),
+            None,
+        );
+    }
+    // Only cancel in-flight progressive passes once we actually have a new frame to load.
+    let my_gen = progressive_gen.fetch_add(1, std::sync::atomic::Ordering::AcqRel) + 1;
+
+    let keep_active_image = reply["keepActiveImage"].as_bool() == Some(true);
+    let mut companion_errors: Vec<String> = Vec::new();
+    let mut restored_active_packet: Option<Vec<u8>> = None;
+
+    // Update companion configurations FIRST so the active configuration's final
+    // `open_external_frame` (or restored snapshot) immediately computes up-to-date
+    // Combine Patterns / Cakes.
+    if let Some(companions) = reply["companionFrames"].as_array()
+        && !companions.is_empty()
+    {
+        // Hold write guard across the temporary companion configuration switch so
+        // concurrent read-only queries (`pixel`, `validation_position`, etc.) wait
+        // until the user's active configuration is restored instead of hitting a
+        // companion detector with a different shape or geometry.
+        let _swap_guard = euxfel_bridge.config_swap_lock.write().await;
+        for comp in companions {
+            let Some(comp_idx) = comp["configIndex"].as_u64().map(|v| v as usize) else {
+                continue;
+            };
+            if comp_idx == active_cfg {
+                continue;
+            }
+            let comp_label = comp["euxfel"]["lockedLabel"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .or_else(|| comp["selectedSource"].as_str().filter(|s| !s.is_empty()))
+                .unwrap_or("detector");
+            let sel_pkt = match session
+                .call(
+                    "configuration",
+                    json!({ "operation": "select", "index": comp_idx }),
+                    Vec::new(),
+                    None,
+                )
+                .await
+            {
+                Ok(pkt) => pkt,
+                Err(err) => {
+                    companion_errors.push(format!(
+                        "Config {} ({comp_label}): failed to select configuration ({err})",
+                        comp_idx + 1
+                    ));
+                    continue;
+                }
+            };
+            if euxfel::packet_configuration_state(&sel_pkt).map(|(idx, _)| idx) != Some(comp_idx) {
+                companion_errors.push(format!(
+                    "Config {} ({comp_label}): configuration unavailable during sync",
+                    comp_idx + 1
+                ));
+                continue;
+            }
+            let c_data_path = comp["dataPath"].as_str().unwrap_or("").to_owned();
+            let c_display_path = comp["displayPath"].as_str().unwrap_or("").to_owned();
+            let c_selected_source = comp["selectedSource"].as_str().unwrap_or("").to_owned();
+            let c_frame = comp["frame"].as_u64().unwrap_or(0) as usize;
+            let c_frames = comp["frames"].as_u64().unwrap_or(1).max(1) as usize;
+            let c_ext_payload = json!({
+                "data_path": c_data_path,
+                "display_path": c_display_path,
+                "frame": c_frame,
+                "frames": c_frames,
+                "sources": comp["sources"],
+                "selected_source": c_selected_source,
+                "file_info": comp["fileInfo"],
+                "defer_integration": false,
+            });
+            match session
+                .call("open_external_frame", c_ext_payload, Vec::new(), None)
+                .await
+            {
+                Ok(c_packet) if euxfel::packet_committed_replacement(&c_packet) => {
+                    let _ = euxfel_bridge.set_config_if_generation(
+                        expected_gen,
+                        comp_idx,
+                        euxfel::ActiveEuxfel {
+                            display_path: c_display_path,
+                            selected_source: c_selected_source,
+                            frame: c_frame,
+                            frames: c_frames,
+                        },
+                        comp["euxfel"].clone(),
+                    );
+                }
+                Ok(c_packet) => {
+                    let detail = packet_error_message(&c_packet)
+                        .unwrap_or_else(|| "frame could not be loaded".to_owned());
+                    companion_errors
+                        .push(format!("Config {} ({comp_label}): {detail}", comp_idx + 1));
+                }
+                Err(err) => {
+                    companion_errors.push(format!("Config {} ({comp_label}): {err}", comp_idx + 1));
+                }
+            }
+        }
+        let mut restore_payload = json!({ "operation": "select", "index": active_cfg });
+        let (restore_bufs, restore_prods) = if keep_active_image {
+            if let Some(products) = requested_products.clone() {
+                restore_payload["requested_products"] = products;
+            }
+            (cached_buffers.clone(), cached_products.clone())
+        } else {
+            (Vec::new(), None)
+        };
+        let restore_res = session
+            .call(
+                "configuration",
+                restore_payload,
+                restore_bufs,
+                restore_prods,
+            )
+            .await;
+        let restore_pkt = match restore_res {
+            Ok(pkt)
+                if euxfel::packet_configuration_state(&pkt)
+                    .is_some_and(|(idx, _)| idx == active_cfg) =>
+            {
+                pkt
+            }
+            Ok(pkt) => {
+                let detail = packet_error_message(&pkt)
+                    .map(|e| format!(" ({e})"))
+                    .unwrap_or_default();
+                return (
+                    metadata_packet(json!({
+                        "ok": false,
+                        "error": format!("Failed to restore active configuration {} after companion sync{detail}.", active_cfg + 1)
+                    })),
+                    None,
+                );
+            }
+            Err(err) => {
+                return (
+                    metadata_packet(json!({
+                        "ok": false,
+                        "error": format!("Failed to restore active configuration {} after companion sync: {err}", active_cfg + 1)
+                    })),
+                    None,
+                );
+            }
+        };
+        restored_active_packet = Some(restore_pkt);
+    }
+
+    if keep_active_image {
+        let packet = if let Some(pkt) = restored_active_packet {
+            pkt
+        } else {
+            let mut state_payload = json!({});
+            if let Some(products) = requested_products {
+                state_payload["requested_products"] = products;
+            }
+            match session
+                .call("state", state_payload, cached_buffers, cached_products)
+                .await
+            {
+                Ok(pkt) => pkt,
+                Err(error) => {
+                    return (
+                        metadata_packet(json!({ "ok": false, "error": error })),
+                        None,
+                    );
+                }
+            }
+        };
+        if let Some(cache) = reply
+            .get("euxfel")
+            .and_then(|ex| ex.get("cache"))
+            .filter(|v| v.is_object())
+        {
+            let _ = euxfel_bridge.update_cache_stats(cache.clone());
+        }
+        let mut active_meta = euxfel_bridge
+            .meta_for(active_cfg)
+            .unwrap_or_else(|| json!({}));
+        let mut warnings: Vec<String> = reply["companionWarnings"]
+            .as_array()
+            .or_else(|| reply["euxfel"]["companionWarnings"].as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|v| v.as_str().map(str::to_owned))
+                    .collect()
+            })
+            .unwrap_or_default();
+        for w in &companion_errors {
+            if !warnings.contains(w) {
+                warnings.push(w.clone());
+            }
+        }
+        merge_companion_warnings(&mut active_meta, &warnings);
+        let out = euxfel::inject_euxfel_metadata(&packet, active_meta).unwrap_or(packet);
+        return (out, Some(my_gen));
+    }
+
+    let data_path = reply["dataPath"].as_str().unwrap_or("").to_owned();
+    let display_path = reply["displayPath"].as_str().unwrap_or("").to_owned();
+    let selected_source = reply["selectedSource"].as_str().unwrap_or("").to_owned();
+    let frame = reply["frame"].as_u64().unwrap_or(0) as usize;
+    let frames = reply["frames"].as_u64().unwrap_or(1).max(1) as usize;
+
+    let mut ext_payload = json!({
+        "data_path": data_path,
+        "display_path": display_path,
+        "frame": frame,
+        "frames": frames,
+        "sources": reply["sources"],
+        "selected_source": selected_source,
+        "file_info": reply["fileInfo"],
+    });
+    if defer_integration {
+        ext_payload["defer_integration"] = json!(true);
+    }
+    if let Some(products) = requested_products {
+        ext_payload["requested_products"] = products;
+    }
+
+    let packet = match session
+        .call(
+            "open_external_frame",
+            ext_payload,
+            cached_buffers,
+            cached_products,
+        )
+        .await
+    {
+        Ok(packet) => packet,
+        Err(error) => {
+            return (
+                metadata_packet(json!({ "ok": false, "error": error })),
+                None,
+            );
+        }
+    };
+
+    if !euxfel::packet_committed_replacement(&packet) {
+        return (packet, None);
+    }
+
+    let mut final_euxfel = reply["euxfel"].clone();
+    merge_companion_warnings(&mut final_euxfel, &companion_errors);
+    let mut stored_euxfel = final_euxfel.clone();
+    if let Some(obj) = stored_euxfel.as_object_mut() {
+        obj.remove("companionWarnings");
+    }
+
+    if !euxfel_bridge.set_config_if_generation(
+        expected_gen,
+        active_cfg,
+        euxfel::ActiveEuxfel {
+            display_path,
+            selected_source,
+            frame,
+            frames,
+        },
+        stored_euxfel,
+    ) {
+        return (
+            metadata_packet(json!({ "ok": true, "cancelled": true })),
+            None,
+        );
+    }
+
+    if let Some(latest_cache) = euxfel_bridge.latest_cache()
+        && let Some(obj) = final_euxfel.as_object_mut()
+    {
+        obj.insert("cache".into(), latest_cache);
+    }
+    let out = euxfel::inject_euxfel_metadata(&packet, final_euxfel).unwrap_or(packet);
+    (out, Some(my_gen))
+}
+
+async fn handle_socket(
+    socket: WebSocket,
+    state: AppState,
+    allow_deflate: bool,
+    allow_bf16: bool,
+    allow_progressive: bool,
+    session_key: String,
+) {
+    let lease = match state
+        .sessions
+        .get_or_spawn(
+            &session_key,
+            &state.processor,
+            &state.euxfel,
+            state.fs.root.clone(),
+        )
+        .await
+    {
+        Ok(lease) => lease,
+        Err(error) => {
+            let (mut sender, _) = socket.split();
+            let packet = metadata_packet(json!({ "ok": false, "error": error }));
+            for frame in frame_reply(0, &packet, false, false) {
+                let _ = sender.send(Message::Binary(frame.into())).await;
+            }
+            let _ = sender.close().await;
+            return;
+        }
+    };
+    let live = lease.session.clone();
+    let session = live.processor.clone();
+    let euxfel_bridge = live.euxfel.clone();
+
+    let (mut ws_tx, mut ws_rx) = socket.split();
+    let (out_tx, mut out_rx) = mpsc::channel::<Message>(64);
+    let progressive_gen = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let progressive_msg_id = Arc::new(std::sync::atomic::AtomicU64::new(0x4000_0000));
+    let progressive_send_lock = Arc::new(tokio::sync::Mutex::new(()));
+    let inflight_permits = Arc::new(tokio::sync::Semaphore::new(WS_MAX_INFLIGHT_REQUESTS));
+    let awaiting_pong = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let awaiting_pong_writer = awaiting_pong.clone();
+
+    let writer = tokio::spawn(async move {
+        let mut ping = tokio::time::interval(Duration::from_secs(30));
+        ping.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        ping.tick().await;
+        loop {
+            tokio::select! {
+                maybe_msg = out_rx.recv() => {
+                    let Some(msg) = maybe_msg else { break };
+                    if ws_tx.send(msg).await.is_err() {
+                        break;
+                    }
+                    ping.reset();
+                }
+                _ = ping.tick() => {
+                    if awaiting_pong_writer.swap(true, std::sync::atomic::Ordering::AcqRel) {
+                        // Peer did not respond to the previous keepalive Ping.
+                        break;
+                    }
+                    if ws_tx.send(Message::Ping(Vec::new().into())).await.is_err() {
+                        break;
+                    }
+                }
+            }
+        }
+    });
+
+    loop {
+        let incoming = tokio::select! {
+            _ = out_tx.closed() => break,
+            maybe = ws_rx.next() => match maybe {
+                Some(item) => item,
+                None => break,
+            },
+        };
+        let Ok(msg) = incoming else { break };
+        awaiting_pong.store(false, std::sync::atomic::Ordering::Release);
+        match msg {
+            Message::Text(text) => {
+                let req: WsRequest = match serde_json::from_str(&text) {
+                    Ok(req) => req,
+                    Err(error) => {
+                        let packet = metadata_packet(json!({
+                            "ok": false,
+                            "error": format!("Invalid request JSON: {error}")
+                        }));
+                        send_reply_frames(&out_tx, frame_reply(0, &packet, false, false)).await;
+                        continue;
+                    }
+                };
+                let payload = if req.payload.is_null() {
+                    json!({})
+                } else {
+                    req.payload
+                };
+                live.touch();
+
+                // 0a. Block host-internal recovery/development actions over WebSocket.
+                if is_blocked_ws_action(&req.action) {
+                    let packet = metadata_packet(json!({
+                        "ok": false,
+                        "error": format!("Action '{}' is not permitted over WebSocket.", req.action)
+                    }));
+                    send_reply_frames(&out_tx, frame_reply(req.id, &packet, false, false)).await;
+                    continue;
+                }
+
+                // 0b. Block custom_command save/run/delete unless explicitly enabled.
+                if is_blocked_custom_command(&req.action, &payload, state.allow_custom_commands) {
+                    let packet = metadata_packet(json!({
+                        "ok": false,
+                        "error": "Custom commands are disabled on this web server. Start dioptas-web with --allow-custom-commands to enable them."
+                    }));
+                    send_reply_frames(&out_tx, frame_reply(req.id, &packet, false, false)).await;
+                    continue;
+                }
+
+                // 0c. Enforce --root jail on all path-bearing fields in WS command payloads.
+                if let Some(root) = state.fs.root.as_deref()
+                    && let Err(error) = fs_api::validate_ws_payload_paths(&payload, root)
+                {
+                    let packet = metadata_packet(json!({
+                        "ok": false,
+                        "error": error
+                    }));
+                    send_reply_frames(&out_tx, frame_reply(req.id, &packet, false, false)).await;
+                    continue;
+                }
+
+                // 1. Explicit EuXFEL commands (only when enabled).
+                let defer_integration = payload["defer_integration"].as_bool().unwrap_or(false);
+                let requested_products = payload.get("requested_products").cloned();
+                let mut euxfel_action: Option<EuxfelAction> = None;
+                match req.action.as_str() {
+                    "euxfel_clear_cache" => {
+                        if !euxfel_bridge.enabled() {
+                            let packet = metadata_packet(json!({
+                                "ok": false,
+                                "error": "EXtra-data integration is not enabled on this server."
+                            }));
+                            send_reply_frames(&out_tx, frame_reply(req.id, &packet, false, false))
+                                .await;
+                            continue;
+                        }
+                        let euxfel_bridge = euxfel_bridge.clone();
+                        let out_tx = out_tx.clone();
+                        let Ok(permit) = inflight_permits.clone().acquire_owned().await else {
+                            break;
+                        };
+                        tokio::spawn(async move {
+                            let _permit = permit;
+                            let step_guard = euxfel_bridge.step_lock.lock().await;
+                            let bridge_for_call = euxfel_bridge.clone();
+                            let call_res =
+                                tokio::task::spawn_blocking(move || bridge_for_call.clear_cache())
+                                    .await;
+                            let packet = match call_res {
+                                Ok(Ok(reply)) if reply["ok"].as_bool().unwrap_or(false) => {
+                                    let raw_cache =
+                                        reply.get("cache").cloned().unwrap_or(Value::Null);
+                                    let updated_meta = if raw_cache.is_object() {
+                                        euxfel_bridge.update_cache_stats(raw_cache)
+                                    } else {
+                                        euxfel_bridge.last_meta()
+                                    };
+                                    let stamped_cache =
+                                        euxfel_bridge.latest_cache().unwrap_or(Value::Null);
+                                    let mut obj = json!({
+                                        "ok": true,
+                                        "unchanged": true,
+                                        "cache": stamped_cache,
+                                    });
+                                    if let Some(meta) = updated_meta
+                                        && let Some(map) = obj.as_object_mut()
+                                    {
+                                        map.insert("euxfel".into(), meta);
+                                    }
+                                    metadata_packet(obj)
+                                }
+                                Ok(Ok(reply)) => metadata_packet(json!({
+                                    "ok": false,
+                                    "error": reply["error"]
+                                        .as_str()
+                                        .unwrap_or("Failed to clear EuXFEL cache.")
+                                })),
+                                Ok(Err(err)) => metadata_packet(json!({
+                                    "ok": false,
+                                    "error": err
+                                })),
+                                Err(err) => metadata_packet(json!({
+                                    "ok": false,
+                                    "error": format!("EuXFEL cache clear task failed: {err}")
+                                })),
+                            };
+                            drop(step_guard);
+                            send_reply_frames(&out_tx, frame_reply(req.id, &packet, false, false))
+                                .await;
+                        });
+                        continue;
+                    }
+                    "euxfel_open_run" | "euxfel_configure" | "euxfel_step_run"
+                    | "euxfel_open_latest" | "euxfel_poll_latest" => {
+                        if !euxfel_bridge.enabled() {
+                            let packet = metadata_packet(json!({
+                                "ok": false,
+                                "error": "EXtra-data integration is not enabled on this server."
+                            }));
+                            send_reply_frames(&out_tx, frame_reply(req.id, &packet, false, false))
+                                .await;
+                            continue;
+                        }
+                        if !payload.is_object() {
+                            let packet = metadata_packet(json!({
+                                "ok": false,
+                                "error": "EuXFEL command payload must be a JSON object."
+                            }));
+                            send_reply_frames(&out_tx, frame_reply(req.id, &packet, false, false))
+                                .await;
+                            continue;
+                        }
+                        let mut obj = payload.clone();
+                        match req.action.as_str() {
+                            "euxfel_open_run" => {
+                                obj["op"] = json!("open_run");
+                            }
+                            "euxfel_configure" => {
+                                obj["op"] = json!("configure");
+                            }
+                            "euxfel_step_run" => {
+                                obj["op"] = json!("step_run");
+                            }
+                            "euxfel_open_latest" => {
+                                if euxfel_bridge.active().is_none() {
+                                    let packet = metadata_packet(json!({
+                                        "ok": false,
+                                        "error": "No EuXFEL run is active."
+                                    }));
+                                    send_reply_frames(
+                                        &out_tx,
+                                        frame_reply(req.id, &packet, false, false),
+                                    )
+                                    .await;
+                                    continue;
+                                }
+                                obj["op"] = json!("open_latest");
+                                obj["onlyIfNewer"] = json!(false);
+                            }
+                            _ => {
+                                if euxfel_bridge.active().is_none() {
+                                    let packet = metadata_packet(json!({
+                                        "ok": true,
+                                        "unchanged": true
+                                    }));
+                                    send_reply_frames(
+                                        &out_tx,
+                                        frame_reply(req.id, &packet, false, false),
+                                    )
+                                    .await;
+                                    continue;
+                                }
+                                obj["op"] = json!("open_latest");
+                                obj["onlyIfNewer"] = json!(true);
+                            }
+                        }
+                        euxfel_action = Some(EuxfelAction::Direct(obj));
+                    }
+                    "select_image_source" if euxfel_bridge.active().is_some() => {
+                        let dataset = payload["dataset"].as_str().unwrap_or("").to_owned();
+                        euxfel_action = Some(EuxfelAction::SelectSource { dataset });
+                    }
+                    "next_image" if euxfel_bridge.active().is_some() => {
+                        let direction = payload["direction"].as_i64().unwrap_or(1);
+                        let step = payload["step"].as_i64().unwrap_or(1).max(1);
+                        if payload["files_only"].as_bool().unwrap_or(false) {
+                            euxfel_action = Some(EuxfelAction::StepRun { direction });
+                        } else {
+                            euxfel_action = Some(EuxfelAction::StepFrame { direction, step });
+                        }
+                    }
+                    "integration_navigation" if euxfel_bridge.active().is_some() => {
+                        if let Some(frame) = payload["frame"].as_u64() {
+                            // `integration_navigation.frame` is 1-based (`1..=frames`),
+                            // while `euxfel_worker.py` uses 0-based frame indices.
+                            euxfel_action = Some(EuxfelAction::JumpFrame {
+                                frame: frame.saturating_sub(1),
+                            });
+                        } else if let Some(direction) = payload["direction"].as_i64() {
+                            let step = payload["step"].as_i64().unwrap_or(1).max(1);
+                            euxfel_action = Some(EuxfelAction::StepFrame { direction, step });
+                        }
+                    }
+                    "configuration_navigation" if euxfel_bridge.active().is_some() => {
+                        let direction = payload["direction"].as_i64().unwrap_or(1);
+                        let step = payload["step"].as_i64().unwrap_or(1).max(1);
+                        if payload["target"].as_str() == Some("folder") {
+                            euxfel_action = Some(EuxfelAction::StepRun { direction });
+                        } else {
+                            euxfel_action = Some(EuxfelAction::StepFrame { direction, step });
+                        }
+                    }
+                    "open_image" => {
+                        if let Some(act) = euxfel_bridge.active() {
+                            let same_or_no_path = payload.get("path").is_none()
+                                || payload["path"].is_null()
+                                || payload["path"].as_str() == Some(&act.display_path);
+                            if same_or_no_path && let Some(frame) = payload["frame"].as_u64() {
+                                euxfel_action = Some(EuxfelAction::JumpFrame { frame });
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+
+                if let Some(action) = euxfel_action {
+                    let expected_gen = euxfel_bridge.generation();
+                    let euxfel_bridge = euxfel_bridge.clone();
+                    let live_for_task = live.clone();
+                    let session = session.clone();
+                    let progressive_gen = progressive_gen.clone();
+                    let progressive_msg_id = progressive_msg_id.clone();
+                    let progressive_send_lock = progressive_send_lock.clone();
+                    let out_tx = out_tx.clone();
+                    let action_name = req.action.clone();
+                    let trace = std::env::var_os("DIOPTAS_WEB_TRACE").is_some();
+                    let Ok(permit) = inflight_permits.clone().acquire_owned().await else {
+                        break;
+                    };
+                    tokio::spawn(async move {
+                        let _permit = permit;
+                        let t_start = std::time::Instant::now();
+                        let (packet, pass_gen) = run_euxfel_step(
+                            euxfel_bridge,
+                            session,
+                            progressive_gen.clone(),
+                            action,
+                            expected_gen,
+                            defer_integration,
+                            requested_products,
+                            req.cached_buffers,
+                            req.cached_products,
+                        )
+                        .await;
+                        let proc_ms = t_start.elapsed().as_secs_f64() * 1000.0;
+                        if euxfel::packet_committed_replacement(&packet) {
+                            live_for_task
+                                .recovery_protected
+                                .store(false, Ordering::Release);
+                        }
+                        let use_progressive = allow_progressive && pass_gen.is_some();
+                        send_encoded_reply(
+                            req.id,
+                            &action_name,
+                            packet,
+                            proc_ms,
+                            allow_deflate,
+                            allow_bf16,
+                            use_progressive,
+                            pass_gen.unwrap_or(0),
+                            &out_tx,
+                            &progressive_gen,
+                            &progressive_msg_id,
+                            &progressive_send_lock,
+                            trace,
+                        )
+                        .await;
+                    });
+                    continue;
+                }
+
+                // 2. Check file/folder chooser BEFORE clearing EuXFEL state, so a cancelled
+                // Open Image / Open Project dialog leaves the active EuXFEL run untouched.
+                if let Some(chooser) = file_choices::next_choice(&req.action, &payload) {
+                    let packet = metadata_packet(json!({
+                        "__dioptas_web_chooser": chooser,
+                    }));
+                    send_reply_frames(&out_tx, frame_reply(req.id, &packet, false, false)).await;
+                    continue;
+                }
+
+                // 3. Serialize non-EuXFEL image/project/configuration changes with
+                // `euxfel_bridge.step_lock` so an in-flight `open_external_frame` cannot
+                // overwrite a newly opened local file or wrong configuration.
+                let is_config_cmd = matches!(
+                    req.action.as_str(),
+                    "configuration" | "configuration_select"
+                );
+                let config_op = if req.action == "configuration_select" {
+                    Some("select".to_owned())
+                } else if req.action == "configuration" {
+                    Some(payload["operation"].as_str().unwrap_or("select").to_owned())
+                } else {
+                    None
+                };
+                let replaces_image = req.action == "open_image";
+                let replaces_project =
+                    matches!(req.action.as_str(), "new_project" | "open_project");
+                // Whenever an EuXFEL worker is active, serialize all non-read-only
+                // processor calls with `step_lock` so edits (masks, calibration,
+                // integration settings, etc.) cannot interleave while `run_euxfel_step`
+                // temporarily selects a companion configuration.
+                // Read-only config-dependent queries take `config_swap_lock.read()`
+                // instead so they remain unblocked during slow GPFS worker reads while
+                // still never observing a temporarily selected companion configuration.
+                let lock_mode = non_euxfel_lock_mode(
+                    &req.action,
+                    replaces_image
+                        || replaces_project
+                        || req.action == "save_project"
+                        || is_config_cmd,
+                    euxfel_bridge.has_any_config() || euxfel_bridge.has_worker(),
+                );
+
+                let session = session.clone();
+                let live_for_task = live.clone();
+                let euxfel_bridge_for_task = euxfel_bridge.clone();
+                let out_tx = out_tx.clone();
+                let progressive_gen = progressive_gen.clone();
+                let progressive_msg_id = progressive_msg_id.clone();
+                let progressive_send_lock = progressive_send_lock.clone();
+                let supersedes = action_supersedes_progressive(&req.action);
+                let my_gen = if supersedes {
+                    progressive_gen.fetch_add(1, std::sync::atomic::Ordering::AcqRel) + 1
+                } else {
+                    progressive_gen.load(std::sync::atomic::Ordering::Acquire)
+                };
+                let use_progressive = allow_progressive
+                    && !matches!(
+                        req.action.as_str(),
+                        "progress" | "integrate" | "display_products"
+                    );
+                let trace = std::env::var_os("DIOPTAS_WEB_TRACE").is_some();
+                // Exempt out-of-band progress/cancel control requests from the in-flight
+                // permit semaphore so progress polling and cancellation can never stall.
+                let permit = if matches!(req.action.as_str(), "progress" | "cancel_refinement") {
+                    None
+                } else {
+                    match inflight_permits.clone().acquire_owned().await {
+                        Ok(p) => Some(p),
+                        Err(_) => break,
+                    }
+                };
+                tokio::spawn(async move {
+                    let _permit = permit;
+                    let t_start = std::time::Instant::now();
+                    let _step_guard = if lock_mode == NonEuxfelLockMode::StepLock {
+                        Some(euxfel_bridge_for_task.step_lock.lock().await)
+                    } else {
+                        None
+                    };
+                    let _config_read_guard = if lock_mode == NonEuxfelLockMode::ConfigReadLock {
+                        Some(euxfel_bridge_for_task.config_swap_lock.read().await)
+                    } else {
+                        None
+                    };
+                    let prev_cfg = euxfel_bridge_for_task.selected_config();
+                    let mut payload = payload;
+                    if req.action == "save_project"
+                        && let Some(obj) = payload.as_object_mut()
+                    {
+                        if euxfel_bridge_for_task.enabled() {
+                            let snap = euxfel_bridge_for_task
+                                .recovery_snapshot()
+                                .unwrap_or(Value::Null);
+                            obj.insert("euxfel".into(), snap);
+                        } else {
+                            obj.remove("euxfel");
+                        }
+                    } else if req.action == "open_project"
+                        && let Some(obj) = payload.as_object_mut()
+                    {
+                        if euxfel_bridge_for_task.enabled() {
+                            obj.insert("include_euxfel".into(), json!(true));
+                        } else {
+                            obj.remove("include_euxfel");
+                        }
+                    }
+                    let mut packet = match session
+                        .call(
+                            &req.action,
+                            payload,
+                            req.cached_buffers,
+                            req.cached_products,
+                        )
+                        .await
+                    {
+                        Ok(bytes) => bytes,
+                        Err(error) => metadata_packet(json!({ "ok": false, "error": error })),
+                    };
+                    let proc_ms = t_start.elapsed().as_secs_f64() * 1000.0;
+                    if supersedes
+                        && req.action != "state"
+                        && euxfel::packet_committed_replacement(&packet)
+                    {
+                        live_for_task
+                            .recovery_protected
+                            .store(false, Ordering::Release);
+                    }
+                    if replaces_project && euxfel::packet_committed_replacement(&packet) {
+                        let (project_euxfel, cleaned_packet) = euxfel::take_project_euxfel(&packet);
+                        packet = cleaned_packet;
+                        euxfel_bridge_for_task.clear_active();
+                        let (active_after, count_after) =
+                            euxfel::packet_configuration_state(&packet).unwrap_or((0, 1));
+                        euxfel_bridge_for_task.sync_configuration_state(active_after, count_after);
+                        let gen_after_clear = euxfel_bridge_for_task.generation();
+                        if euxfel_bridge_for_task.has_worker() {
+                            let b = euxfel_bridge_for_task.clone();
+                            let _ = tokio::task::spawn_blocking(move || {
+                                b.call(json!({
+                                    "op": "sync_config",
+                                    "action": "clear_all",
+                                    "activeConfig": active_after,
+                                }))
+                            })
+                            .await;
+                        }
+                        let restored_meta =
+                            if req.action == "open_project" && euxfel_bridge_for_task.enabled() {
+                                let proc_state = euxfel::packet_state(&packet);
+                                let b = euxfel_bridge_for_task.clone();
+                                tokio::task::spawn_blocking(move || {
+                                    b.restore_project_checked(
+                                        gen_after_clear,
+                                        project_euxfel.as_ref(),
+                                        proc_state.as_ref(),
+                                        active_after,
+                                        count_after,
+                                    )
+                                })
+                                .await
+                                .ok()
+                                .flatten()
+                                .unwrap_or(Value::Null)
+                            } else {
+                                Value::Null
+                            };
+                        packet = euxfel::inject_euxfel_metadata(&packet, restored_meta)
+                            .unwrap_or(packet);
+                    } else if replaces_image && euxfel::packet_committed_replacement(&packet) {
+                        euxfel_bridge_for_task.clear_active_config();
+                        if euxfel_bridge_for_task.has_worker() {
+                            let b = euxfel_bridge_for_task.clone();
+                            let _ = tokio::task::spawn_blocking(move || {
+                                b.call(json!({
+                                    "op": "sync_config",
+                                    "action": "clear_config",
+                                    "index": prev_cfg,
+                                }))
+                            })
+                            .await;
+                        }
+                        packet =
+                            euxfel::inject_euxfel_metadata(&packet, Value::Null).unwrap_or(packet);
+                    } else if let Some(op) = config_op
+                        && let Some((new_cfg, new_count)) =
+                            euxfel::packet_configuration_state(&packet)
+                    {
+                        let prev_count = euxfel_bridge_for_task.config_count();
+                        let (meta, sync_req) = match op.as_str() {
+                            "select" => (
+                                euxfel_bridge_for_task.on_config_selected(new_cfg, new_count),
+                                Some(json!({
+                                    "op": "sync_config",
+                                    "action": "select",
+                                    "index": new_cfg,
+                                })),
+                            ),
+                            "add" | "duplicate" => {
+                                let meta = euxfel_bridge_for_task
+                                    .on_config_added(prev_cfg, new_cfg, new_count);
+                                let sync = (new_count > prev_count).then(|| {
+                                    json!({
+                                        "op": "sync_config",
+                                        "action": op,
+                                        "fromIndex": prev_cfg,
+                                        "newIndex": new_cfg,
+                                    })
+                                });
+                                (meta, sync)
+                            }
+                            "remove" => {
+                                let (meta, removed) = euxfel_bridge_for_task
+                                    .on_config_removed(prev_cfg, new_cfg, new_count);
+                                let sync = removed.then(|| {
+                                    json!({
+                                        "op": "sync_config",
+                                        "action": "remove",
+                                        "removedIndex": prev_cfg,
+                                        "newIndex": new_cfg,
+                                    })
+                                });
+                                (meta, sync)
+                            }
+                            _ => (euxfel_bridge_for_task.last_meta(), None),
+                        };
+                        if let Some(sync_payload) = sync_req
+                            && euxfel_bridge_for_task.has_worker()
+                        {
+                            let b = euxfel_bridge_for_task.clone();
+                            let _ = tokio::task::spawn_blocking(move || b.call(sync_payload)).await;
+                        }
+                        packet =
+                            euxfel::inject_euxfel_metadata(&packet, meta.unwrap_or(Value::Null))
+                                .unwrap_or(packet);
+                    } else if req.action == "state" {
+                        let parsed_cfg = euxfel::packet_configuration_state(&packet);
+                        let cfg_idx = if let Some((idx, count)) = parsed_cfg {
+                            euxfel_bridge_for_task.sync_configuration_state(idx, count);
+                            idx
+                        } else {
+                            euxfel_bridge_for_task.selected_config()
+                        };
+                        if let Some(meta) = euxfel_bridge_for_task.meta_for(cfg_idx) {
+                            packet =
+                                euxfel::inject_euxfel_metadata(&packet, meta).unwrap_or(packet);
+                        } else if euxfel_bridge_for_task.enabled() && parsed_cfg.is_some() {
+                            packet = euxfel::inject_euxfel_metadata(&packet, Value::Null)
+                                .unwrap_or(packet);
+                        }
+                    }
+                    drop(_config_read_guard);
+                    drop(_step_guard);
+                    send_encoded_reply(
+                        req.id,
+                        &req.action,
+                        packet,
+                        proc_ms,
+                        allow_deflate,
+                        allow_bf16,
+                        use_progressive,
+                        my_gen,
+                        &out_tx,
+                        &progressive_gen,
+                        &progressive_msg_id,
+                        &progressive_send_lock,
+                        trace,
+                    )
+                    .await;
+                });
+            }
+            Message::Ping(payload) => {
+                let _ = out_tx.send(Message::Pong(payload)).await;
+            }
+            Message::Pong(_) => {}
+            Message::Close(_) => break,
+            _ => {}
+        }
+    }
+
+    // Keep `dioptas-processor` alive in `state.sessions` for instant tab reloads,
+    // and write a background recovery `.dio` checkpoint so work also survives
+    // JupyterHub server restarts.
+    drop(lease);
+    let live_checkpoint = live.clone();
+    tokio::spawn(async move {
+        SessionPool::checkpoint_session(&live_checkpoint).await;
+    });
+    drop(out_tx);
+    writer.abort();
+}
+
+struct CliArgs {
+    host: String,
+    port: u16,
+    unix_socket: Option<PathBuf>,
+    dist: Option<PathBuf>,
+    processor: Option<PathBuf>,
+    resource_dir: Option<PathBuf>,
+    root: Option<PathBuf>,
+    start_dir: Option<PathBuf>,
+    token: Option<String>,
+    allow_unauthenticated_local: bool,
+    allowed_hosts: Vec<String>,
+    allow_custom_commands: bool,
+    euxfel: bool,
+    euxfel_python: Option<PathBuf>,
+    euxfel_worker: Option<PathBuf>,
+    glassure_url: Option<String>,
+}
+
+fn parse_args() -> Result<CliArgs, String> {
+    let mut args = std::env::args().skip(1);
+    let mut cli = CliArgs {
+        host: "127.0.0.1".into(),
+        port: 8080,
+        unix_socket: None,
+        dist: None,
+        processor: None,
+        resource_dir: None,
+        root: None,
+        start_dir: None,
+        token: None,
+        allow_unauthenticated_local: false,
+        allowed_hosts: Vec::new(),
+        allow_custom_commands: false,
+        euxfel: false,
+        euxfel_python: None,
+        euxfel_worker: None,
+        glassure_url: None,
+    };
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--host" => {
+                cli.host = args.next().ok_or("--host requires a value")?;
+            }
+            "--port" => {
+                let val = args.next().ok_or("--port requires a value")?;
+                cli.port = val.parse().map_err(|_| format!("Invalid port: {val}"))?;
+            }
+            "--unix-socket" => {
+                cli.unix_socket = Some(PathBuf::from(
+                    args.next().ok_or("--unix-socket requires a value")?,
+                ));
+            }
+            "--dist" => {
+                cli.dist = Some(PathBuf::from(args.next().ok_or("--dist requires a value")?));
+            }
+            "--processor" => {
+                cli.processor = Some(PathBuf::from(
+                    args.next().ok_or("--processor requires a value")?,
+                ));
+            }
+            "--resource-dir" => {
+                cli.resource_dir = Some(PathBuf::from(
+                    args.next().ok_or("--resource-dir requires a value")?,
+                ));
+            }
+            "--root" => {
+                cli.root = Some(PathBuf::from(args.next().ok_or("--root requires a value")?));
+            }
+            "--start-dir" => {
+                cli.start_dir = Some(PathBuf::from(
+                    args.next().ok_or("--start-dir requires a value")?,
+                ));
+            }
+            "--token" => {
+                cli.token = Some(args.next().ok_or("--token requires a value")?);
+            }
+            "--allow-unauthenticated-local" => cli.allow_unauthenticated_local = true,
+            "--allowed-host" => {
+                let val = args.next().ok_or("--allowed-host requires a value")?;
+                for item in val.split(',') {
+                    if let Some(host) = extract_hostname(item) {
+                        cli.allowed_hosts.push(host);
+                    }
+                }
+            }
+            "--allow-custom-commands" => cli.allow_custom_commands = true,
+            "--euxfel" => cli.euxfel = true,
+            "--euxfel-python" => {
+                cli.euxfel_python = Some(PathBuf::from(
+                    args.next().ok_or("--euxfel-python requires a value")?,
+                ));
+            }
+            "--euxfel-worker" => {
+                cli.euxfel_worker = Some(PathBuf::from(
+                    args.next().ok_or("--euxfel-worker requires a value")?,
+                ));
+            }
+            "--glassure-url" => {
+                cli.glassure_url = Some(args.next().ok_or("--glassure-url requires a value")?);
+            }
+            "-h" | "--help" => {
+                println!(
+                    "dioptas-web [OPTIONS]\n\
+                     \n\
+                     OPTIONS:\n\
+                     \x20 --host <ADDR>                  Bind address (default: 127.0.0.1)\n\
+                     \x20 --port <PORT>                  Bind port (default: 8080)\n\
+                     \x20 --unix-socket <PATH>           Bind a private Unix domain socket (Unix only)\n\
+                     \x20 --dist <DIR>                   Directory containing built dist/index.html\n\
+                     \x20 --processor <PATH>             Path to dioptas-processor binary\n\
+                     \x20 --resource-dir <DIR>           Packaged resource directory for dioptas-processor (or DIOPTAS_RESOURCE_DIR)\n\
+                     \x20 --root <DIR>                   Optional root jail for /api/fs and WS command paths (or DIOPTAS_WEB_ROOT)\n\
+                     \x20 --start-dir <DIR>              Initial directory for the server file browser\n\
+                     \x20 --token <SECRET>               Explicit access token for TCP mode (or DIOPTAS_WEB_TOKEN)\n\
+                     \x20 --allow-unauthenticated-local  Disable token auth in TCP mode (local dev only)\n\
+                     \x20 --allowed-host <HOST>          Additional allowed Host/Origin hostname in TCP mode\n\
+                     \x20 --allow-custom-commands        Allow custom_command save/run/delete over WebSocket\n\
+                     \x20 --euxfel                       Enable EuXFEL EXtra-data integration\n\
+                     \x20 --euxfel-python <PATH>         Python interpreter with extra_data installed\n\
+                     \x20 --euxfel-worker <PATH>         Path to euxfel_worker.py\n\
+                     \x20 --glassure-url <URL>           Optional paired Glassure URL (or DIOPTAS_GLASSURE_URL)"
+                );
+                std::process::exit(0);
+            }
+            other => return Err(format!("Unknown argument: {other}")),
+        }
+    }
+    Ok(cli)
+}
+
+fn source_root() -> PathBuf {
+    std::env::var_os("DIOPTAS_SOURCE_ROOT")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            Path::new(env!("CARGO_MANIFEST_DIR"))
+                .parent()
+                .unwrap()
+                .to_path_buf()
+        })
+}
+
+fn resolve_env_path(
+    explicit: Option<PathBuf>,
+    env_key: &str,
+    env_get: impl Fn(&str) -> Option<std::ffi::OsString>,
+) -> Option<PathBuf> {
+    explicit.or_else(|| {
+        env_get(env_key)
+            .filter(|v| !v.to_string_lossy().trim().is_empty())
+            .map(PathBuf::from)
+    })
+}
+
+fn resolve_dist(explicit: Option<PathBuf>, source_root: &Path) -> PathBuf {
+    if let Some(dir) = explicit {
+        return dir;
+    }
+    if let Some(dir) = std::env::var_os("DIOPTAS_WEB_DIST") {
+        return PathBuf::from(dir);
+    }
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(parent) = exe.parent()
+    {
+        let sibling = parent.join("dist");
+        if sibling.join("index.html").is_file() {
+            return sibling;
+        }
+    }
+    source_root.join("dist")
+}
+
+async fn shutdown_signal() {
+    let ctrl_c = async {
+        let _ = tokio::signal::ctrl_c().await;
+    };
+
+    #[cfg(unix)]
+    let terminate = async {
+        if let Ok(mut sigterm) =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+        {
+            sigterm.recv().await;
+        } else {
+            std::future::pending::<()>().await;
+        }
+    };
+
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+
+    tokio::select! {
+        () = ctrl_c => {}
+        () = terminate => {}
+    }
+}
+
+#[tokio::main]
+async fn main() {
+    let cli = match parse_args() {
+        Ok(cli) => cli,
+        Err(error) => {
+            eprintln!("dioptas-web: {error}");
+            std::process::exit(2);
+        }
+    };
+
+    let root_dir = source_root();
+    let dist_dir = resolve_dist(cli.dist, &root_dir);
+    let processor_binary = cli
+        .processor
+        .unwrap_or_else(|| resolve_default_processor(&root_dir));
+    let web_root = resolve_env_path(cli.root, "DIOPTAS_WEB_ROOT", |k| std::env::var_os(k));
+    let resource_dir = resolve_env_path(cli.resource_dir, "DIOPTAS_RESOURCE_DIR", |k| {
+        std::env::var_os(k)
+    });
+    let cwd = std::env::current_dir().unwrap_or_else(|_| root_dir.clone());
+    let start_dir = cli.start_dir.or_else(|| web_root.clone()).unwrap_or(cwd);
+    let home_dir = std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(PathBuf::from);
+
+    let euxfel =
+        euxfel::EuxfelConfig::detect(cli.euxfel_python, cli.euxfel_worker, cli.euxfel, &root_dir);
+
+    // Namespace checkpoints by a deterministic FNV-1a 64-bit hash of deployment
+    // scope (root/start_dir + transport) so independent servers under the same
+    // OS account do not collide and the path stays stable across Rust upgrades.
+    let scope_id = {
+        let mut h: u64 = 0xcbf29ce484222325;
+        let mut mix = |bytes: &[u8]| {
+            for &b in bytes {
+                h ^= u64::from(b);
+                h = h.wrapping_mul(0x100000001b3);
+            }
+        };
+        mix(web_root
+            .as_ref()
+            .unwrap_or(&start_dir)
+            .to_string_lossy()
+            .as_bytes());
+        #[cfg(unix)]
+        mix(if cli.unix_socket.is_some() {
+            b"\0unix"
+        } else {
+            b"\0tcp"
+        });
+        #[cfg(not(unix))]
+        mix(b"\0tcp");
+        format!("{h:016x}")
+    };
+    let checkpoint_dir = std::env::var_os("XDG_CACHE_HOME")
+        .map(PathBuf::from)
+        .or_else(|| home_dir.as_ref().map(|h| h.join(".cache")))
+        .map(|base| base.join("dioptas-web").join(scope_id));
+    let sessions = Arc::new(SessionPool::new(checkpoint_dir));
+    let sweeper_sessions = sessions.clone();
+    tokio::spawn(async move {
+        let mut interval = tokio::time::interval(SESSION_SWEEP_INTERVAL);
+        interval.tick().await;
+        loop {
+            interval.tick().await;
+            sweeper_sessions.sweep_idle();
+        }
+    });
+    let shutdown_sessions = sessions.clone();
+
+    #[cfg(unix)]
+    let tcp_mode = cli.unix_socket.is_none();
+    #[cfg(not(unix))]
+    let tcp_mode = true;
+
+    let mut allowed_hosts = cli.allowed_hosts;
+    if let Ok(env_hosts) = std::env::var("DIOPTAS_WEB_ALLOWED_HOSTS") {
+        for item in env_hosts.split(',') {
+            if let Some(host) = extract_hostname(item) {
+                allowed_hosts.push(host);
+            }
+        }
+    }
+
+    let explicit_token = cli
+        .token
+        .or_else(|| std::env::var("DIOPTAS_WEB_TOKEN").ok())
+        .map(|t| t.trim().to_owned())
+        .filter(|t| !t.is_empty());
+
+    let (token, generated_token) = if !tcp_mode || cli.allow_unauthenticated_local {
+        (None, false)
+    } else if let Some(tok) = explicit_token {
+        (Some(tok), false)
+    } else {
+        (Some(generate_random_token()), true)
+    };
+
+    let auth = AuthConfig {
+        tcp_mode,
+        token: token.clone(),
+        allowed_hosts,
+    };
+
+    let euxfel_meta = Arc::new(euxfel::EuxfelMetaWorker::new(
+        euxfel.clone(),
+        start_dir.clone(),
+        web_root.clone(),
+    ));
+    let shutdown_euxfel_meta = euxfel_meta.clone();
+
+    let glassure_url = cli
+        .glassure_url
+        .or_else(|| std::env::var("DIOPTAS_GLASSURE_URL").ok())
+        .map(|u| u.trim().to_owned())
+        .filter(|u| !u.is_empty());
+
+    let state = AppState {
+        dist_dir,
+        processor: ProcessorConfig {
+            binary: processor_binary,
+            resource_dir,
+            source_root: Some(root_dir),
+        },
+        fs: fs_api::FsConfig {
+            root: web_root,
+            start_dir,
+            home_dir,
+        },
+        euxfel,
+        euxfel_meta,
+        glassure_url,
+        sessions,
+        auth,
+        allow_custom_commands: cli.allow_custom_commands,
+    };
+
+    let app = Router::new()
+        .route("/", get(index_html))
+        .route("/index.html", get(index_html))
+        .route("/favicon.svg", get(favicon_svg))
+        .route("/favicon.ico", get(favicon_svg))
+        .route("/licenses/{*path}", get(license_asset))
+        .route("/api/health", get(health))
+        .route("/api/fs", get(fs_api::list_directory))
+        .route("/api/fs/stat", get(fs_api::stat_path))
+        .route("/api/fs/mkdir", post(fs_api::create_directory))
+        .route("/api/download", get(fs_api::download_file))
+        .route(
+            "/api/upload",
+            post(fs_api::upload_file).layer(DefaultBodyLimit::max(512 * 1024 * 1024)),
+        )
+        .route("/api/euxfel/proposals", get(euxfel::list_proposals))
+        .route("/api/euxfel/runs", get(euxfel::list_runs))
+        .route("/api/euxfel/run-sources", get(euxfel::inspect_run))
+        .route("/ws", get(ws_upgrade))
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            tcp_security_middleware,
+        ))
+        .with_state(state);
+
+    let shutdown = shutdown_signal();
+
+    #[cfg(unix)]
+    if let Some(socket_path) = cli.unix_socket {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::remove_file(&socket_path);
+        let listener = tokio::net::UnixListener::bind(&socket_path)
+            .expect("Cannot bind dioptas-web Unix socket");
+        let _ = std::fs::set_permissions(&socket_path, std::fs::Permissions::from_mode(0o600));
+        eprintln!(
+            "Dioptas web server listening on unix://{}",
+            socket_path.display()
+        );
+        axum::serve(listener, app)
+            .with_graceful_shutdown(shutdown)
+            .await
+            .expect("dioptas-web server error");
+        shutdown_sessions.checkpoint_and_close_all().await;
+        let _ = tokio::task::spawn_blocking(move || shutdown_euxfel_meta.close()).await;
+        let _ = std::fs::remove_file(&socket_path);
+        return;
+    }
+
+    let addr: SocketAddr = format!("{}:{}", cli.host, cli.port)
+        .parse()
+        .expect("Invalid --host/--port");
+    let listener = tokio::net::TcpListener::bind(addr)
+        .await
+        .expect("Cannot bind dioptas-web listener");
+    if generated_token && let Some(tok) = &token {
+        eprintln!("Dioptas web server listening on http://{addr}/?token={tok}");
+    } else {
+        eprintln!("Dioptas web server listening on http://{addr}");
+    }
+
+    axum::serve(listener, app)
+        .with_graceful_shutdown(shutdown)
+        .await
+        .expect("dioptas-web server error");
+    shutdown_sessions.checkpoint_and_close_all().await;
+    let _ = tokio::task::spawn_blocking(move || shutdown_euxfel_meta.close()).await;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn inline_json_escapes_script_breakout() {
+        let val = json!({ "startDir": "/tmp/</script><script>alert(1)</script>" });
+        let escaped = safe_inline_json(&val);
+        assert!(!escaped.contains("</script>"));
+        assert!(escaped.contains("\\u003c/script\\u003e"));
+    }
+
+    #[test]
+    fn ws_origin_check_allows_same_host_and_rejects_foreign_and_rebinding_origins() {
+        let tcp_auth = AuthConfig {
+            tcp_mode: true,
+            token: Some("secret".into()),
+            allowed_hosts: vec![],
+        };
+        let mut ok_headers = HeaderMap::new();
+        ok_headers.insert(header::HOST, HeaderValue::from_static("127.0.0.1:8080"));
+        ok_headers.insert(
+            header::ORIGIN,
+            HeaderValue::from_static("http://127.0.0.1:8080"),
+        );
+        assert!(check_ws_origin(&ok_headers, &tcp_auth, AuthSource::Cookie).is_ok());
+
+        // Foreign Origin rejected.
+        let mut bad_headers = HeaderMap::new();
+        bad_headers.insert(header::HOST, HeaderValue::from_static("127.0.0.1:8080"));
+        bad_headers.insert(
+            header::ORIGIN,
+            HeaderValue::from_static("https://evil.example"),
+        );
+        assert!(check_ws_origin(&bad_headers, &tcp_auth, AuthSource::Cookie).is_err());
+        assert!(check_ws_origin(&bad_headers, &tcp_auth, AuthSource::Header).is_err());
+
+        // DNS rebinding: Origin matches attacker Host, but Host is not loopback/allowed.
+        let mut rebind_headers = HeaderMap::new();
+        rebind_headers.insert(header::HOST, HeaderValue::from_static("evil.example:8080"));
+        rebind_headers.insert(
+            header::ORIGIN,
+            HeaderValue::from_static("http://evil.example:8080"),
+        );
+        assert!(check_ws_origin(&rebind_headers, &tcp_auth, AuthSource::Cookie).is_err());
+        assert!(validate_tcp_host(&rebind_headers, &tcp_auth).is_err());
+
+        // Missing Origin rejected in TCP mode when authenticated via cookie.
+        let mut no_origin = HeaderMap::new();
+        no_origin.insert(header::HOST, HeaderValue::from_static("127.0.0.1:8080"));
+        assert!(check_ws_origin(&no_origin, &tcp_auth, AuthSource::Cookie).is_err());
+        // Allowed for non-cookie (e.g. Bearer header) WS clients.
+        assert!(check_ws_origin(&no_origin, &tcp_auth, AuthSource::Header).is_ok());
+
+        // jupyter-server-proxy TCP mode: browser Origin is `localhost:8888`, upstream Host
+        // is `127.0.0.1:<ephemeral>`, and proxy authenticates via `X-Dioptas-Token` header.
+        let mut jsp_headers = HeaderMap::new();
+        jsp_headers.insert(header::HOST, HeaderValue::from_static("127.0.0.1:54321"));
+        jsp_headers.insert(
+            header::ORIGIN,
+            HeaderValue::from_static("http://localhost:8888"),
+        );
+        jsp_headers.insert("x-dioptas-token", HeaderValue::from_static("secret"));
+        let jsp_auth_src = check_auth(&jsp_headers, None, &tcp_auth).unwrap();
+        assert_eq!(jsp_auth_src, AuthSource::Header);
+        assert!(check_ws_origin(&jsp_headers, &tcp_auth, jsp_auth_src).is_ok());
+        // Same cross-port loopback Origin without X-Forwarded-Host is still rejected for cookies.
+        assert!(check_ws_origin(&jsp_headers, &tcp_auth, AuthSource::Cookie).is_err());
+
+        // Loopback X-Forwarded-Host passes in TCP mode even when allowed_hosts is empty.
+        let mut loopback_fwd = HeaderMap::new();
+        loopback_fwd.insert(header::HOST, HeaderValue::from_static("127.0.0.1:54321"));
+        loopback_fwd.insert(
+            "x-forwarded-host",
+            HeaderValue::from_static("localhost:8888"),
+        );
+        loopback_fwd.insert(
+            header::ORIGIN,
+            HeaderValue::from_static("http://localhost:8888"),
+        );
+        assert!(check_ws_origin(&loopback_fwd, &tcp_auth, AuthSource::Cookie).is_ok());
+
+        // Default :80 / :443 port normalization works for Host and X-Forwarded-Host.
+        let mut http_default_port = HeaderMap::new();
+        http_default_port.insert(header::HOST, HeaderValue::from_static("localhost"));
+        http_default_port.insert(
+            header::ORIGIN,
+            HeaderValue::from_static("http://localhost:80"),
+        );
+        assert!(check_ws_origin(&http_default_port, &tcp_auth, AuthSource::Cookie).is_ok());
+
+        // Explicitly allowed proxy host passes in TCP mode (including :443 normalization).
+        let proxy_auth = AuthConfig {
+            tcp_mode: true,
+            token: Some("secret".into()),
+            allowed_hosts: vec!["hub.example.org".into()],
+        };
+        let mut proxy_headers = HeaderMap::new();
+        proxy_headers.insert(header::HOST, HeaderValue::from_static("127.0.0.1:8080"));
+        proxy_headers.insert(
+            "x-forwarded-host",
+            HeaderValue::from_static("hub.example.org:443"),
+        );
+        proxy_headers.insert(
+            header::ORIGIN,
+            HeaderValue::from_static("https://hub.example.org"),
+        );
+        assert!(check_ws_origin(&proxy_headers, &proxy_auth, AuthSource::Cookie).is_ok());
+
+        // Non-matching scheme default port (http:// with :443 vs bare host) is rejected.
+        let mut bad_port = HeaderMap::new();
+        bad_port.insert(header::HOST, HeaderValue::from_static("127.0.0.1:8080"));
+        bad_port.insert(
+            "x-forwarded-host",
+            HeaderValue::from_static("hub.example.org"),
+        );
+        bad_port.insert(
+            header::ORIGIN,
+            HeaderValue::from_static("http://hub.example.org:443"),
+        );
+        assert!(check_ws_origin(&bad_port, &proxy_auth, AuthSource::Cookie).is_err());
+
+        // Unix-socket mode allows JupyterHub X-Forwarded-Host seamlessly.
+        let unix_auth = AuthConfig {
+            tcp_mode: false,
+            token: None,
+            allowed_hosts: vec![],
+        };
+        assert!(check_ws_origin(&proxy_headers, &unix_auth, AuthSource::Exempt).is_ok());
+    }
+
+    #[test]
+    fn tcp_host_and_token_auth_enforce_loopback_and_secret() {
+        let tcp_auth = AuthConfig {
+            tcp_mode: true,
+            token: Some("top-secret-token".into()),
+            allowed_hosts: vec![],
+        };
+        assert!(is_host_allowed("127.0.0.1:8080", &[]));
+        assert!(is_host_allowed("localhost:8080", &[]));
+        assert!(is_host_allowed("[::1]:8080", &[]));
+        assert!(!is_host_allowed("evil.example:8080", &[]));
+        assert!(is_host_allowed(
+            "hub.example.org:443",
+            &["hub.example.org".into()]
+        ));
+
+        // Missing auth rejected.
+        let empty = HeaderMap::new();
+        assert_eq!(
+            check_auth(&empty, None, &tcp_auth).unwrap_err().0,
+            StatusCode::UNAUTHORIZED
+        );
+
+        // Query token accepted and tagged as AuthSource::Query.
+        assert_eq!(
+            check_auth(&empty, Some("session=a&token=top-secret-token"), &tcp_auth).unwrap(),
+            AuthSource::Query
+        );
+
+        // Bearer and X-Dioptas-Token headers accepted and tagged as AuthSource::Header.
+        let mut bearer = HeaderMap::new();
+        bearer.insert(
+            header::AUTHORIZATION,
+            HeaderValue::from_static("Bearer top-secret-token"),
+        );
+        assert_eq!(
+            check_auth(&bearer, None, &tcp_auth).unwrap(),
+            AuthSource::Header
+        );
+
+        let mut x_hdr = HeaderMap::new();
+        x_hdr.insert(
+            "x-dioptas-token",
+            HeaderValue::from_static("top-secret-token"),
+        );
+        assert_eq!(
+            check_auth(&x_hdr, None, &tcp_auth).unwrap(),
+            AuthSource::Header
+        );
+
+        // Cookie accepted and tagged as AuthSource::Cookie.
+        let mut cookie = HeaderMap::new();
+        cookie.insert(
+            header::COOKIE,
+            HeaderValue::from_static("other=1; dioptas_web_token=top-secret-token"),
+        );
+        assert_eq!(
+            check_auth(&cookie, None, &tcp_auth).unwrap(),
+            AuthSource::Cookie
+        );
+
+        // Random token generator produces 64 unique hex chars.
+        let t1 = generate_random_token();
+        let t2 = generate_random_token();
+        assert_eq!(t1.len(), 64);
+        assert_ne!(t1, t2);
+    }
+
+    #[test]
+    fn custom_command_blocks_save_run_and_delete_by_default() {
+        assert!(is_blocked_custom_command(
+            "custom_command",
+            &json!({"operation": "save"}),
+            false
+        ));
+        assert!(is_blocked_custom_command(
+            "custom_command",
+            &json!({"operation": "run"}),
+            false
+        ));
+        assert!(is_blocked_custom_command(
+            "custom_command",
+            &json!({"operation": "delete"}),
+            false
+        ));
+        assert!(!is_blocked_custom_command(
+            "custom_command",
+            &json!({"operation": "list"}),
+            false
+        ));
+        assert!(!is_blocked_custom_command(
+            "custom_command",
+            &json!({"operation": "run"}),
+            true
+        ));
+        assert!(!is_blocked_custom_command(
+            "custom_command",
+            &json!({"operation": "delete"}),
+            true
+        ));
+        assert!(!is_blocked_custom_command(
+            "open_image",
+            &json!({"operation": "run"}),
+            false
+        ));
+    }
+
+    #[test]
+    fn host_internal_recovery_and_development_ws_actions_are_blocked() {
+        assert!(is_blocked_ws_action("recovery_checkpoint"));
+        assert!(is_blocked_ws_action("recovery_restore"));
+        assert!(is_blocked_ws_action("development_dump"));
+        assert!(!is_blocked_ws_action("open_image"));
+        assert!(!is_blocked_ws_action("state"));
+    }
+
+    #[test]
+    fn resolve_env_path_reads_web_root_and_resource_dir_with_cli_precedence() {
+        let env = |key: &str| -> Option<std::ffi::OsString> {
+            match key {
+                "DIOPTAS_WEB_ROOT" => Some("/srv/data".into()),
+                "DIOPTAS_RESOURCE_DIR" => Some("/opt/dioptas/resources".into()),
+                "EMPTY_VAR" => Some("   ".into()),
+                _ => None,
+            }
+        };
+
+        assert_eq!(
+            resolve_env_path(None, "DIOPTAS_WEB_ROOT", env),
+            Some(PathBuf::from("/srv/data"))
+        );
+        assert_eq!(
+            resolve_env_path(Some(PathBuf::from("/cli/root")), "DIOPTAS_WEB_ROOT", env),
+            Some(PathBuf::from("/cli/root"))
+        );
+        assert_eq!(
+            resolve_env_path(None, "DIOPTAS_RESOURCE_DIR", env),
+            Some(PathBuf::from("/opt/dioptas/resources"))
+        );
+        assert_eq!(
+            resolve_env_path(Some(PathBuf::from("/cli/res")), "DIOPTAS_RESOURCE_DIR", env),
+            Some(PathBuf::from("/cli/res"))
+        );
+        assert_eq!(resolve_env_path(None, "EMPTY_VAR", env), None);
+        assert_eq!(resolve_env_path(None, "UNSET_VAR", env), None);
+    }
+
+    #[test]
+    fn frame_reply_chunks_large_payloads_under_two_mib() {
+        let payload = vec![42u8; 5 * 1024 * 1024];
+        let frames = frame_reply(7, &payload, false, false);
+        assert_eq!(frames.len(), 3);
+        let mut reassembled = Vec::new();
+        for (i, frame) in frames.iter().enumerate() {
+            assert!(frame.len() <= MAX_WS_CHUNK_BYTES + 17);
+            assert_eq!(u64::from_le_bytes(frame[..8].try_into().unwrap()), 7);
+            assert_eq!(frame[8], FLAG_CHUNK_RAW);
+            assert_eq!(
+                u32::from_le_bytes(frame[9..13].try_into().unwrap()),
+                i as u32
+            );
+            assert_eq!(u32::from_le_bytes(frame[13..17].try_into().unwrap()), 3);
+            reassembled.extend_from_slice(&frame[17..]);
+        }
+        assert_eq!(reassembled, payload);
+    }
+
+    #[test]
+    fn bf16_encoding_halves_f32_raster_and_preserves_dynamic_range() {
+        let count = 20_000usize; // > 65,536 bytes as f32
+        let mut raw = Vec::with_capacity(count * 4);
+        for i in 0..count {
+            let v: f32 = match i {
+                0 => -123.45,
+                1 => 0.0,
+                2 => 1_500_000.0,
+                3 => f32::NAN,
+                _ => (i as f32) * 0.25,
+            };
+            raw.extend_from_slice(&v.to_le_bytes());
+        }
+        let header = json!({
+            "result": { "ok": true, "image": { "bufferId": "img1", "dtype": "f32le", "width": 200, "height": 100 } },
+            "buffers": [{ "id": "img1", "length": raw.len() }]
+        })
+        .to_string()
+        .into_bytes();
+        let mut packet = (header.len() as u32).to_le_bytes().to_vec();
+        packet.extend_from_slice(&header);
+        packet.extend_from_slice(&raw);
+
+        let encoded = encode_bf16_packet(&packet).expect("expected bf16 encoding");
+        let enc_hdr_len = u32::from_le_bytes(encoded[..4].try_into().unwrap()) as usize;
+        let enc_hdr: Value = serde_json::from_slice(&encoded[4..4 + enc_hdr_len]).unwrap();
+        assert_eq!(enc_hdr["buffers"][0]["wireEncoding"], "bf16");
+        assert_eq!(enc_hdr["buffers"][0]["length"], (count * 2) as u64);
+
+        let body = &encoded[4 + enc_hdr_len..];
+        let decode = |idx: usize| -> f32 {
+            let hi = u16::from_le_bytes([body[idx * 2], body[idx * 2 + 1]]) as u32;
+            f32::from_bits(hi << 16)
+        };
+        assert!((decode(0) - (-123.45)).abs() < 1.0);
+        assert_eq!(decode(1), 0.0);
+        assert!((decode(2) - 1_500_000.0).abs() / 1_500_000.0 < 0.01);
+        assert!(decode(3).is_nan());
+    }
+
+    #[test]
+    fn progressive_interleaved_passes_cover_every_pixel_once() {
+        let w = 263usize;
+        let h = 259usize;
+        let count = w * h; // 272,468 bytes > PROGRESSIVE_MIN_BYTES
+        let mut raw = Vec::with_capacity(count * 4);
+        for i in 0..count {
+            raw.extend_from_slice(&((i as f32) * 0.5 - 100.0).to_le_bytes());
+        }
+        let header = json!({
+            "result": { "ok": true, "image": { "bufferId": "img-prog", "dtype": "f32le", "width": w, "height": h } },
+            "buffers": [{ "id": "img-prog", "length": raw.len() }]
+        })
+        .to_string()
+        .into_bytes();
+        let mut packet = (header.len() as u32).to_le_bytes().to_vec();
+        packet.extend_from_slice(&header);
+        packet.extend_from_slice(&raw);
+
+        let (p1_pkt, specs) =
+            encode_bf16_packet_with_mode(&packet, true).expect("expected progressive encoding");
+        assert_eq!(specs.len(), 1);
+        let p1_hdr_len = u32::from_le_bytes(p1_pkt[..4].try_into().unwrap()) as usize;
+        let p1_hdr: Value = serde_json::from_slice(&p1_pkt[4..4 + p1_hdr_len]).unwrap();
+        assert_eq!(p1_hdr["buffers"][0]["wireEncoding"], "bf16-p1");
+        let p1_bytes = &p1_pkt[4 + p1_hdr_len..];
+        let p2_pkt = encode_progressive_pass(&specs[0], &packet, 2);
+        let p3_pkt = encode_progressive_pass(&specs[0], &packet, 3);
+        let p2_id_len = u16::from_le_bytes([p2_pkt[9], p2_pkt[10]]) as usize;
+        let p2_bytes = &p2_pkt[11 + p2_id_len..];
+        let p3_id_len = u16::from_le_bytes([p3_pkt[9], p3_pkt[10]]) as usize;
+        let p3_bytes = &p3_pkt[11 + p3_id_len..];
+
+        // Total pixel count across all 3 passes must equal w * h with zero duplicates.
+        assert_eq!(
+            (p1_bytes.len() + p2_bytes.len() + p3_bytes.len()) / 2,
+            count
+        );
+
+        // Reconstruct and verify bit-for-bit equality with contiguous bf16.
+        let mut recon = vec![0u16; count];
+        let mut hits = vec![0u8; count];
+        let mut i1 = 0;
+        for r in (0..h).step_by(4) {
+            for c in (0..w).step_by(4) {
+                recon[r * w + c] = u16::from_le_bytes([p1_bytes[i1], p1_bytes[i1 + 1]]);
+                hits[r * w + c] += 1;
+                i1 += 2;
+            }
+        }
+        let mut i2 = 0;
+        for r in (0..h).step_by(2) {
+            for c in (0..w).step_by(2) {
+                if (r & 3) == 0 && (c & 3) == 0 {
+                    continue;
+                }
+                recon[r * w + c] = u16::from_le_bytes([p2_bytes[i2], p2_bytes[i2 + 1]]);
+                hits[r * w + c] += 1;
+                i2 += 2;
+            }
+        }
+        let mut i3 = 0;
+        for r in 0..h {
+            for c in 0..w {
+                if (r & 1) == 0 && (c & 1) == 0 {
+                    continue;
+                }
+                recon[r * w + c] = u16::from_le_bytes([p3_bytes[i3], p3_bytes[i3 + 1]]);
+                hits[r * w + c] += 1;
+                i3 += 2;
+            }
+        }
+        assert!(hits.iter().all(|&h| h == 1));
+        for (idx, chunk) in raw.as_chunks::<4>().0.iter().enumerate() {
+            assert_eq!(recon[idx], f32_bits_to_bf16(u32::from_le_bytes(*chunk)));
+        }
+    }
+
+    #[test]
+    fn glassure_queries_do_not_supersede_progressive_transfers() {
+        assert!(!action_supersedes_progressive(
+            "integration_glassure_patterns"
+        ));
+        assert!(!action_supersedes_progressive("batch_glassure_profiles"));
+        assert!(action_supersedes_progressive("open_image"));
+    }
+
+    #[test]
+    fn bf16_encoding_preserves_f64le_buffers_at_full_precision() {
+        let f64_values = [0.0f64, -1.2345678901234567e-12, 9876543.210987654, 1e200];
+        let mut f64_bytes = Vec::with_capacity(f64_values.len() * 8 * 2500);
+        for _ in 0..2500 {
+            for val in f64_values {
+                f64_bytes.extend_from_slice(&val.to_le_bytes());
+            }
+        }
+        let header = json!({
+            "result": {
+                "ok": true,
+                "frames": [{
+                    "index": 0,
+                    "intensity": {
+                        "bufferId": "batch-f64",
+                        "dtype": "f64le",
+                        "count": f64_values.len() * 2500,
+                        "offset": 0,
+                        "length": f64_values.len() * 2500
+                    }
+                }]
+            },
+            "buffers": [{ "id": "batch-f64", "length": f64_bytes.len() }]
+        })
+        .to_string()
+        .into_bytes();
+        let mut f64_only_pkt = (header.len() as u32).to_le_bytes().to_vec();
+        f64_only_pkt.extend_from_slice(&header);
+        f64_only_pkt.extend_from_slice(&f64_bytes);
+        assert!(
+            encode_bf16_packet(&f64_only_pkt).is_none(),
+            "f64le-only Glassure packets must bypass bf16 encoding untouched"
+        );
+
+        let f32_count = 20_000usize;
+        let f32_bytes: Vec<u8> = (0..f32_count)
+            .flat_map(|i| ((i as f32) * 0.5).to_le_bytes())
+            .collect();
+        let mixed_hdr = json!({
+            "result": {
+                "ok": true,
+                "image": { "bufferId": "img-f32", "dtype": "f32le", "width": 200, "height": 100 },
+                "intensity": { "bufferId": "batch-f64", "dtype": "f64le", "count": f64_values.len() * 2500, "offset": 0, "length": f64_values.len() * 2500 }
+            },
+            "buffers": [
+                { "id": "img-f32", "length": f32_bytes.len() },
+                { "id": "batch-f64", "length": f64_bytes.len() }
+            ]
+        })
+        .to_string()
+        .into_bytes();
+        let mut mixed_pkt = (mixed_hdr.len() as u32).to_le_bytes().to_vec();
+        mixed_pkt.extend_from_slice(&mixed_hdr);
+        mixed_pkt.extend_from_slice(&f32_bytes);
+        mixed_pkt.extend_from_slice(&f64_bytes);
+
+        let encoded = encode_bf16_packet(&mixed_pkt).expect("f32 raster triggers bf16");
+        let enc_hdr_len = u32::from_le_bytes(encoded[..4].try_into().unwrap()) as usize;
+        let enc_hdr: Value = serde_json::from_slice(&encoded[4..4 + enc_hdr_len]).unwrap();
+        assert_eq!(enc_hdr["buffers"][0]["wireEncoding"], "bf16");
+        assert!(enc_hdr["buffers"][1].get("wireEncoding").is_none());
+        let f32_enc_len = enc_hdr["buffers"][0]["length"].as_u64().unwrap() as usize;
+        let f64_enc_len = enc_hdr["buffers"][1]["length"].as_u64().unwrap() as usize;
+        assert_eq!(f64_enc_len, f64_bytes.len());
+        let body = &encoded[4 + enc_hdr_len..];
+        assert_eq!(&body[f32_enc_len..f32_enc_len + f64_enc_len], f64_bytes);
+    }
+
+    #[test]
+    fn progressive_specs_prioritize_image_before_raw_image() {
+        let width = 512usize;
+        let height = 512usize;
+        let raster_bytes: Vec<u8> = (0..(width * height))
+            .flat_map(|i| ((i as f32) * 0.25).to_le_bytes())
+            .collect();
+        let header = json!({
+            "result": {
+                "ok": true,
+                "rawImage": { "bufferId": "raw-buf", "dtype": "f32le", "width": width, "height": height },
+                "image": { "bufferId": "img-buf", "dtype": "f32le", "width": width, "height": height }
+            },
+            "buffers": [
+                { "id": "raw-buf", "length": raster_bytes.len() },
+                { "id": "img-buf", "length": raster_bytes.len() }
+            ]
+        })
+        .to_string()
+        .into_bytes();
+        let mut pkt = (header.len() as u32).to_le_bytes().to_vec();
+        pkt.extend_from_slice(&header);
+        pkt.extend_from_slice(&raster_bytes);
+        pkt.extend_from_slice(&raster_bytes);
+
+        let (_encoded, progressive) = encode_bf16_packet_with_mode(&pkt, true)
+            .expect("large f32 rasters produce progressive specs");
+        assert_eq!(progressive.len(), 2);
+        assert_eq!(progressive[0].buffer_id, "img-buf");
+        assert_eq!(progressive[1].buffer_id, "raw-buf");
+    }
+
+    #[test]
+    fn display_products_preserves_progressive_and_header_proxy_allows_forwarded_origin() {
+        assert!(
+            !action_supersedes_progressive("display_products"),
+            "display_products omits detector pixels and must not strand progressive passes"
+        );
+        assert!(
+            !action_supersedes_progressive("save_project"),
+            "save_project must not strand in-flight progressive passes"
+        );
+        let auth = AuthConfig {
+            tcp_mode: true,
+            token: Some("secret".into()),
+            allowed_hosts: Vec::new(),
+        };
+        let mut headers = HeaderMap::new();
+        headers.insert(header::HOST, "127.0.0.1:8080".parse().unwrap());
+        headers.insert("x-forwarded-host", "hub.example.org".parse().unwrap());
+        headers.insert(header::ORIGIN, "https://hub.example.org".parse().unwrap());
+        assert!(
+            check_ws_origin(&headers, &auth, AuthSource::Header).is_ok(),
+            "TCP proxy with header token and matching X-Forwarded-Host should be allowed"
+        );
+        assert!(
+            check_ws_origin(&headers, &auth, AuthSource::Cookie).is_err(),
+            "Cookie auth in TCP mode must still reject non-allowlisted external origins"
+        );
+    }
+
+    #[tokio::test]
+    async fn pixel_uses_config_read_lock_to_avoid_companion_swap_race_without_blocking_on_gpfs() {
+        assert_eq!(
+            non_euxfel_lock_mode("progress", false, true),
+            NonEuxfelLockMode::None
+        );
+        assert_eq!(
+            non_euxfel_lock_mode("cancel_refinement", false, true),
+            NonEuxfelLockMode::None
+        );
+        assert_eq!(
+            non_euxfel_lock_mode("pixel", false, true),
+            NonEuxfelLockMode::ConfigReadLock
+        );
+        assert_eq!(
+            non_euxfel_lock_mode("scxrd_pixel", false, true),
+            NonEuxfelLockMode::ConfigReadLock
+        );
+        assert_eq!(
+            non_euxfel_lock_mode("validation_position", false, true),
+            NonEuxfelLockMode::ConfigReadLock
+        );
+        assert_eq!(
+            non_euxfel_lock_mode("integration_settings", false, true),
+            NonEuxfelLockMode::StepLock
+        );
+        assert_eq!(
+            non_euxfel_lock_mode("integration_settings", false, false),
+            NonEuxfelLockMode::ConfigReadLock
+        );
+        assert_eq!(
+            non_euxfel_lock_mode("pixel", false, false),
+            NonEuxfelLockMode::ConfigReadLock
+        );
+        assert_eq!(
+            non_euxfel_lock_mode("save_project", true, false),
+            NonEuxfelLockMode::StepLock
+        );
+        assert_eq!(
+            non_euxfel_lock_mode("configuration", true, false),
+            NonEuxfelLockMode::StepLock
+        );
+
+        let bridge = euxfel::EuxfelSessionBridge::new(
+            euxfel::EuxfelConfig {
+                python: None,
+                worker_script: None,
+                enabled: false,
+            },
+            None,
+        );
+        // Holding step_lock alone (e.g. during a slow GPFS worker read) must NOT block
+        // read-only pixel queries.
+        let _step_guard = bridge.step_lock.lock().await;
+        assert!(
+            bridge.config_swap_lock.try_read().is_ok(),
+            "config_swap_lock read must succeed while only step_lock is held"
+        );
+        // Holding config_swap_lock write (during temporary companion-config switch) MUST
+        // block read-only pixel queries until the active configuration is restored.
+        let swap_guard = bridge.config_swap_lock.write().await;
+        assert!(
+            bridge.config_swap_lock.try_read().is_err(),
+            "config_swap_lock read must wait while companion config swap is active"
+        );
+        drop(swap_guard);
+        assert!(
+            bridge.config_swap_lock.try_read().is_ok(),
+            "config_swap_lock read must proceed once active config is restored"
+        );
+    }
+}

@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
+import path from "node:path";
 import test from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
-import { nativeClient } from "./native_backend_client.mjs";
+import { nativeClient, root } from "./native_backend_client.mjs";
 
 test(
   "Rust stdio progress/cancel bypass fitting and restore the complete calibration",
@@ -15,7 +16,16 @@ test(
     };
     try {
       assert.equal((await call("__host__")).runtime, "rust");
-      await call("example");
+      await call("open_image", {
+        path: path.join(root, "tests/data/CeO2_Pilatus1M.tif"),
+      });
+      await call("calibration_setup", {
+        calibrant: "CeO2",
+        wavelength: 0.406626,
+        distance: 200,
+        pixel_x: 172,
+        pixel_y: 172,
+      });
       for (const [x, y, ring] of [
         [637, 564, 1],
         [671, 511, 2],
@@ -35,6 +45,8 @@ test(
       for (let i = 0; i < 1000; i++) {
         const p = (await call("progress")).progress;
         if (
+          p.label === "Refining calibration from image" ||
+          p.label === "Initial fit complete" ||
           p.label === "Preparing peak search" ||
           p.label === "Finding peaks on ring"
         ) {

@@ -70,12 +70,20 @@ export interface Pattern {
     x: number[];
     y: (number | null)[];
   }[];
+  combinationCurves?: {
+    name: string;
+    color: string;
+    x: number[];
+    y: (number | null)[];
+  }[];
   curves?: {
     name: string;
     color: string;
     x: number[];
     y: (number | null)[];
     selected?: boolean;
+    foreground?: boolean;
+    dashed?: boolean;
   }[];
   phaseLines?: {
     phaseIndex?: number;
@@ -86,6 +94,57 @@ export interface Pattern {
     hkl: number[];
   }[];
 }
+export interface ConfigurationSummary {
+  index: number;
+  label: string;
+  active: boolean;
+  hasImage: boolean;
+  imageName: string | null;
+  shape: [number, number] | null;
+  calibrated: boolean;
+  distMm: number | null;
+  calibrant: string;
+}
+
+export interface DetectedModules {
+  detected: boolean;
+  moduleHeight?: number;
+  moduleWidth?: number;
+  gapHeight?: number;
+  gapWidth?: number;
+  moduleRows?: number;
+  moduleCols?: number;
+  notice: string;
+}
+
+export interface DistortionPreview {
+  model: "smooth_spline" | "radial_optical" | "bow_z" | "per_module";
+  modelLabel: string;
+  shape: [number, number];
+  initialRmsPx: number;
+  rmsBeforePx: number;
+  rmsAfterPx: number;
+  cvRmsPx: number;
+  significant: boolean;
+  rmsBeforeDegrees: number;
+  rmsAfterDegrees: number;
+  maxDisplacementPx: number;
+  maxDzUm: number;
+  nPointsUsed: number;
+  nPassesCompleted: number;
+  canSaveSpline: boolean;
+  exposures: Array<{
+    index: number;
+    label: string;
+    nRings: number;
+    nPoints: number;
+    distBeforeMm: number;
+    distAfterMm: number;
+  }>;
+  /** [u, v, dx_px, dy_px, dz_um] in normalized detector coordinates (0..1). */
+  grid: Array<[number, number, number, number, number]>;
+}
+
 export interface State {
   processingWorkers?: {
     requested: number | null;
@@ -115,6 +174,7 @@ export interface State {
   calibrationName: string | null;
   calibrated: boolean;
   projectName: string | null;
+  projectPath?: string | null;
   customCommandContext: import("./customCommands").CommandContext;
   unit: Unit;
   bins: number | null;
@@ -132,13 +192,30 @@ export interface State {
   configurationCount: number;
   configurationIndex: number;
   configurationLabels?: string[];
+  configurationSummaries?: ConfigurationSummary[];
   configurationContext?: number;
   combination?: {
     patterns: boolean;
     cakes: boolean;
+    outerEdgeTrim?: number;
+    autoMatch?: boolean;
+    matchMethod?: "median_ratio" | "huber" | "integral" | "weighted_lsq";
+    matchReference?: number;
+    lastMatch?: {
+      method: "median_ratio" | "huber" | "integral" | "weighted_lsq";
+      methodLabel: string;
+      referenceIndex: number;
+      factors: number[];
+      overlapBins: number;
+      overlapRange: [number, number] | null;
+      residualPct: number | null;
+      unit: string;
+    } | null;
+    lastMatchError?: string | null;
     ready: boolean;
     reason: string | null;
     factor: number;
+    anyImageBackground?: boolean;
     configurations: {
       index: number;
       imageName: string;
@@ -165,7 +242,7 @@ export interface Calibration {
   detectorOrientation?: number;
   detectorAssignment?: string | null;
   detectorCandidates?: string[];
-  referenceLines: { ring: number; x: number }[];
+  referenceLines: { ring: number; x: number; intensity?: number }[];
   workflow: {
     autoIncrement: boolean;
     searchSize: number;
@@ -205,7 +282,13 @@ export interface Calibration {
   rmsDegrees: number | null;
   saved: boolean;
   picks: { ring: number; points: number[][] }[];
-  rings: { ring: number; twoTheta: number }[];
+  rings: {
+    ring: number;
+    twoTheta: number;
+    intensity?: number;
+    lineWidth?: number;
+    opacity?: number;
+  }[];
 }
 export interface RingOverlay {
   ring: number;
@@ -220,6 +303,14 @@ export interface RingOverlay {
 export interface PackedPoints {
   bufferId: string;
   dtype: "xy-f64le";
+  count: number;
+  offset: number;
+  length: number;
+  data: Raster["data"];
+}
+export interface PackedF64 {
+  bufferId: string;
+  dtype: "f64le";
   count: number;
   offset: number;
   length: number;
@@ -263,6 +354,22 @@ export interface Response {
   calibrationReset?: boolean;
   /** Set when a loaded PONI file changed, or could not apply, its recorded calibrant. */
   calibrantNotice?: string;
+  /** Set when opening an unrecognized tiled detector image auto-masked strict-sentinel inter-module gaps. */
+  autoMaskNotice?: string;
+  autoCalibrateFailed?: boolean;
+  autoCalibrateNotice?: string;
+  rot3Notice?: string;
+  distortionNotice?: string;
+  combinationNotice?: string;
+  distortionPreview?: DistortionPreview;
+  detectedModules?: DetectedModules;
+  wavelengthHint?: {
+    currentWavelength: number;
+    suggestedWavelength?: number;
+    suggestedEnergy?: number;
+    currentRmsDegrees: number;
+    suggestedRmsDegrees?: number;
+  };
   /** Set when a loaded PONI file changed, or could not apply, its recorded image orientation. */
   orientationNotice?: string;
   savedPaths?: string[];
@@ -317,7 +424,7 @@ export interface Response {
     value: number | null;
     twoTheta?: number;
     twoThetaResolution?: number;
-  };
+  } | null;
   nextRing?: number;
   noPeakFound?: boolean;
   levels?: [number, number] | null;

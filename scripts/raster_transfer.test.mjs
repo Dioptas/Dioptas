@@ -4,6 +4,7 @@ import {
   RasterTransfer,
   ByteCache,
   decodeRaster,
+  decodeF64Slice,
 } from "../src/rasterTransfer.ts";
 import { forEachPoint, packedCoordinates } from "../src/phaseGuidePoints.ts";
 
@@ -469,4 +470,125 @@ test("calculation preloads a correction even when its source packet exceeds the 
     plotted.correctionPreview.raster.data,
   );
   assert.equal(decodeRaster(plotted.correctionPreview.raster)[1023], 1.25);
+});
+
+test("f64le slices retain full precision across shared aligned and unaligned packets without evicting display cache", async () => {
+  const values = Float64Array.from({ length: 64 }, (_, i) =>
+    i === 0
+      ? 1.2345678901234567
+      : i === 1
+        ? -987654.3210987654
+        : i === 2
+          ? 0.0
+          : i === 3
+            ? 1e-250
+            : (i - 10) * 1.125,
+  );
+  const packed = (offset, length) => ({
+    bufferId: "glassure-batch",
+    dtype: "f64le",
+    count: values.length,
+    offset,
+    length,
+  });
+  // Build a batch packet where:
+  // 1. A small cached image (8 bytes) fits cleanly inside a tight 64-byte ByteCache budget.
+  // 2. The f64le chunk (512 bytes > frame.byteLength / 4) sits at a 4-byte-misaligned
+  //    byteOffset inside the ArrayBuffer view (JSON header length % 8 === 0 -> 4 + len === 4 mod 8).
+  const displayBytes = new Float32Array([9.5, -2.25]).buffer;
+  const resultObj = {
+    ok: true,
+    frames: [
+      { index: 0, intensity: packed(0, 32) },
+      { index: 1, intensity: packed(32, 32) },
+    ],
+  };
+  const headerBase = JSON.stringify({
+    result: resultObj,
+    buffers: [{ id: "glassure-batch", length: values.buffer.byteLength }],
+  });
+  const enc = new TextEncoder().encode(headerBase);
+  const padNeeded = (8 - (enc.length % 8)) % 8;
+  const headerBytes = new Uint8Array(enc.length + padNeeded).fill(32);
+  headerBytes.set(enc);
+  assert.equal((4 + headerBytes.length) % 8, 4);
+
+  const wire = new Uint8Array(
+    4 + headerBytes.length + values.buffer.byteLength,
+  );
+  assert(values.buffer.byteLength > wire.byteLength / 4);
+  new DataView(wire.buffer).setUint32(0, headerBytes.length, true);
+  wire.set(headerBytes, 4);
+  wire.set(new Uint8Array(values.buffer), 4 + headerBytes.length);
+
+  const advertisedOnNextCall = [];
+  const transfer = new RasterTransfer(async (action, _, known) => {
+    advertisedOnNextCall.push({ action, known });
+    if (action === "open_image") {
+      return frame(
+        { ok: true, image: image("display-img", 2) },
+        { "display-img": displayBytes },
+      );
+    }
+    if (action === "batch_glassure_profiles") {
+      return wire.buffer;
+    }
+    return frame({ ok: true });
+  }, 64);
+
+  const imgReply = await transfer.call("open_image");
+  assert.deepEqual([...decodeRaster(imgReply.image)], [9.5, -2.25]);
+
+  const reply = await transfer.call("batch_glassure_profiles");
+  // Hydrated f64le buffers are aligned once per bufferId so every frame shares one 8-byte-aligned owner.
+  const data = reply.frames[0].intensity.data;
+  assert.equal(data, reply.frames[1].intensity.data);
+  const byteOffset = data instanceof ArrayBuffer ? 0 : data.byteOffset;
+  assert.equal(byteOffset % 8, 0);
+  const frame0 = decodeF64Slice(reply.frames[0].intensity);
+  const frame1 = decodeF64Slice(reply.frames[1].intensity);
+  assert.equal(frame0.buffer, frame1.buffer);
+  assert.deepEqual([...frame0], [...values.slice(0, 32)]);
+  assert.deepEqual([...frame1], [...values.slice(32, 64)]);
+
+  // Subsequent request must still advertise the live display raster (batch_glassure_profiles
+  // did not evict ByteCache or insert "glassure-batch").
+  await transfer.call("state");
+  assert.deepEqual(advertisedOnNextCall.at(-1).known, ["display-img"]);
+
+  // Default omitted length with non-zero offset uses (count - offset).
+  const tailSlice = decodeF64Slice({
+    bufferId: "glassure-batch",
+    dtype: "f64le",
+    count: values.length,
+    offset: 48,
+    data: values.buffer,
+  });
+  assert.deepEqual([...tailSlice], [...values.slice(48)]);
+
+  const base64Bytes = Buffer.from(values.buffer).toString("base64");
+  const fromBase64 = decodeF64Slice({
+    ...packed(2, 2),
+    data: base64Bytes,
+  });
+  assert.deepEqual([...fromBase64], [values[2], values[3]]);
+
+  for (const bad of [
+    { offset: 48, length: 17 },
+    { offset: 65 },
+    { count: -1 },
+    { offset: -1 },
+    { count: 70 },
+  ]) {
+    const broken = new RasterTransfer(async () =>
+      frame(
+        {
+          ok: true,
+          frames: [{ index: 0, intensity: { ...packed(0, 32), ...bad } }],
+        },
+        { "glassure-batch": values.buffer },
+      ),
+    );
+    await assert.rejects(broken.call("batch_glassure_profiles"), /f64/);
+  }
 });

@@ -14,6 +14,7 @@ import os from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 import { chromium, webkit } from "playwright";
+import { withWebkit } from "./ui_browsers.mjs";
 import { nativeClient, root } from "./native_backend_client.mjs";
 const artifacts = path.join(root, "artifacts/native-file-errors");
 await mkdir(artifacts, { recursive: true });
@@ -27,10 +28,7 @@ await writeFile(
 );
 const receipts = [];
 try {
-  for (const [name, type] of [
-    ["chromium", chromium],
-    ["webkit", webkit],
-  ]) {
+  for (const [name, type] of [["chromium", chromium], ...withWebkit(webkit)]) {
     const native = nativeClient();
     const browser = await type.launch({ headless: true });
     const errors = [];
@@ -41,7 +39,9 @@ try {
       return result;
     };
     try {
-      await call("example");
+      await call("open_image", {
+        path: path.join(root, "tests/data/CeO2_Pilatus1M.tif"),
+      });
       const page = await browser.newPage({
         viewport: { width: 1100, height: 760 },
       });
@@ -204,7 +204,16 @@ try {
               attributeFilter: ["disabled"],
             });
           });
+          // Wait for this click's command, not only for an idle queue that
+          // the command may not have entered yet.
+          const navigated = await page.evaluate(
+            () => window.__navigationCompleted,
+          );
           await button.click();
+          await page.waitForFunction(
+            (count) => window.__navigationCompleted > count,
+            navigated,
+          );
           await ready();
           assert.deepEqual(
             await page.evaluate(() => {
@@ -213,11 +222,24 @@ try {
             }),
             [],
           );
+          // React publishes the notice just after the reply resolves.
+          const notice =
+            button === previousImage
+              ? "No previous image available"
+              : "No new image available";
+          await page
+            .waitForFunction(
+              (text) =>
+                document
+                  .querySelector(".workflow-status")
+                  ?.textContent?.includes(text),
+              notice,
+              { timeout: 5000 },
+            )
+            .catch(() => {});
           assert.match(
             await page.locator(".workflow-status").innerText(),
-            button === previousImage
-              ? /No previous image available/
-              : /No new image available/,
+            new RegExp(notice),
           );
           assert.equal(await page.getByRole("dialog").count(), 0);
           assert.deepEqual(await call("state"), beforeEnd);

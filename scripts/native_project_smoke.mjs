@@ -11,16 +11,14 @@ import path from "node:path";
 import { tmpdir } from "node:os";
 import { pathToFileURL } from "node:url";
 import { chromium, webkit } from "playwright";
+import { withWebkit } from "./ui_browsers.mjs";
 import { nativeClient, root } from "./native_backend_client.mjs";
 const artifacts = path.join(root, "artifacts/native-project");
 await mkdir(artifacts, { recursive: true });
 const temp = await mkdtemp(path.join(tmpdir(), "dioptas-project-ui-"));
 const receipts = [];
 try {
-  for (const [name, type] of [
-    ["chromium", chromium],
-    ["webkit", webkit],
-  ]) {
+  for (const [name, type] of [["chromium", chromium], ...withWebkit(webkit)]) {
     const native = nativeClient();
     const browser = await type.launch({ headless: true });
     try {
@@ -141,45 +139,63 @@ try {
       await group.waitFor();
       await page.reload();
       await group.waitFor();
-      const selector = group.getByRole("combobox", {
+      const selectorGroup = group.getByRole("group", {
         name: "Active configuration",
+        exact: true,
       });
+      const selectConfig = async (index) => {
+        const combobox = group.getByRole("combobox", {
+          name: "Active configuration",
+          exact: true,
+        });
+        if (await combobox.count()) {
+          await combobox.selectOption(String(index));
+        } else {
+          await selectorGroup.getByRole("button").nth(index).click();
+        }
+      };
+      const waitActiveConfig = (expected) =>
+        page.waitForFunction((exp) => {
+          const el = document.querySelector('[aria-label="Active configuration"]');
+          if (!el) return false;
+          if (el.tagName === "SELECT") {
+            const countOk = exp.count === undefined || el.options.length === exp.count;
+            const indexOk = exp.index === undefined || el.value === String(exp.index);
+            const labelOk =
+              exp.label === undefined ||
+              el.selectedOptions[0]?.textContent === exp.label;
+            return countOk && indexOk && labelOk;
+          }
+          const buttons = Array.from(el.querySelectorAll("button"));
+          const activeIdx = buttons.findIndex(
+            (b) => b.getAttribute("aria-pressed") === "true",
+          );
+          const countOk = exp.count === undefined || buttons.length === exp.count;
+          const indexOk = exp.index === undefined || activeIdx === exp.index;
+          const labelOk =
+            exp.label === undefined ||
+            buttons[activeIdx]?.getAttribute("aria-label") === exp.label;
+          return countOk && indexOk && labelOk;
+        }, expected);
       await group
         .getByRole("button", { name: "Duplicate", exact: true })
         .click();
-      await page.waitForFunction(
-        () =>
-          document.querySelector('[aria-label="Active configuration"]')
-            ?.value === "1",
-      );
+      await waitActiveConfig({ index: 1, count: 2 });
       await group.getByRole("button", { name: "Rename", exact: true }).click();
       await group
         .getByRole("textbox", { name: "Configuration name" })
         .fill("High pressure");
       await group.getByRole("button", { name: "Apply", exact: true }).click();
-      await page.waitForFunction(
-        () =>
-          document.querySelector('[aria-label="Active configuration"]')
-            ?.selectedOptions[0]?.textContent === "High pressure",
-      );
+      await waitActiveConfig({ index: 1, label: "High pressure" });
       await group.getByRole("button", { name: "Add", exact: true }).click();
-      await page.waitForFunction(
-        () =>
-          document.querySelector('[aria-label="Active configuration"]')?.options
-            .length === 3,
-      );
+      await waitActiveConfig({ count: 3 });
       await group.getByRole("button", { name: "Remove", exact: true }).click();
-      await page.waitForFunction(
-        () =>
-          document.querySelector('[aria-label="Active configuration"]')?.options
-            .length === 2,
-      );
-      await selector.selectOption("0");
-      await page.waitForFunction(
-        () =>
-          document.querySelector('[aria-label="Active configuration"]')
-            ?.value === "0",
-      );
+      await group
+        .getByRole("button", { name: "Confirm remove", exact: true })
+        .click();
+      await waitActiveConfig({ count: 2 });
+      await selectConfig(0);
+      await waitActiveConfig({ index: 0 });
       await page
         .getByRole("button", { name: "Save project", exact: true })
         .click();
@@ -189,25 +205,24 @@ try {
           ?.textContent?.endsWith(".dio"),
       );
       await group.getByRole("button", { name: "Remove", exact: true }).click();
-      await page.waitForFunction(
-        () =>
-          document.querySelector('[aria-label="Active configuration"]')?.options
-            .length === 1,
-      );
+      await group
+        .getByRole("button", { name: "Confirm remove", exact: true })
+        .click();
+      await waitActiveConfig({ count: 1 });
       await page
         .getByRole("button", { name: "Open project", exact: true })
         .click();
-      await page.waitForFunction(
-        () =>
-          document.querySelector('[aria-label="Active configuration"]')?.options
-            .length === 2,
-      );
-      await selector.selectOption("1");
-      await page.waitForFunction(
-        () =>
-          document.querySelector('[aria-label="Active configuration"]')
-            ?.value === "1",
-      );
+      const replaceProject = page.getByRole("dialog", {
+        name: "Replace unsaved workspace changes?",
+      });
+      await replaceProject.waitFor();
+      await replaceProject
+        .getByRole("button", { name: "Open project", exact: true })
+        .click();
+      await replaceProject.waitFor({ state: "detached" });
+      await waitActiveConfig({ count: 2 });
+      await selectConfig(1);
+      await waitActiveConfig({ index: 1 });
       const browsing = group.getByRole("group", {
         name: "Configuration browsing",
         exact: true,
@@ -360,7 +375,7 @@ try {
       assert.equal(state.pattern.x.length, 128);
       assert.equal(
         await page
-          .getByRole("combobox", { name: "Active configuration", exact: true })
+          .getByRole("group", { name: "Active configuration", exact: true })
           .count(),
         1,
       );
@@ -389,7 +404,7 @@ try {
       };
       // Contrast belongs to the stable native configuration identity, not to
       // a list position that can change after add/remove/project restoration.
-      await selector.selectOption("0");
+      await selectConfig(0);
       await idle();
       await page
         .getByRole("button", {
@@ -407,7 +422,7 @@ try {
       });
       await lower.press("ArrowRight");
       const retainedLower = await lower.getAttribute("aria-valuenow");
-      await selector.selectOption("1");
+      await selectConfig(1);
       await idle();
       assert.equal(
         await page
@@ -415,7 +430,7 @@ try {
           .getAttribute("data-intensity-scale"),
         "linear",
       );
-      await selector.selectOption("0");
+      await selectConfig(0);
       await idle();
       assert.equal(await lower.getAttribute("aria-valuenow"), retainedLower);
       assert.equal(
@@ -430,7 +445,7 @@ try {
           .getAttribute("aria-pressed"),
         "false",
       );
-      await selector.selectOption("1");
+      await selectConfig(1);
       await idle();
       const factor = page.getByRole("spinbutton", {
         name: "Detector factor",
@@ -710,8 +725,7 @@ try {
       await toggle.check();
       await closeSettings.click();
       await group.waitFor();
-      assert.equal(await selector.inputValue(), "1");
-      assert.equal(await selector.locator("option").count(), 2);
+      await waitActiveConfig({ index: 1, count: 2 });
       assert.equal(configurationCalls(), beforeHiding);
       const afterHiding = await invoke("state");
       assert.deepEqual(

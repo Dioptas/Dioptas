@@ -20,10 +20,23 @@ on:
         description: Run of "Native Windows artifacts"
         required: true
         type: string
+      windows_signing_policy:
+        description: Windows artifact signing policy from the selected run
+        required: true
+        type: choice
+        default: release-signing
+        options:
+          - release-signing
+          - unsigned
       linux_run_id:
         description: Run of "Native Linux artifacts" (deb and AppImage)
         required: true
         type: string
+      jupyter_wheel_run_id:
+        description: Optional run of "JupyterLab Linux wheel (manylinux_2_28 x86_64)" to attach to the release
+        required: false
+        type: string
+        default: ""
       publish:
         description: Publish immediately instead of leaving a draft for review
         type: boolean
@@ -63,6 +76,7 @@ jobs:
           MACOS_ARM64_RUN: ${{ inputs.macos_arm64_run_id }}
           MACOS_INTEL_RUN: ${{ inputs.macos_intel_run_id }}
           WINDOWS_RUN: ${{ inputs.windows_run_id }}
+          WINDOWS_SIGNING_POLICY: ${{ inputs.windows_signing_policy }}
           LINUX_RUN: ${{ inputs.linux_run_id }}
         run: |
           for run in "$MACOS_ARM64_RUN" "$MACOS_INTEL_RUN" "$WINDOWS_RUN" "$LINUX_RUN"; do
@@ -71,14 +85,50 @@ jobs:
           download() { gh run download "$1" --name "$2" --dir "candidates/$2"; }
           download "$MACOS_ARM64_RUN" Dioptas-native-aarch64-apple-darwin
           download "$MACOS_INTEL_RUN" Dioptas-native-x86_64-apple-darwin
-          download "$WINDOWS_RUN" Dioptas-native-windows-x64-unsigned-test
+          download "$WINDOWS_RUN" "Dioptas-native-windows-x64-$WINDOWS_SIGNING_POLICY"
           download "$LINUX_RUN" Dioptas-native-linux-x64-deb-test
           download "$LINUX_RUN" Dioptas-native-linux-x64-appimage-test
       - name: Sign the update packages and write the manifest
         env:
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
-        run: node scripts/updater_release.mjs --candidates candidates --output release
+          WINDOWS_SIGNING_POLICY: ${{ inputs.windows_signing_policy }}
+        run: |
+          args=(--candidates candidates --output release)
+          if [ "$WINDOWS_SIGNING_POLICY" = "unsigned" ]; then
+            args+=(--allow-unsigned-windows)
+          fi
+          node scripts/updater_release.mjs "${args[@]}"
+      - name: Attach optional JupyterLab Linux wheel
+        if: ${{ inputs.jupyter_wheel_run_id != '' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          JUPYTER_WHEEL_RUN: ${{ inputs.jupyter_wheel_run_id }}
+        run: |
+          [[ "$JUPYTER_WHEEL_RUN" =~ ^[0-9]+$ ]] || { echo "::error::jupyter_wheel_run_id must be a number"; exit 1; }
+          gh run download "$JUPYTER_WHEEL_RUN" --name dioptas-jupyter-manylinux_2_28_x86_64 --dir candidates/jupyter-wheel
+          (cd candidates/jupyter-wheel && sha256sum -c SHA256SUMS)
+          version="$(jq -r .version release/release.json)"
+          pep440="$(node -e '
+            const m = process.argv[1].match(/^(\d+\.\d+\.\d+)(?:-(alpha|beta|rc)\.(\d+))?$/);
+            if (!m) process.exit(1);
+            const [, base, pre, num] = m;
+            const tags = { alpha: "a", beta: "b", rc: "rc" };
+            console.log(pre ? base + tags[pre] + num : base);
+          ' "$version")"
+          wheels=(candidates/jupyter-wheel/dioptas_jupyter-"${pep440}"-*.whl)
+          [ -f "${wheels[0]}" ] || { echo "::error::Expected dioptas_jupyter-${pep440}-*.whl in jupyter-wheel artifact"; exit 1; }
+          cp "${wheels[@]}" release/
+          cat candidates/jupyter-wheel/SHA256SUMS >> release/SHA256SUMS
+      - name: Retain the signed release files
+        uses: actions/upload-artifact@v7
+        with:
+          name: Dioptas-native-release
+          path: |
+            release/
+            !release/release.json
+          if-no-files-found: error
+          retention-days: 14
       - name: Create the GitHub release
         env:
           GH_TOKEN: ${{ github.token }}
@@ -106,10 +156,3 @@ jobs:
           [ "$PUBLISH" = true ] || arguments+=(--draft)
           rm release/release.json
           gh release create "$version" "${arguments[@]}" release/*
-      - name: Retain the published files
-        uses: actions/upload-artifact@v7
-        with:
-          name: Dioptas-native-release
-          path: release/
-          if-no-files-found: error
-          retention-days: 14

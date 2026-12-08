@@ -3,6 +3,10 @@ use crate::{
     control::Control,
     display::Raster,
     geometry::Geometry as Parameters,
+    gpu::{
+        self, ComputeBackend, GpuPrecision,
+        plans::{Gpu1dPlan, Gpu2dPlan},
+    },
     image::{CombinedSource, Image},
 };
 use dioptrin::{
@@ -67,6 +71,8 @@ pub struct Options {
     pub dynamic_mask: bool,
     pub csc: bool,
     pub auto_layout: bool,
+    pub compute_backend: ComputeBackend,
+    pub gpu_precision: GpuPrecision,
 }
 #[derive(Clone, PartialEq)]
 struct Key {
@@ -89,6 +95,9 @@ struct Plan {
     key: Key,
     engine: Integrator,
     fixed: Option<Arc<Fixed1dPlan>>,
+    gpu_1d: Option<(GpuPrecision, Option<Arc<Gpu1dPlan>>)>,
+    gpu_1d_flip: Option<(GpuPrecision, Option<Arc<Gpu1dPlan>>)>,
+    gpu_2d: Option<(GpuPrecision, Option<Arc<Gpu2dPlan>>)>,
     general_1d: Option<Arc<dioptrin::lut::Lut1d>>,
     dynamic_series: Option<Arc<Dynamic1dPlan>>,
     compatibility_1d: Option<Arc<FixedCsr1dPlan>>,
@@ -164,6 +173,7 @@ pub struct Prepared {
 pub struct CombinedSeriesPlan {
     key: Arc<Key>,
     fixed: Arc<Fixed1dPlan>,
+    gpu: Option<Arc<Gpu1dPlan>>,
     source: CombinedSource,
     options: Options,
 }
@@ -198,10 +208,45 @@ struct ProcessedFrameWorker<'a> {
     variance: Vec<f64>,
     plugins: crate::mask_plugins::Plugins,
 }
+const MAX_CACHED_PLANS: usize = 4;
+const MIN_CACHED_PLANS: usize = 2;
+const MAX_CACHED_PIXELS: usize = 24_000_000;
+
+fn plan_pixels(plan: &Plan) -> usize {
+    plan.key.shape[0].saturating_mul(plan.key.shape[1])
+}
+
+fn get_or_build_plan<'a>(
+    plans: &'a mut Vec<Plan>,
+    builds: &mut u64,
+    k: Key,
+) -> Result<&'a mut Plan, String> {
+    if let Some(pos) = plans.iter().rposition(|p| p.key == k) {
+        if pos + 1 < plans.len() {
+            let plan = plans.remove(pos);
+            plans.push(plan);
+        }
+        return Ok(plans.last_mut().expect("non-empty plan cache"));
+    }
+    let plan = Plan::new(k)?;
+    *builds += 1;
+    plans.push(plan);
+    let mut total_pixels: usize = plans
+        .iter()
+        .fold(0usize, |acc, p| acc.saturating_add(plan_pixels(p)));
+    while plans.len() > MAX_CACHED_PLANS
+        || (plans.len() > MIN_CACHED_PLANS && total_pixels > MAX_CACHED_PIXELS)
+    {
+        let evicted = plans.remove(0);
+        total_pixels = total_pixels.saturating_sub(plan_pixels(&evicted));
+    }
+    Ok(plans.last_mut().expect("non-empty plan cache"))
+}
+
 #[derive(Default)]
 pub struct Engine {
-    pattern: Option<Plan>,
-    cake: Option<Plan>,
+    pattern: Vec<Plan>,
+    cake: Vec<Plan>,
     raw: Option<RawSource>,
     pattern_builds: u64,
     cake_builds: u64,
@@ -219,6 +264,7 @@ pub struct Engine {
     series_pending_peak: usize,
     processed_frame_integrations: u64,
     dynamic_series_builds: u64,
+    gpu_integrations: u64,
 }
 fn unit(value: &str) -> RadialUnit {
     match value {
@@ -291,6 +337,9 @@ impl Plan {
             key,
             engine,
             fixed: None,
+            gpu_1d: None,
+            gpu_1d_flip: None,
+            gpu_2d: None,
             general_1d: None,
             dynamic_series: None,
             compatibility_1d: None,
@@ -327,6 +376,90 @@ impl Plan {
             }));
         }
         Ok(self.fixed.as_ref().unwrap().clone())
+    }
+    fn gpu_1d(&mut self, precision: GpuPrecision) -> Option<Arc<Gpu1dPlan>> {
+        if !matches!(self.gpu_1d, Some((p, _)) if p == precision) {
+            let shape = (self.key.shape[0], self.key.shape[1]);
+            let built = Gpu1dPlan::prepare(
+                &self.engine,
+                shape,
+                self.key.bins,
+                InputOrder::Detector,
+                precision,
+            )
+            .ok()
+            .map(Arc::new);
+            self.gpu_1d = Some((precision, built));
+        }
+        self.gpu_1d.as_ref().and_then(|(_, p)| p.clone())
+    }
+    fn mark_gpu_1d_failed(&mut self, precision: GpuPrecision) {
+        self.gpu_1d = Some((precision, None));
+    }
+    fn gpu_1d_flip(&mut self, precision: GpuPrecision) -> Option<Arc<Gpu1dPlan>> {
+        if !matches!(self.gpu_1d_flip, Some((p, _)) if p == precision) {
+            let shape = (self.key.shape[0], self.key.shape[1]);
+            let built = Gpu1dPlan::prepare(
+                &self.engine,
+                shape,
+                self.key.bins,
+                InputOrder::FlipVertical,
+                precision,
+            )
+            .ok()
+            .map(Arc::new);
+            self.gpu_1d_flip = Some((precision, built));
+        }
+        self.gpu_1d_flip.as_ref().and_then(|(_, p)| p.clone())
+    }
+    fn gpu_2d(&mut self, precision: GpuPrecision) -> Option<Arc<Gpu2dPlan>> {
+        if !matches!(self.gpu_2d, Some((p, _)) if p == precision) {
+            let shape = (self.key.shape[0], self.key.shape[1]);
+            let range = Some((-std::f64::consts::PI, std::f64::consts::PI));
+            let built = Gpu2dPlan::prepare(
+                &self.engine,
+                shape,
+                self.key.bins,
+                self.key.angular_bins,
+                range,
+                InputOrder::Detector,
+                precision,
+            )
+            .ok()
+            .map(Arc::new);
+            self.gpu_2d = Some((precision, built));
+        }
+        self.gpu_2d.as_ref().and_then(|(_, p)| p.clone())
+    }
+    fn mark_gpu_2d_failed(&mut self, precision: GpuPrecision) {
+        self.gpu_2d = Some((precision, None));
+    }
+    fn default_cake_radial(&mut self, o: &Options, wavelength: f64) -> [f64; 2] {
+        if self.radial.is_none() {
+            let g = self.engine.geometry();
+            if o.supersampling > 1 {
+                let radial = RadialUnit::TthDeg.convert_from_tth(&g.calc_tth_all(), wavelength);
+                let lut = dioptrin::lut::build_lut1d_ss_csr(
+                    g,
+                    &radial,
+                    o.bins,
+                    o.supersampling,
+                    RadialUnit::TthDeg,
+                );
+                let bins = lut.bins();
+                self.radial = Some([bins[0], *bins.last().unwrap()]);
+            } else {
+                let (rows, cols) = g.corner_grid();
+                let (tth, _) = g.calc_tth_and_azimuth(&rows, &cols);
+                let radial = RadialUnit::TthDeg.convert_from_tth(&tth, wavelength);
+                let low = radial.iter().copied().fold(f64::INFINITY, f64::min);
+                let high =
+                    radial.iter().copied().fold(f64::NEG_INFINITY, f64::max) + 10.0 * f64::EPSILON;
+                let half = (high - low) / (2.0 * o.bins as f64);
+                self.radial = Some([low + half, high - half]);
+            }
+        }
+        self.radial.unwrap()
     }
     fn prepare_normalization(&mut self) {
         if self.normalization.is_some() {
@@ -495,14 +628,10 @@ impl Engine {
     pub fn diagnostics(&self) -> Value {
         json!({"patternPlanBuilds":self.pattern_builds,"cakePlanBuilds":self.cake_builds,"cakeIntegrations":self.cake_integrations,"combinedDecodes":self.combined_decodes,"preparedHits":self.prepared_hits,"residentIntegrations":self.resident_calls,"typedImageIntegrations":self.typed_image_integrations,"patternOnlyDecodes":self.pattern_only_decodes,"parallelPixelDecodes":self.parallel_pixel_decodes,"lastPixelDecodeMs":self.last_pixel_decode_ms,
             "frameParallelIntegrations":self.frame_parallel_integrations,"seriesWorkerStarts":self.series_worker_starts,"seriesPipelineRuns":self.series_pipeline_runs,"seriesPendingPeak":self.series_pending_peak,
-            "processedFrameIntegrations":self.processed_frame_integrations,"dynamicSeriesPlanBuilds":self.dynamic_series_builds})
+            "processedFrameIntegrations":self.processed_frame_integrations,"dynamicSeriesPlanBuilds":self.dynamic_series_builds,"gpuIntegrations":self.gpu_integrations})
     }
     fn pattern_plan(&mut self, k: Key) -> Result<&mut Plan, String> {
-        if self.pattern.as_ref().is_none_or(|p| p.key != k) {
-            self.pattern = Some(Plan::new(k)?);
-            self.pattern_builds += 1;
-        }
-        Ok(self.pattern.as_mut().unwrap())
+        get_or_build_plan(&mut self.pattern, &mut self.pattern_builds, k)
     }
     /// Interactive compatibility integration reads the original integer image,
     /// scheduling independent bins in parallel without changing any row's math.
@@ -848,26 +977,66 @@ impl Engine {
         for segment in raw_segments(image, frames)? {
             self.open_segment(image, &plan.source, &segment)?;
             let raw = self.raw.as_ref().unwrap();
-            let stats = series_pipeline::run(
-                &raw.reader,
-                &plan.fixed,
-                plan.options.errors,
-                &segment.local,
-                control,
-                |frame, result| {
-                    let (pattern, _) = Self::finish_pattern(
-                        result.radial,
-                        result.intensity,
-                        result.errors,
-                        None,
-                        &plan.key.geometry,
-                        &plan.options,
-                    )?;
-                    consume(segment.master(frame), pattern)
-                },
-            )?;
+            let mut deliver = |frame: usize, result: dioptrin::integration::Fixed1dResult| {
+                let (pattern, _) = Self::finish_pattern(
+                    result.radial,
+                    result.intensity,
+                    result.errors,
+                    None,
+                    &plan.key.geometry,
+                    &plan.options,
+                )?;
+                consume(segment.master(frame), pattern)
+            };
+            let (stats, gpu_frames) = if let Some(gpu) = &plan.gpu {
+                match series_pipeline::run_gpu(
+                    &raw.reader,
+                    gpu,
+                    plan.options.errors,
+                    &segment.local,
+                    control,
+                    &mut deliver,
+                ) {
+                    Ok(stats) => {
+                        let count = stats.frames;
+                        (stats, count)
+                    }
+                    Err(series_pipeline::GpuRunError::Fatal(err)) => return Err(err),
+                    Err(series_pipeline::GpuRunError::Gpu { consumed }) => {
+                        // Only continue on CPU for frames not yet delivered to the consumer.
+                        let remaining = &segment.local[consumed..];
+                        let cpu_stats = series_pipeline::run(
+                            &raw.reader,
+                            &plan.fixed,
+                            plan.options.errors,
+                            remaining,
+                            control,
+                            &mut deliver,
+                        )?;
+                        let combined = series_pipeline::Stats {
+                            workers: cpu_stats.workers,
+                            frames: consumed + cpu_stats.frames,
+                            pending_peak: cpu_stats.pending_peak,
+                        };
+                        (combined, consumed)
+                    }
+                }
+            } else {
+                (
+                    series_pipeline::run(
+                        &raw.reader,
+                        &plan.fixed,
+                        plan.options.errors,
+                        &segment.local,
+                        control,
+                        &mut deliver,
+                    )?,
+                    0,
+                )
+            };
             image.check_sources()?;
             control.check()?;
+            self.gpu_integrations += gpu_frames as u64;
             self.frame_parallel_integrations += stats.frames as u64;
             self.combined_decodes += stats.frames as u64;
             self.pattern_only_decodes += stats.frames as u64;
@@ -1049,10 +1218,18 @@ impl Engine {
             mask.to_vec()
         };
         let k = key(source.shape, p, &m, &o, false);
-        let plan = self.pattern_plan(k.clone())?.fixed()?;
+        let pixels = source.shape[0] * source.shape[1];
+        let plan_entry = self.pattern_plan(k.clone())?;
+        let fixed = plan_entry.fixed()?;
+        let gpu = if gpu::should_use_gpu(o.compute_backend, pixels) {
+            plan_entry.gpu_1d_flip(o.gpu_precision)
+        } else {
+            None
+        };
         Ok(Some(CombinedSeriesPlan {
             key: Arc::new(k),
-            fixed: plan,
+            fixed,
+            gpu,
             source,
             options: o,
         }))
@@ -1221,19 +1398,41 @@ impl Engine {
                     data, shape[0], shape[1], o.bins, o.errors,
                 );
                 (r.radial, r.intensity, r.errors, Some(r.azimuthal_std))
-            } else if !o.dynamic_mask && o.csc {
-                let r = plan.fixed()?.integrate_frame(data, o.errors)?;
-                (r.radial, r.intensity, r.errors, None)
-            } else if o.errors {
-                let (x, y, e) = plan
-                    .engine
-                    .integrate1d_with_errors_from_slice(data, shape[0], shape[1], o.bins);
-                (x, y, Some(e), None)
             } else {
-                let (x, y) = plan
-                    .engine
-                    .integrate1d_from_slice(data, shape[0], shape[1], o.bins);
-                (x, y, None, None)
+                let gpu_result = if !o.dynamic_mask
+                    && gpu::should_use_gpu(o.compute_backend, shape[0] * shape[1])
+                {
+                    if let Some(gpu) = plan.gpu_1d(o.gpu_precision) {
+                        match gpu.integrate_f64(data, o.errors) {
+                            Ok(r) => Some(r),
+                            Err(_) => {
+                                plan.mark_gpu_1d_failed(o.gpu_precision);
+                                None
+                            }
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                if let Some(r) = gpu_result {
+                    self.gpu_integrations += 1;
+                    (r.radial, r.intensity, r.errors, None)
+                } else if !o.dynamic_mask && o.csc {
+                    let r = plan.fixed()?.integrate_frame(data, o.errors)?;
+                    (r.radial, r.intensity, r.errors, None)
+                } else if o.errors {
+                    let (x, y, e) = plan
+                        .engine
+                        .integrate1d_with_errors_from_slice(data, shape[0], shape[1], o.bins);
+                    (x, y, Some(e), None)
+                } else {
+                    let (x, y) = plan
+                        .engine
+                        .integrate1d_from_slice(data, shape[0], shape[1], o.bins);
+                    (x, y, None, None)
+                }
             }
         };
         Self::finish_pattern(x, y, sigma, spread, p, o)
@@ -1303,11 +1502,7 @@ impl Engine {
     ) -> Result<(Raster, Vec<f64>), String> {
         self.cake_integrations += 1;
         let ck = key(shape, p, mask, o, true);
-        if self.cake.as_ref().is_none_or(|plan| plan.key != ck) {
-            self.cake = Some(Plan::new(ck)?);
-            self.cake_builds += 1;
-        }
-        let plan = self.cake.as_mut().unwrap();
+        let plan = get_or_build_plan(&mut self.cake, &mut self.cake_builds, ck)?;
         if o.dynamic_mask && plan.engine.mask().is_none_or(|m| m.data != mask) {
             plan.engine.set_mask(Mask {
                 data: mask.to_vec(),
@@ -1399,48 +1594,49 @@ impl Engine {
                 grid.azimuth,
             )
         } else {
-            let pixels = plan.engine.integrate2d_with_azimuthal_range_from_slice(
-                data,
-                shape[0],
-                shape[1],
-                o.bins,
-                o.cake_bins,
-                -std::f64::consts::PI + std::f64::consts::PI / o.cake_bins as f64,
-                std::f64::consts::TAU / o.cake_bins as f64,
-            );
-            if plan.radial.is_none() {
-                let g = plan.engine.geometry();
-                if o.supersampling > 1 {
-                    let radial =
-                        RadialUnit::TthDeg.convert_from_tth(&g.calc_tth_all(), p.wavelength);
-                    let lut = dioptrin::lut::build_lut1d_ss_csr(
-                        g,
-                        &radial,
-                        o.bins,
-                        o.supersampling,
-                        RadialUnit::TthDeg,
-                    );
-                    let bins = lut.bins();
-                    plan.radial = Some([bins[0], *bins.last().unwrap()]);
+            let gpu_cake =
+                if !o.dynamic_mask && gpu::should_use_gpu(o.compute_backend, shape[0] * shape[1]) {
+                    if let Some(gpu) = plan.gpu_2d(o.gpu_precision) {
+                        match gpu.integrate_f64(data) {
+                            Ok(pixels) => {
+                                Some((pixels, gpu.radial_bounds(), gpu.azimuthal_bounds_deg()))
+                            }
+                            Err(_) => {
+                                plan.mark_gpu_2d_failed(o.gpu_precision);
+                                None
+                            }
+                        }
+                    } else {
+                        None
+                    }
                 } else {
-                    let (rows, cols) = g.corner_grid();
-                    let (tth, _) = g.calc_tth_and_azimuth(&rows, &cols);
-                    let radial = RadialUnit::TthDeg.convert_from_tth(&tth, p.wavelength);
-                    let low = radial.iter().copied().fold(f64::INFINITY, f64::min);
-                    let high = radial.iter().copied().fold(f64::NEG_INFINITY, f64::max)
-                        + 10.0 * f64::EPSILON;
-                    let half = (high - low) / (2.0 * o.bins as f64);
-                    plan.radial = Some([low + half, high - half]);
-                }
-            }
-            (
-                pixels,
-                plan.radial.unwrap(),
-                [
+                    None
+                };
+            if let Some((pixels, gpu_rad, gpu_az)) = gpu_cake {
+                self.gpu_integrations += 1;
+                let radial = gpu_rad.unwrap_or_else(|| plan.default_cake_radial(o, p.wavelength));
+                let azimuth = gpu_az.unwrap_or([
                     -180.0 + 180.0 / o.cake_bins as f64,
                     180.0 - 180.0 / o.cake_bins as f64,
-                ],
-            )
+                ]);
+                (pixels, radial, azimuth)
+            } else {
+                let result = plan.engine.integrate2d_on_azimuthal_range_from_slice(
+                    data,
+                    shape[0],
+                    shape[1],
+                    o.bins,
+                    o.cake_bins,
+                    (-std::f64::consts::PI, std::f64::consts::PI),
+                    false,
+                )?;
+                let radial = [result.radial[0], *result.radial.last().unwrap()];
+                let azimuth = [
+                    result.azimuthal[0].to_degrees(),
+                    result.azimuthal.last().unwrap().to_degrees(),
+                ];
+                (result.intensity, radial, azimuth)
+            }
         };
         let mut cake = Raster::image(&pixels, [o.cake_bins, o.bins]);
         cake.metadata["radialRange"] = json!(radial_range);
@@ -1484,6 +1680,198 @@ mod zero_trimming_tests {
                 assert_eq!(sigma.len(), values.len());
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod plan_cache_tests {
+    use super::*;
+
+    fn test_options(bins: usize) -> Options {
+        Options {
+            bins,
+            automatic_bins: false,
+            cake_bins: 12,
+            unit: "2th_deg".into(),
+            polarization: 0.99,
+            errors: false,
+            supersampling: 1,
+            pyfai: false,
+            solid_angle: true,
+            azimuth: None,
+            cake_azimuth: None,
+            trim: false,
+            spread: false,
+            dynamic_mask: false,
+            csc: false,
+            auto_layout: false,
+            compute_backend: ComputeBackend::Cpu,
+            gpu_precision: GpuPrecision::F32Compensated,
+        }
+    }
+
+    fn test_params(shape: [usize; 2], dist: f64) -> Parameters {
+        Parameters {
+            pixel1: 1e-4,
+            pixel2: 1e-4,
+            poni1: shape[0] as f64 * 5e-5,
+            poni2: shape[1] as f64 * 5e-5,
+            dist,
+            ..Parameters::default()
+        }
+    }
+
+    #[test]
+    fn alternating_configurations_reuse_cached_pattern_and_cake_plans() {
+        let mut engine = Engine::default();
+        let shape_a = [24, 24];
+        let shape_b = [16, 32];
+        let data_a = vec![10.0; shape_a[0] * shape_a[1]];
+        let data_b = vec![20.0; shape_b[0] * shape_b[1]];
+        let mask_a = vec![0u8; data_a.len()];
+        let mask_b = vec![0u8; data_b.len()];
+        let params_a = test_params(shape_a, 0.05);
+        let params_b = test_params(shape_b, 0.08);
+        let opts = test_options(20);
+
+        for _ in 0..3 {
+            engine
+                .integrate_with_variance(&data_a, None, shape_a, &params_a, &mask_a, &opts, None)
+                .unwrap();
+            engine
+                .integrate_with_variance(&data_b, None, shape_b, &params_b, &mask_b, &opts, None)
+                .unwrap();
+        }
+
+        assert_eq!(engine.pattern_builds, 2);
+        assert_eq!(engine.cake_builds, 2);
+        assert_eq!(engine.pattern.len(), 2);
+        assert_eq!(engine.cake.len(), 2);
+    }
+
+    #[test]
+    fn plan_cache_evicts_least_recently_used_beyond_limit() {
+        let mut engine = Engine::default();
+        let shape = [16, 16];
+        let data = vec![5.0; shape[0] * shape[1]];
+        let mask = vec![0u8; data.len()];
+        let params = test_params(shape, 0.05);
+
+        // Fill cache with MAX_CACHED_PLANS distinct bin counts (10..10+MAX_CACHED_PLANS).
+        for i in 0..MAX_CACHED_PLANS {
+            let opts = test_options(10 + i);
+            engine
+                .integrate_pattern_with_variance(&data, None, shape, &params, &mask, &opts, None)
+                .unwrap();
+        }
+        assert_eq!(engine.pattern_builds as usize, MAX_CACHED_PLANS);
+
+        // Touch the oldest entry (bins=10) so bins=11 becomes the LRU entry.
+        engine
+            .integrate_pattern_with_variance(
+                &data,
+                None,
+                shape,
+                &params,
+                &mask,
+                &test_options(10),
+                None,
+            )
+            .unwrap();
+        assert_eq!(engine.pattern_builds as usize, MAX_CACHED_PLANS);
+
+        // Insert one more distinct plan: evicts bins=11, keeps bins=10.
+        engine
+            .integrate_pattern_with_variance(
+                &data,
+                None,
+                shape,
+                &params,
+                &mask,
+                &test_options(10 + MAX_CACHED_PLANS),
+                None,
+            )
+            .unwrap();
+        assert_eq!(engine.pattern_builds as usize, MAX_CACHED_PLANS + 1);
+        assert_eq!(engine.pattern.len(), MAX_CACHED_PLANS);
+
+        // bins=10 is still cached (no rebuild), while bins=11 must rebuild.
+        engine
+            .integrate_pattern_with_variance(
+                &data,
+                None,
+                shape,
+                &params,
+                &mask,
+                &test_options(10),
+                None,
+            )
+            .unwrap();
+        assert_eq!(engine.pattern_builds as usize, MAX_CACHED_PLANS + 1);
+
+        engine
+            .integrate_pattern_with_variance(
+                &data,
+                None,
+                shape,
+                &params,
+                &mask,
+                &test_options(11),
+                None,
+            )
+            .unwrap();
+        assert_eq!(engine.pattern_builds as usize, MAX_CACHED_PLANS + 2);
+    }
+
+    #[test]
+    fn cake_plan_cache_evicts_lru_and_failed_build_preserves_cache() {
+        let mut engine = Engine::default();
+        let shape = [16, 16];
+        let data = vec![5.0; shape[0] * shape[1]];
+        let mask = vec![0u8; data.len()];
+        let params = test_params(shape, 0.05);
+
+        for i in 0..MAX_CACHED_PLANS {
+            let opts = test_options(10 + i);
+            engine
+                .integrate_cake(&data, shape, &params, &mask, &opts)
+                .unwrap();
+        }
+        assert_eq!(engine.cake_builds as usize, MAX_CACHED_PLANS);
+
+        // Touch bins=10 so bins=11 becomes LRU, then insert one more plan.
+        engine
+            .integrate_cake(&data, shape, &params, &mask, &test_options(10))
+            .unwrap();
+        engine
+            .integrate_cake(
+                &data,
+                shape,
+                &params,
+                &mask,
+                &test_options(10 + MAX_CACHED_PLANS),
+            )
+            .unwrap();
+        assert_eq!(engine.cake_builds as usize, MAX_CACHED_PLANS + 1);
+        assert_eq!(engine.cake.len(), MAX_CACHED_PLANS);
+
+        // Failed Plan::new (detector shape mismatch) must not evict cached plans or bump build count.
+        let mut bad_params = params.clone();
+        bad_params.detector = Some(Arc::new(dioptrin::detector::named("Pilatus 1M").unwrap()));
+        let err = engine.integrate_cake(&data, shape, &bad_params, &mask, &test_options(99));
+        assert!(err.is_err());
+        assert_eq!(engine.cake_builds as usize, MAX_CACHED_PLANS + 1);
+        assert_eq!(engine.cake.len(), MAX_CACHED_PLANS);
+
+        // bins=10 is still cached, bins=11 must rebuild.
+        engine
+            .integrate_cake(&data, shape, &params, &mask, &test_options(10))
+            .unwrap();
+        assert_eq!(engine.cake_builds as usize, MAX_CACHED_PLANS + 1);
+        engine
+            .integrate_cake(&data, shape, &params, &mask, &test_options(11))
+            .unwrap();
+        assert_eq!(engine.cake_builds as usize, MAX_CACHED_PLANS + 2);
     }
 }
 

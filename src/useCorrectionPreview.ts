@@ -118,7 +118,7 @@ export function useCorrectionPreview(
         source: "geometry",
       });
       return current.current === context && response?.ok
-        ? response.pixel
+        ? (response.pixel ?? undefined)
         : undefined;
     },
     close,

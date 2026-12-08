@@ -155,7 +155,12 @@ async function reports(directory) {
  * Select the release files from the workflow reports. Upgrade-test fixtures of
  * another version in the same artifact are ignored.
  */
-export async function collectCandidates(directory, version, revision) {
+export async function collectCandidates(
+  directory,
+  version,
+  revision,
+  { allowUnsignedWindows = false } = {},
+) {
   const assets = [];
   const add = (asset) => {
     assert(
@@ -169,6 +174,37 @@ export async function collectCandidates(directory, version, revision) {
     assert.equal(report.version, version, `Candidate version in ${folder}`);
     assert.equal(report.sourceDirty, false, `${folder} was built from edits`);
     assert.equal(report.identifier, "org.dioptas.desktop");
+    const isWindowsCandidate =
+      !report.dmg &&
+      (report.builds ?? []).some(
+        (build) =>
+          build.version === version &&
+          path
+            .basename((build.installer ?? build.file).replaceAll("\\", "/"))
+            .endsWith("-setup.exe"),
+      );
+    try {
+      const raw = await readFile(
+        path.join(folder, "verification.json"),
+        "utf8",
+      );
+      const verification = JSON.parse(raw.replace(/^\uFEFF/, ""));
+      assert.equal(
+        verification.ok,
+        true,
+        `Candidate verification failed in ${folder}`,
+      );
+    } catch (error) {
+      if (error.code === "ENOENT") {
+        if (isWindowsCandidate && !isPrerelease(version)) {
+          throw new Error(
+            `Missing verification.json for stable Windows candidate in ${folder}`,
+          );
+        }
+      } else {
+        throw error;
+      }
+    }
     revisions.add(report.sourceRevision);
     if (report.dmg) {
       assert.equal(report.notarized, true, `${report.dmg} is not notarized`);
@@ -203,13 +239,34 @@ export async function collectCandidates(directory, version, revision) {
         (build.installer ?? build.file).replaceAll("\\", "/"),
       );
       const windows = original.endsWith("-setup.exe");
+      if (windows) {
+        assert.notEqual(
+          report.signing,
+          "signpath-test",
+          `${original} uses SignPath test signing and must not be published`,
+        );
+        if (!isPrerelease(version)) {
+          if (allowUnsignedWindows) {
+            assert(
+              ["authenticode", "unsigned-test"].includes(report.signing),
+              `${original} has invalid Windows signing state "${report.signing ?? ""}" for release ${version}`,
+            );
+          } else {
+            assert.equal(
+              report.signing,
+              "authenticode",
+              `${original} is not Authenticode-signed for stable release ${version}`,
+            );
+          }
+        }
+      }
       const kind = windows ? "nsis" : build.kind;
       assert(["nsis", "deb", "appimage"].includes(kind), `Unknown ${original}`);
       add({
         name: {
-          nsis: `Dioptas-Desktop_${version}_windows_x64-setup.exe`,
-          deb: `Dioptas-Desktop_${version}_linux_amd64.deb`,
-          appimage: `Dioptas-Desktop_${version}_linux_amd64.AppImage`,
+          nsis: `Dioptas_${version}_windows_x64-setup.exe`,
+          deb: `Dioptas_${version}_linux_amd64.deb`,
+          appimage: `Dioptas_${version}_linux_amd64.AppImage`,
         }[kind],
         source: path.join(folder, original),
         sha256: build.sha256,
@@ -292,6 +349,7 @@ async function main() {
       candidates: { type: "string" },
       output: { type: "string" },
       revision: { type: "string" },
+      "allow-unsigned-windows": { type: "boolean", default: false },
     },
   });
   assert(values.candidates && values.output, "Use --candidates and --output");
@@ -306,6 +364,7 @@ async function main() {
     path.resolve(values.candidates),
     version,
     values.revision,
+    { allowUnsignedWindows: values["allow-unsigned-windows"] },
   );
   const output = path.resolve(values.output);
   await mkdir(output, { recursive: true });

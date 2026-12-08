@@ -314,7 +314,7 @@ pub(super) struct GuideFieldCache {
     geometry: Geometry,
     shape: [usize; 2],
     field: crate::contours::IndexedField,
-    contours: std::collections::HashMap<u64, Value>,
+    contours: std::collections::HashMap<u64, Vec<Vec<[f64; 2]>>>,
     buffers: std::collections::HashMap<String, GuideBuffer>,
 }
 #[cfg(feature = "dioptrin")]
@@ -415,15 +415,17 @@ impl Session {
                     let targets: Vec<_> = phase.iter().map(|line| line.5).collect();
                     let hit = cached.buffers.remove(uid).filter(|b| b.targets == targets);
                     let packed = hit.unwrap_or_else(|| {
-                        let mut bytes = vec![];
+                        let total_points: usize = phase
+                            .iter()
+                            .flat_map(|line| &next[&line.5])
+                            .map(Vec::len)
+                            .sum();
+                        let mut bytes = Vec::with_capacity(total_points * 16);
                         for line in phase {
-                            for path in next[&line.5].as_array().unwrap() {
-                                for point in path["points"].as_array().unwrap() {
-                                    for coordinate in point.as_array().unwrap() {
-                                        bytes.extend_from_slice(
-                                            &coordinate.as_f64().unwrap().to_le_bytes(),
-                                        );
-                                    }
+                            for path in &next[&line.5] {
+                                for &[x, y] in path {
+                                    bytes.extend_from_slice(&x.to_le_bytes());
+                                    bytes.extend_from_slice(&y.to_le_bytes());
                                 }
                             }
                         }
@@ -442,14 +444,14 @@ impl Session {
                     None
                 };
                 for &(i, j, t, color, intensity, key) in phase {
-                    for path in next[&key].as_array().unwrap() {
+                    for path in &next[&key] {
                         let points = if let Some((id, count)) = &packed {
-                            let length = path["points"].as_array().unwrap().len();
+                            let length = path.len();
                             let descriptor = json!({"bufferId":id,"dtype":"xy-f64le","count":count,"offset":point_offset,"length":length});
                             point_offset += length;
                             descriptor
                         } else {
-                            path["points"].clone()
+                            json!(path)
                         };
                         let mut guide = json!({"ring":0,"twoTheta":t,"color":color,"phaseIndex":i,"reflectionIndex":j,"lineWidth":1.0+3.0*intensity,"opacity":0.3+0.4*intensity});
                         guide["points"] = points;
@@ -469,30 +471,160 @@ impl Session {
         let _ = binary; // Diagnostic builds return the same empty metadata.
         Ok(Reply { result, buffers })
     }
+    fn max_q_for_x(xs: &[f64], unit: &str, wavelength: f64) -> Option<f64> {
+        xs.iter()
+            .map(|&x| crate::pattern::convert_coordinate(x, unit, "q_A^-1", wavelength))
+            .filter(|q| q.is_finite() && *q > 0.0)
+            .reduce(f64::max)
+    }
+
+    fn phase_d_floor(wavelength_a: f64) -> f64 {
+        if wavelength_a.is_finite() && wavelength_a > 0.0 {
+            // Stay safely above lambda/2 (2theta ~ 178.4 deg) to avoid IEEE rounding
+            // at 180 deg and the Bragg-Brentano 1/cos(theta) LP singularity.
+            (wavelength_a / 2.0) * (1.0 + 1e-4)
+        } else {
+            1e-4
+        }
+    }
+
+    fn phase_reflection_wavelength_a(&self) -> f64 {
+        let mut wavelength = self.settings.geometry.wavelength;
+        let displayed_unit = if self.combination.patterns {
+            self.combination
+                .pattern
+                .as_ref()
+                .and_then(|c| c["unit"].as_str())
+                .unwrap_or(&self.patterns.unit)
+        } else {
+            &self.patterns.unit
+        };
+        if self.combination.patterns && matches!(displayed_unit, "q_A^-1" | "q_nm^-1" | "d_A") {
+            for config in self.project.configurations.iter().flatten() {
+                let w = config.state.settings.geometry.wavelength;
+                if w.is_finite()
+                    && w > 0.0
+                    && (!wavelength.is_finite() || wavelength <= 0.0 || w < wavelength)
+                {
+                    wavelength = w;
+                }
+            }
+        }
+        wavelength * 1e10
+    }
+
     fn phase_minimum(&self) -> f64 {
-        self.patterns
-            .raw
-            .as_ref()
-            .and_then(|p| {
-                p.x.iter()
-                    .map(|&x| {
+        let mut max_q = self.patterns.raw.as_ref().and_then(|p| {
+            Self::max_q_for_x(&p.x, &self.patterns.unit, self.settings.geometry.wavelength)
+        });
+        if self.combination.patterns {
+            if let Some(combined) = self.combination.pattern.as_ref()
+                && let Some(xs) = combined["x"].as_array()
+            {
+                let unit = combined["unit"].as_str().unwrap_or(&self.patterns.unit);
+                let combined_q = xs
+                    .iter()
+                    .filter_map(Value::as_f64)
+                    .map(|x| {
                         crate::pattern::convert_coordinate(
                             x,
-                            &self.patterns.unit,
+                            unit,
                             "q_A^-1",
                             self.settings.geometry.wavelength,
                         )
                     })
                     .filter(|q| q.is_finite() && *q > 0.0)
-                    .reduce(f64::max)
-            })
-            .map_or(0.5, |q| {
-                std::f64::consts::TAU
-                    / (q * 1.05).min(
-                        (4.0 * std::f64::consts::PI / (self.settings.geometry.wavelength * 1e10))
-                            * (1.0 - f64::EPSILON),
+                    .reduce(f64::max);
+                if let Some(q) = combined_q {
+                    max_q = Some(max_q.map_or(q, |cur| cur.max(q)));
+                }
+            }
+            for config in self.project.configurations.iter().flatten() {
+                if let Some(raw) = config.state.patterns.raw.as_ref()
+                    && let Some(q) = Self::max_q_for_x(
+                        &raw.x,
+                        &config.state.patterns.unit,
+                        config.state.settings.geometry.wavelength,
                     )
-            })
+                {
+                    max_q = Some(max_q.map_or(q, |cur| cur.max(q)));
+                }
+            }
+        }
+        let d_floor = Self::phase_d_floor(self.phase_reflection_wavelength_a());
+        max_q.map_or(0.5_f64.max(d_floor), |q| {
+            (std::f64::consts::TAU / (q * 1.05)).max(d_floor)
+        })
+    }
+
+    fn can_generate_phase_from_structure(doc: &Value) -> bool {
+        let has_sites = doc
+            .get("atom_sites")
+            .and_then(Value::as_array)
+            .is_some_and(|s| !s.is_empty());
+        if !has_sites {
+            return false;
+        }
+        let has_space_group = doc["space_group"]
+            .as_str()
+            .is_some_and(|s| !s.trim().is_empty());
+        let unmodified_cif = doc["source"]["kind"] == "cif"
+            && doc["source"]["structure_modified"] != true
+            && doc["source"]["text"]
+                .as_str()
+                .is_some_and(|s| !s.is_empty());
+        has_space_group || unmodified_cif
+    }
+
+    pub(super) fn extend_phase_reflections_for_range(&mut self) -> bool {
+        if self.phases.items.is_empty() {
+            return false;
+        }
+        let target_min = self.phase_minimum();
+        if !target_min.is_finite() || target_min <= 0.0 {
+            return false;
+        }
+        let wavelength = self.phase_reflection_wavelength_a();
+        if !wavelength.is_finite() || wavelength <= 0.0 {
+            return false;
+        }
+        let d_floor = Self::phase_d_floor(wavelength);
+        let dac_fraction = self.phases.effective_dac_fraction();
+        let mut changed = false;
+        for item in &mut self.phases.items {
+            if !item.auto_minimum
+                || !item.minimum.is_finite()
+                || !Self::can_generate_phase_from_structure(&item.document)
+            {
+                continue;
+            }
+            let v0 = item.reference_volume();
+            let scale = if v0.is_finite() && v0 > 0.0 && item.current_volume > 0.0 {
+                (item.current_volume / v0).cbrt()
+            } else {
+                1.0
+            };
+            // Under thermal expansion (scale > 1), reflections shift to lower Q, so the
+            // reference cell needs d_0 <= target_min / scale to cover the pattern range.
+            let phase_target = (target_min / scale.max(1.0)).max(d_floor);
+            if phase_target >= item.minimum * (1.0 - 1e-6) {
+                continue;
+            }
+            let mut candidate = item.as_ref().clone();
+            candidate.minimum = phase_target;
+            if candidate
+                .recalculate(wavelength, dac_fraction, true)
+                .is_ok()
+                && (item.reflections.is_empty() || !candidate.reflections.is_empty())
+            {
+                let reflections_changed = candidate.reflections != item.reflections;
+                *item = Arc::new(candidate);
+                if reflections_changed {
+                    changed = true;
+                }
+            }
+        }
+        changed
     }
     pub(super) fn phase_response(&self) -> Reply {
         let mut reply = self.snapshot(false);
@@ -514,7 +646,7 @@ impl Session {
         action: &str,
         args: &Value,
     ) -> Result<Option<Reply>, String> {
-        let wavelength = self.settings.geometry.wavelength * 1e10;
+        let wavelength = self.phase_reflection_wavelength_a();
         match action {
             "integration_phase_state" => return Ok(Some(self.phase_response())),
             "integration_phase_files" => {
@@ -663,11 +795,13 @@ impl Session {
                     .as_array()
                     .cloned()
                     .unwrap_or_else(|| vec![args["path"].clone()]);
-                let minimum = args
-                    .get("minimum_d_spacing")
-                    .map_or(Ok(self.phase_minimum()), |v| {
-                        finite(v, "Minimum d spacing", 0.01, 100.0)
-                    })?;
+                let default_minimum = self.phase_minimum();
+                let explicit_minimum = args.get("minimum_d_spacing");
+                let minimum = explicit_minimum.map_or(Ok(default_minimum), |v| {
+                    finite(v, "Minimum d spacing", 0.01, 100.0)
+                })?;
+                let auto_minimum =
+                    explicit_minimum.is_none() || minimum <= default_minimum * (1.0 + 1e-4);
                 let cutoff = args.get("intensity_cutoff").map_or(Ok(0.5), |v| {
                     finite(v, "Intensity cutoff", 0.0, 100.0 - f64::EPSILON)
                 })?;
@@ -675,7 +809,7 @@ impl Session {
                     self.control.check()?;
                     let file = Path::new(p.as_str().ok_or("Choose a phase file.")?);
                     let doc = phases::read_file(file)?;
-                    self.phases.add(
+                    let idx = self.phases.add(
                         doc,
                         file.to_string_lossy().into_owned(),
                         "file",
@@ -684,6 +818,9 @@ impl Session {
                         cutoff,
                         wavelength,
                     )?;
+                    if !auto_minimum {
+                        Arc::make_mut(&mut self.phases.items[idx]).auto_minimum = false;
+                    }
                 }
                 return Ok(None);
             }
@@ -803,11 +940,17 @@ impl Session {
             return Ok(Some(i));
         }
         if op == "reload" {
+            let refreshed_minimum = self.phase_minimum();
             let p = &self.phases.items[i];
             let doc = phases::read_file(Path::new(&p.filename))?;
             let p = Arc::make_mut(&mut self.phases.items[i]);
             p.document = doc;
             p.modified = false;
+            if p.auto_minimum {
+                p.minimum = refreshed_minimum;
+            } else {
+                p.minimum = p.minimum.max(Self::phase_d_floor(wavelength));
+            }
             p.recalculate(wavelength, dac_fraction, true)?;
             return Ok(Some(i));
         }
@@ -865,6 +1008,7 @@ impl Session {
             }
             "reflection" => {
                 p.require_editable()?;
+                p.auto_minimum = false;
                 let mut rows = p.reflections.as_ref().clone();
                 match args["action"].as_str() {
                     Some("add") => rows.push([1.0, 0.0, 0.0, 1.0, 100.0]),
@@ -1326,6 +1470,9 @@ impl Session {
         if op != "update" {
             p.modified = true;
         }
+        if structure && p.auto_minimum {
+            p.minimum = p.minimum.max(Self::phase_d_floor(wavelength));
+        }
         p.recalculate(wavelength, dac_fraction, structure)?;
         if op == "update"
             && self.phases.same_conditions
@@ -1338,6 +1485,13 @@ impl Session {
                 other.temperature = temperature;
                 other.recalculate(wavelength, dac_fraction, false)?;
             }
+        }
+        if op == "update"
+            && (args.get("pressure").is_some()
+                || args.get("temperature").is_some()
+                || args.get("reference").is_some())
+        {
+            self.extend_phase_reflections_for_range();
         }
         Ok(Some(i))
     }
@@ -1413,7 +1567,7 @@ impl Session {
             let i = index.ok_or("Select a material to save.")?;
             let p = &self.phases.items[i];
             p.require_editable()?;
-            if !p.filename.ends_with(".eosmat") {
+            if !p.filename.to_lowercase().ends_with(".eosmat") {
                 return Err("Use Save As to choose an EOSMAT file.".into());
             }
             PathBuf::from(&p.filename)
@@ -1551,7 +1705,9 @@ impl Session {
         atomic_write(&file, &bytes)?;
         if let Some(i) = index
             && self.phases.items[i].editable()
-            && file.extension().is_some_and(|s| s == "eosmat")
+            && file
+                .extension()
+                .is_some_and(|s| s.eq_ignore_ascii_case("eosmat"))
         {
             let p = Arc::make_mut(&mut self.phases.items[i]);
             p.filename = file.to_string_lossy().into_owned();
@@ -1572,6 +1728,11 @@ impl Session {
     fn phase_list(&mut self, args: &Value) -> Result<Reply, String> {
         let file = path(args)?;
         if args["save"] == true {
+            let file = if file.extension().is_none() {
+                file.with_extension("txt")
+            } else {
+                file.to_path_buf()
+            };
             let mut writer = csv::WriterBuilder::new()
                 .has_headers(false)
                 .from_writer(Vec::new());
@@ -1591,7 +1752,7 @@ impl Session {
                     .map_err(|e| e.to_string())?;
             }
             let bytes = writer.into_inner().map_err(|e| e.to_string())?;
-            atomic_write(file, &bytes)?;
+            atomic_write(&file, &bytes)?;
             return Ok(Reply::metadata(json!({"ok":true,"savedPath":file})));
         }
         let mut reader = csv::ReaderBuilder::new()
@@ -1599,7 +1760,7 @@ impl Session {
             .from_path(file)
             .map_err(|e| e.to_string())?;
         let minimum = self.phase_minimum();
-        let wavelength = self.settings.geometry.wavelength * 1e10;
+        let wavelength = self.phase_reflection_wavelength_a();
         let dac_fraction = self.phases.effective_dac_fraction();
         for row in reader.records() {
             let row = row.map_err(|e| e.to_string())?;
@@ -1647,6 +1808,7 @@ impl Session {
             )?;
             p.recalculate(wavelength, dac_fraction, false)?;
         }
+        self.extend_phase_reflections_for_range();
         self.rebuild_pattern()?;
         self.revision += 1;
         Ok(self.phase_response())

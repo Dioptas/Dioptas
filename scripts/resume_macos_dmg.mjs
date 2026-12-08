@@ -34,7 +34,7 @@ export async function readDmgRecovery(directory, metadata, target) {
   assert(["aarch64-apple-darwin", "x86_64-apple-darwin"].includes(target));
   const inventory = await files(directory);
   const arch = target.startsWith("aarch64") ? "arm64" : "x64";
-  const basename = `Dioptas-Desktop_${version}_macos_${arch}.dmg`;
+  const basename = `Dioptas_${version}_macos_${arch}.dmg`;
   const images = inventory.filter((file) => path.basename(file) === basename);
   assert.equal(images.length, 1, "Expected exactly one original signed DMG");
   const dmg = images[0];

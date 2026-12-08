@@ -95,11 +95,11 @@ test("the manifest names every platform with tag-specific downloads", () => {
     date: "2026-11-12T12:00:00.000Z",
     platforms: {
       "windows-x86_64": {
-        name: "Dioptas-Desktop_0.15.0_windows_x64-setup.exe",
+        name: "Dioptas_0.15.0_windows_x64-setup.exe",
         signature: "w",
       },
       "darwin-aarch64": {
-        name: "Dioptas-Desktop_0.15.0_macos_arm64.app.tar.gz",
+        name: "Dioptas_0.15.0_macos_arm64.app.tar.gz",
         signature: "m",
       },
     },
@@ -110,7 +110,7 @@ test("the manifest names every platform with tag-specific downloads", () => {
   ]);
   assert.equal(
     manifest.platforms["darwin-aarch64"].url,
-    "https://github.com/Dioptas/Dioptas/releases/download/0.15.0/Dioptas-Desktop_0.15.0_macos_arm64.app.tar.gz",
+    "https://github.com/Dioptas/Dioptas/releases/download/0.15.0/Dioptas_0.15.0_macos_arm64.app.tar.gz",
   );
   assert.equal(manifest.platforms["windows-x86_64"].signature, "w");
   assert.equal(manifest.version, "0.15.0");
@@ -133,7 +133,7 @@ async function candidates(version, change = () => {}) {
   ]) {
     const folder = path.join(root, `mac-${arch}`, `${version}-${target}-x`);
     await mkdir(folder, { recursive: true });
-    const base = `Dioptas-Desktop_${version}_macos_${arch}`;
+    const base = `Dioptas_${version}_macos_${arch}`;
     await writeFile(path.join(folder, `${base}.dmg`), `dmg-${arch}`);
     await writeFile(path.join(folder, `${base}.app.tar.gz`), `app-${arch}`);
     await writeFile(
@@ -156,11 +156,16 @@ async function candidates(version, change = () => {}) {
   const setup = `Dioptas_${version}_x64-setup.exe`;
   await writeFile(path.join(windows, setup), "setup");
   await writeFile(path.join(windows, "Dioptas_9.9.9_x64-setup.exe"), "fixture");
+  await writeFile(
+    path.join(windows, "verification.json"),
+    JSON.stringify({ ok: true }),
+  );
   reports.windows = [
     windows,
     {
       ...common,
       target: "x86_64-pc-windows-msvc",
+      signing: "authenticode",
       builds: [
         {
           version,
@@ -208,13 +213,13 @@ test("verified candidates become public downloads and update targets", async () 
     );
     assert.equal(revision, "a".repeat(40));
     assert.deepEqual(assets.map((asset) => asset.name).sort(), [
-      "Dioptas-Desktop_0.15.0_linux_amd64.AppImage",
-      "Dioptas-Desktop_0.15.0_linux_amd64.deb",
-      "Dioptas-Desktop_0.15.0_macos_arm64.app.tar.gz",
-      "Dioptas-Desktop_0.15.0_macos_arm64.dmg",
-      "Dioptas-Desktop_0.15.0_macos_x64.app.tar.gz",
-      "Dioptas-Desktop_0.15.0_macos_x64.dmg",
-      "Dioptas-Desktop_0.15.0_windows_x64-setup.exe",
+      "Dioptas_0.15.0_linux_amd64.AppImage",
+      "Dioptas_0.15.0_linux_amd64.deb",
+      "Dioptas_0.15.0_macos_arm64.app.tar.gz",
+      "Dioptas_0.15.0_macos_arm64.dmg",
+      "Dioptas_0.15.0_macos_x64.app.tar.gz",
+      "Dioptas_0.15.0_macos_x64.dmg",
+      "Dioptas_0.15.0_windows_x64-setup.exe",
     ]);
     assert.deepEqual(
       assets
@@ -260,6 +265,12 @@ test("incomplete, mixed, unnotarized or edited candidates are not released", asy
       /different commits/,
     ],
     [(r) => (r["mac-arm64"][1].version = "0.15.1"), /Candidate version/],
+    [
+      (r) => (r.windows[1].signing = "unsigned-test"),
+      /not Authenticode-signed/,
+    ],
+    [(r) => delete r.windows[1].signing, /not Authenticode-signed/],
+    [(r) => (r.windows[1].signing = "signpath-test"), /SignPath test signing/],
   ]) {
     const root = await candidates("0.15.0", change);
     try {
@@ -276,6 +287,119 @@ test("incomplete, mixed, unnotarized or edited candidates are not released", asy
     );
   } finally {
     await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("Windows signing policy allows unsigned prereleases, rejects signpath-test, and checks verification.json", async () => {
+  const prereleaseUnsigned = await candidates("0.15.0-rc.1", (r) => {
+    r.windows[1].signing = "unsigned-test";
+  });
+  try {
+    await writeFile(
+      path.join(prereleaseUnsigned, "windows", "run", "verification.json"),
+      "\uFEFF" + JSON.stringify({ ok: true }),
+    );
+    const { assets } = await collectCandidates(
+      prereleaseUnsigned,
+      "0.15.0-rc.1",
+      "a".repeat(40),
+    );
+    assert(assets.some((asset) => asset.updater === "windows-x86_64"));
+  } finally {
+    await rm(prereleaseUnsigned, { recursive: true, force: true });
+  }
+
+  const prereleaseTestSigned = await candidates("0.15.0-rc.1", (r) => {
+    r.windows[1].signing = "signpath-test";
+  });
+  try {
+    await assert.rejects(
+      collectCandidates(prereleaseTestSigned, "0.15.0-rc.1"),
+      /SignPath test signing/,
+    );
+  } finally {
+    await rm(prereleaseTestSigned, { recursive: true, force: true });
+  }
+
+  const stableUnsigned = await candidates("0.15.0", (r) => {
+    r.windows[1].signing = "unsigned-test";
+  });
+  try {
+    const { assets } = await collectCandidates(
+      stableUnsigned,
+      "0.15.0",
+      "a".repeat(40),
+      { allowUnsignedWindows: true },
+    );
+    assert(assets.some((asset) => asset.updater === "windows-x86_64"));
+  } finally {
+    await rm(stableUnsigned, { recursive: true, force: true });
+  }
+
+  const stableMissingSigning = await candidates("0.15.0", (r) => {
+    delete r.windows[1].signing;
+  });
+  try {
+    await assert.rejects(
+      collectCandidates(stableMissingSigning, "0.15.0", "a".repeat(40), {
+        allowUnsignedWindows: true,
+      }),
+      /invalid Windows signing state/,
+    );
+  } finally {
+    await rm(stableMissingSigning, { recursive: true, force: true });
+  }
+
+  const failedVerification = await candidates("0.15.0");
+  try {
+    await writeFile(
+      path.join(failedVerification, "windows", "run", "verification.json"),
+      JSON.stringify({ ok: false }),
+    );
+    await assert.rejects(
+      collectCandidates(failedVerification, "0.15.0"),
+      /Candidate verification failed/,
+    );
+  } finally {
+    await rm(failedVerification, { recursive: true, force: true });
+  }
+
+  const missingStableVerification = await candidates("0.15.0");
+  try {
+    await rm(
+      path.join(
+        missingStableVerification,
+        "windows",
+        "run",
+        "verification.json",
+      ),
+    );
+    await assert.rejects(
+      collectCandidates(missingStableVerification, "0.15.0"),
+      /Missing verification\.json/,
+    );
+  } finally {
+    await rm(missingStableVerification, { recursive: true, force: true });
+  }
+
+  const missingPrereleaseVerification = await candidates("0.15.0-rc.1");
+  try {
+    await rm(
+      path.join(
+        missingPrereleaseVerification,
+        "windows",
+        "run",
+        "verification.json",
+      ),
+    );
+    const { assets } = await collectCandidates(
+      missingPrereleaseVerification,
+      "0.15.0-rc.1",
+      "a".repeat(40),
+    );
+    assert(assets.some((asset) => asset.updater === "windows-x86_64"));
+  } finally {
+    await rm(missingPrereleaseVerification, { recursive: true, force: true });
   }
 });
 

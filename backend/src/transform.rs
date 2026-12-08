@@ -132,6 +132,24 @@ pub fn orientation_ops(name: &str) -> Option<Vec<Transform>> {
         .find(|(known, _)| known.eq_ignore_ascii_case(name.trim()))
         .map(|(_, ops)| ops.to_vec())
 }
+const ORIENTATION_TAG_PREFIX: &str = "dioptas:orientation=";
+/// TIFF `ImageDescription` marker for non-identity saved image orientations.
+pub fn orientation_description(ops: &[Transform]) -> Option<String> {
+    let name = orientation_name(ops);
+    (name != "none").then(|| format!("{ORIENTATION_TAG_PREFIX}{name}"))
+}
+/// Parse a Dioptas orientation marker from a TIFF `ImageDescription` tag.
+pub fn parse_orientation_description(desc: &str) -> Option<Vec<Transform>> {
+    for line in desc.lines() {
+        let trimmed = line.trim_matches(|c: char| c.is_whitespace() || c == '\0');
+        if let Some(name) = trimmed.strip_prefix(ORIENTATION_TAG_PREFIX)
+            && let Some(ops) = orientation_ops(name)
+        {
+            return Some(ops);
+        }
+    }
+    None
+}
 #[cfg(test)]
 mod orientation_tests {
     use super::*;

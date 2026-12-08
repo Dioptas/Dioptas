@@ -1,5 +1,7 @@
 import { DetachedDetectorWindow } from "./DetachedDetectorWindow";
 import { ApplicationErrorBoundary, ErrorReportHost } from "./ApplicationErrors";
+import { EuxfelRunBar } from "./EuxfelRunBar";
+import { ServerFileDialogHost } from "./ServerFileDialog";
 import { createRoot } from "react-dom/client";
 import App from "./App";
 import { DetachedBatchWindow } from "./DetachedBatchWindow";
@@ -56,6 +58,8 @@ if (
           <App />
         )}
       </ApplicationErrorBoundary>
+      <ServerFileDialogHost />
+      <EuxfelRunBar />
     </>,
   );
 }

@@ -104,7 +104,6 @@ mod tests {
             &mut std::io::Cursor::new(input),
             &mut output,
             std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(".."),
-            false,
         )
         .unwrap();
         let mut offset = 0;

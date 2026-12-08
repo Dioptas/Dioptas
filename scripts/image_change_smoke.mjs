@@ -3,11 +3,11 @@ import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { createServer } from "vite";
 import { chromium, webkit } from "playwright";
 import { version } from "./release_config.mjs";
 import { nativeClient } from "./native_backend_client.mjs";
 import { setInterfaceTextSize } from "./plot_navigation.mjs";
+import { startDistServer } from "./test_app_server.mjs";
 
 const desktop = fileURLToPath(new URL("../", import.meta.url));
 const root = fileURLToPath(new URL("../", import.meta.url));
@@ -50,11 +50,7 @@ async function call(action, payload) {
   assert.ok(result.ok, result.error);
   return result;
 }
-const server = await createServer({
-  root: desktop,
-  server: { host: "127.0.0.1", port: 0 },
-});
-await server.listen();
+const server = await startDistServer();
 const browserName = process.argv.includes("--webkit") ? "webkit" : "chromium";
 const browser = await (browserName === "webkit" ? webkit : chromium).launch({
   headless: true,
@@ -107,7 +103,7 @@ async function ready() {
 const report = { browser: browserName, headless: true, checks: [] };
 try {
   assert.equal((await call("__host__")).runtime, "rust");
-  await call("example");
+  await call("open_image", { path: largeImage });
   await call("open_calibration", {
     path: path.join(root, "tests/data/CeO2_Pilatus1M.poni"),
   });
@@ -195,7 +191,7 @@ try {
   assert.equal(result.cake, null);
   assert.equal(
     await page
-      .getByRole("tab", { name: "Step 1: Image & setup", exact: true })
+      .getByRole("tab", { name: "Calibrate", exact: true })
       .getAttribute("aria-selected"),
     "true",
   );
@@ -209,9 +205,7 @@ try {
   await button("Load .poni").click();
   await ready();
   assert.equal((await call("state")).state.calibrated, true);
-  await page
-    .getByRole("tab", { name: "Step 1: Image & setup", exact: true })
-    .click();
+  await page.getByRole("tab", { name: "Calibrate", exact: true }).click();
   selectedImage = same;
   await button("Open image").click();
   await page.waitForFunction(
@@ -311,13 +305,12 @@ try {
   for (const mode of ["Integration", "Map", "Mask", "Calibration"]) {
     await button(mode).click();
     const calibrationTab = page.getByRole("tab", {
-      name: "Step 2: Pick rings",
+      name: "Manual",
       exact: true,
     });
     if (mode === "Calibration") {
-      await page
-        .getByRole("tab", { name: "Step 3: Calibrate", exact: true })
-        .click();
+      await calibrationTab.click();
+      await page.getByRole("tab", { name: "Parameters", exact: true }).click();
       await page
         .getByLabel("Distance constraint value", { exact: true })
         .fill("321.5");
@@ -363,7 +356,11 @@ try {
     result = await call("state");
     assert.equal(result.state.imageName, path.basename(selectedImage));
     assert.equal(result.state.calibrated, false);
-    assert.equal(result.state.maskedPixels, 0);
+    // The previous mask is cleared on size change; Pilatus 1M's strict-sentinel
+    // inter-module gaps (73,533 px) are auto-masked with 1-click undo.
+    const isPilatus = path.basename(selectedImage) === "CeO2_Pilatus1M.tif";
+    assert.equal(result.state.maskedPixels, isPilatus ? 73533 : 0);
+    assert.equal(result.state.canUndoMask, isPilatus);
     if (mode === "Calibration")
       assert.equal(await calibrationTab.getAttribute("aria-selected"), "true");
     assert.deepEqual(result.state.calibration.transformations, []);
@@ -371,9 +368,6 @@ try {
       `uncalibrated size change explains coordinate-only reset in ${mode}`,
     );
     if (mode === "Calibration") {
-      await page
-        .getByRole("tab", { name: "Step 3: Calibrate", exact: true })
-        .click();
       assert.equal(
         await page
           .getByLabel("Distance constraint value", { exact: true })

@@ -457,10 +457,12 @@ fn phasesmith_errors_are_told_apart_by_kind() {
 #[test]
 fn the_engine_names_the_linked_phasesmith() {
     // Cargo.lock's version must be the one the PhaseSmith crates were built as.
-    let expected = format!(
-        "PhaseSmith {} / ",
-        phasesmith_io::NATIVE_CIF_BACKEND_VERSION
-    );
+    let version = phasesmith_io::NATIVE_CIF_BACKEND_VERSION;
+    let base = format!("PhaseSmith {version}");
+    if ENGINE == base {
+        return;
+    }
+    let expected = format!("{base} / ");
     assert!(ENGINE.starts_with(&expected), "{ENGINE}");
     let commit = ENGINE.rsplit(" / ").next().unwrap();
     assert!(

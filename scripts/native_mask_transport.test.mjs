@@ -15,7 +15,9 @@ test(
       return r;
     };
     try {
-      await call("example");
+      await call("open_image", {
+        path: path.join(root, "tests/data/CeO2_Pilatus1M.tif"),
+      });
       await call("open_calibration", {
         path: path.join(root, "tests/data/CeO2_Pilatus1M.poni"),
       });

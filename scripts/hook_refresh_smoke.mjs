@@ -1,14 +1,16 @@
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import path from "node:path";
-import { createServer } from "vite";
+import { createServer, normalizePath } from "vite";
 import { chromium, webkit } from "playwright";
+import { chromiumOnly } from "./ui_browsers.mjs";
 import { nativeClient, root } from "./native_backend_client.mjs";
 
 // Change the hook layout in memory, without editing files watched by a user's
 // preview. This reproduces the Batch update that crashed App during refresh.
 const desktop = root;
-const hookPath = path.join(desktop, "src/batchWindow.ts");
+// Vite module IDs use forward slashes, also on Windows.
+const hookPath = normalizePath(path.join(desktop, "src/batchWindow.ts"));
 const updated = await readFile(hookPath, "utf8");
 const previous = updated.replace(
   /const published = useRef<\{[\s\S]*?\}>\(\{ batch: undefined, base: 0, sequence: 0 \}\);/,
@@ -16,7 +18,9 @@ const previous = updated.replace(
 );
 assert.notEqual(previous, updated, "Fixture must remove one hook");
 
-for (const [name, engine] of Object.entries({ chromium, webkit })) {
+for (const [name, engine] of Object.entries(
+  chromiumOnly ? { chromium } : { chromium, webkit },
+)) {
   let version = 0;
   const server = await createServer({
     root: desktop,

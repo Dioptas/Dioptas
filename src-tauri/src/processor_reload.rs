@@ -1,13 +1,13 @@
 //! Development replaces only the scientific child, after a validated handoff.
 //! Ordinary commands are serialized; progress/cancel bypass the swap gate.
-use crate::processor::command_contract::{execution, CommandExecution};
+use crate::processor::command_contract::{CommandExecution, execution};
 use crate::processor::{Backend, Packet, Processor};
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::{
     path::{Path, PathBuf},
     sync::{
-        atomic::{AtomicBool, Ordering},
         Arc, Mutex, RwLock,
+        atomic::{AtomicBool, Ordering},
     },
 };
 
@@ -23,14 +23,10 @@ pub struct ProcessorHost {
     build: Mutex<Option<std::process::Child>>,
 }
 impl ProcessorHost {
-    pub fn start(
-        example: bool,
-        backend: Backend,
-        resources: Option<&Path>,
-    ) -> Result<Arc<Self>, String> {
+    pub fn start(backend: Backend, resources: Option<&Path>) -> Result<Arc<Self>, String> {
         Ok(Arc::new(Self {
             current: RwLock::new(Running {
-                processor: Processor::start_backend_at(example, backend, resources)?,
+                processor: Processor::start_backend_at(backend, resources)?,
                 _executable: None,
             }),
             operations: Mutex::new(()),
@@ -89,7 +85,6 @@ impl ProcessorHost {
         std::fs::copy(binary, &copy).map_err(|e| e.to_string())?;
         // Start/check the candidate before pausing commands or writing a checkpoint.
         let candidate = Processor::start_backend_binary(
-            false,
             Backend::Rust,
             None, // Live updates use the checkout's current scientific resources.
             Some(&copy),
@@ -214,10 +209,10 @@ impl ProcessorHost {
         }
         *self.build.lock().unwrap() = Some(command.spawn().map_err(|e| e.to_string())?);
         let status = loop {
-            if self.closed.load(Ordering::Acquire) {
-                if let Some(child) = self.build.lock().unwrap().as_mut() {
-                    let _ = child.kill();
-                }
+            if self.closed.load(Ordering::Acquire)
+                && let Some(child) = self.build.lock().unwrap().as_mut()
+            {
+                let _ = child.kill();
             }
             let status = self
                 .build
@@ -340,7 +335,7 @@ mod tests {
     }
     #[test]
     fn automatic_rebuild_restores_session_and_keeps_it_running_through_failed_builds() {
-        let host = ProcessorHost::start(false, Backend::Rust, None).unwrap();
+        let host = ProcessorHost::start(Backend::Rust, None).unwrap();
         let fixture = Processor::source_root().join("backend/tests/fixtures/combined-counts.h5");
         call(
             &host,
@@ -375,17 +370,22 @@ mod tests {
             "[package]\nname='dioptas-processor'\nversion='0.0.0'\nedition='2021'\n[workspace]\n",
         )
         .unwrap();
-        let source=format!("fn main() {{ std::process::exit(std::process::Command::new({:?}).args(std::env::args().skip(1)).status().unwrap().code().unwrap_or(1)); }}",binary().to_str().unwrap());
+        let source = format!(
+            "fn main() {{ std::process::exit(std::process::Command::new({:?}).args(std::env::args().skip(1)).status().unwrap().code().unwrap_or(1)); }}",
+            binary().to_str().unwrap()
+        );
         let file = root.join("src/main.rs");
         std::fs::write(&file, &source).unwrap();
-        assert!(Command::new("cargo")
-            .args(["generate-lockfile", "--offline", "--manifest-path"])
-            .arg(root.join("Cargo.toml"))
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .unwrap()
-            .success());
+        assert!(
+            Command::new("cargo")
+                .args(["generate-lockfile", "--offline", "--manifest-path"])
+                .arg(root.join("Cargo.toml"))
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .unwrap()
+                .success()
+        );
         let (tx, rx) = mpsc::channel();
         host.watch_at(root.to_path_buf(), move |status| {
             let _ = tx.send(status);
@@ -437,7 +437,7 @@ mod tests {
         ) else {
             panic!("Set DIOPTAS_SC_RELOAD_SCAN and DIOPTAS_SC_RELOAD_PONI.");
         };
-        let host = ProcessorHost::start(false, Backend::Rust, None).unwrap();
+        let host = ProcessorHost::start(Backend::Rust, None).unwrap();
         let loaded = call(&host, "scxrd_load", json!({"path":scan}))["scxrd"].clone();
         call(
             &host,
@@ -496,7 +496,7 @@ mod tests {
         );
         let saved = started.elapsed();
         host.shutdown();
-        let host = ProcessorHost::start(false, Backend::Rust, None).unwrap();
+        let host = ProcessorHost::start(Backend::Rust, None).unwrap();
         let started = std::time::Instant::now();
         let restored = call(&host, "recovery_restore", json!({"path":checkpoint}));
         let elapsed = started.elapsed();
@@ -516,7 +516,7 @@ mod tests {
     }
     #[test]
     fn queued_restart_allows_progress_and_cancel_and_failed_candidate_keeps_the_old_worker() {
-        let host = ProcessorHost::start(false, Backend::Rust, None).unwrap();
+        let host = ProcessorHost::start(Backend::Rust, None).unwrap();
         let before = call(&host, "state", json!({}));
         let pid = call(&host, "__host__", json!({}))["pid"].clone();
         let queued = host.operations.lock().unwrap();

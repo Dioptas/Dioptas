@@ -3,7 +3,11 @@ import type { CommandResult } from "./commandCoordinator";
 import type { CalibrationResetRequest } from "./CalibrationResetDialog";
 import { restoreMapPosition } from "./linkedPosition.ts";
 import { prepareDetectorImage } from "./prepareDetectorImage.ts";
-import { fileOperationFailure } from "./errorReporting.ts";
+import {
+  fileOperationFailure,
+  processorStoppedFailure,
+  serverConnectionFailure,
+} from "./errorReporting.ts";
 import {
   historyActionLabel,
   isCalibrationHistoryCommand,
@@ -28,7 +32,7 @@ export type CompletionEffect =
   | { kind: "notice"; message: string | null }
   | { kind: "autoprocess-error"; message: string | null }
   | { kind: "clear-picks" }
-  | { kind: "calibration-step"; step: 0 | 3 };
+  | { kind: "calibration-step"; step: 0 | 1 };
 /** Pure post-command policy. Ordering determines the final notice and preserves
  * cancellation semantics: publish its snapshot/callback, retain option drafts. */
 export function commandCompletion(
@@ -51,16 +55,23 @@ export function commandCompletion(
     );
   if (!result.cancelled && result.state) {
     const state = result.state;
-    if (["open_project", "example"].includes(command))
+    if (["open_project", "new_project"].includes(command))
       effects.push({ kind: "draft", target: "integration", state });
-    if (["open_project", "example", "open_calibration"].includes(command)) {
+    if (["open_project", "new_project", "open_calibration"].includes(command)) {
       effects.push({ kind: "draft", target: "geometry", state });
       effects.push({ kind: "draft", target: "fit", state });
     }
     if (command === "manual_geometry")
       effects.push({ kind: "draft", target: "geometry", state });
-    if (command === "calibrate")
+    if (
+      command === "calibrate" ||
+      command === "estimate_rot3" ||
+      command === "apply_distortion" ||
+      (command === "auto_calibrate" && !result.autoCalibrateFailed)
+    ) {
       effects.push({ kind: "draft", target: "fit", state });
+      effects.push({ kind: "draft", target: "geometry", state });
+    }
   }
   if (command === "save_project" && result.savedPath && pendingDrafts)
     notice(
@@ -69,6 +80,19 @@ export function commandCompletion(
   if (result.correctionNotice) notice(result.correctionNotice);
   if (command === "pick_peak" && result.noPeakFound)
     notice("No peaks found in this area");
+  if (command === "open_image" && (result.calibrantNotice || result.autoMaskNotice))
+    notice(
+      [result.calibrantNotice, result.autoMaskNotice].filter(Boolean).join(" · "),
+    );
+  else if (result.autoMaskNotice) notice(result.autoMaskNotice);
+  if (command === "auto_calibrate" && result.autoCalibrateNotice)
+    notice(result.autoCalibrateNotice);
+  if (command === "estimate_rot3" && result.rot3Notice)
+    notice(result.rot3Notice);
+  if (command === "apply_distortion" && result.distortionNotice)
+    notice(result.distortionNotice);
+  if (command === "combination_settings" && result.combinationNotice)
+    notice(result.combinationNotice);
   if (command === "open_calibration" && !result.cancelled)
     notice(
       `Loaded calibration: ${result.state?.calibrationName ?? "PONI"}${result.calibrantNotice ? ` · ${result.calibrantNotice}` : ""}${result.orientationNotice ? ` · ${result.orientationNotice}` : ""}${result.state?.hasImage ? "" : " · Load a matching detector image"}`,
@@ -90,9 +114,10 @@ export function commandCompletion(
       "remove_pick",
       "remove_picks",
       "open_image",
+      "open_external_frame",
       "select_image_source",
-      "example",
       "image_transform",
+      "new_project",
       "open_project",
       "open_calibration",
     ].includes(command)
@@ -100,11 +125,17 @@ export function commandCompletion(
     effects.push({ kind: "clear-picks" });
   if (
     !result.cancelled &&
-    ["calibrate", "manual_geometry", "open_calibration"].includes(command)
+    !result.autoCalibrateFailed &&
+    [
+      "calibrate",
+      "auto_calibrate",
+      "manual_geometry",
+      "open_calibration",
+    ].includes(command)
   )
     effects.push({
       kind: "calibration-step",
-      step: command === "open_calibration" && !result.state?.hasImage ? 0 : 3,
+      step: command === "open_calibration" && !result.state?.hasImage ? 0 : 1,
     });
   return effects;
 }
@@ -118,7 +149,7 @@ export interface CommandCompletionPorts {
     notice(message: string | null): void;
     error(message: string | null): void;
     clearPicks(): void;
-    calibrationStep(step: 0 | 3): void;
+    calibrationStep(step: 0 | 1): void;
   };
 }
 function complete(effects: CompletionEffect[], ports: CommandCompletionPorts) {
@@ -213,8 +244,13 @@ export async function handleCommandResponse(
         raw,
       );
     ports.trace("command-prepared", result);
-    if (!result.ok)
+    if (!result.ok) {
+      if (result.error?.startsWith("Operation cancelled")) {
+        ports.workflow.notice("Cancelled.");
+        return { status: "cancelled", value: result };
+      }
       throw new Error(result.error || "The operation could not be completed.");
+    }
     const unitOnly =
       ["settings", "integration_settings"].includes(command) &&
       Object.keys(args).length === 1 &&
@@ -238,12 +274,19 @@ export async function handleCommandResponse(
     };
   } catch (error) {
     const details = error instanceof Error ? error.message : String(error);
-    const failure = fileOperationFailure(command, details, args);
+    const connection = serverConnectionFailure(error, details);
+    const processorStopped = processorStoppedFailure(details);
+    const failure =
+      connection ??
+      processorStopped ??
+      fileOperationFailure(command, details, args);
     ports.workflow.error(failure?.title ?? details);
-    try {
-      ports.apply(await invoke("state"), false);
-    } catch {
-      /* Preserve the original error and plot context. */
+    if (!connection && !processorStopped) {
+      try {
+        ports.apply(await invoke("state"), false);
+      } catch {
+        /* Preserve the original error and plot context. */
+      }
     }
     return { status: "failed", error };
   }

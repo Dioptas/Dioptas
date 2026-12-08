@@ -5,10 +5,10 @@
 //! choose an endpoint nor install a package by itself. Nothing is replaced
 //! before the user confirms the restart.
 
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::sync::{
-    atomic::{AtomicBool, Ordering},
     Mutex,
+    atomic::{AtomicBool, Ordering},
 };
 use std::time::{Duration, Instant};
 use tauri::{Emitter, State};
@@ -175,21 +175,80 @@ pub async fn update_apply(
             }
         }
     };
-    // The Windows installer replaces files in place and the plugin exits this
-    // process as soon as the installer starts, without the normal exit events.
-    // Release the processor first so its executable is not locked.
-    #[cfg(windows)]
-    crate::release_host(&app);
+    // Drain active commands and write the recovery checkpoint BEFORE installing or
+    // restarting on every platform so recent edits are preserved and update restarts
+    // cannot race or skip checkpointing.
+    {
+        use tauri::Manager;
+        let host = app.state::<crate::Host>();
+        if host.closing.swap(true, Ordering::SeqCst) {
+            *state.package.lock().unwrap() = Some((update.version.clone(), bytes));
+            return Err("Dioptas is already closing.".into());
+        }
+        host.active_commands.stop();
+        let commands = host.active_commands.clone();
+        let recovery = host.recovery.clone();
+        let processor = host.processor.clone();
+        let checkpoint_result = tauri::async_runtime::spawn_blocking(move || {
+            if !crate::drain_active_commands(&commands, processor.as_ref().ok()) {
+                return Err(
+                    "Wait for the active save or background task to finish before restarting to update."
+                        .to_string(),
+                );
+            }
+            if let Ok(processor) = processor
+                && let Err(error) = recovery.checkpoint(&processor, true)
+                && !crate::processor::is_disconnected_error(&error)
+            {
+                return Err(format!(
+                    "Could not save recovery checkpoint before updating: {error}"
+                ));
+            }
+            Ok(())
+        })
+        .await
+        .map_err(|e| e.to_string())
+        .and_then(|res| res);
+        if let Err(error) = checkpoint_result {
+            *state.package.lock().unwrap() = Some((update.version.clone(), bytes));
+            host.active_commands.resume();
+            host.closing.store(false, Ordering::SeqCst);
+            return Err(error);
+        }
+        #[cfg(windows)]
+        crate::release_host(&app);
+    }
     let version = update.version.clone();
-    let installed = tauri::async_runtime::spawn_blocking(move || {
+    let installed = match tauri::async_runtime::spawn_blocking(move || {
         let result = update.install(&bytes);
         (result, bytes)
     })
     .await
-    .map_err(|error| error.to_string())?;
+    {
+        Ok(installed) => installed,
+        Err(error) => {
+            use tauri::Manager;
+            let host = app.state::<crate::Host>();
+            if cfg!(windows) {
+                host.exit_ready.store(true, Ordering::SeqCst);
+            } else {
+                host.active_commands.resume();
+                host.closing.store(false, Ordering::SeqCst);
+            }
+            return Err(error.to_string());
+        }
+    };
     if let (Err(error), bytes) = installed {
         // Keep the verified package so the user can retry without downloading.
         *state.package.lock().unwrap() = Some((version, bytes));
+        use tauri::Manager;
+        let host = app.state::<crate::Host>();
+        if cfg!(windows) {
+            host.exit_ready.store(true, Ordering::SeqCst);
+        } else {
+            host.active_commands.resume();
+            host.closing.store(false, Ordering::SeqCst);
+        }
         let restart = if cfg!(windows) {
             " Restart Dioptas before continuing to work."
         } else {
@@ -197,8 +256,15 @@ pub async fn update_apply(
         };
         return Err(format!("Could not install the update: {error}.{restart}"));
     }
-    // macOS and Linux: the new version is in place; the normal exit handlers
-    // save window placement and stop the processor before relaunching.
+    // macOS and Linux: the new version is in place and recovery is already saved;
+    // save window placement and allow immediate restart without re-checkpointing.
+    {
+        use tauri::Manager;
+        crate::map_window::save(&app);
+        app.state::<crate::Host>()
+            .exit_ready
+            .store(true, Ordering::SeqCst);
+    }
     app.request_restart();
     Ok(())
 }
@@ -250,11 +316,13 @@ mod tests {
         .unwrap();
         assert_eq!(release.version.to_string(), "0.15.0");
         assert!(release.pub_date.is_some());
-        assert!(release
-            .download_url("linux-x86_64-deb")
-            .unwrap()
-            .path()
-            .ends_with(".deb"));
+        assert!(
+            release
+                .download_url("linux-x86_64-deb")
+                .unwrap()
+                .path()
+                .ends_with(".deb")
+        );
         assert!(release.download_url("linux-x86_64").is_err());
         // A release candidate is offered the stable release of the same number.
         let candidate: tauri_plugin_updater::RemoteRelease = serde_json::from_value(json!({

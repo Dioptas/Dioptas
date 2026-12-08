@@ -128,10 +128,15 @@ pub struct ImageBackgroundPayloadFields {
 
 #[derive(Debug, Deserialize)]
 #[allow(dead_code)]
-pub struct CombinationPayloadFields {
+pub struct CombinationPayloadFields<'a> {
     pub patterns: Option<bool>,
     pub cakes: Option<bool>,
     pub factor: Option<f64>,
+    pub outer_edge_trim: Option<f64>,
+    pub match_factors: Option<bool>,
+    pub match_method: Option<&'a str>,
+    pub match_reference: Option<f64>,
+    pub auto_match: Option<bool>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -189,6 +194,21 @@ pub struct CakeProfilePayloadFields<'a> {
 #[allow(dead_code)]
 pub struct Hdf5CompanionPayloadFields {}
 
+#[derive(Debug, Deserialize)]
+#[allow(dead_code)]
+pub struct IntegrationGlassurePatternsPayloadFields {
+    pub include_background: Option<bool>,
+}
+
+#[derive(Debug, Deserialize)]
+#[allow(dead_code)]
+pub struct BatchGlassureProfilesPayloadFields {
+    pub start_index: Option<f64>,
+    pub count: Option<f64>,
+    pub indices: Option<Vec<f64>>,
+    pub apply_batch_background: Option<bool>,
+}
+
 fn fields<'a, T: Deserialize<'a>>(payload: &'a Value) -> Result<(), String> {
     T::deserialize(payload)
         .map(|_| ())
@@ -204,13 +224,17 @@ pub fn validate_fields(action: &str, payload: &Value) -> Result<PayloadCoverage,
         "integration_transfer" => fields::<TransferPayloadFields<'_>>(payload)?,
         "integration_flat_field" => fields::<FlatFieldPayloadFields>(payload)?,
         "integration_image_background" => fields::<ImageBackgroundPayloadFields>(payload)?,
-        "combination_settings" => fields::<CombinationPayloadFields>(payload)?,
+        "combination_settings" => fields::<CombinationPayloadFields<'_>>(payload)?,
         "configuration_select" => fields::<ConfigurationSelectPayloadFields>(payload)?,
         "configuration_navigation" => fields::<ConfigurationNavigationPayloadFields>(payload)?,
         "processing_workers" => fields::<ProcessingWorkersPayloadFields>(payload)?,
         "cake_profile" => fields::<CakeProfilePayloadFields<'_>>(payload)?,
         "save_cake_profile" => fields::<CakeProfilePayloadFields<'_>>(payload)?,
         "choose_hdf5_companion" => fields::<Hdf5CompanionPayloadFields>(payload)?,
+        "integration_glassure_patterns" => {
+            fields::<IntegrationGlassurePatternsPayloadFields>(payload)?
+        }
+        "batch_glassure_profiles" => fields::<BatchGlassureProfilesPayloadFields>(payload)?,
         "configuration" => {
             match payload["operation"].as_str().unwrap_or("select") {
                 "select" => fields::<ConfigurationSelectPayloadFields>(payload)?,

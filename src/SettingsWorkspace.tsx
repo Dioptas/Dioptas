@@ -1,6 +1,7 @@
-import { Input, Button } from "./ui";
+import { Input, Button, Select } from "./ui";
 import { ShortcutReference } from "./ShortcutReference";
 import { TabList } from "./TabList";
+import type { ZoomMode } from "./usePlotNavigation";
 import { useEffect, useLayoutEffect, useRef } from "react";
 import {
   ArrowLeft,
@@ -27,6 +28,9 @@ import { DacThermalPressureControls } from "./DacThermalPressureControls";
 import type { CustomCommandController } from "./customCommands";
 import { AppUpdateSettings } from "./AppUpdateSettings";
 import type { AppUpdateController } from "./useAppUpdate";
+import { isTauri } from "@tauri-apps/api/core";
+import { GlassureSettings } from "./GlassureSettings";
+import type { GlassureBridgeController } from "./useGlassureBridge";
 
 const categories = [
   {
@@ -74,6 +78,8 @@ export function SettingsWorkspace({
   run,
   largeText,
   onLargeText,
+  patternZoom,
+  onPatternZoom,
   showConfigurationControls,
   onShowConfigurationControls,
   onClose,
@@ -81,6 +87,7 @@ export function SettingsWorkspace({
   customCommands,
   onCustomActionsActiveChange,
   appUpdate,
+  glassure,
 }: {
   integrationDraft: IntegrationSettingsDraft;
   open?: boolean;
@@ -91,6 +98,8 @@ export function SettingsWorkspace({
   run: IntegrationRun;
   largeText: boolean;
   onLargeText: (large: boolean) => void;
+  patternZoom: ZoomMode;
+  onPatternZoom: (mode: ZoomMode) => void;
   showConfigurationControls: boolean;
   onShowConfigurationControls: (show: boolean) => void;
   onClose: () => void;
@@ -98,6 +107,7 @@ export function SettingsWorkspace({
   customCommands: CustomCommandController;
   onCustomActionsActiveChange: (active: boolean) => void;
   appUpdate: AppUpdateController;
+  glassure?: GlassureBridgeController;
 }) {
   useLayoutEffect(() => {
     onCustomActionsActiveChange(open && section === 4);
@@ -116,6 +126,13 @@ export function SettingsWorkspace({
         return;
       if (event.key === "Escape") {
         event.preventDefault();
+        const editable = target.closest(
+          'input, textarea, select, [contenteditable="true"]',
+        );
+        if (editable instanceof HTMLElement) {
+          editable.blur();
+          return;
+        }
         onClose();
       }
     };
@@ -218,7 +235,29 @@ export function SettingsWorkspace({
                 ))}
               </div>
             </section>
+            <section className="settings-card">
+              <div className="settings-card-heading">
+                <Scan size={18} />
+                <h3>Pattern zoom</h3>
+              </div>
+              <p>
+                Choose whether dragging on the 1D diffraction pattern zooms a
+                rectangle or only the horizontal axis.
+              </p>
+              <label className="settings-preference-row">
+                <span>Pattern drag zoom</span>
+                <Select
+                  aria-label="Pattern drag zoom"
+                  value={patternZoom}
+                  onChange={(e) => onPatternZoom(e.target.value as ZoomMode)}
+                >
+                  <option value="rectangle">Rectangle zoom</option>
+                  <option value="horizontal">X-range zoom</option>
+                </Select>
+              </label>
+            </section>
             <ProcessingWorkerSettings state={state} ready={ready} run={run} />
+            {!isTauri() && <GlassureSettings controller={glassure} />}
             <AppUpdateSettings controller={appUpdate} />
             <p className="settings-save-note">
               <Check size={14} /> General preferences take effect immediately.

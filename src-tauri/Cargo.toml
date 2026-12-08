@@ -1,8 +1,8 @@
 
 [package]
 name = "dioptas-desktop"
-version = "0.14.0-rc.2"
-edition = "2021"
+version = "0.14.0"
+edition = "2024"
 rust-version = "1.90"
 publish = false
 license = "MIT"

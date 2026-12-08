@@ -103,6 +103,7 @@ pub struct Image {
     pub shape: [usize; 2],
     pub source_shape: [usize; 2],
     pub source_values: Arc<Vec<f64>>,
+    pub(crate) source_orientation: Vec<crate::transform::Transform>,
     pub(crate) transformations: Vec<crate::transform::Transform>,
     pub values: Arc<Vec<f64>>,
     pub source_dtype: String,
@@ -116,6 +117,7 @@ pub struct Image {
     pub sources: Vec<crate::hdf5_sources::Source>,
     pub source_discovery_error: Option<String>,
     pub automatic_source: bool,
+    file_identity: Option<FileIdentity>,
 }
 impl Image {
     pub(crate) fn orient(
@@ -171,6 +173,124 @@ impl Image {
         let mut image = Self::prepare(path, options)?;
         image.read(image.frame)?;
         Ok(image)
+    }
+    /// Fast path for stepping or selecting another frame within an already-open
+    /// multi-frame container (e.g. Eiger/HDF5) without re-running HDF5 link discovery.
+    pub fn reuse_same_file(&self, path: &Path, args: &Value) -> Option<Result<Self, String>> {
+        if self.reader.is_none() || self.derived || self.frames <= 1 {
+            return None;
+        }
+        if self.options.get("external") == Some(&serde_json::json!(true)) {
+            return None;
+        }
+        if args.get("reset_image_state") == Some(&serde_json::json!(true))
+            || args.get("reset_calibration") == Some(&serde_json::json!(true))
+            || args.get("source_frame").is_some()
+        {
+            return None;
+        }
+        let canonical = dunce::canonicalize(path).ok()?;
+        if canonical != self.path {
+            return None;
+        }
+        // Validate follow_external_links strictly (matching Image::prepare).
+        let follow = match args.get("follow_external_links") {
+            None => true,
+            Some(v) => match v.as_bool() {
+                Some(b) => b,
+                None => return Some(Err("follow_external_links must be a boolean.".into())),
+            },
+        };
+        let current_follow = self
+            .options
+            .get("follow_external_links")
+            .and_then(Value::as_bool)
+            .unwrap_or(true);
+        if follow != current_follow {
+            return None;
+        }
+        // Require exact equality for all reader-affecting options (including omission)
+        // so switching back to automatic source or dropping bindings always re-prepares.
+        // Generic HDF5 files opened without an explicit dataset store the auto-selected
+        // first discovered source in `self.options["dataset"]` with `!self.automatic_source`;
+        // treat an omitted `dataset` argument as matching that default source.
+        let dataset_matches = match (args.get("dataset"), self.options.get("dataset")) {
+            (None, Some(current)) if !self.automatic_source => self
+                .sources
+                .first()
+                .is_some_and(|first| current.as_str() == Some(first.dataset.as_str())),
+            (requested, current) => requested == current,
+        };
+        if !dataset_matches {
+            return None;
+        }
+        for key in ["hdf5_bindings", "hdf5_printf", "cbf_dialect"] {
+            if args.get(key) != self.options.get(key) {
+                return None;
+            }
+        }
+        // Verify root file identity on disk; if modified/replaced, reopen cleanly.
+        let stored_identity = self.file_identity.as_ref()?;
+        match FileIdentity::read(&canonical) {
+            Ok(current) if &current == stored_identity => {}
+            _ => return None,
+        }
+        // Verify HDF5 snapshot / external companion identities. If anything
+        // changed on disk, fall back to Image::prepare so snapshot errors and
+        // binding-request recovery dialogs follow the exact full-open path.
+        if args.get("hdf5_snapshot").is_some()
+            && crate::hdf5_loading::check_snapshot(&canonical, args).is_err()
+        {
+            return None;
+        }
+        if self.check_sources().is_err() {
+            return None;
+        }
+        let frame = match args.get("frame") {
+            None => 0,
+            Some(v) => match v.as_u64().and_then(|n| usize::try_from(n).ok()) {
+                Some(n) => n,
+                None => return Some(Err("frame must be a nonnegative integer.".into())),
+            },
+        };
+        // Fall back to Image::prepare for out-of-range frames so growing files can re-read count.
+        if frame >= self.frames {
+            return None;
+        }
+        // Verify frame dimensions match; multi-shape containers must go through Image::prepare
+        // so image_change / reset_image_coordinates run.
+        let shape = metadata_shape(self.reader.as_ref()?.lock().unwrap().metadata(frame));
+        if shape != [0, 0] && shape != self.source_shape {
+            return None;
+        }
+        let mut next_options = self.options.clone();
+        next_options["frame"] = serde_json::json!(frame);
+        Some(Ok(Self {
+            reader: self.reader.clone(),
+            buffer: Arc::new(FrameBuffer::default()),
+            combined_pixels: None,
+            path: self.path.clone(),
+            frame,
+            frames: self.frames,
+            shape: self.source_shape,
+            source_shape: self.source_shape,
+            source_values: Arc::new(vec![]),
+            source_orientation: self.source_orientation.clone(),
+            transformations: vec![],
+            values: Arc::new(vec![]),
+            source_dtype: self.source_dtype.clone(),
+            derived: false,
+            source_variance: None,
+            ordinary_decodes: 0,
+            combined: false,
+            parallel_pixels: false,
+            file_info: self.file_info.clone(),
+            options: next_options,
+            sources: self.sources.clone(),
+            source_discovery_error: self.source_discovery_error.clone(),
+            automatic_source: self.automatic_source,
+            file_identity: self.file_identity.clone(),
+        }))
     }
     /// Discover authoritative metadata and freeze sources without decoding pixels.
     pub fn prepare(path: &Path, options: &Value) -> Result<Self, String> {
@@ -345,6 +465,9 @@ impl Image {
                 "Detector plane exceeds the native session's 64-million-pixel bound.".into(),
             );
         }
+        let file_identity = FileIdentity::read(&path).ok();
+        let source_orientation =
+            crate::processing::read_tiff_orientation(&path).unwrap_or_default();
         let image = Self {
             reader: Some(Arc::new(Mutex::new(reader))),
             buffer: Arc::new(FrameBuffer::default()),
@@ -355,6 +478,7 @@ impl Image {
             shape,
             source_shape: shape,
             source_values: Arc::new(vec![]),
+            source_orientation,
             transformations: vec![],
             values: Arc::new(vec![]),
             source_dtype: String::new(),
@@ -367,6 +491,7 @@ impl Image {
             sources,
             source_discovery_error,
             automatic_source,
+            file_identity,
             options: Value::Object(
                 [
                     "dataset",
@@ -476,6 +601,8 @@ impl Image {
             .copied()
             .collect();
         let source_values = Arc::new(values);
+        let source_orientation =
+            crate::processing::read_tiff_orientation(&path).unwrap_or_default();
         Ok(Self {
             reader: None,
             buffer: Arc::new(FrameBuffer::default()),
@@ -486,6 +613,7 @@ impl Image {
             shape,
             source_shape: shape,
             source_values: source_values.clone(),
+            source_orientation,
             transformations: vec![],
             values: source_values,
             source_dtype: "F64".into(),
@@ -500,6 +628,7 @@ impl Image {
             sources: vec![],
             source_discovery_error: None,
             automatic_source: false,
+            file_identity: None,
             options,
         })
     }
@@ -635,8 +764,10 @@ impl Image {
         // Same narrow admission as Qt; RawReader repeats layout and codec checks.
         // A Bliss-style master whose virtual dataset is a stack of whole-frame
         // blocks, one per source file, is read from the file holding `index`.
+        // dioptrin-io reports std-canonical paths (\\?\C:\... on Windows), while
+        // Image paths are dunce-canonical (C:\...); compare them in one form.
         let (path, dataset, frame, master_frames) = match (&m.virtual_dataset, &m.external_raw) {
-            (None, None) if m.source_file == self.path => {
+            (None, None) if dunce::simplified(&m.source_file) == self.path => {
                 if !raw_layout(&m.filters, m.little_endian, m.pixel_type) {
                     return Ok(None);
                 }
@@ -659,7 +790,7 @@ impl Image {
                 };
                 let start = mapping.virtual_origin[0];
                 (
-                    mapping.source_file.clone(),
+                    dunce::simplified(&mapping.source_file).to_path_buf(),
                     mapping.resolved_dataset.clone(),
                     index - start + mapping.source_origin[0],
                     start..start + mapping.mapped_shape[0],
@@ -982,7 +1113,36 @@ impl CombinedSource {
 pub struct FileIdentity {
     length: u64,
     modified: std::time::SystemTime,
+    #[serde(with = "exact_ids")]
     object: (u64, u64),
+}
+/// Windows file indexes carry a sequence number in their high bits and often
+/// exceed 2^53, so identities that travel through the UI (HDF5 snapshots) are
+/// written as decimal strings that JavaScript cannot round. Numbers written by
+/// earlier versions still read.
+mod exact_ids {
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Id {
+        Number(u64),
+        Text(String),
+    }
+    impl Id {
+        fn value<E: serde::de::Error>(self) -> Result<u64, E> {
+            match self {
+                Id::Number(n) => Ok(n),
+                Id::Text(s) => s.parse().map_err(E::custom),
+            }
+        }
+    }
+    pub fn serialize<S: Serializer>(ids: &(u64, u64), serializer: S) -> Result<S::Ok, S::Error> {
+        (ids.0.to_string(), ids.1.to_string()).serialize(serializer)
+    }
+    pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<(u64, u64), D::Error> {
+        let (a, b) = <(Id, Id)>::deserialize(deserializer)?;
+        Ok((a.value()?, b.value()?))
+    }
 }
 impl FileIdentity {
     #[cfg(unix)]
@@ -1038,6 +1198,37 @@ impl FileIdentity {
 #[cfg(test)]
 mod file_identity_tests {
     use super::*;
+
+    #[test]
+    fn identities_round_trip_through_javascript_numbers_exactly() {
+        // A real Windows file index above 2^53 that JavaScript rounded to ...010.
+        let identity = FileIdentity {
+            length: 6144,
+            modified: std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000),
+            object: (685_779_879, 21_110_623_253_838_007),
+        };
+        let json = serde_json::to_value(&identity).unwrap();
+        assert_eq!(
+            json["object"],
+            serde_json::json!(["685779879", "21110623253838007"])
+        );
+        // The UI parses and re-serializes the snapshot with JavaScript numbers.
+        let through_ui: Value = serde_json::from_str(&json.to_string()).unwrap();
+        assert_eq!(
+            serde_json::from_value::<FileIdentity>(through_ui).unwrap(),
+            identity
+        );
+        // Snapshots and projects written by earlier versions used numbers.
+        let mut legacy = json.clone();
+        legacy["object"] = serde_json::json!([685_779_879u64, 21_110_623_253_838_007u64]);
+        assert_eq!(
+            serde_json::from_value::<FileIdentity>(legacy).unwrap(),
+            identity
+        );
+        let mut invalid = json;
+        invalid["object"] = serde_json::json!(["685779879", "not a number"]);
+        assert!(serde_json::from_value::<FileIdentity>(invalid).is_err());
+    }
 
     #[test]
     fn replacing_a_file_with_matching_size_and_mtime_changes_its_identity() {
@@ -1227,5 +1418,70 @@ fn metadata_shape(metadata: Option<dioptrin_io::wrapped::Metadata<'_>>) -> [usiz
         Some(M::Raxis(m)) => m.shape,
         Some(M::Xsd(m)) => m.shape,
         _ => [0, 0],
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn reuse_same_file_matches_generic_hdf5_when_default_dataset_is_omitted() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("generic_stack.h5");
+        {
+            let file = hdf5::File::create(&path).unwrap();
+            let data: Vec<f32> = (0..2)
+                .flat_map(|f| {
+                    (0..4).flat_map(move |r| (0..4).map(move |c| (f * 100 + r * 10 + c) as f32))
+                })
+                .collect();
+            file.new_dataset::<f32>()
+                .shape((2, 4, 4))
+                .create("a_primary")
+                .unwrap()
+                .write_raw(&data)
+                .unwrap();
+            let alt: Vec<f32> = (0..2)
+                .flat_map(|f| {
+                    (0..4)
+                        .flat_map(move |r| (0..4).map(move |c| (500 + f * 100 + r * 10 + c) as f32))
+                })
+                .collect();
+            file.new_dataset::<f32>()
+                .shape((2, 4, 4))
+                .create("b_secondary")
+                .unwrap()
+                .write_raw(&alt)
+                .unwrap();
+        }
+        let first = Image::open(&path, &json!({})).unwrap();
+        assert!(!first.automatic_source);
+        assert_eq!(first.frames, 2);
+        assert_eq!(first.options["dataset"], json!("/a_primary"));
+
+        // Omitting `dataset` on frame step reuses the already-open reader for the first source.
+        let mut reused = first
+            .reuse_same_file(&path, &json!({"frame": 1}))
+            .expect("generic HDF5 default source should reuse reader")
+            .unwrap();
+        reused.read(reused.frame).unwrap();
+        assert_eq!(reused.frame, 1);
+        // Frame 1 is flipped vertically on read (row 3 -> 1*100 + 3*10 + 0 = 130).
+        assert_eq!(reused.values[0], 130.0);
+
+        // Explicitly opening the second dataset must NOT reuse when `dataset` is omitted.
+        let second = Image::open(&path, &json!({"dataset": "/b_secondary"})).unwrap();
+        assert!(
+            second
+                .reuse_same_file(&path, &json!({"frame": 1}))
+                .is_none()
+        );
+        assert!(
+            second
+                .reuse_same_file(&path, &json!({"dataset": "/b_secondary", "frame": 1}))
+                .is_some()
+        );
     }
 }

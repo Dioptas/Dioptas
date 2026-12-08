@@ -3,14 +3,12 @@ import { mkdir, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 import { chromium, webkit } from "playwright";
+import { withWebkit } from "./ui_browsers.mjs";
 import { nativeClient, root } from "./native_backend_client.mjs";
 const artifacts = path.join(root, "artifacts/native-geometry-mask");
 await mkdir(artifacts, { recursive: true });
 const receipts = [];
-for (const [name, type] of [
-  ["chromium", chromium],
-  ["webkit", webkit],
-]) {
+for (const [name, type] of [["chromium", chromium], ...withWebkit(webkit)]) {
   const native = nativeClient();
   const browser = await type.launch({ headless: true });
   const errors = [],
@@ -21,7 +19,9 @@ for (const [name, type] of [
     return r;
   };
   try {
-    await invoke("example");
+    await invoke("open_image", {
+      path: path.join(root, "tests/data/CeO2_Pilatus1M.tif"),
+    });
     const page = await browser.newPage({
       viewport: { width: 1440, height: 1000 },
     });

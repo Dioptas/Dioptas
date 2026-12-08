@@ -57,7 +57,7 @@ try {
   const measurements = [];
   for (const kind of (
     process.env.DIOPTAS_BENCH_KINDS ??
-    "flat,transfer,cbn,plate,slab,cylinder,sphere,oiadac"
+    "flat,transfer,cbn,plate,window,slab,cylinder,sphere,oiadac"
   ).split(",")) {
     if (kind === "transfer") {
       await call("integration_transfer", { source: "original", path: file });

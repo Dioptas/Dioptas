@@ -19,6 +19,7 @@ import type {
 import { forwardInvoke } from "./commandDispatch";
 import { WindowCommandRpc, type WindowRunInvocation } from "./windowCommandRpc";
 import type { MapData, MapRun } from "./mapDomain";
+import "./sharedFooter.css";
 import "./map.css";
 
 export function DetachedMapWindow() {
@@ -184,9 +185,18 @@ export function DetachedMapWindow() {
         />
       </div>
       <footer className="detached-map-footer">
-        <span data-testid="map-readout">
-          {readout.reading?.text ??
-            "Select a map cell to inspect it in the main window."}
+        <span
+          className="plot-status-reading"
+          data-testid="map-readout"
+          title={readout.reading?.text}
+        >
+          {readout.reading ? (
+            <ReadingFields reading={readout.reading} />
+          ) : map ? (
+            "Select a map cell to inspect it in the main window."
+          ) : (
+            "No map loaded"
+          )}
         </span>
         {status.clicked && (
           <span className="map-click-reading" data-testid="map-click-readout">
@@ -205,6 +215,22 @@ export function DetachedMapWindow() {
                   : ""
           }
         />
+        {status.progress?.running && (
+          <Button onClick={() => void run("cancel_refinement")}>
+            Cancel processing
+          </Button>
+        )}
+        {(error || readError) && (
+          <Button
+            aria-label="Dismiss map error"
+            onClick={() => {
+              setError(null);
+              setReadError(null);
+            }}
+          >
+            ×
+          </Button>
+        )}
         {map?.backgroundPending && status.ready && (
           <Button
             variant="secondary"

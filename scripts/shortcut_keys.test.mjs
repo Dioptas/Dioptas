@@ -42,6 +42,19 @@ test("no reference label shows the other platform's keys", () => {
     }
 });
 
+test("Files & history documents Save project as shortcut", () => {
+  const filesGroup = shortcutGroups.find(
+    (group) => group.title === "Files & history",
+  );
+  assert.ok(filesGroup);
+  assert.ok(
+    filesGroup.rows.some(
+      ([label, key]) =>
+        /save project as/i.test(label) && key === "Mod + Shift + S",
+    ),
+  );
+});
+
 test("macOS is recognised from the platform or user agent", () => {
   assert.equal(isMacPlatform({ platform: "MacIntel" }), true);
   assert.equal(isMacPlatform({ platform: "Win32" }), false);

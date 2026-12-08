@@ -5,10 +5,18 @@ import type { IntegrationRun } from "./integration";
 import { batchWindowUpdate, BATCH_BUSY_MESSAGE } from "./batchWindowState";
 import type { BatchData } from "./batchDomain";
 import type { Response } from "./types";
-import { readWindowCommand, runWindowCommand } from "./windowCommandRpc";
+import {
+  isScientificWindowRequest,
+  readWindowCommand,
+  runWindowCommand,
+} from "./windowCommandRpc";
 
 export interface BatchWindowStatus extends MapWindowStatus {
   position?: import("./linkedPosition").PatternPosition;
+  glassure?: {
+    available: boolean;
+    supportsBatch: boolean;
+  };
   progress?: {
     running: boolean;
     current: number;
@@ -46,6 +54,7 @@ export function useBatchWindow({
   onClose,
   onError,
   cancel,
+  sendBatchToGlassure,
 }: {
   batch: BatchData | null;
   run: IntegrationRun;
@@ -56,6 +65,9 @@ export function useBatchWindow({
   onClose: () => void;
   onError: (error: string) => void;
   cancel: () => Promise<unknown> | undefined;
+  sendBatchToGlassure?: (
+    binCount?: number | null,
+  ) => Promise<{ ok: boolean; notice?: string; error?: string }>;
 }) {
   const [detached, setDetached] = useState(false);
   const clickReadoutKey = JSON.stringify(status.clicked ?? null);
@@ -70,6 +82,7 @@ export function useBatchWindow({
     onClose,
     onError,
     cancel,
+    sendBatchToGlassure,
   });
   latest.current = {
     batch,
@@ -81,6 +94,7 @@ export function useBatchWindow({
     onClose,
     onError,
     cancel,
+    sendBatchToGlassure,
   };
   const transport = useRef<ReturnType<typeof mapWindowChannel> | null>(null);
   const published = useRef<{
@@ -137,12 +151,12 @@ export function useBatchWindow({
         }
       } else if (message.type === "request") {
         const { id, command, read } = message;
-        let result: Response = {
+        let result: Response & { notice?: string } = {
           ok: false,
           error: BATCH_BUSY_MESSAGE,
         };
         try {
-          if (message.command !== "batch_hide" && read && reads.has(command))
+          if (isScientificWindowRequest(message) && read && reads.has(command))
             result =
               (await readWindowCommand(message, latest.current.request)) ??
               result;
@@ -152,7 +166,17 @@ export function useBatchWindow({
           } else if (!read && command === "batch_hide") {
             await hide();
             result = { ok: true };
-          } else if (!read && edits.has(command)) {
+          } else if (!read && command === "batch_glassure_send") {
+            result = latest.current.sendBatchToGlassure
+              ? await latest.current.sendBatchToGlassure(
+                  latest.current.batch?.x?.length,
+                )
+              : { ok: false, error: "Glassure integration is unavailable." };
+          } else if (
+            isScientificWindowRequest(message) &&
+            !read &&
+            edits.has(command)
+          ) {
             await runWindowCommand(
               message,
               latest.current.run,
@@ -218,6 +242,8 @@ export function useBatchWindow({
     status.position?.unit,
     clickReadoutKey,
     status.progress,
+    status.glassure?.available,
+    status.glassure?.supportsBatch,
   ]);
   const open = async () => {
     if (opening.current) return;

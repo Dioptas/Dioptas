@@ -20,10 +20,8 @@ fn binary_stdout() -> Result<impl io::Write + Send, String> {
 fn run() -> Result<(), String> {
     let mut args = std::env::args().skip(1);
     let mut root = None;
-    let mut example = false;
     while let Some(arg) = args.next() {
         match arg.as_str() {
-            "--example" => example = true,
             "--resource-dir" | "--source-root" => {
                 if root.is_some() {
                     return Err("Specify the resource directory once.".into());
@@ -49,7 +47,6 @@ fn run() -> Result<(), String> {
                 directory.join("dioptas")
             }
         }),
-        example,
     )
 }
 fn main() {

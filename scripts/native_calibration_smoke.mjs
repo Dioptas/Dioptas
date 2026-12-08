@@ -3,6 +3,7 @@ import path from "node:path";
 import { mkdir, writeFile } from "node:fs/promises";
 import { pathToFileURL } from "node:url";
 import { chromium, webkit } from "playwright";
+import { withWebkit } from "./ui_browsers.mjs";
 import { nativeClient, root } from "./native_backend_client.mjs";
 import { selectCalibrationRing } from "./calibration_ring_picker.mjs";
 
@@ -20,15 +21,13 @@ await writeFile(
   Buffer.concat([prefix, header, Buffer.alloc(32 * 32 * 8)]),
 );
 const receipts = [];
-for (const [name, type] of [
-  ["chromium", chromium],
-  ["webkit", webkit],
-]) {
+for (const [name, type] of [["chromium", chromium], ...withWebkit(webkit)]) {
   const native = nativeClient();
   let browser;
   const commandErrors = [],
     errors = [],
-    previews = [];
+    previews = [],
+    actions = [];
   try {
     assert.equal((await native.invoke("__host__")).runtime, "rust");
     assert.equal(
@@ -44,6 +43,7 @@ for (const [name, type] of [
     await page.exposeFunction(
       "__nativeInvoke",
       async (action, payload = {}) => {
+        actions.push([action, payload]);
         const result = await native.invoke(action, payload);
         if (!result.ok) commandErrors.push({ action, error: result.error });
         if (action === "progress" && result.progress?.calibration)
@@ -104,6 +104,7 @@ for (const [name, type] of [
         el.dataset.viewYMax,
       ]);
     const zoomed = await view();
+    await page.getByRole("tab", { name: "Manual", exact: true }).click();
     const beforeMiss = (await native.invoke("state")).state;
     await page.mouse.click(box.x + box.width / 2, box.y + box.height / 2);
     const notice = page.locator('.workflow-status [role="status"]');
@@ -139,10 +140,52 @@ for (const [name, type] of [
     await notice
       .filter({ hasText: "No peaks found in this area" })
       .waitFor({ state: "hidden", timeout: 7000 });
-    assert.equal((await native.invoke("example")).ok, true);
+    assert.equal(
+      (
+        await native.invoke("open_image", {
+          path: path.join(root, "tests/data/CeO2_Pilatus1M.tif"),
+          reset_image_state: true,
+        })
+      ).ok,
+      true,
+    );
+    assert.equal(
+      (
+        await native.invoke("calibration_setup", {
+          calibrant: "CeO2",
+          wavelength: 0.406626,
+          pixel_x: 172,
+          pixel_y: 172,
+        })
+      ).ok,
+      true,
+    );
+    assert.equal((await native.invoke("clear_peaks")).ok, true);
     await page.reload();
     await page.getByTestId("detector-canvas").waitFor();
     await ready();
+    // Auto-calibrate is immediately visible on Calibrate once an image is loaded.
+    await page
+      .getByRole("button", { name: "Auto-calibrate", exact: true })
+      .click();
+    await ready();
+    let autoSnapshot = await native.invoke("state");
+    assert.equal(autoSnapshot.state.calibrated, true);
+    assert.ok(autoSnapshot.state.calibration.rmsDegrees < 0.05);
+    assert.ok(autoSnapshot.rings.length > 0);
+    assert.ok(autoSnapshot.state.calibration.picks.length > 0);
+    assert.equal(
+      await page
+        .getByRole("tab", { name: "Validate", exact: true })
+        .getAttribute("aria-selected"),
+      "true",
+    );
+    assert.equal((await native.invoke("undo_calibration")).ok, true);
+    await page.reload();
+    await page.getByTestId("detector-canvas").waitFor();
+    await ready();
+    assert.equal((await native.invoke("state")).state.calibrated, false);
+    await page.getByRole("tab", { name: "Manual", exact: true }).click();
     const seeds = [
       [637, 564, 1],
       [671, 511, 2],
@@ -172,9 +215,6 @@ for (const [name, type] of [
     }
     let snapshot = await native.invoke("state");
     assert.equal(snapshot.state.calibration.picks.length, 5);
-    await page
-      .getByRole("tab", { name: "Step 2: Pick rings", exact: true })
-      .click();
     await page.getByRole("button", { name: "Undo", exact: true }).click();
     await ready();
     assert.equal(
@@ -187,9 +227,6 @@ for (const [name, type] of [
       (await native.invoke("state")).state.calibration.picks.length,
       5,
     );
-    await page
-      .getByRole("tab", { name: "Step 3: Calibrate", exact: true })
-      .click();
     await page.getByLabel("Automatic refinement", { exact: true }).click();
     await ready();
     await page.waitForFunction(
@@ -211,9 +248,7 @@ for (const [name, type] of [
     assert.ok(snapshot.rings.length > 0);
     assert.equal(snapshot.state.calibration.geometrySource, "fitted");
     const manualRms = snapshot.state.calibration.rmsDegrees;
-    await page
-      .getByRole("tab", { name: "Step 3: Calibrate", exact: true })
-      .click();
+    await page.getByRole("tab", { name: "Manual", exact: true }).click();
     await page.getByLabel("Automatic refinement", { exact: true }).click();
     await ready();
     await page.waitForFunction(
@@ -227,10 +262,6 @@ for (const [name, type] of [
         .isChecked(),
       true,
     );
-    const rings = page.getByLabel("Number of rings", { exact: true });
-    await rings.fill("4");
-    await rings.press("Enter");
-    await ready();
     await page.getByRole("button", { name: "Refine", exact: true }).click();
     await ready();
     snapshot = await native.invoke("state");
@@ -245,6 +276,114 @@ for (const [name, type] of [
     );
     assert.equal((await native.invoke("progress")).progress.running, false);
     await page.screenshot({ path: path.join(artifacts, `${name}-fitted.png`) });
+
+    // Validation view: cake, pattern and detector clicks mark linked green
+    // positions directly (picking is only active in Manual).
+    await page.getByRole("tab", { name: "Validate", exact: true }).click();
+    const cake = page.getByTestId("cake-canvas");
+    const pattern = page.getByTestId("pattern-canvas");
+    await cake.waitFor();
+    await pattern.waitFor();
+    await ready();
+    const clickInside = async (canvas, fx, fy) => {
+      const box = await canvas.boundingBox();
+      const v = await canvas.evaluate((el) => ({
+        left: +el.dataset.plotLeft,
+        top: +el.dataset.plotTop,
+        width: +el.dataset.plotWidth,
+        height: +el.dataset.plotHeight,
+      }));
+      await page.mouse.click(
+        box.x + v.left + v.width * fx,
+        box.y + v.top + v.height * fy,
+      );
+      await ready();
+    };
+    const linked = (canvas) => canvas.getAttribute("data-linked-position");
+    assert.equal(await linked(cake), null, "No marker before a click");
+    await clickInside(cake, 0.4, 0.5);
+    await page.waitForFunction(
+      () =>
+        document.querySelector('[data-testid="cake-canvas"]')?.dataset
+          .linkedPosition != null,
+    );
+    const fromCake = Number(await linked(cake));
+    assert.ok(Number.isFinite(fromCake), "Cake click marks the cake");
+    assert.ok(
+      Number.isFinite(Number(await linked(pattern))),
+      "Cake click marks the pattern",
+    );
+    assert.notEqual(
+      (await page.getByTestId("click-readout").innerText()).trim(),
+      "—",
+      "Cake click fills the footer click position",
+    );
+    await clickInside(pattern, 0.7, 0.5);
+    await page.waitForFunction(
+      (before) =>
+        Number(
+          document.querySelector('[data-testid="cake-canvas"]')?.dataset
+            .linkedPosition,
+        ) !== before,
+      fromCake,
+    );
+    assert.equal(
+      await page.getByTestId("click-readout").getAttribute("data-plot"),
+      "pattern",
+    );
+    const detectorCanvas = page.getByTestId("detector-canvas");
+    const fromPattern = Number(await linked(cake));
+    await clickInside(detectorCanvas, 0.3, 0.3);
+    await page.waitForFunction(
+      () =>
+        document.querySelector('[data-testid="click-readout"]')?.dataset
+          .plot === "detector",
+    );
+    await page.waitForFunction(
+      (before) =>
+        Number(
+          document.querySelector('[data-testid="cake-canvas"]')?.dataset
+            .linkedPosition,
+        ) !== before,
+      fromPattern,
+    );
+    // Calibrate tab detector catalog + Fit2D manual geometry entry.
+    await page.getByRole("tab", { name: "Calibrate", exact: true }).click();
+    await ready();
+    const detectorSelect = page.getByLabel("Detector", { exact: true });
+    assert.equal(await detectorSelect.locator("option").count(), 110);
+    await detectorSelect.selectOption({ label: "Pilatus 1M" });
+    await ready();
+    assert.equal(
+      (await native.invoke("state")).state.calibration.detector,
+      "Pilatus 1M",
+    );
+    assert.equal(await page.getByLabel("Detector orientation").count(), 0);
+    await page
+      .getByRole("button", { name: "Enter manually", exact: true })
+      .click();
+    await ready();
+    const manualDialog = page.getByRole("dialog");
+    await manualDialog.getByRole("tab", { name: "Fit2D", exact: true }).click();
+    await ready();
+    await manualDialog
+      .getByLabel("Manual center x", { exact: true })
+      .fill("450");
+    await manualDialog
+      .getByRole("button", { name: "Apply geometry", exact: true })
+      .click();
+    await ready();
+    assert.ok(
+      Math.abs(
+        (await native.invoke("state")).state.calibration.fit2d.centerX - 450,
+      ) < 1e-8,
+    );
+    assert.ok(
+      actions.some(
+        ([a, p]) => a === "manual_geometry" && p.convention === "fit2d",
+      ),
+    );
+
     assert.deepEqual(commandErrors, []);
     assert.deepEqual(errors, []);
     receipts.push({
@@ -255,6 +394,9 @@ for (const [name, type] of [
       automaticRmsDegrees: snapshot.state.calibration.rmsDegrees,
       groups: snapshot.state.calibration.picks.length,
       livePreviews: previews.length,
+      validationClicks: true,
+      detectors: 110,
+      fit2d: true,
       errors,
       commandErrors,
     });

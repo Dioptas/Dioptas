@@ -2,7 +2,7 @@
 # a single lockfile and a single target directory.
 [workspace]
 resolver = "3"
-members = ["backend", "contract", "src-tauri"]
+members = ["backend", "contract", "src-tauri", "web-server"]
 # Isolated crates with their own lockfiles, and the reviewed vendored sources.
 exclude = ["artifacts", "scripts", "security", "vendor"]
 
@@ -70,4 +70,30 @@ opt-level = 2
 
 # Large response headers are routed by the host even in a live preview.
 [profile.dev.package.serde_json]
+opt-level = 2
+
+# Web host bf16 encoding and deflate compression sit on every frame click.
+[profile.dev.package.dioptas-web]
+opt-level = 2
+
+[profile.dev.package.flate2]
+opt-level = 2
+
+[profile.dev.package.miniz_oxide]
+opt-level = 2
+
+# Image decoder dependencies of dioptrin-io sit on every interactive frame load.
+[profile.dev.package.tiff]
+opt-level = 2
+
+[profile.dev.package.weezl]
+opt-level = 2
+
+[profile.dev.package.lz4_flex]
+opt-level = 2
+
+[profile.dev.package.libbz2-rs-sys]
+opt-level = 2
+
+[profile.dev.package.ndarray]
 opt-level = 2

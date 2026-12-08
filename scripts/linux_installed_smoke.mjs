@@ -1,7 +1,7 @@
 // Runs only in the isolated lifecycle test, after its caller hides the checkout.
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { mkdir, readFile, writeFile } from "node:fs/promises";
+import { copyFile, mkdir, readFile, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { nativeClient } from "./native_backend_client.mjs";
@@ -13,6 +13,7 @@ export async function linuxInstalledSmoke({
   directory,
   profile,
   denyDirectory,
+  fixturesDirectory,
   logPath,
 }) {
   await mkdir(directory, { recursive: true });
@@ -32,12 +33,11 @@ export async function linuxInstalledSmoke({
       return result;
     };
     assert.equal((await call("__host__")).runtime, "rust");
-    await call("example");
+    await call("open_image", {
+      path: path.join(fixturesDirectory, "CeO2_Pilatus1M.tif"),
+    });
     await call("open_calibration", {
-      path: path.join(
-        inspection.resourcesDirectory,
-        "examples/CeO2_Pilatus1M.poni",
-      ),
+      path: path.join(fixturesDirectory, "CeO2_Pilatus1M.poni"),
     });
     await call("integration_settings", {
       bins: 128,
@@ -74,7 +74,18 @@ export async function linuxInstalledSmoke({
   }
 
   const uiOutput = path.join(directory, "ui");
-  await mkdir(uiOutput);
+  const uiFixtures = path.join(uiOutput, "fixtures");
+  await mkdir(uiFixtures, { recursive: true });
+  for (const name of [
+    "CeO2_Pilatus1M.tif",
+    "CeO2_Pilatus1M.poni",
+    "mo.jcpds",
+  ]) {
+    await copyFile(
+      path.join(fixturesDirectory, name),
+      path.join(uiFixtures, name),
+    );
+  }
   const env = { ...process.env };
   for (const key of Object.keys(env))
     if (
@@ -104,7 +115,7 @@ export async function linuxInstalledSmoke({
   const logs = [];
   const child = spawn(
     executable,
-    [...args, "--example", "--standalone-smoke"],
+    [...args, "--standalone-smoke"],
     { cwd: directory, env, detached: true, stdio: ["ignore", "pipe", "pipe"] },
   );
   child.stdout.on("data", (b) => logs.push(b.toString()));

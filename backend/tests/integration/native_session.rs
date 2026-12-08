@@ -92,7 +92,11 @@ fn original_samples_stay_in_stored_order_and_scientific_rows_flip_once() {
 #[test]
 fn actual_tiff_fixture_has_original_full_resolution() {
     let mut session = Session::new(root());
-    let reply = call(&mut session, "example", json!({}));
+    let reply = call(
+        &mut session,
+        "open_image",
+        json!({"path": root().join("tests/data/CeO2_Pilatus1M.tif")}),
+    );
     assert_eq!(reply.result["state"]["shape"], json!([1043, 981]));
     assert_eq!(reply.result["state"]["calibrated"], false);
     assert_eq!(reply.result["image"]["step"], 1);
@@ -117,14 +121,18 @@ fn packaged_resources_support_example_integration_and_project_without_a_checkout
         .unwrap();
     }
     let mut session = Session::new(resources.clone());
-    let example = call(&mut session, "example", json!({}));
-    assert_eq!(example.result["state"]["exampleAvailable"], true);
+    let example = call(
+        &mut session,
+        "open_image",
+        json!({"path": resources.join("examples/CeO2_Pilatus1M.tif")}),
+    );
+    assert_eq!(example.result["state"]["exampleAvailable"], false);
     assert_eq!(example.result["state"]["calibrated"], false);
     assert!(
         example.result["state"]["imagePath"]
             .as_str()
             .unwrap()
-            .starts_with(resources.canonicalize().unwrap().to_str().unwrap())
+            .starts_with(dunce::canonicalize(&resources).unwrap().to_str().unwrap())
     );
     assert!(
         example.result["state"]["calibration"]["calibrants"]
@@ -190,7 +198,11 @@ fn packaged_resources_support_example_integration_and_project_without_a_checkout
 #[test]
 fn detached_phase_refresh_preserves_detector_buffers_and_revision() {
     let mut session = Session::new(root());
-    call(&mut session, "example", json!({}));
+    call(
+        &mut session,
+        "open_image",
+        json!({"path": root().join("tests/data/CeO2_Pilatus1M.tif")}),
+    );
     call(
         &mut session,
         "integration_phase",
@@ -277,7 +289,7 @@ fn native_hdf5_stack_retains_integer_dtype_and_tracks_selected_frame() {
 fn image_file_boundaries_are_noops_and_later_arrivals_remain_browsable() {
     for mode in ["number", "time"] {
         let temp = tempfile::tempdir().unwrap();
-        let directory = temp.path().canonicalize().unwrap();
+        let directory = dunce::canonicalize(temp.path()).unwrap();
         let first = directory.join("scan_001.npy");
         npy(&first, &[3, 4], &[1.; 12]);
         let mut session = Session::new(root());
@@ -467,7 +479,7 @@ fn mask_edits_are_original_resolution_and_undo_restores_content_identity() {
     assert_eq!(masked.result["state"]["maskedPixels"], 5);
     let failed = session.invoke(&request(
         "mask_stroke",
-        json!({"points":[[0,0],[99,0]],"radius":1}),
+        json!({"points":[[0,0],[1e12,0]],"radius":1}),
     ));
     assert_eq!(failed.result["ok"], false);
     assert_eq!(
@@ -719,12 +731,15 @@ fn snapshots_carry_custom_action_inputs() {
     );
     let opened = call(&mut session, "open_image", json!({"path":path}));
     let context = &opened.result["state"]["customCommandContext"];
-    assert_eq!(context["image_path"], json!(path.canonicalize().unwrap()));
+    assert_eq!(
+        context["image_path"],
+        json!(dunce::canonicalize(&path).unwrap())
+    );
     assert_eq!(context["image_name"], "counts.npy");
     assert_eq!(context["frame_number"], 1);
     assert_eq!(
         context["image_directory"],
-        json!(path.canonicalize().unwrap().parent().unwrap())
+        json!(dunce::canonicalize(&path).unwrap().parent().unwrap())
     );
     assert_eq!(context["frame_index"], 0);
     assert_eq!(context["wavelength_angstrom"], Value::Null);
@@ -765,4 +780,56 @@ fn snapshots_carry_custom_action_inputs() {
             .unwrap()
             .ends_with("session.dio")
     );
+}
+
+#[test]
+fn pixel_returns_null_when_empty_or_out_of_bounds_and_rejects_negative_coordinates() {
+    let mut session = Session::new(root());
+    // Before any image is loaded, hover probes clear cleanly instead of failing.
+    let empty = call(&mut session, "pixel", json!({"x": 10, "y": 20}));
+    assert!(empty.result["pixel"].is_null());
+
+    let temp = tempfile::tempdir().unwrap();
+    let img = temp.path().join("small.npy");
+    npy(&img, &[8, 12], &[42.0; 96]);
+    call(&mut session, "open_image", json!({"path": img}));
+
+    let valid = call(&mut session, "pixel", json!({"x": 11.9, "y": 7.9}));
+    assert_eq!(valid.result["pixel"]["x"], 11);
+    assert_eq!(valid.result["pixel"]["y"], 7);
+    assert_eq!(valid.result["pixel"]["value"], 42.0);
+
+    let neg_zero = call(&mut session, "pixel", json!({"x": -0.0, "y": -0.0}));
+    assert_eq!(neg_zero.result["pixel"]["x"], 0);
+    assert_eq!(neg_zero.result["pixel"]["y"], 0);
+
+    for (x, y) in [(12.0, 0.0), (1664.0, 4.0), (0.0, 8.0), (1e30, 0.0)] {
+        let oob = call(&mut session, "pixel", json!({"x": x, "y": y}));
+        assert!(
+            oob.result["pixel"].is_null(),
+            "expected null pixel for out-of-bounds ({x}, {y}), got {}",
+            oob.result
+        );
+    }
+
+    let oob_geom = call(
+        &mut session,
+        "pixel",
+        json!({"x": 1664.0, "y": 4.0, "source": "geometry"}),
+    );
+    assert!(oob_geom.result["pixel"].is_null());
+
+    for invalid in [
+        json!({"x": -1, "y": 0}),
+        json!({"x": 0, "y": -1}),
+        json!({"x": "bad", "y": 0}),
+        json!({"y": 0}),
+    ] {
+        let bad = session.invoke(&request("pixel", invalid.clone()));
+        assert_eq!(
+            bad.result["ok"], false,
+            "expected error for invalid payload {invalid}, got {}",
+            bad.result
+        );
+    }
 }

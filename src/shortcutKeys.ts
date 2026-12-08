@@ -36,6 +36,7 @@ export const shortcutGroups = [
         "Mod + O",
       ],
       ["Save project · save mask file in Mask mode", "Mod + S"],
+      ["Save project as…", "Mod + Shift + S"],
       [
         "Previous / next image file · Calibration and Integration; uses File step in Integration",
         "Page Up / Page Down · Mac: Fn + ↑ / ↓",

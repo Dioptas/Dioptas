@@ -25,7 +25,7 @@ export default defineConfig({
       customCss: ['katex/dist/katex.min.css', './src/styles/custom.css'],
       sidebar: [
         { slug: 'index', label: 'About this manual' },
-        { label: 'Start here', items: ['getting-started/installation', 'getting-started/workspace', 'getting-started/first-pattern'] },
+        { label: 'Start here', items: ['getting-started/installation', 'guides/jupyterlab', 'getting-started/workspace', 'getting-started/first-pattern'] },
         { label: 'Prepare the detector', items: ['guides/calibration', 'guides/mask'] },
         { label: 'Integration', items: ['integration/image', 'integration/pattern', 'integration/background', 'integration/corrections', 'integration/overlays', 'integration/phases'] },
         { label: 'Series and maps', items: ['guides/batch', 'guides/map'] },

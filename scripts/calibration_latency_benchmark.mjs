@@ -61,8 +61,17 @@ for (const [browserName, type] of [
         return r;
       };
       try {
-        if (fixture === "CeO2") await call("example");
-        else {
+        if (fixture === "CeO2") {
+          await call("open_image", {
+            path: path.join(root, "tests/data/CeO2_Pilatus1M.tif"),
+          });
+          await call("calibration_setup", {
+            calibrant: "CeO2",
+            wavelength: 0.406626,
+            pixel_x: 172,
+            pixel_y: 172,
+          });
+        } else {
           await call("open_image", {
             path: path.join(root, "tests/data/LaB6_40keV_MarCCD.tif"),
           });
@@ -292,8 +301,25 @@ for (const [browserName, type] of [
           for (const automatic of [false, true])
             for (const numberOfRings of automatic ? [4, 15] : [4]) {
               for (let repeat = 0; repeat < 3; repeat++) {
-                await page.evaluate(() =>
-                  window.__dioptasNavigationProbe.run("example"),
+                await page.evaluate(
+                  (imagePath) =>
+                    window.__dioptasNavigationProbe
+                      .run("open_image", { path: imagePath })
+                      .then(() =>
+                        window.__dioptasNavigationProbe.run(
+                          "calibration_setup",
+                          {
+                            calibrant: "CeO2",
+                            wavelength: 0.406626,
+                            pixel_x: 172,
+                            pixel_y: 172,
+                          },
+                        ),
+                      )
+                      .then(() =>
+                        window.__dioptasNavigationProbe.run("clear_peaks"),
+                      ),
+                  path.join(root, "tests/data/CeO2_Pilatus1M.tif"),
                 );
                 await ready();
                 for (const p of seeds) await pick(...p);

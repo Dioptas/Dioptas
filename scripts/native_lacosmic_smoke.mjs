@@ -3,14 +3,12 @@ import { mkdir, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 import { chromium, webkit } from "playwright";
+import { withWebkit } from "./ui_browsers.mjs";
 import { nativeClient, root } from "./native_backend_client.mjs";
 const artifacts = path.join(root, "artifacts/native-lacosmic");
 await mkdir(artifacts, { recursive: true });
 const receipts = [];
-for (const [name, type] of [
-  ["chromium", chromium],
-  ["webkit", webkit],
-]) {
+for (const [name, type] of [["chromium", chromium], ...withWebkit(webkit)]) {
   const native = nativeClient(),
     browser = await type.launch({ headless: true });
   const errors = [],
@@ -22,7 +20,12 @@ for (const [name, type] of [
     return r;
   };
   try {
-    await call("example");
+    await call("open_image", {
+      path: path.join(root, "tests/data/CeO2_Pilatus1M.tif"),
+    });
+    // open_image auto-masks Pilatus1M detector gaps; clear so Cosmic Removal is
+    // measured on an empty mask (81991 pixels, Undo back to 0).
+    await call("mask_edit", { operation: "clear" });
     const page = await browser.newPage({
       viewport: { width: 1440, height: 1000 },
     });

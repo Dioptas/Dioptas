@@ -1,4 +1,5 @@
 import { DockWindowIcon } from "./WindowIcons";
+import { GlassureActionIcon } from "./DiffractionActionIcons";
 import { Button } from "./ui";
 import { scientificValue } from "./ScientificNumberInput";
 import { TabList } from "./TabList";
@@ -10,11 +11,14 @@ import {
   ChevronUp,
   ExternalLink,
   FolderOpen,
+  Layers,
   ChartNoAxesColumn,
   Unlink,
   Settings2,
   X,
 } from "lucide-react";
+import type { GlassureBridgeController } from "./useGlassureBridge";
+import { EmptyPlot } from "./EmptyPlot";
 import { DataTable, TableScroll } from "./DataTable";
 import { BatchExport } from "./BatchExport";
 import { batchExportBaseName } from "./batchExportNaming";
@@ -56,6 +60,7 @@ export function BatchView({
   onHide,
   activeImagePath,
   capture: externalCapture,
+  glassure,
 }: {
   batch: BatchData | null;
   /** Optional active renderer capture, e.g. the separate 3D view. */
@@ -79,6 +84,10 @@ export function BatchView({
   onDetach?: () => void;
   onDock?: () => void;
   onHide: () => void;
+  glassure?: Pick<
+    GlassureBridgeController,
+    "available" | "sendingBatch" | "supportsBatch" | "sendBatch"
+  >;
 }) {
   const overviewCapture = useRef<import("./batchCapture").BatchCapture | null>(
     null,
@@ -289,6 +298,29 @@ export function BatchView({
             }
             run={run}
           />
+          {glassure?.available && (
+            <Button
+              aria-label="Send batch to Glassure"
+              title={
+                !batch
+                  ? "Load a batch series first"
+                  : !batch.wavelength && batch.sourceUnit === "2th_deg"
+                    ? "Recorded wavelength required to convert 2θ batch profiles to Q"
+                    : !glassure.supportsBatch
+                      ? "Batch streaming requires Dioptas Web or JupyterLab"
+                      : "Send batch profiles to Glassure"
+              }
+              disabled={
+                !ready ||
+                !batch ||
+                glassure.sendingBatch ||
+                (!batch.wavelength && batch.sourceUnit === "2th_deg")
+              }
+              onClick={() => void glassure.sendBatch(batch?.x?.length)}
+            >
+              <GlassureActionIcon size={15} aria-hidden="true" />
+            </Button>
+          )}
         </div>
         <span className="batch-folder-label" title={folder}>
           <span>{folderLabel}</span>
@@ -441,25 +473,28 @@ export function BatchView({
                 </DataTable>
               </TableScroll>
             ) : (
-              <div className="empty-view">
-                <p>
-                  Load a series of raw image files to integrate them in one run.
-                </p>
-                <Button
-                  disabled={!ready}
-                  onClick={() =>
-                    run("batch_load_data", {}, "Loading batch data…")
-                  }
-                >
-                  Load raw/proc data
-                </Button>
-                {!calibrated && (
-                  <p>
-                    Raw images need a calibration. Stored batches can be opened
-                    directly.
-                  </p>
-                )}
-              </div>
+              <EmptyPlot
+                icon={<Layers size={26} strokeWidth={1.5} />}
+                title="Load batch data"
+                description="Load a series of raw images or a stored batch to integrate and inspect."
+                actions={
+                  <Button
+                    variant="primary"
+                    disabled={!ready}
+                    onClick={() =>
+                      run("batch_load_data", {}, "Loading batch data…")
+                    }
+                  >
+                    <FolderOpen size={15} />
+                    Load raw/proc data
+                  </Button>
+                }
+                note={
+                  !calibrated
+                    ? "Raw images need a calibration. Stored batches can be opened directly."
+                    : undefined
+                }
+              />
             )}
           </div>
         ) : (

@@ -144,8 +144,8 @@ pub(super) fn save_overlays(
     Ok(())
 }
 pub(super) fn desktop_metadata(s: &Session) -> Value {
-    json!({"version":1,"combination":{"patterns":s.combination.patterns,"cakes":s.combination.cakes,"cake_source_unit":s.combination.cake.as_ref().and_then(|c|c.metadata["unit"].as_str()).or(s.combination.cake_source_unit.as_deref())},"calibrant":s.calibration.reference.name,"fit_dirty":s.calibration.dirty,"rms_degrees":s.calibration.rms,
-        "custom_calibrant":s.calibration.custom.as_ref().map(|r|json!({"name":r.name,"content":r.content})),"setup_confirmed":s.calibration.confirmed,"calibrant_chosen":s.calibration.reference_chosen,
+    json!({"version":1,"combination":{"patterns":s.combination.patterns,"cakes":s.combination.cakes,"outer_edge_trim":s.combination.outer_edge_trim,"auto_match":s.combination.auto_match,"match_method":s.combination.match_method.as_str(),"match_reference":s.combination.match_reference,"cake_source_unit":s.combination.cake.as_ref().and_then(|c|c.metadata["unit"].as_str()).or(s.combination.cake_source_unit.as_deref())},"calibrant":s.calibration.reference.name,"fit_dirty":s.calibration.dirty,"rms_degrees":s.calibration.rms,
+        "custom_calibrant":s.calibration.custom.as_ref().map(|r|json!({"name":r.name,"content":r.content,"format":if r.is_cif { "cif" } else { "d" }})),"setup_confirmed":s.calibration.confirmed,"calibrant_chosen":s.calibration.reference_chosen,
         "workflow":s.workflow,"geometry_source":s.calibration.source})
 }
 fn geometry(p: &Value) -> Result<Geometry, String> {
@@ -286,6 +286,26 @@ fn geometry(p: &Value) -> Result<Geometry, String> {
     geometry.validate()?;
     Ok(geometry)
 }
+fn migrate_legacy_window(parameters: &mut Value, det_z_mm: f64) {
+    let Some(obj) = parameters.as_object_mut() else {
+        return;
+    };
+    obj.remove("window_tilt");
+    obj.remove("window_rotation");
+    let legacy_distance = obj.remove("distance").and_then(|v| v.as_f64());
+    if !obj.contains_key("detector_distance") {
+        let bulge = obj.get("bulge").and_then(Value::as_f64).unwrap_or(0.0);
+        let min_offset = if bulge < 0.0 { -bulge } else { 0.0 };
+        let offset = legacy_distance
+            .filter(|v| v.is_finite())
+            .map(|d| (det_z_mm - d).max(0.0))
+            .unwrap_or(0.0)
+            .max(min_offset)
+            .clamp(0.0, 100000.0);
+        obj.insert("detector_distance".into(), json!(offset));
+    }
+}
+
 pub(super) fn load(
     s: &mut Session,
     file: &hdf5::File,
@@ -412,13 +432,41 @@ pub(super) fn load(
         .get("sparse_layout")
         .cloned()
         .unwrap_or_else(|| json!("csr"));
+    settings["compute_backend"] = json!(
+        doc["native_desktop"]
+            .get("compute_backend")
+            .and_then(|v| v.as_str())
+            .and_then(|s| crate::gpu::ComputeBackend::parse(s).ok())
+            .unwrap_or_default()
+            .as_str()
+    );
+    settings["gpu_precision"] = json!(
+        doc["native_desktop"]
+            .get("gpu_precision")
+            .and_then(|v| v.as_str())
+            .and_then(|s| crate::gpu::GpuPrecision::parse(s).ok())
+            .unwrap_or_default()
+            .as_str()
+    );
     s.dispatch("integration_settings", &settings)?;
     s.processing.factor = finite(&img["factor"], "Image scale factor", -1e12, 1e12)?;
     if let Some(shape) = shape {
+        #[cfg(feature = "dioptrin")]
+        let det_z_mm =
+            crate::analytical_absorption::detector_front_distance_mm(&s.settings.geometry, shape);
+        #[cfg(not(feature = "dioptrin"))]
+        let det_z_mm = s.settings.geometry.dist * 1000.0;
         if let Some(drafts) = doc["native_desktop"]["correction_drafts"].as_object() {
-            for kind in ["cbn", "oiadac", "plate", "slab", "cylinder", "sphere"] {
+            for kind in [
+                "cbn", "oiadac", "plate", "window", "slab", "cylinder", "sphere",
+            ] {
                 if let Some(draft) = drafts.get(kind) {
-                    let mut args = json!({"kind":kind,"enabled":draft["enabled"],"parameters":draft["parameters"]});
+                    let mut parameters = draft["parameters"].clone();
+                    if kind == "window" {
+                        migrate_legacy_window(&mut parameters, det_z_mm);
+                    }
+                    let mut args =
+                        json!({"kind":kind,"enabled":draft["enabled"],"parameters":parameters});
                     if let Some(material) = draft.get("material") {
                         args["material"] = material.clone();
                     }
@@ -449,7 +497,10 @@ pub(super) fn load(
             }
             s.settings.roi = Some(roi);
         }
-        let source_shape = s.image.as_ref().unwrap().source_shape;
+        let (source_shape, primary_orientation) = {
+            let im = s.image.as_ref().unwrap();
+            (im.source_shape, im.source_orientation.clone())
+        };
         if let Some((dims, values)) = array(file, "cache", &doc["background_data"])? {
             if dims != source_shape {
                 return Err("Project background dimensions differ from the image.".into());
@@ -460,14 +511,24 @@ pub(super) fn load(
                 values,
             );
         } else if !text(&img["background_filename"]).is_empty() {
-            s.processing
-                .background(&json!({"path":img["background_filename"]}), source_shape)?;
+            s.processing.background(
+                &json!({"path":img["background_filename"]}),
+                source_shape,
+                &primary_orientation,
+                &s.settings.transformations,
+                &s.control,
+            )?;
         }
         s.processing.scale = finite(&img["background_scaling"], "Background scale", -1e12, 1e12)?;
         s.processing.offset = finite(&img["background_offset"], "Background offset", -1e12, 1e12)?;
         if let Some(poisson) = doc["native_desktop"].get("background_poisson") {
-            s.processing
-                .background(&json!({"poisson":poisson}), source_shape)?;
+            s.processing.background(
+                &json!({"poisson":poisson}),
+                source_shape,
+                &primary_orientation,
+                &s.settings.transformations,
+                &s.control,
+            )?;
         }
         let transfer = &doc["native_desktop"]["transfer"];
         // Native projects retain disabled and partially loaded reference pairs.
@@ -496,17 +557,27 @@ pub(super) fn load(
                         values,
                     )?;
                 } else if let Some(path) = saved[&path_key].as_str().filter(|p| !p.is_empty()) {
-                    s.processing
-                        .transfer(&json!({"source":source,"path":path}), source_shape)?;
+                    s.processing.transfer(
+                        &json!({"source":source,"path":path}),
+                        source_shape,
+                        &primary_orientation,
+                        &s.settings.transformations,
+                        &s.control,
+                    )?;
                 }
             }
-            s.processing
-                .transfer(&json!({"enabled":legacy.is_object()}), source_shape)?;
+            s.processing.transfer(
+                &json!({"enabled":legacy.is_object()}),
+                source_shape,
+                &primary_orientation,
+                &s.settings.transformations,
+                &s.control,
+            )?;
         }
         if let Some(corrections) = img["corrections"].as_object() {
             for (name, parameters) in corrections {
                 match name.as_str() {
-                    "cbn" | "oiadac" | "plate" | "slab" | "cylinder" | "sphere" => {
+                    "cbn" | "oiadac" | "plate" | "window" | "slab" | "cylinder" | "sphere" => {
                         let mut parameters = parameters.clone();
                         if name == "cbn"
                             && let Some(value) = parameters
@@ -515,6 +586,9 @@ pub(super) fn load(
                                 .remove("seat_abs_length")
                         {
                             parameters["cbn_abs_length"] = value;
+                        }
+                        if name == "window" {
+                            migrate_legacy_window(&mut parameters, det_z_mm);
                         }
                         let mut args = json!({"kind":name,"enabled":true,"parameters":parameters});
                         if name == "cylinder"
@@ -555,6 +629,9 @@ pub(super) fn load(
                             s.processing.flat_field(
                                 &json!({"path":parameters["filename"]}),
                                 source_shape,
+                                &primary_orientation,
+                                &s.settings.transformations,
+                                &s.control,
                             )?;
                         }
                     }
@@ -723,14 +800,37 @@ pub(super) fn load(
 fn restore_calibration(s: &mut Session, cal: &Value, meta: &Value) -> Result<(), String> {
     let c = &mut s.calibration;
     if let Some(custom) = meta.get("custom_calibrant").filter(|v| !v.is_null()) {
-        c.custom = Some(calibration::Reference::parse(
-            custom["name"]
-                .as_str()
-                .ok_or("Custom calibrant name is missing.")?,
-            custom["content"]
-                .as_str()
-                .ok_or("Custom calibrant content is missing.")?,
-        )?);
+        let name = custom["name"]
+            .as_str()
+            .ok_or("Custom calibrant name is missing.")?;
+        let content = custom["content"]
+            .as_str()
+            .ok_or("Custom calibrant content is missing.")?;
+        let wavelength_angstrom = if s.settings.calibrated {
+            s.settings.geometry.wavelength
+        } else {
+            cal["fixed_values"]
+                .get("wavelength")
+                .or_else(|| cal["start_values"].get("wavelength"))
+                .and_then(Value::as_f64)
+                .filter(|v| v.is_finite() && *v > 0.0)
+                .unwrap_or(s.settings.geometry.wavelength)
+        } * 1e10;
+        let parsed = if custom.get("format").and_then(Value::as_str) == Some("cif") {
+            calibration::Reference::parse_cif(name, content, wavelength_angstrom)?
+        } else {
+            match calibration::Reference::parse(name, content) {
+                Ok(r) => r,
+                Err(_)
+                    if content.contains("_cell_length_a")
+                        || content.lines().any(|l| l.trim_start().starts_with("data_")) =>
+                {
+                    calibration::Reference::parse_cif(name, content, wavelength_angstrom)?
+                }
+                Err(err) => return Err(err),
+            }
+        };
+        c.custom = Some(parsed);
     }
     if let Some(name) = meta["calibrant"].as_str() {
         c.reference = c.choose(name)?;
@@ -910,7 +1010,9 @@ pub(super) fn save(
     );
     let processing = s.processing.details();
     let mut corrections = json!({});
-    for kind in ["cbn", "oiadac", "plate", "slab", "cylinder", "sphere"] {
+    for kind in [
+        "cbn", "oiadac", "plate", "window", "slab", "cylinder", "sphere",
+    ] {
         if processing["corrections"][kind]["enabled"] == true {
             let mut parameters = processing["corrections"][kind]["parameters"].clone();
             if kind == "oiadac" {
@@ -939,7 +1041,7 @@ pub(super) fn save(
     }
     merge(
         &mut native,
-        &json!({"version":1,"sparse_layout":if settings.auto_layout {"auto"}else if settings.csc {"csc"}else{"csr"},"integration_method":if settings.pyfai_splitting {"pyfai_full"} else if settings.supersampling>1 {"subpixel"} else {"polygon"},"original_pixel_sizes":settings.original_pixels,"pattern_name":s.patterns.name,"correction_drafts":processing["corrections"],"label":c.label,"reader_options":image.map(|i|&i.options),"image_sources":image.map(|i|&i.sources).cloned().unwrap_or_default(),"automatic_image_source":image.is_some_and(|i|i.automatic_source),"image_source_error":image.and_then(|i|i.source_discovery_error.as_ref()),"mask_filename":s.mask_filename,"image_batch_mode":s.image_batch_mode,
+        &json!({"version":1,"sparse_layout":if settings.auto_layout {"auto"}else if settings.csc {"csc"}else{"csr"},"compute_backend":settings.compute_backend.as_str(),"gpu_precision":settings.gpu_precision.as_str(),"integration_method":if settings.pyfai_splitting {"pyfai_full"} else if settings.supersampling>1 {"subpixel"} else {"polygon"},"original_pixel_sizes":settings.original_pixels,"pattern_name":s.patterns.name,"correction_drafts":processing["corrections"],"label":c.label,"reader_options":image.map(|i|&i.options),"image_sources":image.map(|i|&i.sources).cloned().unwrap_or_default(),"automatic_image_source":image.is_some_and(|i|i.automatic_source),"image_source_error":image.and_then(|i|i.source_discovery_error.as_ref()),"mask_filename":s.mask_filename,"image_batch_mode":s.image_batch_mode,
         "calibration":{"version":1,"calibrant":s.calibration.reference.name,"fit_dirty":s.calibration.dirty,"rms_degrees":s.calibration.rms,
         "custom_calibrant":s.calibration.custom.as_ref().map(|r|json!({"name":r.name,"content":r.content})),"setup_confirmed":s.calibration.confirmed,"calibrant_chosen":s.calibration.reference_chosen,
         "workflow":s.workflow,"geometry_source":s.calibration.source}}),
@@ -953,6 +1055,7 @@ pub(super) fn save(
     {
         native["sample_absorption"] = crate::sample_absorption::provenance();
         native["detector_absorption"] = json!({"model":"calibrated-pixel-incidence-v1"});
+        native["window_absorption"] = json!({"model":"detector-mounted-v1"});
     }
     native["attenuation_data"] = serde_json::from_str(include_str!("../data/attenuation.json"))
         .map_err(|e| e.to_string())?;

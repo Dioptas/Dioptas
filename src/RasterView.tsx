@@ -6,6 +6,10 @@ import { usePlotTypography } from "./usePlotTypography";
 import { useCakeProfileResize } from "./useCakeProfileResize";
 import { navigationTrace } from "./navigationTiming";
 import {
+  getProgressiveRasterVersion,
+  subscribeProgressiveRaster,
+} from "./webTransport";
+import {
   useCallback,
   useEffect,
   useImperativeHandle,
@@ -93,6 +97,8 @@ export function RasterView({
   resetKey = 0,
   onStroke,
   onHover,
+  onDrawHover,
+  allowOutsideImage = false,
   onResolution,
   cake = false,
   showCakeAzimuthAxis = true,
@@ -145,6 +151,8 @@ export function RasterView({
       yResolution?: number;
     } | null,
   ) => void;
+  onDrawHover?: (point: { x: number; y: number } | null) => void;
+  allowOutsideImage?: boolean;
   onResolution?: (resolution: { x: number; y: number }) => void;
   onPick?: (point: { x: number; y: number }) => void;
   onInspect?: (point: {
@@ -198,6 +206,17 @@ export function RasterView({
     y: number;
     points: [number, number][];
   } | null>(null);
+  const [progressiveTick, setProgressiveTick] = useState(() =>
+    getProgressiveRasterVersion(raster.bufferId),
+  );
+  useLayoutEffect(() => {
+    const id = raster.bufferId;
+    setProgressiveTick(getProgressiveRasterVersion(id));
+    if (!id) return;
+    return subscribeProgressiveRaster(id, (version) =>
+      setProgressiveTick(version),
+    );
+  }, [raster.bufferId, raster.data]);
   const data = useMemo(() => decodeRaster(raster), [raster.data, raster.dtype]);
   const maskData = useMemo(
     () => (mask ? decodeRaster(mask) : null),
@@ -216,6 +235,7 @@ export function RasterView({
   const softwareImage = useCallback(() => {
     const colourKey = [
       data,
+      progressiveTick,
       raster.width,
       raster.height,
       lower,
@@ -240,6 +260,8 @@ export function RasterView({
             log,
             palette,
             0,
+            undefined,
+            progressiveTick,
           );
     const image = maskData
       ? rasterCanvas(
@@ -253,11 +275,23 @@ export function RasterView({
           palette,
           maskOpacity,
           colour,
+          progressiveTick,
         )
       : colour;
     softwareCache.current = { colourKey, key, colour, image };
     return image;
-  }, [raster, data, mask, maskData, lower, upper, log, palette, maskOpacity]);
+  }, [
+    raster,
+    data,
+    progressiveTick,
+    mask,
+    maskData,
+    lower,
+    upper,
+    log,
+    palette,
+    maskOpacity,
+  ]);
   const gpuCanvas = useRef<HTMLCanvasElement>(null);
   const gpu = useRef<WebGLRaster | null>(null);
   const [renderer, setRenderer] = useState("pending");
@@ -403,6 +437,7 @@ export function RasterView({
       });
       gpu.current.draw({
         data,
+        dataVersion: progressiveTick,
         mask: maskData,
         width: raster.width,
         height: raster.height,
@@ -431,6 +466,7 @@ export function RasterView({
     }
   }, [
     data,
+    progressiveTick,
     maskData,
     raster.width,
     raster.height,
@@ -559,8 +595,13 @@ export function RasterView({
           context.strokeStyle =
             ring.color ??
             (linked ? POSITION_LINE_COLOR : active ? "#ff4040d9" : "#ff4040b3");
+          const ringZoomBoost =
+            ring.ring > 0
+              ? Math.min(2.5, 0.7 * Math.log2(Math.max(1, zoom)))
+              : 0;
           context.lineWidth =
-            ring.lineWidth ?? (active ? 2.2 : linked ? 2 : 0.8);
+            (ring.lineWidth ?? (active ? 2.2 : linked ? 2 : 0.8)) +
+            ringZoomBoost;
           context.globalAlpha = ring.opacity ?? 1;
           context.stroke();
           context.globalAlpha = 1;
@@ -609,25 +650,6 @@ export function RasterView({
               numbered.add(ring.ring);
             }
           }
-        }
-        context.font = typography.text;
-        context.textAlign = "left";
-        for (const label of labels) {
-          const width = context.measureText(label.text).width + 10;
-          const labelX = Math.max(
-            left,
-            Math.min(label.x + 3, left + plotWidth - width),
-          );
-          const labelY = Math.max(
-            top,
-            Math.min(label.y - 18, top + plotHeight - 22),
-          );
-          context.fillStyle = "#202226dd";
-          context.beginPath();
-          context.roundRect(labelX, labelY, width, 22, 3);
-          context.fill();
-          context.fillStyle = "#ff4040";
-          context.fillText(label.text, labelX + 5, labelY + 16);
         }
         context.strokeStyle = "#ffffff88";
         context.lineWidth = 1;
@@ -680,11 +702,18 @@ export function RasterView({
           context.stroke();
         }
         context.globalAlpha = 1;
-        // Start with Qt's 7/9 px dots at fit, then grow gently with zoom so
-        // picked points remain visible without covering the enlarged peaks.
+        // Scale picked points smoothly with zoom (and stay compact at fit when
+        // many ring peaks are displayed) so individual subpixel picks stay
+        // readable at both full-detector view and deep pixel zoom.
         // Orange for the current ring, red otherwise, white selection outline.
         // Draw selected groups last so overlapping picks cannot hide them.
-        const peakScale = Math.min(2.5, Math.sqrt(Math.max(1, zoom)));
+        const densePeaks = peaks.length > 60;
+        const baseRadius = densePeaks ? 2.65 : 3.75;
+        const selectedRadius = densePeaks ? 4.0 : 5.25;
+        const peakScale = Math.min(
+          2.6,
+          1 + 0.45 * Math.log2(Math.max(1, zoom)),
+        );
         const orderedPeaks = [...peaks].sort(
           (a, b) => Number(!!a.selected) - Number(!!b.selected),
         );
@@ -701,12 +730,61 @@ export function RasterView({
           context.arc(
             x,
             y,
-            (peak.selected ? 4.5 : 3.5) * peakScale,
+            (peak.selected ? selectedRadius : baseRadius) * peakScale,
             0,
             Math.PI * 2,
           );
           context.fill();
           context.stroke();
+        }
+        // Draw ring number badges on top of picked peak markers, skipping
+        // collisions with previously placed badges so labels stay legible.
+        if (labels.length) {
+          context.font = typography.text;
+          context.textAlign = "left";
+          const placed: Array<{
+            x0: number;
+            y0: number;
+            x1: number;
+            y1: number;
+          }> = [];
+          for (const label of labels) {
+            const width = context.measureText(label.text).width + 10;
+            const height = 22;
+            const labelX = Math.max(
+              left,
+              Math.min(label.x + 3, left + plotWidth - width),
+            );
+            const labelY = Math.max(
+              top,
+              Math.min(label.y - 18, top + plotHeight - height),
+            );
+            const box = {
+              x0: labelX - 2,
+              y0: labelY - 2,
+              x1: labelX + width + 2,
+              y1: labelY + height + 2,
+            };
+            if (
+              !label.active &&
+              placed.some(
+                (other) =>
+                  box.x0 < other.x1 &&
+                  box.x1 > other.x0 &&
+                  box.y0 < other.y1 &&
+                  box.y1 > other.y0,
+              )
+            ) {
+              continue;
+            }
+            placed.push(box);
+            context.fillStyle = "#202226ee";
+            context.beginPath();
+            context.roundRect(labelX, labelY, width, height, 3);
+            context.fill();
+            context.fillStyle = "#ff4040";
+            context.fillText(label.text, labelX + 5, labelY + 16);
+          }
         }
       }
       if (cake) {
@@ -747,8 +825,8 @@ export function RasterView({
           context.strokeStyle =
             line.color ?? (active ? "#ff4040d9" : "#ff4040b3");
           context.lineWidth =
-            line.lineWidth ??
-            (active ? 2.2 : 0.8) + (line.color ? 0 : calibrantWidthBoost);
+            (line.lineWidth ?? (active ? 2.2 : 0.8)) +
+            (line.color ? 0 : calibrantWidthBoost);
           context.globalAlpha = line.opacity ?? 1;
           context.beginPath();
           context.moveTo(x, top);
@@ -1085,11 +1163,17 @@ export function RasterView({
     const screen = { x: event.clientX - box.left, y: event.clientY - box.top };
     const x = (screen.x - ox) / sx,
       y = raster.fullHeight - (screen.y - oy) / sy;
+    const rawPoint = Number.isFinite(x) && Number.isFinite(y) ? { x, y } : null;
     return {
       screen,
+      rawPoint,
       point:
-        x >= 0 && y >= 0 && x < raster.fullWidth && y < raster.fullHeight
-          ? { x, y }
+        rawPoint &&
+        x >= 0 &&
+        y >= 0 &&
+        x < raster.fullWidth &&
+        y < raster.fullHeight
+          ? rawPoint
           : null,
     };
   }
@@ -1201,16 +1285,19 @@ export function RasterView({
           if (navigation.onPointerDown(event, !brushDrag || !!busy, cake))
             return;
           if (busy || !brushDrag || event.button !== 0) return;
-          const { point, screen } = position(event);
+          const { point, rawPoint, screen } = position(event);
+          const drawPoint = allowOutsideImage ? rawPoint : point;
           event.currentTarget.setPointerCapture(event.pointerId);
           drag.current = { x: screen.x, y: screen.y, points: [] };
-          if (point) addPoint(point);
+          if (drawPoint) addPoint(drawPoint);
         }}
         onPointerMove={(event) => {
           if (profileResize.onPointerMove(event)) return;
           if (cake && axisGesture?.move(event)) return;
-          const { point, screen } = position(event);
+          const { point, rawPoint, screen } = position(event);
+          const drawPoint = allowOutsideImage ? rawPoint : point;
           setCursor(screen);
+          onDrawHover?.(drawPoint);
           if (point) {
             const x = Math.floor(point.x / raster.step),
               y = Math.floor(point.y / raster.step);
@@ -1224,18 +1311,22 @@ export function RasterView({
           } else onHover?.(null);
           if (roiInteraction.onPointerMove(event)) return;
           navigation.onPointerMove(event);
-          if (drag.current && point) addPoint(point);
+          if (drag.current && drawPoint) addPoint(drawPoint);
         }}
         onPointerUp={(event) => {
           if (cake && axisGesture?.finish(event)) return;
           if (roiInteraction.onPointerUp(event)) return;
           const result =
             profileResize.onPointerUp(event) ?? navigation.onPointerUp(event);
-          const { point } = position(event);
-          if (result === "click" && point && !busy) {
-            if (painting) onStroke?.([[point.x, point.y]], tool === "erase");
-            else if (tool === "pick") onPick?.(point);
-            else {
+          const { point, rawPoint } = position(event);
+          const drawPoint = allowOutsideImage ? rawPoint : point;
+          if (result === "click" && !busy) {
+            if (painting) {
+              if (drawPoint)
+                onStroke?.([[drawPoint.x, drawPoint.y]], tool === "erase");
+            } else if (tool === "pick") {
+              if (drawPoint) onPick?.(drawPoint);
+            } else if (point) {
               const value =
                 data[
                   Math.floor(point.y / raster.step) * raster.width +
@@ -1249,7 +1340,7 @@ export function RasterView({
               });
             }
           }
-          if (drag.current && point) addPoint(point);
+          if (drag.current && drawPoint) addPoint(drawPoint);
           const points = drag.current?.points;
           drag.current = null;
           if (event.currentTarget.hasPointerCapture(event.pointerId))
@@ -1272,6 +1363,7 @@ export function RasterView({
         onPointerLeave={() => {
           profileResize.onPointerLeave();
           setCursor(null);
+          onDrawHover?.(null);
           onHover?.(null);
         }}
       />
@@ -1280,7 +1372,7 @@ export function RasterView({
           mode={zoomMode}
           onChange={onZoomMode}
           left={left}
-          bottom={bottom}
+          bottom={showCakeAzimuthAxis ? bottom : 24}
           label="Cake"
         />
       )}

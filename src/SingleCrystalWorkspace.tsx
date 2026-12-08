@@ -19,6 +19,7 @@ import {
 } from "./RotationAxisDiagram";
 import { SingleCrystalPanelDivider } from "./SingleCrystalPanelDivider";
 import { SingleCrystalModeIcon } from "./ModeIcons";
+import { EmptyPlot } from "./EmptyPlot";
 import { Button, Input, Select } from "./ui";
 import { RasterView, type RasterMarker } from "./RasterView";
 import { ImageIntensity } from "./ImageIntensity";
@@ -145,6 +146,7 @@ export function SingleCrystalWorkspace({
   onDraftDirty: (dirty: boolean) => void;
 }) {
   const [plotViews] = useState(createPlotViews);
+  const [resetKey, setResetKey] = useState(0);
   const viewport = useMemo(
     () =>
       detectorViewport(
@@ -532,12 +534,21 @@ export function SingleCrystalWorkspace({
   useEffect(() => {
     if (!active) return;
     const key = (e: KeyboardEvent) => {
-      const target = e.target as HTMLElement;
+      const target =
+        e.target instanceof Element ? e.target : document.body;
       if (
-        target.closest('input,select,textarea,[contenteditable="true"],dialog')
+        target.closest(
+          'input,select,textarea,[contenteditable="true"],dialog,[role="dialog"],[role="listbox"],[role="menu"]',
+        )
       )
         return;
-      if (!ready || !frames || e.metaKey || e.ctrlKey || e.altKey) return;
+      if (e.defaultPrevented || e.metaKey || e.ctrlKey || e.altKey) return;
+      if (!e.shiftKey && e.key.toLowerCase() === "f") {
+        plotViews.detector.current = null;
+        setResetKey((k) => k + 1);
+        return;
+      }
+      if (!ready || !frames) return;
       if (e.key === "PageUp" || e.key === "PageDown") {
         e.preventDefault();
         changeFrame(frameCursor.current + (e.key === "PageDown" ? 1 : -1));
@@ -545,7 +556,7 @@ export function SingleCrystalWorkspace({
     };
     window.addEventListener("keydown", key);
     return () => window.removeEventListener("keydown", key);
-  }, [active, ready, frames, data]);
+  }, [active, ready, frames, data, plotViews]);
   // Plain number boxes change by typing only: the wheel must not step a
   // focused one (and `data-no-wheel-steps` keeps the global wheel stepping
   // away from unfocused ones). Spin boxes step themselves (CommitNumberField).
@@ -1163,6 +1174,7 @@ export function SingleCrystalWorkspace({
             <RasterView
               raster={frame}
               viewport={viewport}
+              resetKey={resetKey}
               limits={limits}
               log={log}
               palette={palette}
@@ -1202,13 +1214,18 @@ export function SingleCrystalWorkspace({
             />
           </div>
         ) : (
-          <div className="sc-empty">
-            <SingleCrystalModeIcon size={42} />
-            <Button variant="primary" disabled={!ready} onClick={openSeries}>
-              <FolderOpen size={16} />
-              Open series…
-            </Button>
-          </div>
+          <EmptyPlot
+            className="sc-empty"
+            icon={<SingleCrystalModeIcon size={28} />}
+            title="Open a rotation series"
+            description="Open a single-crystal rotation scan to browse frames and index spots."
+            actions={
+              <Button variant="primary" disabled={!ready} onClick={openSeries}>
+                <FolderOpen size={15} />
+                Open series…
+              </Button>
+            }
+          />
         )}
         {!!frames && data && (
           <div className="sc-framebar" aria-label="Rotation frame navigation">

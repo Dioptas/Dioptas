@@ -2,6 +2,7 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import {
+  copyFile,
   mkdir,
   mkdtemp,
   readFile,
@@ -30,6 +31,16 @@ let hidden = false,
   child;
 const logs = [];
 try {
+  const uiOutput = path.join(temporary, "ui");
+  const fixtures = path.join(uiOutput, "fixtures");
+  await mkdir(fixtures, { recursive: true });
+  for (const [source, name] of [
+    ["tests/data/CeO2_Pilatus1M.tif", "CeO2_Pilatus1M.tif"],
+    ["tests/data/CeO2_Pilatus1M.poni", "CeO2_Pilatus1M.poni"],
+    ["tests/data/jcpds/mo.jcpds", "mo.jcpds"],
+  ]) {
+    await copyFile(path.join(originalRoot, source), path.join(fixtures, name));
+  }
   // The caller also leaves the checkout before launching this process, so no
   // current-directory handle prevents temporarily hiding the build-time path.
   process.chdir(temporary);
@@ -46,9 +57,11 @@ try {
     return result;
   };
   assert.equal((await call("__host__")).runtime, "rust");
-  await call("example");
+  await call("open_image", {
+    path: path.join(fixtures, "CeO2_Pilatus1M.tif"),
+  });
   await call("open_calibration", {
-    path: path.join(installation, "dioptas/examples/CeO2_Pilatus1M.poni"),
+    path: path.join(fixtures, "CeO2_Pilatus1M.poni"),
   });
   await call("integration_settings", {
     bins: 128,
@@ -83,8 +96,6 @@ try {
   await native.close();
   native = undefined;
 
-  const uiOutput = path.join(temporary, "ui");
-  await mkdir(uiOutput);
   const env = { ...process.env };
   for (const key of Object.keys(env))
     if (
@@ -102,7 +113,7 @@ try {
   });
   child = spawn(
     path.join(installation, "dioptas-desktop.exe"),
-    ["--example", "--standalone-smoke"],
+    ["--standalone-smoke"],
     {
       cwd: temporary,
       env,

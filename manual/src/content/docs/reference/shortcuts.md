@@ -17,6 +17,7 @@ The same list is available in the application under **Settings → Keyboard shor
 | --- | --- |
 | Open image(s). In Integration this uses the selected batch mode | ⌘ / Ctrl + O |
 | Save project. In Mask mode: save the mask file | ⌘ / Ctrl + S |
+| Save project as | ⌘ / Ctrl + Shift + S |
 | Previous / next image file, in Calibration and Integration | Page Up / Page Down (Mac: Fn + ↑ / ↓) |
 | Undo the latest scientific edit, shared across modes | ⌘ / Ctrl + Z |
 | Redo | ⌘ / Ctrl + Shift + Z, or Ctrl + Y |

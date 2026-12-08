@@ -100,7 +100,6 @@ fn first_load_uses_metadata_but_respects_custom_and_reports_ambiguous_shapes() {
         }
     }
     let mut s = Session::new(root());
-    call(&mut s, "example", json!({}));
 
     let r = call(
         &mut s,

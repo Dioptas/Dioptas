@@ -1,3 +1,4 @@
+import { isTauri } from "@tauri-apps/api/core";
 import { Button, Input, Portal } from "./ui";
 import { TabList } from "./TabList";
 import { Dialog, DialogHeader } from "./Dialog";
@@ -825,13 +826,21 @@ export function PhaseDatabase({
                 <Button
                   disabled={!ready}
                   title="View the selected record in Peritheos"
-                  onClick={() =>
+                  onClick={() => {
+                    if (!isTauri()) {
+                      window.open(
+                        record.recordUrl,
+                        "_blank",
+                        "noopener,noreferrer",
+                      );
+                      return;
+                    }
                     void run(
                       "integration_phase_documentation",
                       { material_id: material.id, reference, kind: "record" },
                       "Opening Peritheos record…",
-                    )
-                  }
+                    );
+                  }}
                 >
                   Peritheos ↗
                 </Button>
@@ -840,13 +849,21 @@ export function PhaseDatabase({
                 <Button
                   disabled={!ready}
                   title="Open the selected record’s reconstruction report"
-                  onClick={() =>
+                  onClick={() => {
+                    if (!isTauri()) {
+                      window.open(
+                        record.reportUrl,
+                        "_blank",
+                        "noopener,noreferrer",
+                      );
+                      return;
+                    }
                     void run(
                       "integration_phase_documentation",
                       { material_id: material.id, reference, kind: "report" },
                       "Opening reconstruction report…",
-                    )
-                  }
+                    );
+                  }}
                 >
                   Reconstruction report ↗
                 </Button>

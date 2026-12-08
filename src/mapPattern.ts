@@ -30,6 +30,10 @@ export function mapPatternInUnit(
       ...curve,
       ...samples(curve),
     })),
+    combinationCurves: pattern.combinationCurves?.map((curve) => ({
+      ...curve,
+      ...samples(curve),
+    })),
     phaseLines: pattern.phaseLines?.flatMap((line) => {
       const x = xValue(line.x);
       return x != null && Number.isFinite(x) ? [{ ...line, x }] : [];

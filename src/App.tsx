@@ -17,11 +17,13 @@ import {
 import type { ScheduledRun, ScheduledRunInvocation } from "./workspaceCommands";
 import { forwardInvoke } from "./commandDispatch";
 import { handleCommandResponse } from "./commandResponse";
+import { prepareDetectorImage } from "./prepareDetectorImage";
 import { useResponseSnapshot } from "./useResponseSnapshot";
 import { clickContext } from "./responseSnapshot";
 import { applyWorkspaceResponse } from "./workspaceResponse";
 import { CommandCoordinator, commandPolicy } from "./commandCoordinator";
 import { Hdf5SourceDialog } from "./Hdf5SourceDialog";
+import { TabList } from "./TabList";
 import type { Hdf5SourceRequest } from "./types";
 import { useCakeProfileNavigation } from "./useCakeProfileNavigation";
 import { useCakeRadialAxis } from "./useCakeRadialAxis";
@@ -74,11 +76,11 @@ import { HistoryControls } from "./HistoryControls";
 import { useGeometryDraft } from "./geometryDraft";
 import { useWorkflowNotice } from "./useWorkflowNotice";
 import { scientificValue } from "./ScientificNumberInput";
+import { AppFooter } from "./AppFooter";
+import { useWorkspaceShortcuts } from "./useWorkspaceShortcuts";
 import {
-  scientificHistoryCommand,
-  scientificHistoryAction,
   isScientificHistoryCommand,
-  canTraverseScientificHistory,
+  scientificHistoryAction,
 } from "./historyLabels";
 import {
   useIntegrationSettingsDraft,
@@ -86,9 +88,11 @@ import {
 } from "./IntegrationSettings";
 import { GeometryProvenance } from "./GeometryProvenance";
 import { BackendStatusMessage } from "./BackendStatusMessage";
+import { LayoutDivider } from "./LayoutDivider";
 import {
   layoutKeys,
   readLayoutFlag,
+  readLayoutNumber,
   saveLayoutValue,
 } from "./layoutPreferences";
 import { useNativePhaseEditorSync } from "./phaseEditorWindow";
@@ -99,20 +103,30 @@ import {
   useMemo,
   useRef,
   useState,
+  type CSSProperties,
 } from "react";
 import {
   RotateCcw,
   ArrowUpRight,
   FileImage,
+  FilePlus2,
   FolderOpen,
   Layers,
-  LoaderCircle,
-  Plus,
   Save,
+  SaveAll,
   Settings,
-  Sparkles,
 } from "lucide-react";
+import { isMacPlatform, shortcutKeyLabel } from "./shortcutKeys";
+import { isTauri } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
 import { connect, updateWindowTitle } from "./bridge";
+import {
+  isEuxfelEnabled,
+  registerEuxfelErrorReporter,
+  registerEuxfelExecutor,
+  registerEuxfelLocalFileOpener,
+  registerEuxfelRefresh,
+} from "./webTransport";
 import { recordAction } from "./errorReporting";
 import { SettingsWorkspace } from "./SettingsWorkspace";
 import { AppUpdateNotice } from "./AppUpdateNotice";
@@ -120,6 +134,7 @@ import { useAppUpdate } from "./useAppUpdate";
 import { useProcessingWorkerPreference } from "./ProcessingWorkerSettings";
 import { useCustomCommands } from "./customCommands";
 import { CustomCommandButtons } from "./CustomCommandButtons";
+import { useGlassureBridge } from "./useGlassureBridge";
 import "./sharedFooter.css";
 import {
   usePlotReadout,
@@ -127,8 +142,6 @@ import {
   type PlotReading,
 } from "./plotReadout";
 import {
-  ReadingFields,
-  sourceLabel,
   patternReading,
   detectorReading,
   cakeReading,
@@ -200,9 +213,18 @@ import {
   GeometryEditor,
   ManualGeometryDialog,
 } from "./CalibrationExtras";
+import { DistortionDialog } from "./DistortionDialog";
 import type { RingOverlay } from "./types";
 import type { ZoomMode } from "./usePlotNavigation";
+import { EmptyPlot } from "./EmptyPlot";
 import { LoadCalibrationButton } from "./LoadCalibrationButton";
+
+const VALIDATION_PATTERN_DEFAULT = 40;
+const VALIDATION_PATTERN_MIN = 20;
+const VALIDATION_PATTERN_MAX = 70;
+const VALIDATION_DIVIDER_HEIGHT = 8;
+const VALIDATION_TOP_MIN_PX = 180;
+const VALIDATION_PATTERN_MIN_PX = 160;
 
 export default function App() {
   const responseSnapshot = useResponseSnapshot();
@@ -254,6 +276,8 @@ export default function App() {
     null,
   );
   const [inspectBackground, setInspectBackground] = useState(false);
+  const [showCombinationContributions, setShowCombinationContributions] =
+    useState(false);
   const [cakeShift, setCakeShift] = useState(0);
   const [correctedImage, setCorrectedImage] = useState(true);
   const correctedImageRef = useRef(true);
@@ -262,6 +286,22 @@ export default function App() {
   const [phaseGuides, setPhaseGuides] = useState<RingOverlay[]>([]);
   const phaseGuideRevision = useRef<number | null>(null);
   const [calibrationStep, setCalibrationStep] = useState(0);
+  const [wavelengthHint, setWavelengthHint] = useState<NonNullable<
+    import("./types").Response["wavelengthHint"]
+  > | null>(null);
+  const [distortionOpen, setDistortionOpen] = useState(false);
+  const [distortionPreview, setDistortionPreview] = useState<
+    import("./types").DistortionPreview | null
+  >(null);
+  const [autoMaskUndoAvailable, setAutoMaskUndoAvailable] = useState(false);
+  const [manualSection, setManualSection] = useState<"peaks" | "parameters">(
+    "peaks",
+  );
+  useEffect(() => {
+    if (calibrationStep === 1 && state && !state.calibrated) {
+      setCalibrationStep(0);
+    }
+  }, [calibrationStep, state?.calibrated]);
   const [validationConvention, setValidationConvention] = useState<
     "pyfai" | "fit2d"
   >(() => {
@@ -341,6 +381,56 @@ export default function App() {
     "calibration" | "integration" | "mask" | "map" | "scxrd"
   >(() =>
     readLayoutFlag(layoutKeys.batchOpen) ? "integration" : "calibration",
+  );
+  const validationGridRef = useRef<HTMLDivElement>(null);
+  const [preferredValidationPattern, setPreferredValidationPattern] = useState(
+    () =>
+      readLayoutNumber(
+        layoutKeys.validationPatternShare,
+        VALIDATION_PATTERN_DEFAULT,
+        VALIDATION_PATTERN_MIN,
+        VALIDATION_PATTERN_MAX,
+      ),
+  );
+  const [validationGridHeight, setValidationGridHeight] = useState(800);
+  const validationSplitActive =
+    mode === "calibration" && calibrationStep === 1 && !!pattern;
+  useLayoutEffect(() => {
+    const node = validationGridRef.current;
+    if (!validationSplitActive || !node) return;
+    const measure = () =>
+      setValidationGridHeight((old) =>
+        old === node.clientHeight ? old : node.clientHeight,
+      );
+    measure();
+    const observer = new ResizeObserver(measure);
+    observer.observe(node);
+    return () => observer.disconnect();
+  }, [validationSplitActive]);
+  const validationTrackHeight = Math.max(
+    1,
+    validationGridHeight - VALIDATION_DIVIDER_HEIGHT,
+  );
+  const rawValidationMin = Math.max(
+    VALIDATION_PATTERN_MIN,
+    (VALIDATION_PATTERN_MIN_PX / validationTrackHeight) * 100,
+  );
+  const rawValidationMax = Math.min(
+    VALIDATION_PATTERN_MAX,
+    ((validationTrackHeight - VALIDATION_TOP_MIN_PX) / validationTrackHeight) *
+      100,
+  );
+  const validationPatternMin =
+    rawValidationMin <= rawValidationMax
+      ? rawValidationMin
+      : VALIDATION_PATTERN_DEFAULT;
+  const validationPatternMax =
+    rawValidationMin <= rawValidationMax
+      ? rawValidationMax
+      : VALIDATION_PATTERN_DEFAULT;
+  const validationPatternShare = Math.max(
+    validationPatternMin,
+    Math.min(validationPatternMax, preferredValidationPattern),
   );
   useEffect(() => {
     recordAction("Switch mode", { mode }).status = "completed";
@@ -465,11 +555,34 @@ export default function App() {
   const geometryDirty = geometryDraft.dirty;
   const activeGeometryDirty = geometryDraft.changed(validationConvention);
   const activeGeometryValid = geometryDraft.valid(validationConvention);
+  const [cleanRevision, setCleanRevision] = useState<number | null>(null);
+  const [cleanScxrdRevision, setCleanScxrdRevision] = useState(0);
+  useEffect(() => {
+    if (state !== null && cleanRevision === null) {
+      setCleanRevision(state.revision);
+    }
+  }, [state, cleanRevision]);
+  const projectDirty =
+    (state !== null &&
+      cleanRevision !== null &&
+      state.revision !== cleanRevision) ||
+    (scxrd !== null && scxrd.revision !== cleanScxrdRevision);
   const draftReplacement = useDraftReplacement({
     geometry: geometryDirty,
     fit: fitEditor.dirty,
     integration: integrationDraft.dirty,
+    appliedWork: projectDirty,
   });
+  const guardedAppUpdate = useMemo(
+    () => ({
+      ...appUpdate,
+      apply: () => {
+        if (draftReplacement.request("restart_update", appUpdate.apply)) return;
+        appUpdate.apply();
+      },
+    }),
+    [appUpdate, draftReplacement.request],
+  );
   const pendingOptionDrafts = useRef(false);
   pendingOptionDrafts.current =
     geometryDirty || fitEditor.dirty || integrationDraft.dirty;
@@ -491,16 +604,16 @@ export default function App() {
   const [busy, setBusy] = useState("Connecting to Dioptas…"),
     [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useWorkflowNotice();
-  const canPick = !!state?.hasImage && !setupDirty && !geometryDirty;
+  const canSwitchToPick = !!state?.hasImage && !setupDirty && !geometryDirty;
+  const canPick = calibrationStep === 2 && canSwitchToPick;
   const tool: Tool =
     mode === "calibration" && pickingEnabled && canPick ? "pick" : "pan";
   // Calibration validation shows the image, cake and pattern together; clicks
   // there mark the same linked green position as in Integration.
   const linkedClicks =
-    mode === "integration" || (mode === "calibration" && calibrationStep === 3);
-  // With Pick peaks on, image clicks only pick, even while drafts block picking.
-  const detectorInspects =
-    linkedClicks && !(mode === "calibration" && pickingEnabled);
+    mode === "integration" || (mode === "calibration" && calibrationStep === 1);
+  // Picking is only active in Manual; Validate clicks always inspect.
+  const detectorInspects = linkedClicks;
   const [logImage, setLogImage] = useState(false),
     [logPattern, setLogPattern] = useState(false);
   const [palette, setPalette] = useState<Palette>("grey");
@@ -547,7 +660,7 @@ export default function App() {
     setCakePalette,
     setCakePreferences,
   });
-  const multipleImages = mode === "integration" || calibrationStep === 3;
+  const multipleImages = mode === "integration" || calibrationStep === 1;
   const detectorDisplay = useRef({ name: "detector", filterGaps: true });
   detectorDisplay.current = {
     name:
@@ -694,7 +807,9 @@ export default function App() {
       );
       const batchAction =
         command.startsWith("batch_") &&
-        !["batch_levels", "batch_snapshot"].includes(command);
+        !["batch_levels", "batch_snapshot", "batch_glassure_profiles"].includes(
+          command,
+        );
       const commandMode = batchAction ? "integration" : activeMode.current;
       const policy = commandPolicy({
         action: command,
@@ -815,7 +930,101 @@ export default function App() {
                     ),
                   calibrationStep: setCalibrationStep,
                 },
-                success: (result) => notifyScheduledSuccess(call, result),
+                success: (result) => {
+                  if (
+                    command === "estimate_distortion" &&
+                    result.distortionPreview
+                  ) {
+                    setDistortionPreview(result.distortionPreview);
+                  } else if (
+                    [
+                      "open_image",
+                      "open_external_frame",
+                      "new_project",
+                      "open_project",
+                      "reset_calibration",
+                      "configuration",
+                      "image_transform",
+                      "open_calibration",
+                      "detector_file",
+                      "calibration_setup",
+                    ].includes(command)
+                  ) {
+                    setDistortionPreview(null);
+                  }
+                  if (result.autoMaskNotice) {
+                    setAutoMaskUndoAvailable(true);
+                  } else if (
+                    [
+                      "open_image",
+                      "open_external_frame",
+                      "next_image",
+                      "select_image_source",
+                      "new_project",
+                      "open_project",
+                      "reset_calibration",
+                      "configuration",
+                      "undo_mask",
+                      "redo_mask",
+                      "clear_mask",
+                      "mask_edit",
+                      "mask_stroke",
+                      "mask_file",
+                    ].includes(command)
+                  ) {
+                    setAutoMaskUndoAvailable(false);
+                  }
+                  if (command === "auto_calibrate" && result.wavelengthHint) {
+                    setWavelengthHint(result.wavelengthHint);
+                  } else if (
+                    [
+                      "auto_calibrate",
+                      "calibrate",
+                      "manual_geometry",
+                      "open_calibration",
+                      "reset_calibration",
+                      "calibration_setup",
+                      "configuration",
+                      "open_image",
+                      "open_external_frame",
+                      "new_project",
+                      "open_project",
+                    ].includes(command)
+                  ) {
+                    setWavelengthHint(null);
+                  }
+                  if (
+                    !result.cancelled &&
+                    ["save_project", "open_project", "new_project"].includes(
+                      command,
+                    )
+                  ) {
+                    setCleanRevision(
+                      result.state?.revision ??
+                        currentState.current?.revision ??
+                        null,
+                    );
+                    if (command === "new_project") {
+                      setCleanScxrdRevision(0);
+                      setShowCombinationContributions(false);
+                    } else if (command === "open_project") {
+                      setShowCombinationContributions(false);
+                      if (
+                        Object.prototype.hasOwnProperty.call(result, "scxrd")
+                      ) {
+                        setCleanScxrdRevision(result.scxrd?.revision ?? 0);
+                      }
+                    }
+                  } else if (
+                    !result.cancelled &&
+                    command === "scxrd_file" &&
+                    ((args as { operation?: string })?.operation === "save" ||
+                      (args as { operation?: string })?.operation === "open")
+                  ) {
+                    setCleanScxrdRevision(result.scxrd?.revision ?? 0);
+                  }
+                  notifyScheduledSuccess(call, result);
+                },
               },
             );
           } finally {
@@ -866,12 +1075,153 @@ export default function App() {
           "combination_settings",
           { patterns: false, cakes: false },
           "Disabling configurations…",
-          () => setShowConfigurationControls(false),
+          () => {
+            setShowCombinationContributions(false);
+            setShowConfigurationControls(false);
+          },
         );
-      } else setShowConfigurationControls(show);
+      } else {
+        if (!show) setShowCombinationContributions(false);
+        setShowConfigurationControls(show);
+      }
     },
     [busy, integrationDraft.dirty, run],
   );
+  useEffect(() => {
+    if (!isEuxfelEnabled()) return;
+    registerEuxfelRefresh(() => run("state", {}, "Updating EuXFEL run…"));
+    registerEuxfelLocalFileOpener((path) =>
+      run("open_image", { path }, "Opening image…"),
+    );
+    registerEuxfelErrorReporter((message) => setError(message));
+    registerEuxfelExecutor(async (action, payload) => {
+      const invoke = bridge.current;
+      if (!invoke) {
+        const msg = "Web transport is not connected.";
+        if (action !== "euxfel_poll_latest") setError(msg);
+        return { ok: false, error: msg };
+      }
+      if (action !== "euxfel_poll_latest") setError(null);
+      let raw: Record<string, unknown> | undefined;
+      try {
+        raw = (await (
+          invoke as unknown as (
+            act: string,
+            args: Record<string, unknown>,
+          ) => Promise<Record<string, unknown>>
+        )(action, payload)) as Record<string, unknown> | undefined;
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        if (action !== "euxfel_poll_latest") setError(msg);
+        return { ok: false, error: msg };
+      }
+      if (!raw || raw.ok === false) {
+        const msg =
+          typeof raw?.error === "string"
+            ? raw.error
+            : "EuXFEL command failed.";
+        if (action !== "euxfel_poll_latest") setError(msg);
+        return { ok: false, error: msg };
+      }
+      if (raw.unchanged === true) {
+        return {
+          ok: true,
+          unchanged: true,
+          pendingRun:
+            typeof raw.pendingRun === "number" ? raw.pendingRun : undefined,
+          pendingError:
+            typeof raw.pendingError === "string" ? raw.pendingError : undefined,
+        };
+      }
+      if (raw.cancelled === true) {
+        return { ok: true, unchanged: true };
+      }
+      const nextRev = (raw.state as { revision?: number } | undefined)?.revision;
+      const curRev = currentState.current?.revision;
+      if (
+        typeof nextRev === "number" &&
+        typeof curRev === "number" &&
+        nextRev < curRev
+      ) {
+        return { ok: true, unchanged: true };
+      }
+      let prepared = raw as unknown as Response;
+      const useRaw =
+        activeMode.current === "integration" && !correctedImageRef.current;
+      const prevRaster = useRaw
+        ? rawImageSource.current
+        : imageSource.current;
+      if (detectorAutoActive.current) {
+        try {
+          const display = detectorDisplay.current;
+          prepared = await prepareDetectorImage(
+            invoke,
+            prepared,
+            prevRaster,
+            readImageAutoLevels(display.name, display.filterGaps),
+            useRaw,
+          );
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          setError(msg);
+          return { ok: false, error: msg };
+        }
+      }
+      // Re-check revision and configuration after awaiting prepareDetectorImage so
+      // a concurrent configuration switch is never overwritten by a stale EuXFEL reply.
+      const latestCurRev = currentState.current?.revision;
+      const nextCfg = prepared.state?.configurationIndex;
+      const latestCfg = currentState.current?.configurationIndex;
+      if (
+        (typeof nextRev === "number" &&
+          typeof latestCurRev === "number" &&
+          nextRev < latestCurRev) ||
+        (typeof nextCfg === "number" &&
+          typeof latestCfg === "number" &&
+          nextCfg !== latestCfg)
+      ) {
+        return { ok: true, unchanged: true };
+      }
+      const nextRaster = useRaw ? prepared.rawImage : prepared.image;
+      const sizeChanged = Boolean(
+        prevRaster &&
+          nextRaster &&
+          (prevRaster.width !== nextRaster.width ||
+            prevRaster.height !== nextRaster.height),
+      );
+      const isFileOpen =
+        action === "open_image" &&
+        typeof payload.path === "string" &&
+        payload.path.length > 0;
+      if (
+        isFileOpen ||
+        action === "euxfel_open_run" ||
+        action === "euxfel_step_run" ||
+        action === "euxfel_open_latest" ||
+        action === "select_image_source"
+      ) {
+        setSelectedPicks((previous) => (previous.length ? [] : previous));
+      }
+      const companionWarnings = (
+        raw.euxfel as { companionWarnings?: unknown } | undefined
+      )?.companionWarnings;
+      if (Array.isArray(companionWarnings) && companionWarnings.length > 0) {
+        setNotice(
+          companionWarnings
+            .filter((w): w is string => typeof w === "string" && w.length > 0)
+            .join(" · "),
+        );
+      }
+      apply(prepared, isFileOpen || sizeChanged, false);
+      return { ok: true };
+    });
+    return () => {
+      registerEuxfelExecutor(null);
+      registerEuxfelLocalFileOpener(null);
+      registerEuxfelErrorReporter(null);
+      registerEuxfelRefresh(null);
+    };
+  }, [run, apply]);
   useEffect(() => {
     if (state?.combination?.patterns || state?.combination?.cakes)
       setShowConfigurationControls(true);
@@ -1063,7 +1413,9 @@ export default function App() {
             : ui.mode,
         );
       if (ui.calibrationStep !== undefined)
-        setCalibrationStep(ui.calibrationStep);
+        setCalibrationStep(
+          ui.calibrationStep === 3 ? 1 : Math.min(2, ui.calibrationStep),
+        );
       if (ui.validationConvention !== undefined)
         setValidationConvention(ui.validationConvention);
       if (ui.integrationDisplay !== undefined)
@@ -1154,187 +1506,167 @@ export default function App() {
       clearInterval(timer);
     };
   }, [busy, quietBackgroundProcessing]);
-  useEffect(() => {
-    function keyboard(event: KeyboardEvent) {
-      const target =
-        event.target instanceof Element ? event.target : document.body;
-      if (settingsOpen) return;
-      if (
-        target.closest(
-          '[role="dialog"], dialog, [role="listbox"], [role="menu"]',
-        ) ||
-        ["INPUT", "SELECT", "TEXTAREA"].includes(target.tagName)
-      )
-        return;
-      // Native controls own their unmodified activation keys.
-      if (target.closest('[contenteditable="true"]')) return;
-      if (
-        !(event.metaKey || event.ctrlKey) &&
-        ["Enter", " "].includes(event.key) &&
-        target.closest('button, a, summary, [role="tab"]')
-      )
-        return;
-      if (event.defaultPrevented) return;
-      const key = event.key.toLowerCase(),
-        mod = event.metaKey || event.ctrlKey;
-      if (mode === "scxrd" && mod && ["s", "o", "z", "y"].includes(key)) {
-        event.preventDefault();
-        if (key === "s" || key === "o")
-          void run(
-            "scxrd_file",
-            { operation: key === "s" ? "save" : "open" },
-            key === "s"
-              ? "Saving single-crystal recipe…"
-              : "Opening single-crystal recipe…",
-          );
-        else if (!scxrdDraftDirty)
-          void run(
-            "scxrd_edit",
-            { operation: key === "y" || event.shiftKey ? "redo" : "undo" },
-            "Restoring single-crystal decision…",
-          );
-        else
-          setNotice(
-            "Apply or reset the single-crystal settings draft before Undo/Redo.",
-          );
-        return;
-      }
-      if (!mod && !event.altKey && event.shiftKey && key === "c") {
-        event.preventDefault();
-        if (!event.repeat)
-          changeConfigurationControls(!showConfigurationControls);
-      } else if (
-        !mod &&
-        !event.altKey &&
-        !event.shiftKey &&
-        ["PageUp", "PageDown"].includes(event.key) &&
-        (mode === "integration" || mode === "calibration") &&
-        currentState.current?.hasImage
-      ) {
-        event.preventDefault();
-        void run(
-          "next_image",
-          {
-            direction: event.key === "PageUp" ? -1 : 1,
-            step: mode === "integration" ? imageFileStep : 1,
-            files_only: true,
-          },
-          "Opening image…",
-        );
-      } else if (mod && key === "o") {
-        event.preventDefault();
-        void run(
-          "open_image",
-          mode === "integration"
-            ? {
-                multiple: true,
-                batch_mode:
-                  currentState.current?.integration.imageBatchMode ??
-                  "integrate",
-              }
-            : {},
-          "Opening image…",
-        );
-      } else if (mod && key === "s") {
-        event.preventDefault();
-        if (mode === "mask") void run("mask_file", { save: true }, "Saving…");
-        else void run("save_project", {}, "Saving…");
-      } else if (mod && key === "z") {
-        event.preventDefault();
-        if (
-          !canTraverseScientificHistory(
-            currentState.current,
-            event.shiftKey,
-            mode,
-          )
-        )
-          return;
-        void run(
-          scientificHistoryCommand(
-            scientificHistoryAction(currentState.current, mode, event.shiftKey),
-            event.shiftKey,
-          ),
-          {},
-          "Restoring previous state…",
-        );
-      } else if (mod && key === "y") {
-        event.preventDefault();
-        if (!canTraverseScientificHistory(currentState.current, true, mode))
-          return;
-        void run(
-          scientificHistoryCommand(
-            scientificHistoryAction(currentState.current, mode, true),
-            true,
-          ),
-          {},
-          "Restoring previous state…",
-        );
-      } else if (mode === "mask") {
-        if (mod) return;
-        if (key === "b") {
-          maskTools.setShape("point");
-          maskTools.setErase(false);
-        }
-        if (key === "e") {
-          maskTools.setShape("point");
-          maskTools.setErase(true);
-        }
-        if (key === "v") maskTools.setShape("navigate");
-        if (key === "f") {
-          plotViews.detector.current = null;
-          setResetKey((k) => k + 1);
-        }
-        return;
-      } else if (mod) return;
-      else if (key === "b" || key === "e") {
-        setMode("mask");
-        maskTools.setShape("point");
-        maskTools.setErase(key === "e");
-      } else if (key === "p" && canPick) {
-        setMode("calibration");
-        setPickingEnabled(true);
-      } else if (key === "f") {
-        if (mode === "map") {
-          mapPlotViews.detector.current = null;
-          setMapResetKey((k) => k + 1);
-        } else {
-          plotViews.detector.current = null;
-          setResetKey((k) => k + 1);
-        }
-      } else if (
-        (event.key === "Delete" || event.key === "Backspace") &&
-        mode === "calibration" &&
-        selectedPicks.length
-      ) {
-        event.preventDefault();
-        void run("remove_picks", { indices: selectedPicks });
-        setSelectedPicks([]);
-      } else if (
-        (mode === "integration" || mode === "calibration") &&
-        event.key === "Enter" &&
-        state?.hasImage &&
-        state.calibrated
-      )
-        void run("integrate", {}, "Integrating image and cake…");
-    }
-    window.addEventListener("keydown", keyboard);
-    return () => window.removeEventListener("keydown", keyboard);
-  }, [
+  useWorkspaceShortcuts({
     run,
-    state?.hasImage,
-    state?.calibrated,
-    state?.calibration.setupConfirmed,
-    setupDirty,
-    canPick,
+    currentState,
+    hasSeries: Boolean(map || batch),
+    canPick: canSwitchToPick,
     mode,
+    setMode,
+    onPickShortcut: () => {
+      setMode("calibration");
+      setCalibrationStep(2);
+      setManualSection("peaks");
+      setPickingEnabled(true);
+    },
+    setPickingEnabled,
     selectedPicks,
+    setSelectedPicks,
     maskTools,
+    plotViews,
+    mapPlotViews,
+    setResetKey,
+    setMapResetKey,
     settingsOpen,
     changeConfigurationControls,
     showConfigurationControls,
     scxrdDraftDirty,
+    setNotice,
     imageFileStep,
-  ]);
+  });
+  const checkUpdatesNow = appUpdate.checkNow;
+  const menuContext = useRef({
+    ready: !!state && !busy,
+    hasSeries: !!map || !!batch,
+    scxrdFrames: !!scxrd?.frames,
+    flipud: maskTools.flipud,
+  });
+  menuContext.current = {
+    ready: !!state && !busy,
+    hasSeries: !!map || !!batch,
+    scxrdFrames: !!scxrd?.frames,
+    flipud: maskTools.flipud,
+  };
+  useEffect(() => {
+    if (!isTauri()) return;
+    let active = true;
+    const unlisten = listen<string>("dioptas-menu-action", (event) => {
+      if (!active) return;
+      if (document.querySelector('dialog[open], [role="dialog"]')) return;
+      const action = event.payload;
+      if (action === "settings") {
+        toggleSettings();
+        return;
+      }
+      if (action === "shortcuts") {
+        setSettingsSection(3);
+        setSettingsOpen(true);
+        return;
+      }
+      if (action === "check-updates") {
+        setSettingsSection(0);
+        setSettingsOpen(true);
+        checkUpdatesNow();
+        return;
+      }
+      const ctx = menuContext.current;
+      if (!ctx.ready) return;
+      setSettingsOpen(false);
+      const s = currentState.current;
+      const curMode = activeMode.current;
+      if (action === "new-project") {
+        if (
+          curMode !== "scxrd" &&
+          (s?.configurationLabels ||
+            s?.hasImage ||
+            s?.projectPath ||
+            ctx.hasSeries)
+        ) {
+          void run("new_project", {}, "Starting new workspace…");
+        }
+      } else if (action === "open-image") {
+        if (curMode === "scxrd") {
+          void run(
+            "scxrd_file",
+            { operation: "open" },
+            "Opening single-crystal recipe…",
+          );
+        } else {
+          void run(
+            "open_image",
+            curMode === "integration"
+              ? {
+                  multiple: true,
+                  batch_mode: s?.integration.imageBatchMode ?? "integrate",
+                }
+              : {},
+            "Opening image…",
+          );
+        }
+      } else if (action === "open-project") {
+        if (curMode === "scxrd") {
+          void run(
+            "scxrd_file",
+            { operation: "open" },
+            "Opening single-crystal recipe…",
+          );
+        } else {
+          void run("open_project", {}, "Opening project…");
+        }
+      } else if (action === "save") {
+        if (curMode === "scxrd") {
+          if (ctx.scxrdFrames)
+            void run(
+              "scxrd_file",
+              { operation: "save" },
+              "Saving single-crystal recipe…",
+            );
+        } else if (curMode === "mask") {
+          if (s?.hasImage)
+            void run(
+              "mask_file",
+              { save: true, flipud: ctx.flipud },
+              "Saving…",
+            );
+        } else if (s?.projectPath) {
+          void run("save_project", { path: s.projectPath }, "Saving project…");
+        } else if (s?.configurationLabels || s?.hasImage || ctx.hasSeries) {
+          void run("save_project", {}, "Saving project…");
+        }
+      } else if (action === "save-as") {
+        if (
+          curMode !== "scxrd" &&
+          (s?.configurationLabels ||
+            s?.hasImage ||
+            s?.projectPath ||
+            ctx.hasSeries)
+        ) {
+          const projectPath = s?.projectPath ?? null;
+          const sep = projectPath
+            ? Math.max(
+                projectPath.lastIndexOf("/"),
+                projectPath.lastIndexOf("\\"),
+              )
+            : -1;
+          const directory =
+            projectPath && sep > 0 ? projectPath.slice(0, sep) : undefined;
+          const suggested_name = s?.projectName ?? undefined;
+          void run(
+            "save_project",
+            {
+              ...(suggested_name ? { suggested_name } : {}),
+              ...(directory ? { directory } : {}),
+            },
+            "Saving project…",
+          );
+        }
+      }
+    });
+    return () => {
+      active = false;
+      void unlisten.then((stop) => stop());
+    };
+  }, [checkUpdatesNow, run, toggleSettings]);
   const onPatternHover = useCallback(
     (point: PatternHover | null) => {
       reportPlot(
@@ -1523,7 +1855,24 @@ export default function App() {
           }
         : null;
 
+  const requestGlassure = useCallback<CommandRequestReader>(
+    <const A extends CommandInvocation>(...call: CheckedInvocation<A>) => {
+      if (!bridge.current) return Promise.resolve(undefined);
+      return forwardInvoke(bridge.current, call);
+    },
+    [],
+  );
+
   const ready = !!state && !busy;
+  const glassure = useGlassureBridge({
+    state,
+    pattern,
+    ready,
+    hasPattern: Boolean(pattern),
+    request: requestGlassure,
+    onNotice: setNotice,
+    onError: setError,
+  });
   useIntegrationSettingsAutoApply(
     integrationDraft,
     ready,
@@ -1587,6 +1936,9 @@ export default function App() {
     request: async <const A extends CommandInvocation>(
       ...call: CheckedInvocation<A>
     ) => (bridge.current ? forwardInvoke(bridge.current, call) : undefined),
+    cancel: async () => {
+      await bridge.current?.("cancel_refinement");
+    },
     status: {
       clicked: clickPositionReading,
       ready,
@@ -1781,6 +2133,10 @@ export default function App() {
         : pattern,
     [pattern, inspectedOriginal],
   );
+  const showContributions =
+    mode === "integration" &&
+    showCombinationContributions &&
+    !!state?.combination?.patterns;
   const displayedCurves = useMemo(
     () =>
       mode === "integration"
@@ -1794,15 +2150,24 @@ export default function App() {
                   inspectedOriginal ? 1 : 0,
                 )
               : []),
+            ...(showContributions
+              ? (pattern?.combinationCurves ?? []).map((curve) => ({
+                  ...curve,
+                  foreground: true,
+                  dashed: true,
+                }))
+              : []),
           ]
         : undefined,
     [
       mode,
       pattern?.curves,
       pattern?.backgroundCurves,
+      pattern?.combinationCurves,
       selectedOverlayIndex,
       !!inspectedBackground,
       !!inspectedOriginal,
+      showContributions,
     ],
   );
   const patternPlot = displayedPattern
@@ -1825,7 +2190,10 @@ export default function App() {
         curves: displayedCurves,
         referenceLines:
           mode === "integration" ? pattern?.phaseLines : undefined,
-        legendCurves: pattern?.curves ?? [],
+        legendCurves: [
+          ...(pattern?.curves ?? []),
+          ...(showContributions ? (pattern?.combinationCurves ?? []) : []),
+        ],
         showLegend: mode === "integration",
         linked: shownLinked,
         localPatternClick: linkedClicks ? localPatternClick : undefined,
@@ -1963,6 +2331,24 @@ export default function App() {
       fitDraft.parameters.wavelength?.value > 0 &&
       Number.isFinite(fitDraft.polarization) &&
       Math.abs(fitDraft.polarization) <= 1);
+  const autoCalibrateReady =
+    ready &&
+    !!state?.hasImage &&
+    !setupDirty &&
+    !advancedDirty &&
+    !geometryDirty &&
+    validFitDraft;
+  const autoCalibrateBlocker = !state?.hasImage
+    ? "Open a calibrant image first."
+    : geometryDirty
+      ? "Apply geometry changes on Validate before auto-calibrating."
+      : setupDirty
+        ? "Finish entering valid detector pixel sizes on Calibrate."
+        : advancedDirty
+          ? "Finish entering valid refinement options."
+          : !validFitDraft
+            ? "Enter valid fit parameters."
+            : "";
   const fitReady =
     ready &&
     (!!fitDraft || !!state?.calibration.setupConfirmed) &&
@@ -1981,7 +2367,7 @@ export default function App() {
   const fitBlocker = geometryDirty
     ? "Apply geometry changes on Validate before fitting."
     : setupDirty
-      ? "Finish entering valid detector pixel sizes on Image."
+      ? "Finish entering valid detector pixel sizes on Calibrate."
       : advancedDirty
         ? "Finish entering valid refinement options."
         : !validFitDraft
@@ -2011,23 +2397,22 @@ export default function App() {
         (mode === "calibration" && calibrationStep === 2 && !fitReady
           ? fitBlocker
           : null) ||
-        (mode === "calibration" && calibrationStep === 3 && geometryDirty
+        (mode === "calibration" && calibrationStep === 1 && geometryDirty
           ? "Apply geometry changes before refining or saving."
           : null) ||
         (mode === "calibration"
           ? !state?.hasImage
             ? "Open a calibrant image to begin."
             : [
-                "Check detector settings. Pick peaks on the image or open another tab.",
-                pickingEnabled
-                  ? `Pick ring ${ring}. ${state.calibration.workflow.autoIncrement ? "Ring number increases after each pick." : "Ring number stays fixed."}`
-                  : "Picking is off. Move over the plots to inspect coordinates and intensity.",
-                "Check fit parameters, then calibrate the detector.",
+                "Check calibrant, pixel sizes, and wavelength, then click Auto-calibrate.",
                 state.calibration.fitDirty
                   ? "Ring selections changed. Calibrate or refine the geometry before saving."
                   : state.calibration.rmsDegrees != null
                     ? "Inspect fitted ring alignment and RMS, then save .poni."
                     : "Inspect ring overlays. This geometry has no fitted peak residual.",
+                pickingEnabled
+                  ? `Pick ring ${ring}. ${state.calibration.workflow.autoIncrement ? "Ring number increases after each pick." : "Ring number stays fixed."}`
+                  : "Picking is off. Move over the plots to inspect coordinates and intensity.",
               ][calibrationStep]
           : mode === "map"
             ? map
@@ -2041,7 +2426,9 @@ export default function App() {
               ? `${shapeHelp[maskTools.shape]} · ${number(state?.maskedPixels ?? 0, 0)} masked`
               : canIntegrate
                 ? "Ready"
-                : "Load a calibration to integrate this image."));
+                : state?.hasImage
+                  ? "Load a calibration to integrate this image."
+                  : "Open a detector image to begin."));
   const statusMessage =
     mode === "scxrd"
       ? error ||
@@ -2059,7 +2446,8 @@ export default function App() {
   const batchWindow = useBatchWindow({
     batch,
     run,
-    request: requestMap,
+    request: requestGlassure,
+    sendBatchToGlassure: glassure.sendBatch,
     status: {
       clicked: clickPositionReading,
       position: linked
@@ -2070,6 +2458,10 @@ export default function App() {
       largeText,
       error,
       revision: state?.revision,
+      glassure: {
+        available: glassure.available,
+        supportsBatch: glassure.supportsBatch,
+      },
       progress: progress
         ? {
             running: progress.running,
@@ -2318,78 +2710,137 @@ export default function App() {
                   {state.projectName}
                 </div>
               )}
-              <Button
-                className="workspace-nav project-action"
-                aria-label={
-                  mode === "scxrd"
-                    ? "Open single-crystal recipe"
-                    : "Open project"
-                }
-                title={
-                  mode === "scxrd"
-                    ? "Open single-crystal recipe · ⌘/Ctrl+O"
-                    : "Open project"
-                }
-                disabled={!ready}
-                onClick={() =>
-                  mode === "scxrd"
-                    ? run(
-                        "scxrd_file",
-                        { operation: "open" },
-                        "Opening single-crystal recipe…",
-                      )
-                    : run("open_project", {}, "Opening project…")
-                }
-              >
-                <FolderOpen size={20} />
-              </Button>
-              <Button
-                className="workspace-nav project-action"
-                aria-label={
-                  mode === "scxrd"
-                    ? "Save single-crystal recipe"
-                    : "Save project"
-                }
-                disabled={
-                  !ready ||
-                  (mode === "scxrd"
-                    ? !scxrd?.frames
-                    : !state?.configurationLabels &&
-                      !state?.hasImage &&
-                      !map &&
-                      !batch)
-                }
-                onClick={() =>
-                  mode === "scxrd"
-                    ? run(
+              <div className="navigation-project-grid">
+                {mode !== "scxrd" && (
+                  <Button
+                    className="workspace-nav project-action"
+                    aria-label="New project"
+                    title="New project (clear workspace)"
+                    disabled={
+                      !ready ||
+                      (!state?.configurationLabels &&
+                        !state?.hasImage &&
+                        !state?.projectPath &&
+                        !map &&
+                        !batch)
+                    }
+                    onClick={() =>
+                      run("new_project", {}, "Starting new workspace…")
+                    }
+                  >
+                    <FilePlus2 size={18} />
+                  </Button>
+                )}
+                <Button
+                  className="workspace-nav project-action"
+                  aria-label={
+                    mode === "scxrd"
+                      ? "Open single-crystal recipe"
+                      : "Open project"
+                  }
+                  title={
+                    mode === "scxrd"
+                      ? `Open single-crystal recipe · ${shortcutKeyLabel("Mod+O", isMacPlatform())}`
+                      : "Open project"
+                  }
+                  disabled={!ready}
+                  onClick={() =>
+                    mode === "scxrd"
+                      ? run(
+                          "scxrd_file",
+                          { operation: "open" },
+                          "Opening single-crystal recipe…",
+                        )
+                      : run("open_project", {}, "Opening project…")
+                  }
+                >
+                  <FolderOpen size={18} />
+                </Button>
+                <Button
+                  className="workspace-nav project-action"
+                  aria-label={
+                    mode === "scxrd"
+                      ? "Save single-crystal recipe"
+                      : "Save project"
+                  }
+                  disabled={
+                    !ready ||
+                    (mode === "scxrd"
+                      ? !scxrd?.frames
+                      : !state?.configurationLabels &&
+                        !state?.hasImage &&
+                        !map &&
+                        !batch)
+                  }
+                  onClick={() => {
+                    if (mode === "scxrd") {
+                      void run(
                         "scxrd_file",
                         { operation: "save" },
                         "Saving single-crystal recipe…",
-                      )
-                    : run("save_project", {}, "Saving project…")
-                }
-                aria-description={
-                  geometryDirty || fitEditor.dirty || integrationDraft.dirty
-                    ? "Projects save applied options. Unapplied option drafts remain in this session."
-                    : undefined
-                }
-                title={
-                  mode === "scxrd"
-                    ? "Save single-crystal recipe · ⌘/Ctrl+S"
-                    : `${state?.projectName ? `Save ${state.projectName}` : "Save project"} · ⌘/Ctrl+S${geometryDirty || fitEditor.dirty || integrationDraft.dirty ? " · Saves applied options; unapplied drafts stay in this session" : ""}`
-                }
-              >
-                <Save size={20} />
-              </Button>
+                      );
+                    } else if (state?.projectPath) {
+                      void run(
+                        "save_project",
+                        { path: state.projectPath },
+                        "Saving project…",
+                      );
+                    } else {
+                      void run("save_project", {}, "Saving project…");
+                    }
+                  }}
+                  aria-description={
+                    geometryDirty || fitEditor.dirty || integrationDraft.dirty
+                      ? "Projects save applied options. Unapplied option drafts remain in this session."
+                      : undefined
+                  }
+                  title={
+                    mode === "scxrd"
+                      ? `Save single-crystal recipe · ${shortcutKeyLabel("Mod+S", isMacPlatform())}`
+                      : `${state?.projectName ? `Save ${state.projectName}` : "Save project"}${mode === "mask" ? "" : ` · ${shortcutKeyLabel("Mod+S", isMacPlatform())}`}${geometryDirty || fitEditor.dirty || integrationDraft.dirty ? " · Saves applied options; unapplied drafts stay in this session" : ""}`
+                  }
+                >
+                  <Save size={18} />
+                </Button>
+                {mode !== "scxrd" && state?.projectPath && (
+                  <Button
+                    className="workspace-nav project-action"
+                    aria-label="Save project as"
+                    disabled={!ready}
+                    onClick={() => {
+                      const projectPath = state.projectPath!;
+                      const sep = Math.max(
+                        projectPath.lastIndexOf("/"),
+                        projectPath.lastIndexOf("\\"),
+                      );
+                      const directory =
+                        sep > 0 ? projectPath.slice(0, sep) : undefined;
+                      void run(
+                        "save_project",
+                        {
+                          ...(state.projectName
+                            ? { suggested_name: state.projectName }
+                            : {}),
+                          ...(directory ? { directory } : {}),
+                        },
+                        "Saving project…",
+                      );
+                    }}
+                    title={`Save project as… · ${shortcutKeyLabel("Shift+Mod+S", isMacPlatform())}`}
+                  >
+                    <SaveAll size={18} />
+                  </Button>
+                )}
+              </div>
             </div>
-            <AppUpdateNotice controller={appUpdate} ready={ready} />
+            <AppUpdateNotice controller={guardedAppUpdate} ready={ready} />
             <Button
               className={`workspace-nav navigation-settings ${settingsOpen ? "workspace-active" : ""}`}
               onClick={toggleSettings}
               aria-label="Settings"
               aria-controls="settings-workspace"
               aria-expanded={settingsOpen}
-              title="Settings · ⌘/Ctrl+,"
+              title={`Settings · ${shortcutKeyLabel("Mod+,", isMacPlatform())}`}
               aria-keyshortcuts="Control+, Meta+,"
             >
               <Settings size={20} />
@@ -2412,6 +2863,12 @@ export default function App() {
                   !integrationDraft.dirty
                 }
                 run={run}
+                showContributions={showCombinationContributions}
+                onToggleContributions={
+                  mode === "integration"
+                    ? () => setShowCombinationContributions((v) => !v)
+                    : undefined
+                }
               />
             </div>
           )}
@@ -2489,6 +2946,7 @@ export default function App() {
                   ready={ready}
                   busy={!!busy}
                   run={run}
+                  request={requestMap}
                   tools={maskTools}
                   resetKey={resetKey}
                   onHover={onHover}
@@ -2537,13 +2995,22 @@ export default function App() {
                     state.configurationCount > 1 && (
                       <div className="info-banner">
                         Project contains {state.configurationCount}{" "}
-                        configurations. This preview displays configuration{" "}
+                        configurations. Currently displaying configuration{" "}
                         {state.configurationIndex + 1}; all configurations are
                         retained when saving.
                       </div>
                     )}
                   <div
-                    className={`views-grid ${mode === "calibration" ? (calibrationStep === 3 ? "validation-views" : "image-only") : ""}`}
+                    ref={validationGridRef}
+                    className={`views-grid ${mode === "calibration" ? (calibrationStep === 1 ? "validation-views" : "image-only") : ""}`}
+                    style={
+                      mode === "calibration" && calibrationStep === 1
+                        ? ({
+                            "--validation-top-share": `${100 - validationPatternShare}fr`,
+                            "--validation-pattern-share": `${validationPatternShare}fr`,
+                          } as CSSProperties)
+                        : undefined
+                    }
                   >
                     <IntegrationLeftPane
                       active={mode === "integration"}
@@ -2576,6 +3043,7 @@ export default function App() {
                               setBatchDockVisible(false);
                               saveLayoutValue(layoutKeys.batchOpen, false);
                             }}
+                            glassure={glassure}
                           />
                         ) : null
                       }
@@ -2614,8 +3082,7 @@ export default function App() {
                                 state,
                                 viewports: plotViews,
                                 mask,
-                                showMask:
-                                  mode !== "integration" || state?.useMask,
+                                showMask: !!state?.useMask,
                                 linked: shownLinked,
                                 localImageClick: linkedClicks
                                   ? localImageClick
@@ -2658,7 +3125,10 @@ export default function App() {
                               }
                               activeRing={
                                 mode === "calibration"
-                                  ? displayedRing
+                                  ? (calibrationPreview?.activeRing ??
+                                    (calibrationStep === 2 && pickingEnabled
+                                      ? ring
+                                      : undefined))
                                   : undefined
                               }
                               onPick={(point) => {
@@ -2732,56 +3202,39 @@ export default function App() {
                             />
                           </DetectorSurface>
                         ) : (
-                          <div className="empty-view">
-                            <div className="empty-icon">
-                              <FileImage size={32} strokeWidth={1} />
-                            </div>
-                            <h3>
-                              {mode === "integration"
+                          <EmptyPlot
+                            icon={<FileImage size={26} strokeWidth={1.5} />}
+                            title={
+                              mode === "integration"
                                 ? "Open a detector image"
-                                : "Open a calibrant image"}
-                            </h3>
-                            <p>
-                              {mode === "integration" && batchWarning ? (
-                                batchWarning
-                              ) : (
-                                <>
-                                  Open a calibrant image to begin, or explore
-                                  <br />
-                                  the included CeO₂ reference measurement.
-                                </>
-                              )}
-                            </p>
-                            <Button
-                              variant="primary"
-                              disabled={!ready}
-                              onClick={() =>
-                                run("open_image", {}, "Opening detector image…")
-                              }
-                            >
-                              <Plus size={15} />
-                              Open detector image
-                            </Button>
-                            {state?.exampleAvailable && (
+                                : "Open a calibrant image"
+                            }
+                            description={
+                              mode === "integration"
+                                ? batchWarning ||
+                                  "Open a detector image to inspect and integrate."
+                                : "Open a detector image of a known calibrant to determine the geometry."
+                            }
+                            actions={
                               <Button
-                                className="text-button"
+                                variant="primary"
                                 disabled={!ready}
                                 onClick={() =>
                                   run(
-                                    "example",
+                                    "open_image",
                                     {},
-                                    "Loading CeO₂ reference data…",
+                                    "Opening detector image…",
                                   )
                                 }
                               >
-                                Explore example
-                                <ArrowUpRight size={14} />
+                                <FolderOpen size={15} />
+                                Open detector image
                               </Button>
-                            )}
-                          </div>
+                            }
+                          />
                         )}
                       </section>
-                      {(mode === "integration" || calibrationStep === 3) && (
+                      {(mode === "integration" || calibrationStep === 1) && (
                         <section className="panel cake-panel">
                           {cake ? (
                             <DetectorSurface
@@ -2830,7 +3283,8 @@ export default function App() {
                                 clickedPoint={linkedClicks ? cakeClick : null}
                                 activeRing={
                                   mode === "calibration"
-                                    ? displayedRing
+                                    ? (calibrationPreview?.activeRing ??
+                                      undefined)
                                     : undefined
                                 }
                                 calibrantLines={cakeCalibrantLines?.map(
@@ -2880,13 +3334,15 @@ export default function App() {
                                 resetKey={resetKey}
                               />
                               <ImageIntensity
-                                key={`cake-${state?.configurationContext ?? state?.configurationIndex}-${!!state?.combination?.cakes}`}
+                                key={`cake-${state?.combination?.cakes ? "combined" : `${state?.configurationContext ?? state?.configurationIndex}:false`}`}
                                 initialAutoActive={cakeAutoActive.current}
                                 onAutoActiveChange={(active) => {
                                   cakeAutoActive.current = active;
                                 }}
                                 initialLevelsReady={configurationCakeDisplays.current.has(
-                                  `${state?.configurationContext ?? state?.configurationIndex}:${!!state?.combination?.cakes}`,
+                                  state?.combination?.cakes
+                                    ? "combined"
+                                    : `${state?.configurationContext ?? state?.configurationIndex}:false`,
                                 )}
                                 preferences={cakePreferences}
                                 onPreferences={setCakePreferences}
@@ -2916,15 +3372,31 @@ export default function App() {
                               />
                             </DetectorSurface>
                           ) : (
-                            <div className="empty-view secondary-empty">
-                              <Layers size={30} strokeWidth={1} />
-                              <h3>Azimuthal cake</h3>
-                              <p>
-                                Load an image and its calibration
-                                <br />
-                                to calculate the azimuthal cake.
-                              </p>
-                            </div>
+                            <EmptyPlot
+                              variant="secondary"
+                              icon={<Layers size={24} strokeWidth={1.5} />}
+                              title="Azimuthal cake"
+                              description={
+                                state?.hasImage && !state?.calibrated
+                                  ? "Load a calibration to calculate the azimuthal cake."
+                                  : "Open an image and load a calibration to calculate the azimuthal cake."
+                              }
+                              actions={
+                                state?.hasImage && !state?.calibrated ? (
+                                  <LoadCalibrationButton
+                                    ready={ready}
+                                    label="Load calibration to calculate the azimuthal cake"
+                                    onLoad={() =>
+                                      void run(
+                                        "open_calibration",
+                                        {},
+                                        "Loading calibration…",
+                                      )
+                                    }
+                                  />
+                                ) : undefined
+                              }
+                            />
                           )}
                         </section>
                       )}
@@ -2935,15 +3407,49 @@ export default function App() {
                         />
                       )}
                     </IntegrationLeftPane>
-                    {((pattern && calibrationStep === 3) ||
+                    {validationSplitActive && (
+                      <LayoutDivider
+                        className="integration-divider integration-divider-horizontal validation-divider"
+                        label="Validation images and pattern divider"
+                        orientation="horizontal"
+                        value={validationPatternShare}
+                        min={validationPatternMin}
+                        max={validationPatternMax}
+                        defaultValue={VALIDATION_PATTERN_DEFAULT}
+                        reverse
+                        onChange={(next) => {
+                          setPreferredValidationPattern(next);
+                          saveLayoutValue(
+                            layoutKeys.validationPatternShare,
+                            next,
+                          );
+                        }}
+                        pointerValue={(event) => {
+                          const box =
+                            validationGridRef.current?.getBoundingClientRect();
+                          if (!box || box.height <= VALIDATION_DIVIDER_HEIGHT)
+                            return null;
+                          return (
+                            ((box.bottom -
+                              event.clientY -
+                              VALIDATION_DIVIDER_HEIGHT / 2) /
+                              (box.height - VALIDATION_DIVIDER_HEIGHT)) *
+                            100
+                          );
+                        }}
+                      />
+                    )}
+                    {((pattern && calibrationStep === 1) ||
                       mode === "integration") && (
                       <section className="panel pattern-panel">
                         {mode === "integration" && (
                           <>
                             <IntegrationPatternActions
                               state={state}
+                              patternUnit={pattern?.unit}
                               ready={ready}
                               run={run}
+                              glassure={glassure}
                               onSaveFigure={() => {
                                 try {
                                   const source =
@@ -3011,7 +3517,9 @@ export default function App() {
                             onHover={onPatternHover}
                             onResolution={setPatternResolution}
                             activeRing={
-                              mode === "calibration" ? displayedRing : undefined
+                              mode === "calibration"
+                                ? (calibrationPreview?.activeRing ?? undefined)
+                                : undefined
                             }
                             calibrantLines={
                               mode === "calibration" && showRings
@@ -3068,13 +3576,18 @@ export default function App() {
                             onPick={patternPlot!.inspect}
                           />
                         ) : (
-                          <div className="empty-pattern">
-                            <IntegrationModeIcon size={25} />
-                            {state?.hasImage && !state?.calibrated ? (
-                              <>
-                                <span>
-                                  Load a calibration to integrate this image.
-                                </span>
+                          <EmptyPlot
+                            variant="secondary"
+                            className="empty-pattern"
+                            icon={<IntegrationModeIcon size={24} />}
+                            title="Diffraction pattern"
+                            description={
+                              state?.hasImage && !state?.calibrated
+                                ? "Load a calibration to integrate this image."
+                                : "Open an image and load a calibration to integrate a diffraction pattern."
+                            }
+                            actions={
+                              state?.hasImage && !state?.calibrated ? (
                                 <LoadCalibrationButton
                                   ready={ready}
                                   label="Load calibration to integrate the image"
@@ -3086,14 +3599,9 @@ export default function App() {
                                     )
                                   }
                                 />
-                              </>
-                            ) : (
-                              <span>
-                                Your integrated diffraction pattern will appear
-                                here.
-                              </span>
-                            )}
-                          </div>
+                              ) : undefined
+                            }
+                          />
                         )}
                       </section>
                     )}
@@ -3107,11 +3615,23 @@ export default function App() {
                 data-calibration-section={
                   mode === "calibration" ? calibrationStep : undefined
                 }
+                data-no-wheel-step={mode === "calibration" ? "" : undefined}
               >
                 <div className="options-label">
                   {mode === "mask" ? "MASK OPTIONS" : "EXPERIMENT OPTIONS"}
                 </div>
                 {mode === "calibration" && (
+                  <CalibrationWorkflowTabs
+                    active={calibrationStep}
+                    disabled={[
+                      false,
+                      !setupValid || !state?.calibrated,
+                      !setupValid || !state?.hasImage,
+                    ]}
+                    onChange={setCalibrationStep}
+                  />
+                )}
+                {mode === "calibration" && calibrationStep === 2 && (
                   <CalibrationRingControls
                     calibration={displayedCalibration}
                     ring={displayedRing}
@@ -3132,16 +3652,26 @@ export default function App() {
                     canPick={canPick}
                   />
                 )}
-                {mode === "calibration" && (
-                  <CalibrationWorkflowTabs
-                    active={calibrationStep}
-                    disabled={[
-                      false,
-                      !setupValid || !state?.hasImage,
-                      !setupValid || !state?.hasImage,
-                      !setupValid || !state?.calibrated,
+                {mode === "calibration" && calibrationStep === 2 && (
+                  <TabList
+                    className="calibration-manual-tabs"
+                    label="Manual calibration sections"
+                    value={manualSection}
+                    onChange={setManualSection}
+                    options={[
+                      {
+                        value: "peaks" as const,
+                        label: "Peaks",
+                        id: "calibration-manual-peaks",
+                        panelId: "calibration-task-content",
+                      },
+                      {
+                        value: "parameters" as const,
+                        label: "Parameters",
+                        id: "calibration-manual-parameters",
+                        panelId: "calibration-task-content",
+                      },
                     ]}
-                    onChange={setCalibrationStep}
                   />
                 )}
                 <div
@@ -3243,61 +3773,299 @@ export default function App() {
                                 {state.imageName}
                               </div>
                             )}
-                            {state?.exampleAvailable && !state?.hasImage && (
-                              <Button
-                                className="example-link"
-                                disabled={!ready}
-                                onClick={() =>
-                                  run(
-                                    "example",
-                                    {},
-                                    "Loading CeO₂ reference data…",
-                                  )
-                                }
-                              >
-                                <Sparkles size={12} />
-                                Try the CeO₂ example
-                                <ArrowUpRight size={12} />
-                              </Button>
-                            )}
                           </section>
                         </>
                       ) : null}
                       {mode === "calibration" && calibrationStep === 0 && (
-                        <CalibrationControls
-                          onDirtyChange={setSetupDirty}
-                          onValidityChange={setSetupValid}
-                          additionalOptions={
-                            <CalibrationExtras
-                              state={state}
-                              step={0}
-                              ready={ready}
-                              run={run}
-                              onDirtyChange={() => {}}
-                              imageToolsOnly
-                            />
-                          }
-                          maskControls={
-                            <CalibrationExtras
-                              state={state}
-                              step={0}
-                              ready={ready}
-                              run={run}
-                              onDirtyChange={() => {}}
-                              hideImageTools
-                            />
-                          }
-                          calibration={state?.calibration}
-                          ready={ready}
-                          hasImage={!!state?.hasImage}
-                          run={run}
-                        />
+                        <>
+                          {state?.calibration.distortionFile && (
+                            <div
+                              className="calibration-distortion-banner"
+                              role="status"
+                              title={state.calibration.distortionFile}
+                            >
+                              <span className="calibration-distortion-banner-text">
+                                Distortion:{" "}
+                                <strong>
+                                  {state.calibration.distortionFile
+                                    .split(/[\\/]/)
+                                    .at(-1)}
+                                </strong>
+                              </span>
+                              <div className="calibration-distortion-banner-actions">
+                                {state?.calibrated && (
+                                  <Button
+                                    type="button"
+                                    variant="quiet"
+                                    disabled={!ready}
+                                    onClick={() => setDistortionOpen(true)}
+                                  >
+                                    Edit…
+                                  </Button>
+                                )}
+                                <Button
+                                  type="button"
+                                  className="icon-button"
+                                  aria-label="Clear active distortion"
+                                  title="Clear active distortion"
+                                  disabled={!ready}
+                                  onClick={() => {
+                                    setDistortionPreview(null);
+                                    void run("distortion_file", {
+                                      reset: true,
+                                    });
+                                  }}
+                                >
+                                  ×
+                                </Button>
+                              </div>
+                            </div>
+                          )}
+                          <CalibrationControls
+                            onDirtyChange={setSetupDirty}
+                            onValidityChange={setSetupValid}
+                            additionalOptions={
+                              <CalibrationExtras
+                                state={state}
+                                step={0}
+                                ready={ready}
+                                run={run}
+                                onDirtyChange={() => {}}
+                                fitEditor={fitEditor}
+                                imageToolsOnly
+                              />
+                            }
+                            maskControls={
+                              <CalibrationExtras
+                                state={state}
+                                step={0}
+                                ready={ready}
+                                run={run}
+                                onDirtyChange={() => {}}
+                                hideImageTools
+                              />
+                            }
+                            calibration={state?.calibration}
+                            ready={ready}
+                            hasImage={!!state?.hasImage}
+                            run={run}
+                          />
+                        </>
                       )}
                       {mode === "calibration" && (
                         <>
-                          {calibrationStep === 3 && (
+                          {calibrationStep === 1 && (
                             <>
                               <GeometryProvenance state={state} detail />
+                              {state?.calibration.distortionFile && (
+                                <div
+                                  className="calibration-distortion-banner"
+                                  role="status"
+                                  title={state.calibration.distortionFile}
+                                >
+                                  <span className="calibration-distortion-banner-text">
+                                    Distortion:{" "}
+                                    <strong>
+                                      {state.calibration.distortionFile
+                                        .split(/[\\/]/)
+                                        .at(-1)}
+                                    </strong>
+                                  </span>
+                                  <div className="calibration-distortion-banner-actions">
+                                    <Button
+                                      type="button"
+                                      variant="quiet"
+                                      disabled={!ready}
+                                      onClick={() => setDistortionOpen(true)}
+                                    >
+                                      Edit…
+                                    </Button>
+                                    <Button
+                                      type="button"
+                                      className="icon-button"
+                                      aria-label="Clear active distortion"
+                                      title="Clear active distortion"
+                                      disabled={!ready}
+                                      onClick={() => {
+                                        setDistortionPreview(null);
+                                        void run("distortion_file", {
+                                          reset: true,
+                                        });
+                                      }}
+                                    >
+                                      ×
+                                    </Button>
+                                  </div>
+                                </div>
+                              )}
+                              {wavelengthHint && (
+                                <section
+                                  className="calibration-wavelength-hint"
+                                  role="status"
+                                  aria-label="Wavelength mismatch suggestion"
+                                >
+                                  <div className="calibration-wavelength-hint-header">
+                                    <span>
+                                      {wavelengthHint.suggestedWavelength !==
+                                      undefined
+                                        ? "Wavelength mismatch suspected"
+                                        : `High residual (RMS ${wavelengthHint.currentRmsDegrees.toFixed(3)}°)`}
+                                    </span>
+                                    <Button
+                                      type="button"
+                                      className="icon-button"
+                                      aria-label="Dismiss wavelength suggestion"
+                                      onClick={() => setWavelengthHint(null)}
+                                    >
+                                      ×
+                                    </Button>
+                                  </div>
+                                  {wavelengthHint.suggestedWavelength !==
+                                  undefined ? (
+                                    <>
+                                      <p>
+                                        Rings fit better at{" "}
+                                        <strong>
+                                          {wavelengthHint.suggestedWavelength.toFixed(
+                                            4,
+                                          )}{" "}
+                                          Å
+                                        </strong>{" "}
+                                        (
+                                        {wavelengthHint.suggestedEnergy?.toFixed(
+                                          2,
+                                        )}{" "}
+                                        keV) — RMS{" "}
+                                        {wavelengthHint.suggestedRmsDegrees?.toFixed(
+                                          3,
+                                        )}
+                                        ° vs{" "}
+                                        {wavelengthHint.currentRmsDegrees.toFixed(
+                                          3,
+                                        )}
+                                        °.
+                                      </p>
+                                      <div className="calibration-wavelength-hint-actions">
+                                        <Button
+                                          type="button"
+                                          variant="primary"
+                                          disabled={!ready}
+                                          onClick={() => {
+                                            const wl = Number(
+                                              wavelengthHint.suggestedWavelength!.toPrecision(
+                                                6,
+                                              ),
+                                            );
+                                            void run(
+                                              "auto_calibrate",
+                                              {
+                                                ...(fitDraft ?? {}),
+                                                parameters: {
+                                                  ...(fitDraft?.parameters ??
+                                                    {}),
+                                                  wavelength: {
+                                                    value: wl,
+                                                    refine: false,
+                                                  },
+                                                },
+                                              },
+                                              `Auto-calibrating at ${wl} Å…`,
+                                            );
+                                          }}
+                                        >
+                                          Refit at{" "}
+                                          {wavelengthHint.suggestedWavelength.toFixed(
+                                            4,
+                                          )}{" "}
+                                          Å
+                                        </Button>
+                                        <Button
+                                          type="button"
+                                          variant="secondary"
+                                          disabled={!ready}
+                                          onClick={() => {
+                                            const wl = Number(
+                                              wavelengthHint.suggestedWavelength!.toPrecision(
+                                                6,
+                                              ),
+                                            );
+                                            void run(
+                                              "calibrate",
+                                              {
+                                                ...(fitDraft ?? {}),
+                                                restart: false,
+                                                from_image: true,
+                                                parameters: {
+                                                  ...(fitDraft?.parameters ??
+                                                    {}),
+                                                  wavelength: {
+                                                    value: wl,
+                                                    refine: true,
+                                                  },
+                                                },
+                                              },
+                                              "Refining geometry and wavelength…",
+                                            );
+                                          }}
+                                        >
+                                          Fit wavelength
+                                        </Button>
+                                      </div>
+                                    </>
+                                  ) : (
+                                    <>
+                                      <p>
+                                        Rings do not match cleanly at{" "}
+                                        <strong>
+                                          {wavelengthHint.currentWavelength.toFixed(
+                                            4,
+                                          )}{" "}
+                                          Å
+                                        </strong>
+                                        . Check wavelength, calibrant, pixel
+                                        size, or starting distance.
+                                      </p>
+                                      <div className="calibration-wavelength-hint-actions">
+                                        <Button
+                                          type="button"
+                                          variant="primary"
+                                          disabled={!ready}
+                                          onClick={() => setCalibrationStep(0)}
+                                        >
+                                          Adjust setup
+                                        </Button>
+                                        <Button
+                                          type="button"
+                                          variant="secondary"
+                                          disabled={!ready}
+                                          onClick={() =>
+                                            void run(
+                                              "calibrate",
+                                              {
+                                                ...(fitDraft ?? {}),
+                                                restart: false,
+                                                from_image: true,
+                                                parameters: {
+                                                  ...(fitDraft?.parameters ??
+                                                    {}),
+                                                  wavelength: {
+                                                    value:
+                                                      wavelengthHint.currentWavelength,
+                                                    refine: true,
+                                                  },
+                                                },
+                                              },
+                                              "Refining geometry and wavelength…",
+                                            )
+                                          }
+                                        >
+                                          Fit wavelength
+                                        </Button>
+                                      </div>
+                                    </>
+                                  )}
+                                </section>
+                              )}
                               <section className="calibration-validation-reference">
                                 <label htmlFor="validation-calibrant">
                                   Calibrant
@@ -3312,7 +4080,7 @@ export default function App() {
                               </section>
                             </>
                           )}
-                          <div hidden={calibrationStep !== 3}>
+                          <div hidden={calibrationStep !== 1}>
                             <GeometryEditor
                               editor={geometryDraft}
                               ready={ready}
@@ -3322,28 +4090,89 @@ export default function App() {
                               convention={validationConvention}
                               onConventionChange={setValidationConvention}
                             />
+                            {state?.hasImage && state?.calibrated && (
+                              <div className="calibration-rot3-action">
+                                <Button
+                                  type="button"
+                                  variant="secondary"
+                                  disabled={!ready}
+                                  title="Estimate spatial detector distortion (single or multi-configuration) and export a .spline or NeXus .h5 file."
+                                  onClick={() => setDistortionOpen(true)}
+                                >
+                                  Distortion correction…
+                                </Button>
+                                <Button
+                                  type="button"
+                                  variant="secondary"
+                                  disabled={!ready}
+                                  title="Estimate in-plane detector rotation (Rotation 3) from azimuthal polarization modulation."
+                                  onClick={() =>
+                                    void run(
+                                      "estimate_rot3",
+                                      {
+                                        polarization:
+                                          state.calibration.polarization,
+                                      },
+                                      "Estimating Rotation 3 from polarization…",
+                                    )
+                                  }
+                                >
+                                  Fit Rotation 3 (polarization)
+                                </Button>
+                              </div>
+                            )}
                           </div>
-                          {calibrationStep === 1 && (
-                            <CalibrationPanel
-                              selected={selectedPicks}
-                              onSelected={setSelectedPicks}
-                              onRingChange={setRing}
-                              state={state}
-                              ready={ready}
-                              ring={ring}
-                              automatic={automatic}
-                              setAutomatic={setAutomatic}
-                              run={run}
-                            />
-                          )}
+                          {calibrationStep === 2 &&
+                            manualSection === "peaks" && (
+                              <CalibrationPanel
+                                selected={selectedPicks}
+                                onSelected={setSelectedPicks}
+                                onRingChange={setRing}
+                                state={state}
+                                ready={ready}
+                                ring={ring}
+                                picking={pickingEnabled}
+                                automatic={automatic}
+                                setAutomatic={setAutomatic}
+                                run={run}
+                              />
+                            )}
                           <CalibrationExtras
                             state={state}
-                            step={calibrationStep === 2 ? 2 : -1}
+                            step={
+                              calibrationStep === 2 &&
+                              manualSection === "parameters"
+                                ? 2
+                                : calibrationStep === 1
+                                  ? 1
+                                  : -1
+                            }
                             ready={ready}
                             run={run}
                             onDirtyChange={setAdvancedDirty}
                             fitEditor={fitEditor}
                           />
+                          {calibrationStep === 2 && (
+                            <div className="calibration-manual-refinement">
+                              <label className="check-row">
+                                <Input
+                                  aria-label="Automatic refinement"
+                                  type="checkbox"
+                                  disabled={!ready}
+                                  checked={
+                                    state?.calibration.workflow
+                                      ?.automaticRefinement ?? true
+                                  }
+                                  onChange={(e) =>
+                                    run("workflow_settings", {
+                                      automaticRefinement: e.target.checked,
+                                    })
+                                  }
+                                />
+                                Automatic refinement
+                              </label>
+                            </div>
+                          )}
                         </>
                       )}
                       {mode === "integration" && (
@@ -3415,9 +4244,9 @@ export default function App() {
                 </div>
                 {mode === "calibration" && (
                   <div className="calibration-task-footer">
-                    {calibrationStep >= 2 && (
+                    {(calibrationStep === 2 || !!state?.hasImage) && (
                       <div className="calibration-main-action">
-                        {calibrationStep === 3 && geometryDirty && (
+                        {calibrationStep === 1 && geometryDirty && (
                           <Button
                             type="submit"
                             form="validation-geometry-form"
@@ -3436,35 +4265,82 @@ export default function App() {
                             Apply geometry
                           </Button>
                         )}
-                        <Button
-                          variant="primary"
-                          className="fit-button"
-                          title={`Start a fresh geometry from the current peaks and start values.${!fitReady ? ` ${fitBlocker}` : ""}`}
-                          disabled={!fitReady}
-                          onClick={() =>
-                            run(
-                              "calibrate",
-                              { ...fitDraft, restart: true },
-                              "Calibrating detector geometry…",
-                            )
-                          }
-                        >
-                          Calibrate
-                        </Button>
-                        <Button
-                          variant="secondary"
-                          title={`Adjust the existing geometry using the current peaks.${!state?.calibrated ? " Calibrate or load a geometry first." : !fitReady ? ` ${fitBlocker}` : ""}`}
-                          disabled={!fitReady || !state?.calibrated}
-                          onClick={() =>
-                            run(
-                              "calibrate",
-                              fitDraft ?? {},
-                              "Refining detector geometry…",
-                            )
-                          }
-                        >
-                          Refine
-                        </Button>
+                        {calibrationStep === 2 ? (
+                          <>
+                            <Button
+                              variant="primary"
+                              className="fit-button"
+                              title={`Start a fresh geometry from the current peaks and start values.${!fitReady ? ` ${fitBlocker}` : ""}`}
+                              disabled={!fitReady}
+                              onClick={() =>
+                                run(
+                                  "calibrate",
+                                  { ...fitDraft, restart: true },
+                                  "Calibrating detector geometry…",
+                                )
+                              }
+                            >
+                              Calibrate
+                            </Button>
+                            <Button
+                              variant="secondary"
+                              title={`Adjust the existing geometry using the current peaks.${!state?.calibrated ? " Calibrate or load a geometry first." : !fitReady ? ` ${fitBlocker}` : ""}`}
+                              disabled={!fitReady || !state?.calibrated}
+                              onClick={() =>
+                                run(
+                                  "calibrate",
+                                  fitDraft ?? {},
+                                  "Refining detector geometry…",
+                                )
+                              }
+                            >
+                              Refine
+                            </Button>
+                          </>
+                        ) : (
+                          <>
+                            <Button
+                              variant={
+                                calibrationStep === 1 && state?.calibrated
+                                  ? "secondary"
+                                  : "primary"
+                              }
+                              className="auto-calibrate-button"
+                              title={`Automatically calibrate from the image using the calibrant, wavelength, pixel sizes, and starting distance (no manual peak picking required).${!autoCalibrateReady && autoCalibrateBlocker ? ` ${autoCalibrateBlocker}` : ""}`}
+                              disabled={!autoCalibrateReady}
+                              onClick={() =>
+                                run(
+                                  "auto_calibrate",
+                                  fitDraft ?? {},
+                                  "Auto-calibrating detector geometry…",
+                                )
+                              }
+                            >
+                              Auto-calibrate
+                            </Button>
+                            {state?.calibrated && (
+                              <Button
+                                variant="secondary"
+                                className="calibration-refine-image"
+                                title={`Refine the current geometry directly against the image using Dioptrin.${!autoCalibrateReady && autoCalibrateBlocker ? ` ${autoCalibrateBlocker}` : ""}`}
+                                disabled={!autoCalibrateReady}
+                                onClick={() =>
+                                  run(
+                                    "calibrate",
+                                    {
+                                      ...(fitDraft ?? {}),
+                                      restart: false,
+                                      from_image: true,
+                                    },
+                                    "Refining detector geometry…",
+                                  )
+                                }
+                              >
+                                Refine
+                              </Button>
+                            )}
+                          </>
+                        )}
                       </div>
                     )}
                     <div className="calibration-general-actions">
@@ -3616,19 +4492,32 @@ export default function App() {
               })}
             />
           )}
-          {settingsOpen && (
+          <DistortionDialog
+            open={distortionOpen}
+            onClose={() => setDistortionOpen(false)}
+            state={state}
+            ready={ready}
+            run={run}
+            preview={distortionPreview}
+            onClearPreview={() => setDistortionPreview(null)}
+          />
+          {(settingsOpen || customCommands.editorDirty) && (
             <SettingsWorkspace
+              open={settingsOpen}
               section={settingsSection}
               onSectionChange={setSettingsSection}
               integrationDraft={integrationDraft}
               onCustomActionsActiveChange={setCustomActionsOpen}
-              appUpdate={appUpdate}
+              appUpdate={guardedAppUpdate}
               customCommands={customCommands}
+              glassure={glassure}
               state={state}
               ready={ready}
               run={run}
               largeText={largeText}
               onLargeText={setLargeText}
+              patternZoom={patternZoom}
+              onPatternZoom={setPatternZoom}
               showConfigurationControls={showConfigurationControls}
               onShowConfigurationControls={changeConfigurationControls}
               onClose={closeSettings}
@@ -3652,138 +4541,38 @@ export default function App() {
             onClose={() => setFigureEditor(null)}
           />
         )}
-        <footer className="app-status">
-          <div className="plot-status">
-            <div className="plot-status-line">
-              <span
-                data-testid="mouse-readout"
-                className="plot-status-reading"
-                data-plot={mainPlotReading?.source}
-                data-pixel-x={mainPlotReading?.x}
-                data-pixel-row={mainPlotReading?.row}
-                title={mainPlotReading?.text}
-              >
-                {mainPlotReading ? (
-                  <ReadingFields reading={mainPlotReading} />
-                ) : mode === "scxrd" ? (
-                  (scxrd?.filename ?? "No rotation scan loaded")
-                ) : (
-                  (state?.imageName ?? "No image loaded")
-                )}
-              </span>
-            </div>
-            {!correctionPreview.map &&
-              !settingsOpen &&
-              (linkedClicks || mode === "map") && (
-                <div className="plot-status-line clicked-position">
-                  <span
-                    className="plot-status-kind"
-                    title="Last selected position. Click a detector or pattern to choose a point; move the pointer to inspect values."
-                  >
-                    Click
-                  </span>
-                  <span
-                    data-testid="click-readout"
-                    data-plot={clickedReading?.source}
-                    className="plot-status-reading"
-                    title={
-                      clickedReading
-                        ? `${sourceLabel(clickedReading.source)} · ${clickPositionReading?.fields?.map((f) => `${f.label} ${f.value}`).join(" · ") ?? clickedReading.text}`
-                        : "Click an image, cake or pattern to mark a linked position"
-                    }
-                  >
-                    {clickPositionReading ? (
-                      <ReadingFields reading={clickPositionReading} />
-                    ) : (
-                      "—"
-                    )}
-                  </span>
-                </div>
-              )}
-            {!settingsOpen && mode === "scxrd" && (
-              <div className="plot-status-line clicked-position">
-                <span
-                  className="plot-status-kind"
-                  title="Last selected detector position. It stays while you change frames; the reading is taken at the click."
-                >
-                  Click
-                </span>
-                <span
-                  data-testid="click-readout"
-                  data-plot={scxrdClick ? "detector" : undefined}
-                  className="plot-status-reading"
-                  title={
-                    scxrdClick?.text ?? "Click the image to mark a position"
-                  }
-                >
-                  {scxrdClick ? <ReadingFields reading={scxrdClick} /> : "—"}
-                </span>
-              </div>
-            )}
-          </div>
-          <div className="workflow-status">
-            {busy ? (
-              <LoaderCircle className="spin" size={13} />
-            ) : (
-              <span className="ready-dot" />
-            )}
-            <BackendStatusMessage
-              error={error}
-              message={statusMessage}
-              crystalFrames={scxrd?.frames ?? 0}
-              processing={!!busy || !!progress?.running}
-            />
-            {mode === "map" && map?.backgroundPending && ready && (
-              <Button
-                variant="secondary"
-                className="status-action"
-                onClick={() =>
-                  void run("map_refresh", {}, "Updating map background…")
-                }
-              >
-                Update map
-              </Button>
-            )}
-            {error && (
-              <Button
-                variant="secondary"
-                className="status-action"
-                aria-label="Dismiss error"
-                onClick={() => setError(null)}
-              >
-                ×
-              </Button>
-            )}
-            {maskSelection && (
-              <Button
-                variant="secondary"
-                className="status-action"
-                onClick={maskSelection.cancel}
-              >
-                Cancel selection
-              </Button>
-            )}
-            {progress?.running && (
-              <Button
-                variant="secondary"
-                className="status-action"
-                onClick={() => {
-                  void bridge.current?.("cancel_refinement");
-                }}
-              >
-                {mode === "scxrd"
-                  ? "Stop processing"
-                  : mode === "map"
-                    ? "Cancel map processing"
-                    : mode === "integration"
-                      ? "Cancel processing"
-                      : mode === "mask"
-                        ? "Cancel mask processing"
-                        : "Cancel refinement"}
-              </Button>
-            )}
-          </div>
-        </footer>
+        <AppFooter
+          mode={mode}
+          settingsOpen={settingsOpen}
+          correctionPreviewActive={Boolean(correctionPreview.map)}
+          linkedClicks={linkedClicks}
+          mainPlotReading={mainPlotReading}
+          clickedReading={clickedReading}
+          clickPositionReading={clickPositionReading}
+          scxrdClick={scxrdClick}
+          scxrdFilename={scxrd?.filename}
+          scxrdFrames={scxrd?.frames ?? 0}
+          imageName={state?.imageName}
+          busy={Boolean(busy)}
+          progressRunning={Boolean(progress?.running)}
+          error={error}
+          statusMessage={statusMessage}
+          mapBackgroundPending={Boolean(map?.backgroundPending)}
+          ready={ready}
+          onRefreshMap={() =>
+            void run("map_refresh", {}, "Updating map background…")
+          }
+          onDismissError={() => setError(null)}
+          onCancelMaskSelection={maskSelection?.cancel}
+          canUndoAutoMask={autoMaskUndoAvailable && Boolean(state?.canUndoMask)}
+          onUndoAutoMask={() => {
+            setAutoMaskUndoAvailable(false);
+            void run("undo_mask", {});
+          }}
+          onCancelProcessing={() => {
+            void bridge.current?.("cancel_refinement");
+          }}
+        />
       </div>
     </div>
   );

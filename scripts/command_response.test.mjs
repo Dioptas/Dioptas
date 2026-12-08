@@ -274,6 +274,29 @@ test("notice precedence, pending drafts and history cancellation retain existing
     ),
     [{ kind: "notice", message: "No previous image available" }],
   );
+  assert.deepEqual(
+    commandCompletion(
+      "open_image",
+      { path: "lab6_001.tif", detect_calibrant: true },
+      { ok: true, calibrantNotice: "Calibrant LaB6 from filename" },
+    ),
+    [
+      { kind: "notice", message: "Calibrant LaB6 from filename" },
+      { kind: "clear-picks" },
+    ],
+  );
+  assert.deepEqual(
+    commandCompletion(
+      "auto_calibrate",
+      {},
+      {
+        ok: true,
+        autoCalibrateFailed: true,
+        autoCalibrateNotice: "Auto-calibration could not match the rings.",
+      },
+    ),
+    [{ kind: "notice", message: "Auto-calibration could not match the rings." }],
+  );
 });
 
 // Failure classification belongs to the transaction, even when the application
@@ -294,5 +317,50 @@ test("a rejected response never reaches snapshot publication or success callback
   assert.equal(
     h.events.some((event) => event[0] === "success"),
     false,
+  );
+});
+
+test("background server outages report server unavailability and skip redundant state refresh", async () => {
+  const err = Object.assign(
+    new Error("Cannot reach the background Dioptas server."),
+    { name: "ServerConnectionError", reason: "unreachable" },
+  );
+  const h = harness({
+    command: "open_image",
+    submit: async () => {
+      throw err;
+    },
+  });
+  const outcome = await handleCommandResponse(h.context, h.ports);
+  assert.equal(outcome.status, "failed");
+  assert.equal(outcome.error, err);
+  assert.deepEqual(
+    h.events.filter((e) => e[0] === "error"),
+    [["error", "Background Dioptas server unavailable"]],
+  );
+  assert.deepEqual(
+    h.events.filter((e) => e[0] === "invoke"),
+    [],
+  );
+});
+
+test("unexpected processor crashes report processor-stopped and skip redundant state refresh", async () => {
+  const err = new Error("Processor connection is closed");
+  const h = harness({
+    command: "open_image",
+    submit: async () => {
+      throw err;
+    },
+  });
+  const outcome = await handleCommandResponse(h.context, h.ports);
+  assert.equal(outcome.status, "failed");
+  assert.equal(outcome.error, err);
+  assert.deepEqual(
+    h.events.filter((e) => e[0] === "error"),
+    [["error", "Background processor stopped"]],
+  );
+  assert.deepEqual(
+    h.events.filter((e) => e[0] === "invoke"),
+    [],
   );
 });

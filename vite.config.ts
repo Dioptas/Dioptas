@@ -13,7 +13,7 @@ const { version } = JSON.parse(
 let revision = "unknown";
 try {
   revision = execFileSync("git", ["describe", "--always", "--dirty"], {
-    cwd: fileURLToPath(new URL("../", import.meta.url)),
+    cwd: fileURLToPath(new URL("./", import.meta.url)),
     encoding: "utf8",
   }).trim();
 } catch {

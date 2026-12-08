@@ -57,10 +57,18 @@ try {
     );
   }
   const home = path.join(directory, "home"),
-    output = path.join(directory, "output");
+    output = path.join(directory, "output"),
+    fixtures = path.join(output, "fixtures");
   await mkdir(home);
-  await mkdir(output);
+  await mkdir(fixtures, { recursive: true });
   const repository = desktop.slice(0, -1);
+  for (const [source, name] of [
+    ["tests/data/CeO2_Pilatus1M.tif", "CeO2_Pilatus1M.tif"],
+    ["tests/data/CeO2_Pilatus1M.poni", "CeO2_Pilatus1M.poni"],
+    ["tests/data/jcpds/mo.jcpds", "mo.jcpds"],
+  ]) {
+    await cp(path.join(repository, source), path.join(fixtures, name));
+  }
   const blocked = [
     repository,
     path.join(os.homedir(), ".codex/worktrees/dioptas-react-desktop/Dioptas"),
@@ -106,7 +114,7 @@ try {
   const executable = path.join(app, "Contents/MacOS/dioptas-desktop");
   const child = spawn(
     "/usr/bin/sandbox-exec",
-    ["-p", profile, executable, "--example", "--standalone-smoke"],
+    ["-p", profile, executable, "--standalone-smoke"],
     { cwd: directory, env, stdio: ["ignore", "pipe", "pipe"] },
   );
   const timer = setTimeout(() => child.kill("SIGTERM"), 150_000);

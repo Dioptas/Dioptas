@@ -20,6 +20,7 @@ pub(crate) fn preview(
         "cbn" => ("cBN seat transmission", "dimensionless"),
         "oiadac" => ("Relative detector absorption efficiency", "dimensionless"),
         "plate" => ("Plate transmission", "dimensionless"),
+        "window" => ("Curved window transmission", "dimensionless"),
         "slab" => ("Slab depth integral", "mm"),
         "cylinder" => (
             "Cylinder transmission (including enabled capillary wall)",

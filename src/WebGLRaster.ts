@@ -3,6 +3,7 @@
  */
 export interface RasterFrame {
   data: Float32Array | Uint8Array;
+  dataVersion?: number;
   mask: Float32Array | Uint8Array | null;
   width: number;
   height: number;
@@ -69,6 +70,7 @@ export class WebGLRaster {
   private textures: WebGLTexture[] = [];
   private uniforms = new Map<string, WebGLUniformLocation>();
   private sourceData?: Float32Array | Uint8Array;
+  private sourceVersion = 0;
   private maskData?: Float32Array | Uint8Array | null;
   private colors?: number[][];
   private shape = "";
@@ -179,7 +181,12 @@ export class WebGLRaster {
     const shape = `${width}x${height}`;
     const changedShape = shape !== this.shape;
     let allocated = false;
-    if (data !== this.sourceData || changedShape) {
+    const dataVersion = frame.dataVersion ?? 0;
+    if (
+      data !== this.sourceData ||
+      dataVersion !== this.sourceVersion ||
+      changedShape
+    ) {
       gl.activeTexture(gl.TEXTURE0);
       const pixels =
         data instanceof Float32Array ? data : Float32Array.from(data);
@@ -265,6 +272,7 @@ export class WebGLRaster {
     if (allocated && gl.getError() !== gl.NO_ERROR)
       throw Error("Raster texture upload failed");
     this.sourceData = data;
+    this.sourceVersion = dataVersion;
     this.maskData = mask;
     this.colors = colors;
     this.shape = shape;

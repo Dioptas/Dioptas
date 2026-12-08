@@ -1,0 +1,1245 @@
+/**
+ * WebSocket transport and server file-chooser coordination for `dioptas-web`
+ * (standalone browser or JupyterLab via `jupyter-server-proxy`).
+ */
+
+export class ServerConnectionError extends Error {
+  readonly reason: "unreachable" | "disconnected";
+  constructor(reason: "unreachable" | "disconnected", message: string) {
+    super(message);
+    this.name = "ServerConnectionError";
+    this.reason = reason;
+  }
+}
+
+export async function readWebFetchError(
+  res: Response,
+  fallback?: string,
+): Promise<Error> {
+  if (res.status === 502 || res.status === 503 || res.status === 504) {
+    return new ServerConnectionError(
+      "unreachable",
+      `Cannot reach the background Dioptas server (HTTP ${res.status}). Check that the server is still running.`,
+    );
+  }
+  const contentType = res.headers?.get("content-type")?.toLowerCase() ?? "";
+  const text = (await res.text()).trim();
+  if (
+    text &&
+    !contentType.includes("text/html") &&
+    !/^<!doctype html|^<html/i.test(text)
+  ) {
+    return new Error(text);
+  }
+  return new Error(fallback ?? `HTTP ${res.status}`);
+}
+
+export function formatWebFetchError(err: unknown): string {
+  if (err instanceof ServerConnectionError) return err.message;
+  if (
+    err instanceof TypeError &&
+    /fetch|network|load failed/i.test(err.message)
+  ) {
+    return "Cannot reach the background Dioptas server. Check that the server is still running.";
+  }
+  return err instanceof Error ? err.message : String(err);
+}
+
+export interface DioptasWebBootstrap {
+  version?: string;
+  startDir?: string;
+  rootDir?: string | null;
+  euxfel?: boolean;
+  glassureUrl?: string | null;
+}
+
+export interface EuxfelPulsePickerConfig {
+  enabled: boolean;
+  channel: string;
+  offset: number;
+  window: number;
+  check?: boolean;
+}
+
+export interface EuxfelShotCheckInfo {
+  tid: number;
+  verified: boolean;
+  inferred?: boolean;
+  shift: number;
+  snr: number | null;
+  spanFrames?: number;
+}
+
+export interface EuxfelAutoDarkConfig {
+  enabled: boolean;
+  frames: number;
+  usedFrames?: number;
+  basis?: string;
+}
+
+export interface EuxfelSourceInfo {
+  dataset: string;
+  label: string;
+  detector: "varex" | "jungfrau" | "xrd" | "other" | string;
+  category: "xrd" | "other" | string;
+  frames: number;
+  shape: [number, number];
+  pulsesPerEntry?: number;
+  dtype?: string;
+  calibrated?: boolean;
+}
+
+export interface EuxfelSiblingRun {
+  run: number;
+  name: string;
+  hasVarex?: boolean;
+  hasJungfrau?: boolean;
+}
+
+export interface EuxfelCacheStats {
+  cachedRuns: number;
+  maxRuns: number;
+  memoryMb: number;
+  maxMemoryMb: number;
+  diskMb?: number;
+  maxDiskMb?: number;
+  diskKind?: "disk" | "shm" | null;
+  hit?: boolean;
+  seq?: number;
+}
+
+export interface EuxfelRunState {
+  proposal: number | null;
+  run: number | null;
+  data: string;
+  label: string;
+  trainId: number | null;
+  pulseIndex: number | null;
+  pulsesInTrain: number;
+  shotIndex: number | null;
+  totalShots: number;
+  prevShotFrame?: number | null;
+  nextShotFrame?: number | null;
+  frame: number;
+  frames: number;
+  averageRun?: boolean;
+  averageFrames?: number | null;
+  averageTrains?: number | null;
+  averageShots?: number | null;
+  pulseMode: "step" | "mean" | "sum";
+  pulsePicker: EuxfelPulsePickerConfig;
+  pulsePickerChannels: string[];
+  pulsePickerNoShots?: boolean;
+  shotCheck?: EuxfelShotCheckInfo | null;
+  autoDark?: EuxfelAutoDarkConfig;
+  selectedSource?: string;
+  detectorLock?: boolean;
+  lockedLabel?: string;
+  sources?: EuxfelSourceInfo[];
+  siblingRuns?: EuxfelSiblingRun[];
+  hasPrevRun: boolean;
+  hasNextRun: boolean;
+  companionWarnings?: string[];
+  cache?: EuxfelCacheStats;
+}
+
+export interface EuxfelOpenRequest {
+  proposal?: number;
+  run?: number;
+  data?: string;
+  path?: string;
+  source?: string;
+  detector?: "varex" | "jungfrau";
+  pulsePicker?: Partial<EuxfelPulsePickerConfig>;
+  autoDark?: Partial<{ enabled: boolean; frames: number }>;
+  averageRun?: boolean;
+}
+
+export type WebChooserResult =
+  | string[]
+  | { euxfelRun: EuxfelOpenRequest }
+  | null;
+
+export interface WebFileFilter {
+  label: string;
+  extensions: string[];
+}
+
+export interface WebChooserRequest {
+  action: string;
+  kind: "openFile" | "openFiles" | "saveFile" | "pickFolder";
+  title: string;
+  targetField: string;
+  directReturn: boolean;
+  allowEuxfel: boolean;
+  initialTab?: "files" | "euxfel";
+  directory?: string | null;
+  defaultName?: string | null;
+  filters: WebFileFilter[];
+  stripFields: string[];
+}
+
+declare global {
+  interface Window {
+    __DIOPTAS_WEB__?: DioptasWebBootstrap;
+  }
+}
+
+export function webBootstrap(): DioptasWebBootstrap | undefined {
+  return typeof window !== "undefined" ? window.__DIOPTAS_WEB__ : undefined;
+}
+
+export function isWebHost(): boolean {
+  return Boolean(webBootstrap());
+}
+
+export function isEuxfelEnabled(): boolean {
+  return Boolean(webBootstrap()?.euxfel);
+}
+
+type EuxfelListener = (state: EuxfelRunState | null) => void;
+const euxfelListeners = new Set<EuxfelListener>();
+let currentEuxfelState: EuxfelRunState | null = null;
+
+export function getEuxfelState(): EuxfelRunState | null {
+  return currentEuxfelState;
+}
+
+export function subscribeEuxfelState(listener: EuxfelListener): () => void {
+  euxfelListeners.add(listener);
+  listener(currentEuxfelState);
+  return () => {
+    euxfelListeners.delete(listener);
+  };
+}
+
+function publishEuxfelState(next: EuxfelRunState | null) {
+  let effective = next;
+  if (
+    effective &&
+    currentEuxfelState?.cache &&
+    effective.cache &&
+    typeof effective.cache.seq === "number" &&
+    typeof currentEuxfelState.cache.seq === "number" &&
+    effective.cache.seq < currentEuxfelState.cache.seq
+  ) {
+    effective = { ...effective, cache: currentEuxfelState.cache };
+  }
+  if (
+    effective &&
+    effective.proposal != null &&
+    currentEuxfelState?.proposal === effective.proposal &&
+    (currentEuxfelState.data || "all") === (effective.data || "all") &&
+    (!effective.siblingRuns || effective.siblingRuns.length === 0) &&
+    (currentEuxfelState.siblingRuns?.length ?? 0) > 0
+  ) {
+    let preserved = currentEuxfelState.siblingRuns!;
+    const activeRun = effective.run;
+    if (
+      activeRun != null &&
+      !preserved.some((r) => r.run === activeRun)
+    ) {
+      preserved = [
+        ...preserved,
+        {
+          run: activeRun,
+          name: `r${String(activeRun).padStart(4, "0")}`,
+        },
+      ].sort((a, b) => a.run - b.run);
+    }
+    effective = { ...effective, siblingRuns: preserved };
+  }
+  currentEuxfelState = effective;
+  for (const listener of euxfelListeners) listener(effective);
+}
+
+export type EuxfelActionName =
+  | "euxfel_open_run"
+  | "euxfel_configure"
+  | "euxfel_step_run"
+  | "euxfel_open_latest"
+  | "euxfel_poll_latest"
+  | "euxfel_clear_cache"
+  | "select_image_source"
+  | "open_image";
+
+export interface EuxfelActionResult {
+  ok: boolean;
+  unchanged?: boolean;
+  pendingRun?: number;
+  pendingError?: string;
+  error?: string;
+}
+
+type EuxfelExecutor = (
+  action: EuxfelActionName,
+  payload: Record<string, unknown>,
+) => Promise<EuxfelActionResult>;
+
+let activeWebTransport: WebSocketTransport | null = null;
+let euxfelWorkspaceRefresh: (() => Promise<void>) | null = null;
+let euxfelCommandExecutor: EuxfelExecutor | null = null;
+let euxfelLocalFileOpener: ((path: string) => Promise<void>) | null = null;
+let euxfelErrorReporter: ((message: string | null) => void) | null = null;
+
+export function setActiveWebTransport(transport: WebSocketTransport | null) {
+  activeWebTransport = transport;
+}
+
+export function registerEuxfelRefresh(refresh: (() => Promise<void>) | null) {
+  euxfelWorkspaceRefresh = refresh;
+}
+
+export function registerEuxfelExecutor(executor: EuxfelExecutor | null) {
+  euxfelCommandExecutor = executor;
+}
+
+export function registerEuxfelLocalFileOpener(
+  opener: ((path: string) => Promise<void>) | null,
+) {
+  euxfelLocalFileOpener = opener;
+}
+
+export function registerEuxfelErrorReporter(
+  reporter: ((message: string | null) => void) | null,
+) {
+  euxfelErrorReporter = reporter;
+}
+
+export function reportEuxfelError(message: string | null) {
+  euxfelErrorReporter?.(message);
+}
+
+export async function runEuxfelAction(
+  action: EuxfelActionName,
+  payload: Record<string, unknown>,
+): Promise<EuxfelActionResult> {
+  // Fast path: execute directly through App's RasterTransfer bridge so the
+  // single progressive reply updates workspace state with cachedBuffers and
+  // zero duplicate `state` round-trip.
+  if (euxfelCommandExecutor) {
+    return euxfelCommandExecutor(action, payload);
+  }
+  if (!activeWebTransport) {
+    return { ok: false, error: "Web transport is not connected." };
+  }
+  const packet = await activeWebTransport.invoke(action, payload, [], {});
+  const result = inspectHeaderResult(packet);
+  if (result && result.ok === false) {
+    return {
+      ok: false,
+      error:
+        typeof result.error === "string"
+          ? result.error
+          : "EuXFEL command failed.",
+    };
+  }
+  if (result && result.unchanged === true) {
+    return {
+      ok: true,
+      unchanged: true,
+      pendingRun:
+        typeof result.pendingRun === "number" ? result.pendingRun : undefined,
+      pendingError:
+        typeof result.pendingError === "string"
+          ? result.pendingError
+          : undefined,
+    };
+  }
+  if (euxfelWorkspaceRefresh) {
+    await euxfelWorkspaceRefresh();
+  }
+  return { ok: true };
+}
+
+export async function openEuxfelRunBrowser(): Promise<{
+  ok: boolean;
+  cancelled?: boolean;
+  error?: string;
+}> {
+  if (!isEuxfelEnabled() || !chooserHandler) {
+    return { ok: false, error: "EuXFEL run browser is not available." };
+  }
+  const selection = await chooserHandler({
+    action: "open_image",
+    kind: "openFile",
+    title: "Open EuXFEL Run (EXtra-data)",
+    targetField: "path",
+    directReturn: false,
+    allowEuxfel: true,
+    initialTab: "euxfel",
+    filters: [],
+    stripFields: [],
+  });
+  if (!selection) return { ok: true, cancelled: true };
+  if (!Array.isArray(selection) && "euxfelRun" in selection) {
+    return runEuxfelAction("euxfel_open_run", { ...selection.euxfelRun });
+  }
+  if (Array.isArray(selection) && selection.length > 0) {
+    if (euxfelLocalFileOpener) {
+      await euxfelLocalFileOpener(selection[0]);
+      return { ok: true };
+    }
+    return runEuxfelAction("open_image", { path: selection[0] });
+  }
+  return { ok: true, cancelled: true };
+}
+
+/** Resolve a relative API/WS path cleanly under any JupyterHub subpath. */
+export function resolveWebUrl(relativePath: string): URL {
+  const base = new URL(window.location.href);
+  // Ensure directory-style base when served at `/user/alice/dioptas` without trailing slash.
+  if (!base.pathname.endsWith("/") && !base.pathname.endsWith(".html")) {
+    base.pathname += "/";
+  }
+  return new URL(relativePath.replace(/^\//, ""), base);
+}
+
+function supportsDeflateRaw(): boolean {
+  if (typeof DecompressionStream === "undefined") return false;
+  try {
+    new DecompressionStream("deflate-raw");
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export function resolveWebSocketUrl(): string {
+  const url = resolveWebUrl("ws");
+  url.protocol = url.protocol === "https:" ? "wss:" : "ws:";
+  if (supportsDeflateRaw()) {
+    url.searchParams.set("compress", "deflate-raw");
+  }
+  url.searchParams.set("bf16", "1");
+  const pageParams = new URLSearchParams(window.location.search);
+  // 3-pass progressive streaming causes visible blocky/spot-shifting flashes on
+  // large diffraction images; keep single-shot full-res bf16 by default and allow
+  // opting in via `?progressive=1` on slow WAN links.
+  if (pageParams.get("progressive") === "1") {
+    url.searchParams.set("progressive", "1");
+  }
+  const session = pageParams.get("session");
+  if (session) {
+    url.searchParams.set("session", session);
+  }
+  return url.toString();
+}
+
+interface ProgressiveRasterEntry {
+  bytes: Uint8Array<ArrayBuffer>;
+  width: number;
+  height: number;
+  version: number;
+  pass2Done: boolean;
+  pass3Done: boolean;
+  claimed: boolean;
+}
+
+const isLittleEndian = new Uint8Array(new Uint32Array([1]).buffer)[0] === 1;
+const PROGRESSIVE_MAX_ENTRIES = 8;
+const PROGRESSIVE_MAX_BYTES = 128 * 1024 * 1024;
+const progressiveBuffers = new Map<string, ProgressiveRasterEntry>();
+const progressiveVersions = new Map<string, number>();
+const incompleteProgressiveIds = new Set<string>();
+const progressiveListeners = new Map<string, Set<(version: number) => void>>();
+const progressiveCompleteListeners = new Set<
+  (id: string, bytes: Uint8Array<ArrayBuffer>) => void
+>();
+let progressiveTotalBytes = 0;
+
+export function claimProgressiveRasterBytes(
+  id: string,
+): { bytes: Uint8Array<ArrayBuffer>; complete: boolean } | undefined {
+  const entry = progressiveBuffers.get(id);
+  if (!entry) return undefined;
+  entry.claimed = true;
+  const complete = entry.pass2Done && entry.pass3Done;
+  if (complete) {
+    deleteProgressiveBuffer(id);
+  }
+  return { bytes: entry.bytes, complete };
+}
+
+export function subscribeProgressiveComplete(
+  onComplete: (id: string, bytes: Uint8Array<ArrayBuffer>) => void,
+): () => void {
+  progressiveCompleteListeners.add(onComplete);
+  return () => {
+    progressiveCompleteListeners.delete(onComplete);
+  };
+}
+
+export function isProgressiveIncomplete(id: string | undefined): boolean {
+  return typeof id === "string" && incompleteProgressiveIds.has(id);
+}
+
+export function getProgressiveRasterVersion(id: string | undefined): number {
+  return typeof id === "string" ? (progressiveVersions.get(id) ?? 0) : 0;
+}
+
+export function subscribeProgressiveRaster(
+  bufferId: string | undefined,
+  onUpdate: (version: number) => void,
+): () => void {
+  if (!bufferId) return () => {};
+  let set = progressiveListeners.get(bufferId);
+  if (!set) {
+    set = new Set();
+    progressiveListeners.set(bufferId, set);
+  }
+  set.add(onUpdate);
+  return () => {
+    set?.delete(onUpdate);
+    if (set && set.size === 0) progressiveListeners.delete(bufferId);
+  };
+}
+
+function notifyProgressiveRaster(bufferId: string, version: number) {
+  const set = progressiveListeners.get(bufferId);
+  if (!set) return;
+  for (const cb of set) cb(version);
+}
+
+function deleteProgressiveBuffer(id: string) {
+  const existing = progressiveBuffers.get(id);
+  if (existing) {
+    progressiveTotalBytes -= existing.bytes.byteLength;
+    progressiveBuffers.delete(id);
+  }
+  incompleteProgressiveIds.delete(id);
+}
+
+function clearProgressiveBuffers() {
+  progressiveBuffers.clear();
+  incompleteProgressiveIds.clear();
+  progressiveTotalBytes = 0;
+}
+
+function recordProgressiveVersion(id: string, version: number) {
+  progressiveVersions.delete(id);
+  progressiveVersions.set(id, version);
+  while (progressiveVersions.size > 64) {
+    const oldest = progressiveVersions.keys().next().value;
+    if (oldest === undefined) break;
+    progressiveVersions.delete(oldest);
+  }
+}
+
+function registerProgressiveBuffer(
+  id: string,
+  bytes: Uint8Array<ArrayBuffer>,
+  width: number,
+  height: number,
+) {
+  deleteProgressiveBuffer(id);
+  const version = (progressiveVersions.get(id) ?? 0) + 1;
+  progressiveBuffers.set(id, {
+    bytes,
+    width,
+    height,
+    version,
+    pass2Done: false,
+    pass3Done: false,
+    claimed: false,
+  });
+  progressiveTotalBytes += bytes.byteLength;
+  incompleteProgressiveIds.add(id);
+  recordProgressiveVersion(id, version);
+  while (
+    progressiveBuffers.size > PROGRESSIVE_MAX_ENTRIES ||
+    (progressiveTotalBytes > PROGRESSIVE_MAX_BYTES && progressiveBuffers.size > 1)
+  ) {
+    const oldest = progressiveBuffers.keys().next().value;
+    if (oldest === undefined) break;
+    deleteProgressiveBuffer(oldest);
+  }
+}
+
+async function applyProgressivePass(
+  body: ArrayBuffer,
+  deflateRaw: boolean,
+): Promise<void> {
+  const decoded = deflateRaw
+    ? await new Response(
+        new Blob([body])
+          .stream()
+          .pipeThrough(new DecompressionStream("deflate-raw")),
+      ).arrayBuffer()
+    : body;
+  if (decoded.byteLength < 11) return;
+  const view = new DataView(decoded);
+  const pass = view.getUint8(0);
+  const width = view.getUint32(1, true);
+  const height = view.getUint32(5, true);
+  const idLen = view.getUint16(9, true);
+  const dataOffset = 11 + idLen;
+  if (dataOffset > decoded.byteLength) return;
+  const bufferId = decoder.decode(new Uint8Array(decoded, 11, idLen));
+  const entry = progressiveBuffers.get(bufferId);
+  if (!entry || entry.width !== width || entry.height !== height) return;
+
+  const srcLen = decoded.byteLength - dataOffset;
+  const srcView = new DataView(decoded, dataOffset, srcLen);
+  const fastU32 = isLittleEndian && (entry.bytes.byteOffset & 3) === 0;
+  const dstU32 = fastU32
+    ? new Uint32Array(
+        entry.bytes.buffer,
+        entry.bytes.byteOffset,
+        width * height,
+      )
+    : null;
+  const dstView = fastU32
+    ? null
+    : new DataView(
+        entry.bytes.buffer,
+        entry.bytes.byteOffset,
+        entry.bytes.byteLength,
+      );
+
+  let srcByte = 0;
+  if (pass === 2) {
+    // If pass 3 already filled odd pixels, only update the (r, c) samples so
+    // an out-of-order pass 2 can never overwrite full-resolution pixels with 2x2 blocks.
+    const singlePixelOnly = entry.pass3Done;
+    for (let r = 0; r < height; r += 2) {
+      const rMod4 = r & 3;
+      const rEnd = singlePixelOnly ? r + 1 : Math.min(r + 2, height);
+      for (let c = 0; c < width; c += 2) {
+        if (rMod4 === 0 && (c & 3) === 0) continue;
+        if (srcByte + 2 > srcLen) break;
+        const val = srcView.getUint16(srcByte, true) << 16;
+        srcByte += 2;
+        const cEnd = singlePixelOnly ? c + 1 : Math.min(c + 2, width);
+        if (dstU32) {
+          for (let rr = r; rr < rEnd; rr++) {
+            const rowOff = rr * width;
+            for (let cc = c; cc < cEnd; cc++) dstU32[rowOff + cc] = val;
+          }
+        } else if (dstView) {
+          for (let rr = r; rr < rEnd; rr++) {
+            const rowOff = rr * width;
+            for (let cc = c; cc < cEnd; cc++)
+              dstView.setUint32((rowOff + cc) * 4, val, true);
+          }
+        }
+      }
+    }
+    entry.pass2Done = true;
+  } else if (pass === 3) {
+    for (let r = 0; r < height; r++) {
+      const evenRow = (r & 1) === 0;
+      const rowOff = r * width;
+      for (let c = 0; c < width; c++) {
+        if (evenRow && (c & 1) === 0) continue;
+        if (srcByte + 2 > srcLen) break;
+        const val = srcView.getUint16(srcByte, true) << 16;
+        srcByte += 2;
+        if (dstU32) {
+          dstU32[rowOff + c] = val;
+        } else if (dstView) {
+          dstView.setUint32((rowOff + c) * 4, val, true);
+        }
+      }
+    }
+    entry.pass3Done = true;
+  } else {
+    return;
+  }
+  entry.version += 1;
+  recordProgressiveVersion(bufferId, entry.version);
+  if (entry.pass2Done && entry.pass3Done) {
+    incompleteProgressiveIds.delete(bufferId);
+    const completedBytes = entry.bytes;
+    if (entry.claimed) {
+      deleteProgressiveBuffer(bufferId);
+    }
+    for (const cb of progressiveCompleteListeners) {
+      cb(bufferId, completedBytes);
+    }
+  }
+  notifyProgressiveRaster(bufferId, entry.version);
+}
+
+function expandBf16Packet(packet: ArrayBuffer): ArrayBuffer {
+  if (packet.byteLength < 4) return packet;
+  const view = new DataView(packet);
+  const headerLen = view.getUint32(0, true);
+  if (4 + headerLen > packet.byteLength) return packet;
+  let header: {
+    buffers?: {
+      id?: string;
+      length?: number;
+      wireEncoding?: string;
+      width?: number;
+      height?: number;
+    }[];
+    [key: string]: unknown;
+  };
+  try {
+    header = JSON.parse(decoder.decode(new Uint8Array(packet, 4, headerLen)));
+  } catch {
+    return packet;
+  }
+  const buffers = header.buffers;
+  if (
+    !Array.isArray(buffers) ||
+    !buffers.some(
+      (b) => b.wireEncoding === "bf16" || b.wireEncoding === "bf16-p1",
+    )
+  ) {
+    return packet;
+  }
+
+  let totalExpandedBytes = 0;
+  for (const b of buffers) {
+    const len = Number(b.length ?? 0);
+    if (b.wireEncoding === "bf16-p1") {
+      totalExpandedBytes += Number(b.width ?? 0) * Number(b.height ?? 0) * 4;
+    } else if (b.wireEncoding === "bf16") {
+      totalExpandedBytes += len * 2;
+    } else {
+      totalExpandedBytes += len;
+    }
+  }
+
+  const newBuffers = buffers.map((b) => {
+    if (b.wireEncoding === "bf16-p1") {
+      const {
+        wireEncoding: _dropped,
+        width: _w,
+        height: _h,
+        ...rest
+      } = b;
+      return {
+        ...rest,
+        length: Number(b.width ?? 0) * Number(b.height ?? 0) * 4,
+      };
+    }
+    if (b.wireEncoding === "bf16") {
+      const { wireEncoding: _dropped, ...rest } = b;
+      return { ...rest, length: Number(b.length ?? 0) * 2 };
+    }
+    return b;
+  });
+  const rawHeaderBytes = encoder.encode(
+    JSON.stringify({ ...header, buffers: newBuffers }),
+  );
+  // Pad header with trailing JSON whitespace so payload starts on a 4-byte boundary.
+  const pad = (4 - (rawHeaderBytes.byteLength & 3)) & 3;
+  const paddedHeaderLen = rawHeaderBytes.byteLength + pad;
+  const out = new ArrayBuffer(4 + paddedHeaderLen + totalExpandedBytes);
+  const outBytes = new Uint8Array(out);
+  new DataView(out).setUint32(0, paddedHeaderLen, true);
+  outBytes.set(rawHeaderBytes, 4);
+  for (let i = 0; i < pad; i++) {
+    outBytes[4 + rawHeaderBytes.byteLength + i] = 0x20;
+  }
+
+  let srcOffset = 4 + headerLen;
+  let dstOffset = 4 + paddedHeaderLen;
+  for (const b of buffers) {
+    const len = Number(b.length ?? 0);
+    if (len < 0 || srcOffset + len > packet.byteLength) {
+      return packet;
+    }
+    if (b.wireEncoding === "bf16-p1") {
+      const width = Number(b.width ?? 0);
+      const height = Number(b.height ?? 0);
+      const fullBytes = width * height * 4;
+      // If a progressive buffer for this exact bufferId is already live (e.g.
+      // a secondary reply arrived while Pass 2/3 was refining), keep its more
+      // complete pixels instead of flashing back to blocky Pass 1.
+      const existing =
+        typeof b.id === "string" ? progressiveBuffers.get(b.id) : undefined;
+      if (
+        existing &&
+        existing.width === width &&
+        existing.height === height &&
+        existing.bytes.byteLength === fullBytes
+      ) {
+        outBytes.set(existing.bytes, dstOffset);
+        srcOffset += len;
+        dstOffset += fullBytes;
+        continue;
+      }
+      const srcView = new DataView(packet, srcOffset, len);
+      // Allocate a standalone 4-byte-aligned ArrayBuffer so RasterTransfer
+      // never slices/detaches it, never hits odd-mask alignment copies, and
+      // never pins the surrounding packet.
+      const standalone = new ArrayBuffer(fullBytes);
+      const standaloneBytes = new Uint8Array(standalone);
+      const dstU32 = isLittleEndian
+        ? new Uint32Array(standalone, 0, width * height)
+        : null;
+      const dstView = isLittleEndian ? null : new DataView(standalone);
+      let srcByte = 0;
+      for (let r = 0; r < height; r += 4) {
+        const rEnd = Math.min(r + 4, height);
+        for (let c = 0; c < width; c += 4) {
+          if (srcByte + 2 > len) break;
+          const val = srcView.getUint16(srcByte, true) << 16;
+          srcByte += 2;
+          const cEnd = Math.min(c + 4, width);
+          if (dstU32) {
+            for (let rr = r; rr < rEnd; rr++) {
+              const rowOff = rr * width;
+              for (let cc = c; cc < cEnd; cc++) dstU32[rowOff + cc] = val;
+            }
+          } else if (dstView) {
+            for (let rr = r; rr < rEnd; rr++) {
+              const rowOff = rr * width;
+              for (let cc = c; cc < cEnd; cc++)
+                dstView.setUint32((rowOff + cc) * 4, val, true);
+            }
+          }
+        }
+      }
+      outBytes.set(standaloneBytes, dstOffset);
+      if (typeof b.id === "string" && width > 0 && height > 0) {
+        registerProgressiveBuffer(b.id, standaloneBytes, width, height);
+      }
+      srcOffset += len;
+      dstOffset += fullBytes;
+    } else if (b.wireEncoding === "bf16") {
+      const count = len >>> 1;
+      if (isLittleEndian && (srcOffset & 1) === 0 && (dstOffset & 3) === 0) {
+        const srcU16 = new Uint16Array(packet, srcOffset, count);
+        const dstU32 = new Uint32Array(out, dstOffset, count);
+        for (let i = 0; i < count; i++) {
+          dstU32[i] = srcU16[i] << 16;
+        }
+      } else {
+        const srcView = new DataView(packet, srcOffset, len);
+        const dstView = new DataView(out, dstOffset, len * 2);
+        for (let i = 0; i < count; i++) {
+          dstView.setUint32(i * 4, srcView.getUint16(i * 2, true) << 16, true);
+        }
+      }
+      srcOffset += len;
+      dstOffset += len * 2;
+    } else {
+      outBytes.set(new Uint8Array(packet, srcOffset, len), dstOffset);
+      srcOffset += len;
+      dstOffset += len;
+    }
+  }
+  return out;
+}
+
+async function decodeWireBody(
+  body: ArrayBuffer,
+  deflateRaw: boolean,
+): Promise<ArrayBuffer> {
+  const decoded = deflateRaw
+    ? await new Response(
+        new Blob([body])
+          .stream()
+          .pipeThrough(new DecompressionStream("deflate-raw")),
+      ).arrayBuffer()
+    : body;
+  return expandBf16Packet(decoded);
+}
+
+type ChooserHandler = (
+  request: WebChooserRequest,
+) => Promise<WebChooserResult>;
+
+let chooserHandler: ChooserHandler | null = null;
+
+export function registerServerFileChooser(handler: ChooserHandler | null) {
+  chooserHandler = handler;
+}
+
+const encoder = new TextEncoder();
+const decoder = new TextDecoder();
+
+export function encodeMetadataPacket(result: unknown): ArrayBuffer {
+  const header = encoder.encode(JSON.stringify({ result, buffers: [] }));
+  const packet = new Uint8Array(4 + header.byteLength);
+  new DataView(packet.buffer).setUint32(0, header.byteLength, true);
+  packet.set(header, 4);
+  return packet.buffer;
+}
+
+function inspectHeaderResult(
+  packet: ArrayBuffer,
+): Record<string, unknown> | null {
+  if (packet.byteLength < 4) return null;
+  const view = new DataView(packet);
+  const headerLen = view.getUint32(0, true);
+  if (4 + headerLen > packet.byteLength) return null;
+  try {
+    const header = JSON.parse(
+      decoder.decode(new Uint8Array(packet, 4, headerLen)),
+    ) as { result?: Record<string, unknown> };
+    return header.result ?? null;
+  } catch {
+    return null;
+  }
+}
+
+interface PendingCall {
+  ws: WebSocket;
+  resolve: (packet: ArrayBuffer) => void;
+  reject: (error: Error) => void;
+}
+
+interface ChunkAssembly {
+  total: number;
+  deflateRaw: boolean;
+  progressive: boolean;
+  parts: (Uint8Array | undefined)[];
+  received: number;
+  totalBytes: number;
+}
+
+const RECONNECT_SAFE_ACTIONS = new Set([
+  "progress",
+  "pixel",
+  "scxrd_pixel",
+  "state",
+  "image_levels",
+  "map_levels",
+  "batch_levels",
+  "map_display",
+  "map_snapshot",
+  "batch_snapshot",
+  "integration_phase_state",
+  "integration_phase_guides",
+  "validation_position",
+  "integration_autoprocess_poll",
+  "euxfel_poll_latest",
+  "integration_glassure_patterns",
+  "batch_glassure_profiles",
+  "map_poll",
+]);
+
+export class WebSocketTransport {
+  private socket: WebSocket | null = null;
+  private connecting: Promise<WebSocket> | null = null;
+  private nextId = 1;
+  private pending = new Map<number, PendingCall>();
+  private chunks = new Map<number, ChunkAssembly>();
+  private decodeChain: Promise<void> = Promise.resolve();
+
+  private purgeProgressiveChunks(exceptId?: number) {
+    for (const [otherId, other] of this.chunks) {
+      if (other.progressive && otherId !== exceptId) {
+        this.chunks.delete(otherId);
+      }
+    }
+  }
+
+  private enqueueProgressivePass(body: ArrayBuffer, deflateRaw: boolean) {
+    this.decodeChain = this.decodeChain
+      .then(() => applyProgressivePass(body, deflateRaw))
+      .catch(() => {});
+  }
+
+  private deliverMessage(id: number, body: ArrayBuffer, deflateRaw: boolean) {
+    if (id === 0) {
+      this.decodeChain = this.decodeChain
+        .then(async () => {
+          let msg = "Dioptas server failed to start the processor.";
+          try {
+            const buf = await decodeWireBody(body, deflateRaw);
+            const res = inspectHeaderResult(buf);
+            if (typeof res?.error === "string") msg = res.error;
+          } catch (err) {
+            if (err instanceof Error && err.message) msg = err.message;
+          }
+          const err = new Error(msg);
+          for (const waiter of this.pending.values()) waiter.reject(err);
+          this.pending.clear();
+          this.chunks.clear();
+        })
+        .catch(() => {});
+      return;
+    }
+    const waiter = this.pending.get(id);
+    if (!waiter) return;
+    this.pending.delete(id);
+    this.decodeChain = this.decodeChain
+      .then(async () => {
+        try {
+          const buf = await decodeWireBody(body, deflateRaw);
+          waiter.resolve(buf);
+        } catch (err) {
+          waiter.reject(err instanceof Error ? err : new Error(String(err)));
+        }
+      })
+      .catch(() => {});
+  }
+
+  private connect(): Promise<WebSocket> {
+    if (this.socket && this.socket.readyState === WebSocket.OPEN) {
+      return Promise.resolve(this.socket);
+    }
+    if (this.connecting) return this.connecting;
+
+    this.connecting = new Promise<WebSocket>((resolve, reject) => {
+      let settled = false;
+      const ws = new WebSocket(resolveWebSocketUrl());
+      ws.binaryType = "arraybuffer";
+      ws.onopen = () => {
+        settled = true;
+        this.socket = ws;
+        this.connecting = null;
+        resolve(ws);
+      };
+      ws.onerror = () => {
+        if (!settled) {
+          settled = true;
+          this.connecting = null;
+          reject(
+            new ServerConnectionError(
+              "unreachable",
+              "Cannot reach the background Dioptas server.",
+            ),
+          );
+        }
+      };
+      ws.onclose = () => {
+        if (!settled) {
+          settled = true;
+          this.connecting = null;
+          reject(
+            new ServerConnectionError(
+              "unreachable",
+              "Cannot connect to the background Dioptas server (connection closed before opening).",
+            ),
+          );
+        }
+        const error = new ServerConnectionError(
+          "disconnected",
+          "Lost connection to the background Dioptas server.",
+        );
+        for (const [id, waiter] of this.pending) {
+          if (waiter.ws === ws) {
+            this.pending.delete(id);
+            waiter.reject(error);
+          }
+        }
+        if (this.socket === ws) {
+          this.socket = null;
+          this.chunks.clear();
+          clearProgressiveBuffers();
+        }
+      };
+      ws.onmessage = (event) => {
+        if (this.socket !== ws) return;
+        if (!(event.data instanceof ArrayBuffer) || event.data.byteLength < 9) {
+          return;
+        }
+        const view = new DataView(event.data);
+        const low = view.getUint32(0, true);
+        const high = view.getUint32(4, true);
+        const id = low + high * 0x1_0000_0000;
+        const flags = view.getUint8(8);
+
+        if (flags === 0 || flags === 1) {
+          this.deliverMessage(id, event.data.slice(9), flags === 1);
+          return;
+        }
+
+        if (flags === 4 || flags === 5) {
+          this.purgeProgressiveChunks();
+          this.enqueueProgressivePass(event.data.slice(9), flags === 5);
+          return;
+        }
+
+        if (
+          (flags === 2 || flags === 3 || flags === 6 || flags === 7) &&
+          event.data.byteLength >= 17
+        ) {
+          const isProgressiveChunk = flags === 6 || flags === 7;
+          const chunkIndex = view.getUint32(9, true);
+          const totalChunks = view.getUint32(13, true);
+          if (totalChunks === 0 || chunkIndex >= totalChunks) return;
+          const slice = new Uint8Array(event.data, 17);
+          let entry = this.chunks.get(id);
+          if (!entry || entry.total !== totalChunks) {
+            if (isProgressiveChunk) {
+              this.purgeProgressiveChunks(id);
+            }
+            entry = {
+              total: totalChunks,
+              deflateRaw: flags === 3 || flags === 7,
+              progressive: isProgressiveChunk,
+              parts: new Array<Uint8Array | undefined>(totalChunks),
+              received: 0,
+              totalBytes: 0,
+            };
+            this.chunks.set(id, entry);
+          }
+          if (!entry.parts[chunkIndex]) {
+            entry.parts[chunkIndex] = slice;
+            entry.received += 1;
+            entry.totalBytes += slice.byteLength;
+          }
+          if (entry.received === entry.total) {
+            this.chunks.delete(id);
+            const merged = new Uint8Array(entry.totalBytes);
+            let offset = 0;
+            for (const part of entry.parts) {
+              if (!part) return;
+              merged.set(part, offset);
+              offset += part.byteLength;
+            }
+            if (entry.progressive) {
+              this.enqueueProgressivePass(merged.buffer, entry.deflateRaw);
+            } else {
+              this.deliverMessage(id, merged.buffer, entry.deflateRaw);
+            }
+          }
+        }
+      };
+    });
+    return this.connecting;
+  }
+
+  private async sendOverSocket(
+    ws: WebSocket,
+    action: string,
+    payload: object,
+    cachedBuffers: string[],
+    cachedProducts: Record<string, string>,
+  ): Promise<ArrayBuffer> {
+    const id = this.nextId++;
+    const serialized = JSON.stringify({
+      id,
+      action,
+      payload,
+      cachedBuffers,
+      cachedProducts,
+    });
+    return new Promise<ArrayBuffer>((resolve, reject) => {
+      this.pending.set(id, { ws, resolve, reject });
+      try {
+        ws.send(serialized);
+      } catch (error) {
+        this.pending.delete(id);
+        reject(
+          error instanceof ServerConnectionError
+            ? error
+            : new ServerConnectionError(
+                "disconnected",
+                "Connection to the background Dioptas server is closed.",
+              ),
+        );
+      }
+    });
+  }
+
+  private async sendOnce(
+    action: string,
+    payload: object,
+    cachedBuffers: string[],
+    cachedProducts: Record<string, string>,
+  ): Promise<ArrayBuffer> {
+    const reusedOpenSocket =
+      this.socket !== null && this.socket.readyState === WebSocket.OPEN;
+    const ws = await this.connect();
+    try {
+      return await this.sendOverSocket(
+        ws,
+        action,
+        payload,
+        cachedBuffers,
+        cachedProducts,
+      );
+    } catch (error) {
+      // Behind reverse proxies (e.g. JupyterHub), an idle WebSocket can be
+      // closed before the browser notices. For read-only actions, retry once
+      // on a fresh socket so transient proxy drops recover silently while a
+      // truly stopped server immediately reports "unreachable".
+      if (
+        reusedOpenSocket &&
+        RECONNECT_SAFE_ACTIONS.has(action) &&
+        error instanceof ServerConnectionError &&
+        error.reason === "disconnected"
+      ) {
+        if (this.socket === ws) {
+          this.socket = null;
+        }
+        const freshWs = await this.connect();
+        return this.sendOverSocket(
+          freshWs,
+          action,
+          payload,
+          cachedBuffers,
+          cachedProducts,
+        );
+      }
+      throw error;
+    }
+  }
+
+  async invoke(
+    action: string,
+    payload: object,
+    cachedBuffers: string[],
+    cachedProducts: Record<string, string>,
+  ): Promise<ArrayBuffer> {
+    let currentAction = action;
+    let currentPayload: Record<string, unknown> = {
+      ...(payload as Record<string, unknown>),
+    };
+
+    for (let step = 0; step < 4; step++) {
+      const packet = await this.sendOnce(
+        currentAction,
+        currentPayload,
+        cachedBuffers,
+        cachedProducts,
+      );
+      const result = inspectHeaderResult(packet);
+      if (result && "euxfel" in result) {
+        publishEuxfelState((result.euxfel as EuxfelRunState | null) ?? null);
+      }
+      const chooser =
+        (result?.__dioptas_web_chooser as WebChooserRequest | undefined) ??
+        null;
+      if (!chooser) return packet;
+
+      if (!chooserHandler) {
+        return encodeMetadataPacket({
+          ok: false,
+          error: "Server file browser is not mounted.",
+        });
+      }
+
+      const selection = await chooserHandler(chooser);
+      if (!selection) {
+        return encodeMetadataPacket({ ok: true, cancelled: true });
+      }
+      if (!Array.isArray(selection) && "euxfelRun" in selection) {
+        currentAction = "euxfel_open_run";
+        currentPayload = { ...selection.euxfelRun };
+        continue;
+      }
+      if (selection.length === 0) {
+        return encodeMetadataPacket({ ok: true, cancelled: true });
+      }
+      if (chooser.directReturn) {
+        return encodeMetadataPacket({ ok: true, chosenPath: selection[0] });
+      }
+
+      currentPayload = { ...currentPayload };
+      if (chooser.kind === "openFiles") {
+        currentPayload[chooser.targetField] = selection;
+      } else {
+        currentPayload[chooser.targetField] = selection[0];
+      }
+      for (const field of chooser.stripFields) {
+        delete currentPayload[field];
+      }
+    }
+
+    return encodeMetadataPacket({
+      ok: false,
+      error: "Too many file-chooser steps for a single command.",
+    });
+  }
+}

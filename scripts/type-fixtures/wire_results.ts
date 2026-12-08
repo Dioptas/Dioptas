@@ -25,3 +25,38 @@ if (exported.ok && !exported.cancelled && !exported.imageChange && !exported.cal
   const path: string = exported.savedPath;
   void path;
 }
+
+declare const glassurePatterns: CommandResult<"integration_glassure_patterns">;
+if (
+  glassurePatterns.ok &&
+  !glassurePatterns.cancelled &&
+  !glassurePatterns.imageChange &&
+  !glassurePatterns.calibrationChange &&
+  !glassurePatterns.hdf5SourceRequest
+) {
+  const lambda: number | null | undefined = glassurePatterns.wavelengthAngstrom;
+  const multi: boolean = glassurePatterns.hasMultipleBackgrounds;
+  const q: number[] = glassurePatterns.unsubtractedSample.q;
+  void [lambda, multi, q];
+  // @ts-expect-error Active background may be null or omitted when none is loaded.
+  const requiredBg: NonNullable<typeof glassurePatterns.background> = glassurePatterns.background;
+  // @ts-expect-error Wavelength may be omitted on stored/imported reciprocal-space patterns.
+  const requiredLambda: number = glassurePatterns.wavelengthAngstrom;
+  void [requiredBg, requiredLambda];
+}
+
+declare const batchGlassure: CommandResult<"batch_glassure_profiles">;
+if (
+  batchGlassure.ok &&
+  !batchGlassure.cancelled &&
+  !batchGlassure.imageChange &&
+  !batchGlassure.calibrationChange &&
+  !batchGlassure.hdf5SourceRequest
+) {
+  const firstFrameId: string = batchGlassure.frames[0].intensity.bufferId;
+  const hasMore: boolean = batchGlassure.hasMore;
+  const bgApplied: boolean = batchGlassure.batchBackgroundApplied;
+  const norm: boolean = batchGlassure.normalized;
+  const exportName: string | null | undefined = batchGlassure.exportName;
+  void [firstFrameId, hasMore, bgApplied, norm, exportName];
+}

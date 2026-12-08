@@ -9,16 +9,54 @@ struct Plane {
     #[serde(with = "crate::history_transfer::arc")]
     values: Arc<Vec<f64>>,
 }
+pub(crate) fn read_tiff_orientation(path: &Path) -> Option<Vec<crate::transform::Transform>> {
+    let ext = path.extension()?.to_string_lossy().to_lowercase();
+    if !matches!(ext.as_str(), "tif" | "tiff") {
+        return None;
+    }
+    let file = std::fs::File::open(path).ok()?;
+    let mut decoder = tiff::decoder::Decoder::new(file).ok()?;
+    let desc = decoder
+        .get_tag_ascii_string(tiff::tags::Tag::ImageDescription)
+        .ok()?;
+    crate::transform::parse_orientation_description(&desc)
+}
 impl Plane {
-    fn open(path: &Path, shape: [usize; 2]) -> Result<Self, String> {
+    fn open(
+        path: &Path,
+        source_shape: [usize; 2],
+        primary_orientation: &[crate::transform::Transform],
+        transformations: &[crate::transform::Transform],
+        control: &crate::control::Control,
+    ) -> Result<Self, String> {
         let image = Image::open(path, &json!({}))?;
-        if image.shape != shape {
+        let values = if let Some(saved_ops) = read_tiff_orientation(&image.path) {
+            let mut mapping = crate::transform::inverse(&saved_ops);
+            mapping.extend_from_slice(primary_orientation);
+            if crate::transform::shape(image.shape, &mapping) != source_shape {
+                return Err(
+                    "Correction/background image must have the same detector shape.".into(),
+                );
+            }
+            crate::transform::apply(&image.values, image.shape, &mapping, control)?
+        } else if !primary_orientation.is_empty()
+            && crate::transform::shape(image.shape, primary_orientation) == source_shape
+        {
+            crate::transform::apply(&image.values, image.shape, primary_orientation, control)?
+        } else if image.shape == source_shape {
+            image.values
+        } else if !transformations.is_empty()
+            && image.shape == crate::transform::shape(source_shape, transformations)
+        {
+            let inv = crate::transform::inverse(transformations);
+            crate::transform::apply(&image.values, image.shape, &inv, control)?
+        } else {
             return Err("Correction/background image must have the same detector shape.".into());
-        }
+        };
         Ok(Self {
             path: image.path.to_string_lossy().into_owned(),
-            shape,
-            values: image.values,
+            shape: source_shape,
+            values,
         })
     }
 }
@@ -59,10 +97,59 @@ fn deserialize_corrections<'de, D: serde::Deserializer<'de>>(
     deserializer: D,
 ) -> Result<Value, D::Error> {
     let mut corrections = <Value as serde::Deserialize>::deserialize(deserializer)?;
+    let defaults = serde_json::from_str::<Value>(include_str!("correction_defaults.json")).ok();
+    if let (Some(map), Some(Value::Object(defaults))) =
+        (corrections.as_object_mut(), defaults.as_ref())
+    {
+        for (kind, default_entry) in defaults {
+            if map.get(kind).is_none_or(Value::is_null) {
+                map.insert(kind.clone(), default_entry.clone());
+            }
+        }
+    }
     for section in ["parameters", "fields"] {
         if let Some(values) = corrections["oiadac"][section].as_object_mut() {
             values.remove("tilt");
             values.remove("rotation");
+        }
+    }
+    let legacy_window = corrections["window"]["parameters"]
+        .as_object()
+        .is_some_and(|values| {
+            !values.contains_key("detector_distance")
+                || values.contains_key("distance")
+                || values.contains_key("window_tilt")
+                || values.contains_key("window_rotation")
+        })
+        || corrections["window"]["fields"]
+            .as_object()
+            .is_some_and(|values| {
+                !values.contains_key("detector_distance")
+                    || values.contains_key("distance")
+                    || values.contains_key("window_tilt")
+                    || values.contains_key("window_rotation")
+            });
+    if legacy_window {
+        if let Some(values) = corrections["window"]["parameters"].as_object_mut() {
+            values.remove("distance");
+            values.remove("window_tilt");
+            values.remove("window_rotation");
+            if !values.contains_key("detector_distance") {
+                let bulge = values.get("bulge").and_then(Value::as_f64).unwrap_or(0.0);
+                let min_offset = if bulge < 0.0 {
+                    (-bulge).min(100000.0)
+                } else {
+                    0.0
+                };
+                values.insert("detector_distance".into(), json!(min_offset));
+            }
+        }
+        if let Some(default_fields) = defaults
+            .as_ref()
+            .and_then(|d| d.get("window"))
+            .and_then(|w| w.get("fields"))
+        {
+            corrections["window"]["fields"] = default_fields.clone();
         }
     }
     Ok(corrections)
@@ -315,6 +402,14 @@ impl Processing {
                     control,
                 );
             }
+            if kind == "window" {
+                return Ok(Arc::new(crate::analytical_absorption::build_window(
+                    &parameters,
+                    geometry,
+                    image.shape,
+                    control,
+                )?));
+            }
 
             let (tth, azi) = self.maps.angles(geometry, image.shape, control)?;
             let values = if ["cylinder", "sphere"].contains(&kind) {
@@ -425,6 +520,9 @@ impl Processing {
             .as_ref()
             .map(|p| (p.path.as_str(), p.shape, p.values.as_slice()))
     }
+    pub fn has_background(&self, shape: [usize; 2]) -> bool {
+        self.background.as_ref().is_some_and(|p| p.shape == shape)
+    }
     pub fn project_flat(&self) -> Option<(&str, [usize; 2], &[f64], bool)> {
         self.flat.as_ref().map(|p| {
             (
@@ -473,7 +571,14 @@ impl Processing {
         self.cache = None;
         Ok(())
     }
-    pub fn transfer(&mut self, args: &Value, shape: [usize; 2]) -> Result<(), String> {
+    pub fn transfer(
+        &mut self,
+        args: &Value,
+        shape: [usize; 2],
+        primary_orientation: &[crate::transform::Transform],
+        transformations: &[crate::transform::Transform],
+        control: &crate::control::Control,
+    ) -> Result<(), String> {
         if let Some(source) = args.get("source") {
             let source = source
                 .as_str()
@@ -498,6 +603,9 @@ impl Processing {
                 let plane = Plane::open(
                     Path::new(path.as_str().ok_or("Transfer path must be a string.")?),
                     shape,
+                    primary_orientation,
+                    transformations,
+                    control,
                 )?;
                 self.restore_transfer(source, plane.path, shape, plane.values.as_ref().clone())?;
             }
@@ -547,11 +655,24 @@ impl Processing {
     pub fn details(&self) -> Value {
         json!({"imageBackground":{"filename":self.background.as_ref().map(|p|&p.path),"scale":self.scale,"offset":self.offset,"poisson":self.background_poisson},"flatField":{"filename":self.flat.as_ref().map(|p|&p.path),"enabled":self.flat_enabled},"transfer":{"original":self.transfer_original.as_ref().map(|p|&p.path),"response":self.transfer_response.as_ref().map(|p|&p.path),"enabled":self.transfer_enabled},"corrections":self.corrections})
     }
-    pub fn background(&mut self, args: &Value, shape: [usize; 2]) -> Result<(), String> {
+    pub fn background(
+        &mut self,
+        args: &Value,
+        shape: [usize; 2],
+        primary_orientation: &[crate::transform::Transform],
+        transformations: &[crate::transform::Transform],
+        control: &crate::control::Control,
+    ) -> Result<(), String> {
         if args.get("reset").is_some_and(|v| v == true) {
             self.background = None;
         } else if let Some(path) = args.get("path").and_then(Value::as_str) {
-            self.background = Some(Plane::open(Path::new(path), shape)?);
+            self.background = Some(Plane::open(
+                Path::new(path),
+                shape,
+                primary_orientation,
+                transformations,
+                control,
+            )?);
         }
         if let Some(v) = args.get("poisson") {
             self.background_poisson = v
@@ -572,7 +693,14 @@ impl Processing {
         self.cache = None;
         Ok(())
     }
-    pub fn flat_field(&mut self, args: &Value, shape: [usize; 2]) -> Result<(), String> {
+    pub fn flat_field(
+        &mut self,
+        args: &Value,
+        shape: [usize; 2],
+        primary_orientation: &[crate::transform::Transform],
+        transformations: &[crate::transform::Transform],
+        control: &crate::control::Control,
+    ) -> Result<(), String> {
         let enabled = args
             .get("enabled")
             .map(|v| v.as_bool().ok_or("Flat field enabled must be a boolean."))
@@ -591,7 +719,13 @@ impl Processing {
             self.flat_enabled = false;
         } else {
             if let Some(path) = args.get("path").and_then(Value::as_str) {
-                let mut plane = Plane::open(Path::new(path), shape)?;
+                let mut plane = Plane::open(
+                    Path::new(path),
+                    shape,
+                    primary_orientation,
+                    transformations,
+                    control,
+                )?;
                 let mean = plane.values.iter().sum::<f64>() / plane.values.len() as f64;
                 let response: Vec<_> = plane
                     .values
@@ -618,7 +752,12 @@ impl Processing {
     pub fn correction(&mut self, args: &Value, calibrated: bool) -> Result<(), String> {
         let kind = args["kind"]
             .as_str()
-            .filter(|v| ["cbn", "oiadac", "plate", "slab", "cylinder", "sphere"].contains(v))
+            .filter(|v| {
+                [
+                    "cbn", "oiadac", "plate", "window", "slab", "cylinder", "sphere",
+                ]
+                .contains(v)
+            })
             .ok_or("Unsupported correction.")?;
         let enabled = args["enabled"]
             .as_bool()
@@ -626,7 +765,7 @@ impl Processing {
         if enabled && !calibrated {
             return Err("Load an image and calibration first.".into());
         }
-        let entry = &mut self.corrections[kind];
+        let mut entry = self.corrections[kind].clone();
         if let Some(values) = args.get("parameters") {
             for (key, value) in values
                 .as_object()
@@ -635,6 +774,14 @@ impl Processing {
                 // Legacy Qt/native projects supplied independent detector angles.
                 // Calibrated physical geometry now owns these; discard on import.
                 if kind == "oiadac" && ["tilt", "rotation"].contains(&key.as_str()) {
+                    continue;
+                }
+                // Earlier window projects supplied independent window angles and
+                // sample-to-window distance. Calibrated detector geometry now
+                // positions and orients the window; discard legacy overrides.
+                if kind == "window"
+                    && ["window_tilt", "window_rotation", "distance"].contains(&key.as_str())
+                {
                     continue;
                 }
                 let field = &entry["fields"][key];
@@ -653,9 +800,9 @@ impl Processing {
             }
         }
         if let Some(patch) = args.get("material") {
-            if !["plate", "slab", "cylinder", "sphere"].contains(&kind) {
+            if !["plate", "window", "slab", "cylinder", "sphere"].contains(&kind) {
                 return Err(
-                    "Material lookup is available for plate, slab, cylinder and sphere absorption."
+                    "Material lookup is available for plate, window, slab, cylinder and sphere absorption."
                         .into(),
                 );
             }
@@ -707,6 +854,31 @@ impl Processing {
         {
             return Err("Small seat radius must not exceed large seat radius.".into());
         }
+        if kind == "window" {
+            let bulge = entry["parameters"]["bulge"].as_f64().unwrap();
+            let width = entry["parameters"]["aperture_width"].as_f64().unwrap();
+            let height = entry["parameters"]["aperture_height"].as_f64().unwrap();
+            let corner_r = entry["parameters"]["corner_radius"].as_f64().unwrap();
+            let detector_distance = entry["parameters"]["detector_distance"].as_f64().unwrap();
+            let min_half = 0.5 * width.min(height);
+            if corner_r > min_half {
+                return Err(
+                    "Corner radius must not exceed half of the smaller aperture dimension (reduce corner radius first).".into(),
+                );
+            }
+            let area = width * height - (4.0 - std::f64::consts::PI) * corner_r * corner_r;
+            let eq_radius = (area / std::f64::consts::PI).sqrt();
+            if bulge.abs() > eq_radius {
+                return Err(
+                    "Center bulge magnitude must not exceed the equivalent aperture radius (reduce bulge first).".into(),
+                );
+            }
+            if detector_distance + bulge < 0.0 {
+                return Err(
+                    "Negative center bulge bows toward the detector and cannot exceed the window-to-detector distance (increase window-to-detector distance first).".into(),
+                );
+            }
+        }
         #[cfg(not(feature = "dioptrin"))]
         if enabled {
             return Err(
@@ -714,11 +886,12 @@ impl Processing {
             );
         }
         entry["enabled"] = json!(enabled);
+        self.corrections[kind] = entry;
         self.cache = None;
         Ok(())
     }
     fn resolve_materials(&mut self, geometry: &Geometry) -> Result<(), String> {
-        for kind in ["plate", "slab", "cylinder", "sphere"] {
+        for kind in ["plate", "window", "slab", "cylinder", "sphere"] {
             let entry = &mut self.corrections[kind];
             if entry["enabled"] == true && entry["material"]["mode"] == "formula" {
                 let mu = material_mu(&entry["material"], geometry.wavelength)?;
@@ -869,6 +1042,7 @@ impl Processing {
 /// I = (S - b B - o) g; V = (max(S,0) + b² max(B,0)) g².
 /// Only original counting noise is stochastic; correction maps are fixed.
 #[cfg(feature = "dioptrin")]
+#[derive(Clone)]
 pub(crate) struct SeriesProcessing {
     operations: Vec<SeriesOperation>,
     background: Option<Arc<Vec<f64>>>,
@@ -878,12 +1052,26 @@ pub(crate) struct SeriesProcessing {
     factor: f64,
 }
 #[cfg(feature = "dioptrin")]
+#[derive(Clone)]
 enum SeriesOperation {
     Divide(Arc<Vec<f64>>),
     Multiply(Arc<Vec<f64>>),
 }
 #[cfg(feature = "dioptrin")]
 impl SeriesProcessing {
+    pub(crate) fn without_background(&self) -> Self {
+        Self {
+            operations: self.operations.clone(),
+            background: None,
+            scale: self.scale,
+            offset: self.offset,
+            background_poisson: self.background_poisson,
+            factor: self.factor,
+        }
+    }
+    pub(crate) fn background_plane(&self) -> Option<&Arc<Vec<f64>>> {
+        self.background.as_ref()
+    }
     pub fn apply(
         &self,
         values: &mut [f64],
@@ -955,7 +1143,7 @@ mod series_tests {
             "rot1":0.01,"rot2":-0.02,"rot3":0.,"pixel1":0.0001,"pixel2":0.0001,"wavelength":0.5e-10,"polarization_factor":0.965})).unwrap();
         let control = crate::control::Control::default();
         for kind in [
-            "none", "cbn", "oiadac", "plate", "slab", "cylinder", "sphere",
+            "none", "cbn", "oiadac", "plate", "window", "slab", "cylinder", "sphere",
         ] {
             let mut processing = Processing::default();
             processing.restore_background(
@@ -1231,5 +1419,477 @@ mod tests {
         p["absorption_coefficient"] = json!(3.);
         p["thickness"] = json!(0.);
         assert_eq!(absorption("slab", &p, 0.5, 0.3), 1.);
+    }
+    #[test]
+    fn curved_window_follows_calibrated_detector_position_orientation_and_spherical_cap() {
+        let control = crate::control::Control::default();
+        let shape = [21, 25];
+        let geometry = Geometry {
+            dist: 0.25,
+            poni1: 0.06,
+            poni2: 0.17,
+            rot1: 0.23,
+            rot2: -0.17,
+            rot3: 0.41,
+            pixel1: 0.01,
+            pixel2: 0.01,
+            ..Default::default()
+        };
+        let native = geometry.native_geometry(shape).unwrap();
+        let tth = native.calc_tth_all();
+        let azi = native.calc_azimuth_all();
+
+        // 1. Flat detector-mounted window (bulge = 0) must match a flat plate parallel to the
+        //    calibrated detector plane across arbitrary rot1, rot2, rot3 and off-center PONI.
+        let (sr1, cr1) = geometry.rot1.sin_cos();
+        let (sr2, cr2) = geometry.rot2.sin_cos();
+        let (sr3, cr3) = geometry.rot3.sin_cos();
+        let nx = -(cr1 * cr3 * sr2 + sr1 * sr3);
+        let ny = cr3 * sr1 - cr1 * sr2 * sr3;
+        let nz = cr1 * cr2;
+        let det_tilt_deg = nx.hypot(ny).atan2(nz).to_degrees();
+        let det_rot_deg = nx.atan2(ny).to_degrees();
+        let flat_win = json!({
+            "thickness": 0.5, "absorption_coefficient": 1.28,
+            "detector_distance": 15.0, "aperture_width": 430.0, "aperture_height": 430.0,
+            "corner_radius": 50.0, "bulge": 0.0
+        });
+        let plate = json!({
+            "thickness": 0.5, "absorption_coefficient": 1.28,
+            "plate_tilt": det_tilt_deg, "plate_rotation": det_rot_deg
+        });
+        let w_flat =
+            crate::analytical_absorption::build_window(&flat_win, &geometry, shape, &control)
+                .unwrap();
+        let w_plate =
+            crate::analytical_absorption::build("plate", &plate, &tth, &azi, &control).unwrap();
+        for (a, b) in w_flat.iter().zip(&w_plate) {
+            assert!((a - b).abs() < 1e-13, "flat window {a} != plate {b}");
+        }
+
+        // 2. Independent 3D sample-frame ray-tracer check for tilted, off-center, rotated detector
+        //    with nonzero window-to-detector distance and both positive and negative bulges.
+        let rotate_to_sample = |[p1, p2, p3]: [f64; 3]| -> [f64; 3] {
+            [
+                p1 * cr2 * cr3 + p2 * (cr3 * sr1 * sr2 - cr1 * sr3)
+                    - p3 * (cr1 * cr3 * sr2 + sr1 * sr3),
+                p1 * cr2 * sr3 + p2 * (cr1 * cr3 + sr1 * sr2 * sr3)
+                    - p3 * (-(cr3 * sr1) + cr1 * sr2 * sr3),
+                p1 * sr2 - p2 * cr2 * sr1 + p3 * cr1 * cr2,
+            ]
+        };
+        let dot = |a: [f64; 3], b: [f64; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+        let norm = |a: [f64; 3]| dot(a, a).sqrt();
+        let det_cy = 0.5 * shape[0] as f64 * geometry.pixel1;
+        let det_cx = 0.5 * shape[1] as f64 * geometry.pixel2;
+        for (det_offset, bulge, corner_r) in [
+            (25.0_f64, 14.0_f64, 40.0_f64),
+            (30.0_f64, -18.0_f64, 60.0_f64),
+            (10.0_f64, 1e-7_f64, 50.0_f64),
+        ] {
+            let params = json!({
+                "thickness": 0.5, "absorption_coefficient": 1.28,
+                "detector_distance": det_offset,
+                "aperture_width": 220.0, "aperture_height": 180.0,
+                "corner_radius": corner_r, "bulge": bulge
+            });
+            let actual =
+                crate::analytical_absorption::build_window(&params, &geometry, shape, &control)
+                    .unwrap();
+            let half_w = 110.0;
+            let half_h = 90.0;
+            let area = 4.0 * half_w * half_h - (4.0 - std::f64::consts::PI) * corner_r * corner_r;
+            let eq_r = (area / std::f64::consts::PI).sqrt();
+            let rc = (eq_r * eq_r + bulge * bulge) / (2.0 * bulge.abs());
+            let w_rim = geometry.dist * 1000.0 - det_offset;
+            let wc = w_rim + (eq_r * eq_r - bulge * bulge) / (2.0 * bulge);
+            let sign = bulge.signum();
+            let c_det = [
+                (det_cy - geometry.poni1) * 1000.0,
+                (det_cx - geometry.poni2) * 1000.0,
+                wc,
+            ];
+            let c_sample = rotate_to_sample(c_det);
+            let e_v = rotate_to_sample([1.0, 0.0, 0.0]);
+            let e_u = rotate_to_sample([0.0, 1.0, 0.0]);
+            let e_w = rotate_to_sample([0.0, 0.0, 1.0]);
+            let w0_sample = rotate_to_sample([
+                (det_cy - geometry.poni1) * 1000.0,
+                (det_cx - geometry.poni2) * 1000.0,
+                w_rim,
+            ]);
+            for row in 0..shape[0] {
+                for col in 0..shape[1] {
+                    let p_det = [
+                        ((row as f64 + 0.5) * geometry.pixel1 - geometry.poni1) * 1000.0,
+                        ((col as f64 + 0.5) * geometry.pixel2 - geometry.poni2) * 1000.0,
+                        geometry.dist * 1000.0,
+                    ];
+                    let p_s = rotate_to_sample(p_det);
+                    let len = norm(p_s);
+                    let k = [p_s[0] / len, p_s[1] / len, p_s[2] / len];
+                    let flat_cos = dot(k, e_w).abs().max(1e-10);
+                    let expected_cos = if bulge.abs() < 1e-5 {
+                        // Tiny-bulge check: verify smooth convergence to flat without cancellation.
+                        flat_cos
+                    } else {
+                        let b_term = dot(c_sample, k);
+                        let disc = b_term * b_term - (dot(c_sample, c_sample) - rc * rc);
+                        if disc > 0.0 {
+                            let t_hit = b_term - sign * disc.sqrt();
+                            let hit = [k[0] * t_hit, k[1] * t_hit, k[2] * t_hit];
+                            let rel_c = [
+                                hit[0] - c_sample[0],
+                                hit[1] - c_sample[1],
+                                hit[2] - c_sample[2],
+                            ];
+                            let rel_w = [
+                                hit[0] - w0_sample[0],
+                                hit[1] - w0_sample[1],
+                                hit[2] - w0_sample[2],
+                            ];
+                            let u = dot(rel_w, e_u);
+                            let v = dot(rel_w, e_v);
+                            let qx = (u.abs() - (half_w - corner_r)).max(0.0);
+                            let qy = (v.abs() - (half_h - corner_r)).max(0.0);
+                            if t_hit > 0.0
+                                && sign
+                                    * dot(
+                                        [
+                                            c_sample[0] - hit[0],
+                                            c_sample[1] - hit[1],
+                                            c_sample[2] - hit[2],
+                                        ],
+                                        e_w,
+                                    )
+                                    >= -1e-9
+                                && u.abs() <= half_w
+                                && v.abs() <= half_h
+                                && qx.hypot(qy) <= corner_r + 1e-12
+                            {
+                                (dot(k, rel_c) / rc).abs().max(1e-10)
+                            } else {
+                                flat_cos
+                            }
+                        } else {
+                            flat_cos
+                        }
+                    };
+                    let expected = (-1.28 * 0.5 / expected_cos).max(-30.0).exp();
+                    let got = actual[row * shape[1] + col];
+                    let tol = if bulge.abs() < 1e-5 { 1e-8 } else { 1e-11 };
+                    assert!(
+                        (got - expected).abs() < tol,
+                        "bulge={bulge} ({row},{col}): got {got}, expected {expected}"
+                    );
+                }
+            }
+        }
+
+        // 3. Positive bulge increases oblique path; negative bulge decreases it; rounded square has
+        //    larger equivalent radius than inscribed circle.
+        let centered_shape = [1, 11];
+        let centered_geom = Geometry {
+            dist: 0.27,
+            poni1: 0.01,
+            poni2: 0.11,
+            pixel1: 0.02,
+            pixel2: 0.02,
+            ..Default::default()
+        };
+        let pos_win = json!({
+            "thickness": 0.5, "absorption_coefficient": 1.28,
+            "detector_distance": 20.0, "aperture_width": 430.0, "aperture_height": 430.0,
+            "corner_radius": 215.0, "bulge": 12.0
+        });
+        let neg_win = json!({
+            "thickness": 0.5, "absorption_coefficient": 1.28,
+            "detector_distance": 20.0, "aperture_width": 430.0, "aperture_height": 430.0,
+            "corner_radius": 215.0, "bulge": -12.0
+        });
+        let rounded_rect = json!({
+            "thickness": 0.5, "absorption_coefficient": 1.28,
+            "detector_distance": 20.0, "aperture_width": 430.0, "aperture_height": 430.0,
+            "corner_radius": 50.0, "bulge": 12.0
+        });
+        let flat_centered = json!({
+            "thickness": 0.5, "absorption_coefficient": 1.28,
+            "detector_distance": 20.0, "aperture_width": 430.0, "aperture_height": 430.0,
+            "corner_radius": 215.0, "bulge": 0.0
+        });
+        let m_pos = crate::analytical_absorption::build_window(
+            &pos_win,
+            &centered_geom,
+            centered_shape,
+            &control,
+        )
+        .unwrap();
+        let m_rounded = crate::analytical_absorption::build_window(
+            &rounded_rect,
+            &centered_geom,
+            centered_shape,
+            &control,
+        )
+        .unwrap();
+        let m_flat = crate::analytical_absorption::build_window(
+            &flat_centered,
+            &centered_geom,
+            centered_shape,
+            &control,
+        )
+        .unwrap();
+        let m_neg = crate::analytical_absorption::build_window(
+            &neg_win,
+            &centered_geom,
+            centered_shape,
+            &control,
+        )
+        .unwrap();
+        // Center pixel (col = 5) is at the exact detector center and PONI -> normal incidence.
+        assert!((m_pos[5] - (-1.28 * 0.5_f64).exp()).abs() < 1e-15);
+        // Edge pixel (col = 10) sees oblique incidence ordered pos < rounded < flat < neg.
+        assert!(m_pos[10] < m_rounded[10] && m_rounded[10] < m_flat[10] && m_flat[10] < m_neg[10]);
+
+        // 4. Concentric negative bulge (sample at sphere center: w_rim = Rc - |w0|, centered PONI)
+        //    gives normal incidence everywhere inside the circular aperture.
+        let r = 200.0_f64;
+        let w0 = -50.0_f64;
+        let rc = (r * r + w0 * w0) / (2.0 * w0.abs());
+        let w_rim = rc - w0.abs();
+        let det_offset = 60.0_f64;
+        let concentric_geom = Geometry {
+            dist: (w_rim + det_offset) / 1000.0,
+            poni1: 0.05,
+            poni2: 0.05,
+            pixel1: 0.02,
+            pixel2: 0.02,
+            rot1: 0.3,
+            rot2: -0.2,
+            rot3: 0.5,
+            ..Default::default()
+        };
+        let concentric = json!({
+            "thickness": 0.5, "absorption_coefficient": 1.0,
+            "detector_distance": det_offset,
+            "aperture_width": 2.0 * r, "aperture_height": 2.0 * r,
+            "corner_radius": r, "bulge": w0
+        });
+        let expected_normal = (-0.5_f64).exp();
+        let vals = crate::analytical_absorption::build_window(
+            &concentric,
+            &concentric_geom,
+            [5, 5],
+            &control,
+        )
+        .unwrap();
+        for v in vals {
+            assert!((v - expected_normal).abs() < 1e-12);
+        }
+
+        // 5. Rigid calibration rotation around the sample leaves the detector-frame map unchanged,
+        //    while transforming a physical detector moves each pixel's transmission with it.
+        let mut rotated_geom = geometry.clone();
+        rotated_geom.rot1 += 0.15;
+        rotated_geom.rot2 -= 0.09;
+        rotated_geom.rot3 += 0.33;
+        let curved_win = json!({
+            "thickness": 0.5, "absorption_coefficient": 1.28,
+            "detector_distance": 15.0, "aperture_width": 260.0, "aperture_height": 180.0,
+            "corner_radius": 30.0, "bulge": 12.0
+        });
+        let before_rot =
+            crate::analytical_absorption::build_window(&curved_win, &geometry, shape, &control)
+                .unwrap();
+        let after_rot =
+            crate::analytical_absorption::build_window(&curved_win, &rotated_geom, shape, &control)
+                .unwrap();
+        assert_eq!(before_rot, after_rot);
+
+        {
+            use dioptrin::detector::{Detector, DetectorTransform, PixelMap};
+            let base_shape = [6, 8];
+            let mut corners = Vec::with_capacity(base_shape[0] * base_shape[1]);
+            for row in 0..base_shape[0] {
+                for col in 0..base_shape[1] {
+                    corners.push([[0., 0.], [1., 0.], [1., 1.], [0., 1.]].map(|[dy, dx]| {
+                        // Add a slight non-flat z step and module gap to exercise anchor bounds.
+                        let y = (row as f64 + dy + if row >= 3 { 0.5 } else { 0.0 }) * 0.01;
+                        let x = (col as f64 + dx) * 0.01;
+                        let z = if col >= 4 { -0.015 } else { 0.0 };
+                        [z, y, x]
+                    }));
+                }
+            }
+            let mut det = Detector::custom(0.01, 0.01);
+            det.max_shape = Some(base_shape);
+            det.map = PixelMap::Corners {
+                shape: base_shape,
+                values: Arc::new(corners),
+            };
+            let base_geom = Geometry {
+                dist: 0.2,
+                poni1: 0.02,
+                poni2: 0.05,
+                detector: Some(Arc::new(det.clone())),
+                ..Default::default()
+            };
+            assert!(
+                (crate::analytical_absorption::detector_front_distance_mm(&base_geom, base_shape)
+                    - 185.0)
+                    .abs()
+                    < 1e-12
+            );
+            let base_map = crate::analytical_absorption::build_window(
+                &curved_win,
+                &base_geom,
+                base_shape,
+                &control,
+            )
+            .unwrap();
+            let transformed_det = det.transformed(DetectorTransform::Left).unwrap();
+            let t_shape = transformed_det.max_shape.unwrap();
+            let t_geom = Geometry {
+                detector: Some(Arc::new(transformed_det)),
+                ..base_geom.clone()
+            };
+            let t_map =
+                crate::analytical_absorption::build_window(&curved_win, &t_geom, t_shape, &control)
+                    .unwrap();
+            let expected_t = crate::transform::apply(
+                &Arc::new(base_map),
+                base_shape,
+                &[crate::transform::Transform::LeftArray],
+                &control,
+            )
+            .unwrap();
+            for (a, b) in t_map.iter().zip(expected_t.iter()) {
+                assert!((a - b).abs() < 1e-14);
+            }
+        }
+
+        // 6. Parameter validation rejects impossible apertures, caps, and windows behind the
+        //    detector or behind the sample without mutating state.
+        let mut proc = Processing::default();
+        let before = proc.corrections["window"].clone();
+        assert!(proc
+            .correction(
+                &json!({"kind":"window","enabled":true,"parameters":{"aperture_width":200.0,"aperture_height":200.0,"corner_radius":120.0}}),
+                true
+            )
+            .is_err());
+        assert_eq!(proc.corrections["window"], before);
+        let mut proc = Processing::default();
+        assert!(proc
+            .correction(
+                &json!({"kind":"window","enabled":true,"parameters":{"aperture_width":200.0,"aperture_height":200.0,"corner_radius":100.0,"bulge":120.0}}),
+                true
+            )
+            .is_err());
+        // Negative bulge bowing behind the detector plane is rejected.
+        let mut proc = Processing::default();
+        assert!(proc
+            .correction(
+                &json!({"kind":"window","enabled":true,"parameters":{"detector_distance":5.0,"bulge":-10.0}}),
+                true
+            )
+            .is_err());
+        // Window rim or apex behind the sample is rejected against calibrated detector distance.
+        assert!(
+            crate::analytical_absorption::build_window(
+                &json!({
+                    "thickness": 0.5, "absorption_coefficient": 1.28,
+                    "detector_distance": 260.0, "aperture_width": 400.0, "aperture_height": 400.0,
+                    "corner_radius": 50.0, "bulge": 0.0
+                }),
+                &geometry,
+                shape,
+                &control,
+            )
+            .is_err()
+        );
+        assert!(
+            crate::analytical_absorption::build_window(
+                &json!({
+                    "thickness": 0.5, "absorption_coefficient": 1.28,
+                    "detector_distance": 240.0, "aperture_width": 400.0, "aperture_height": 400.0,
+                    "corner_radius": 50.0, "bulge": 15.0
+                }),
+                &geometry,
+                shape,
+                &control,
+            )
+            .is_err()
+        );
+
+        // 7. Deserializing legacy Processing without "window" or with legacy window angle/distance
+        //    fields migrates cleanly.
+        let mut legacy = serde_json::to_value(Processing::default()).unwrap();
+        legacy["corrections"]
+            .as_object_mut()
+            .unwrap()
+            .remove("window");
+        let mut restored: Processing = serde_json::from_value(legacy).unwrap();
+        assert!(restored.corrections["window"].is_object());
+        assert!(
+            restored
+                .correction(&json!({"kind": "window", "enabled": true}), true)
+                .is_ok()
+        );
+
+        let mut legacy_fields = serde_json::to_value(Processing::default()).unwrap();
+        for section in ["parameters", "fields"] {
+            let map = legacy_fields["corrections"]["window"][section]
+                .as_object_mut()
+                .unwrap();
+            map.remove("detector_distance");
+            map.insert("distance".into(), json!(250.0));
+            map.insert("window_tilt".into(), json!(12.0));
+            map.insert("window_rotation".into(), json!(33.0));
+        }
+        legacy_fields["corrections"]["window"]["parameters"]["bulge"] = json!(-15.0);
+        let restored: Processing = serde_json::from_value(legacy_fields).unwrap();
+        let params = restored.corrections["window"]["parameters"]
+            .as_object()
+            .unwrap();
+        assert_eq!(params.len(), 7);
+        assert!(params.get("distance").is_none());
+        assert!(params.get("window_tilt").is_none());
+        assert!(params.get("window_rotation").is_none());
+        assert_eq!(params["detector_distance"], json!(15.0));
+
+        // 8. Grazing incidence inside a strongly curved window remains finite and strictly positive.
+        let grazing_geom = Geometry {
+            dist: 0.25,
+            poni1: 0.005,
+            poni2: 0.005,
+            pixel1: 0.01,
+            pixel2: 0.01,
+            ..Default::default()
+        };
+        let grazing_win = json!({
+            "thickness": 0.5, "absorption_coefficient": 1.28,
+            "detector_distance": 0.0, "aperture_width": 430.0, "aperture_height": 430.0,
+            "corner_radius": 0.0, "bulge": 240.0
+        });
+        let radius = (430.0_f64 * 430.0 / std::f64::consts::PI).sqrt();
+        let rc = (radius * radius + 240.0 * 240.0) / 480.0;
+        let dc = 250.0 + (radius * radius - 240.0 * 240.0) / 480.0;
+        let tangent_r_m = ((rc / dc).asin() - 1e-7).tan() * 0.25;
+        let tangent_geom = Geometry {
+            dist: 0.25,
+            poni1: 0.005,
+            poni2: 0.005 - tangent_r_m,
+            pixel1: 0.01,
+            pixel2: 0.01,
+            ..grazing_geom
+        };
+        let t_grazing = crate::analytical_absorption::build_window(
+            &grazing_win,
+            &tangent_geom,
+            [1, 1],
+            &control,
+        )
+        .unwrap()[0];
+        assert!(t_grazing.is_finite() && t_grazing > 0.0 && (t_grazing * t_grazing) > 0.0);
     }
 }

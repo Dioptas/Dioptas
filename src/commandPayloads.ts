@@ -45,6 +45,7 @@ export interface ImageOpenPayload extends FilePayload, ReaderOptions {
   reset_calibration?: boolean;
   keep_calibration?: boolean;
   reset_image_state?: boolean;
+  detect_calibrant?: boolean;
 }
 export type GeometryParameter =
   "dist" | "poni1" | "poni2" | "rot1" | "rot2" | "rot3" | "wavelength";
@@ -102,6 +103,8 @@ export interface IntegrationSettingsPayload {
   azimuthal_std?: boolean;
   spottiness_relative?: boolean;
   sparse_layout?: "csc" | "csr" | "auto";
+  compute_backend?: "auto" | "cpu" | "gpu";
+  gpu_precision?: "f32" | "f32_compensated" | "f64";
   azimuth_range?: [number, number] | null;
   cake_azimuth_range?: [number, number] | null;
   formats?: string[];
@@ -116,7 +119,7 @@ export interface PatternBackgroundPayload extends BackgroundParameters {
   range?: [number, number] | null;
 }
 export type CorrectionKind =
-  "cbn" | "oiadac" | "plate" | "slab" | "cylinder" | "sphere";
+  "cbn" | "oiadac" | "plate" | "window" | "slab" | "cylinder" | "sphere";
 export type CorrectionPreviewKind = CorrectionKind | "flat" | "transfer";
 export type CorrectionParameters = Partial<
   Record<
@@ -146,6 +149,11 @@ export type CorrectionParameters = Partial<
     | "container_absorption_coefficient"
     | "plate_tilt"
     | "plate_rotation"
+    | "detector_distance"
+    | "aperture_width"
+    | "aperture_height"
+    | "corner_radius"
+    | "bulge"
     | "slab_tilt"
     | "slab_rotation"
     | "beam_width"

@@ -15,16 +15,15 @@ Install Node/npm, Rust, a C/C++ compiler, CMake and Git, then:
 
 ```sh
 npm ci
-npm run tauri:dev -- -- -- --example
+npm run tauri:dev
 ```
 
-The example opens the **raw** `CeO2_Pilatus1M.tif` fixture, without loading its
-reference PONI. The explicit example setup is CeO2, wavelength 0.406626 Å,
-172 × 172 µm pixels, and a starting distance of 200 mm. These are starting
-inputs, not a previously fitted geometry.
+To open a sample image at startup, pass `--image` (for example,
+`npm run tauri:dev -- -- -- --image tests/data/CeO2_Pilatus1M.tif`). For the
+CeO2 Pilatus 1M test image, the starting calibration values are CeO2,
+wavelength 0.406626 Å, 172 × 172 µm pixels, and a starting distance of 200 mm.
 
-For an empty workspace, use `npm run tauri:dev`. On macOS, after setup, double-click
-`launch.command` to reopen the raw-image example in **Live preview**.
+On macOS, after setup, double-click `launch.command` to open **Live preview**.
 The launcher now opens **Tauri**, using WKWebView on macOS. Its first run compiles
 the Rust host and requires the Rust toolchain and platform build prerequisites.
 The Tauri CLI owns a loopback Vite frontend on port 1420; React/CSS edits appear
@@ -40,7 +39,7 @@ restart the host/window; bundled snapshot apps do not watch source files.
 Neither application processing nor its active test suite requires Python.
 
 For phase-editor work in its assigned checkout, use `npm run tauri:phase-dev`.
-This opens the raw-image example with live React/CSS updates on its dedicated
+This opens a live preview with React/CSS updates on its dedicated
 port 1426, including the detached phase-editor window. It leaves the primary
 preview's port 1420 and existing bundled windows alone. Bundled `.app` previews
 contain the UI from their build and do not receive live edits.
@@ -49,7 +48,7 @@ contain the UI from their build and do not receive live edits.
 
 A [standalone macOS Rust application](docs/parity/NATIVE_STANDALONE_PARITY.md) is now available.
 `npm run tauri:bundle` builds the complete `.app` with processor, resources,
-examples, offline guide and dependency notices. Move the entire application;
+offline guide and dependency notices. Move the entire application;
 it runs without Python or a source checkout. Local bundles are ad-hoc signed,
 with no publication/notarization step. Qualified macOS, Windows and Linux
 installer pipelines are documented below; universal macOS is not provided.
@@ -59,13 +58,15 @@ For signed installer candidates, see [native release packaging](docs/release/NAT
 `npm run release:macos` uses the shared release configuration and Developer ID
 credentials; the artifact-only workflow also notarizes and tests Apple Silicon
 and Intel DMGs. It does not publish a release. The application version comes
-from `package.json`; the current candidate is `0.14.0-rc.2`. See the
-[release notes](docs/release/RELEASE_0.14.0-rc.2.md) for downloads and testing.
+from `package.json`; the current release is `0.14.0`. See the
+[release notes](docs/release/RELEASE_0.14.0.md) for downloads and testing.
 
 The [native Windows installer pipeline](docs/release/NATIVE_WINDOWS_RELEASE.md) adds an x64
 NSIS candidate with offline WebView2, bundled Visual C++ runtime, and automated
-install/upgrade/uninstall and native WebView2 checks. Windows candidates are
-explicitly unsigned until a Windows signing provider is configured.
+install/upgrade/uninstall and native WebView2 checks. Signed Windows releases
+use SignPath Foundation (`signing_policy: release-signing` in
+`native_windows_artifacts.yml`), while `unsigned` remains available for local
+and CI qualification.
 
 The [native Linux pipeline](docs/release/NATIVE_LINUX_RELEASE.md) builds x64 `.deb` and
 AppImage candidates using Ubuntu 22.04 and 24.04 build baselines respectively.
@@ -82,15 +83,15 @@ To build a local executable with embedded UI (no development server):
 
 ```sh
 npm run tauri:build -- --debug
-target/debug/dioptas-desktop --example
+target/debug/dioptas-desktop
 ```
 
 ## Tests and CI
 
 The Rust desktop gate and the case-by-case inventory of all 82 legacy functional
 definitions are documented in [Native functional coverage](docs/parity/NATIVE_FUNCTIONAL_COVERAGE.md).
-Run `npm run test:ci-native` for processor and headless UI checks; independent
-Independent numerical reference results are frozen data checked by Rust tests.
+Run `npm run test:ci-native` for processor and headless UI checks;
+independent numerical reference results are frozen data checked by Rust tests.
 
 From the repository root:
 
@@ -111,11 +112,29 @@ npm run test:native-map-progress
 `node scripts/check_native_desktop.mjs --host` without opening an app window.
 On a machine with at least eight cores the UI gate runs several checks at a
 time (half the cores); `DIOPTAS_GATE_UI_JOBS=1` runs them one after another, which is easier to read when one fails. Pull requests set
-`DIOPTAS_GATE_CORE_TESTS=0` to skip the library tests of the build without
-features; local runs and `develop` keep them.
-CI tests on Linux runners only. It builds the processor once and spreads the
-UI checks over three jobs (`DIOPTAS_GATE_UI_SHARD=2/3` with
-`DIOPTAS_GATE_PREBUILT=1`), one check at a time within each.
+`DIOPTAS_GATE_CORE_CLIPPY=0` and `DIOPTAS_GATE_CORE_TESTS=0` to downgrade
+no-features Clippy to a fast library `cargo check` and skip no-features library
+tests; local runs and `develop` keep both.
+CI builds the processor, fixture helpers, frontend bundle and HTML test
+harnesses once in a dedicated `ui-build` job on Linux (reusing `processor`'s
+Rust cache) and spreads the UI checks over parallel jobs
+(`DIOPTAS_GATE_UI_SHARD=2/5` on pull requests with `DIOPTAS_GATE_UI_SUITE=pr`,
+`2/8` on `develop` with `DIOPTAS_GATE_UI_SUITE=full`, both with
+`DIOPTAS_GATE_PREBUILT=1`), running alongside `processor` and `host`, one check
+at a time within each shard. Under the gate,
+the HTTP-based smoke checks serve the prebuilt `dist/` and harnesses directly
+instead of starting Vite dev servers; standalone invocations outside the gate
+still fall back to Vite so live source edits are picked up automatically. Pull
+requests run the native tests without coverage instrumentation
+(`DIOPTAS_GATE_COVERAGE=0`), lower `dioptas-backend`'s dev/test opt-level via
+`DIOPTAS_BACKEND_OPT_LEVEL` while keeping cached dependency crates at
+`opt-level = 2`, run the 18-check core PR browser smoke tier with WebKit on the
+curated engine-sensitive subset (`DIOPTAS_GATE_UI_BROWSERS=webkit-subset`), and
+on Windows run only the native tests. Pushes to `develop`, tags and manual runs
+(Actions > Rust desktop > Run workflow, on any branch) add coverage, all 39
+browser checks in full Chromium+WebKit, and the Windows headless UI checks,
+which run in Chromium only (`DIOPTAS_GATE_UI_BROWSERS=chromium`): Tauri renders
+with WebView2, a Chromium engine, on Windows.
 Native bulk transport/progress tests use the Rust `test_fixtures` example to
 create long test series; no Python environment or plugin installation is needed.
 `npm run test:map-window` exercises Chromium and WebKit. All routine GUI checks

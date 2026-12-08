@@ -24,7 +24,10 @@ try {
       errors = [];
     try {
       for (const [command, payload] of [
-        ["example", {}],
+        [
+          "open_image",
+          { path: path.join(root, "tests/data/CeO2_Pilatus1M.tif") },
+        ],
         [
           "open_calibration",
           { path: path.join(root, "tests/data/CeO2_Pilatus1M.poni") },

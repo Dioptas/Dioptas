@@ -204,8 +204,8 @@ export function CakeProfileView({
       );
     }
     if (ticks.annotation) {
-      c.textAlign = "left";
-      c.fillText(ticks.annotation, left, top - 6);
+      c.textAlign = "right";
+      c.fillText(ticks.annotation, left + width, top - 6);
     }
     // One far-left azimuth axis labels both the row projection and the cake.
     const yAxis = linearAxisTicks(
@@ -332,6 +332,7 @@ export function CakeProfileView({
         data-zoom-mode={zoomMode}
         aria-description={emptyMessage}
         onKeyDown={navigation.onKeyDown}
+        onAuxClick={(event) => event.preventDefault()}
         onContextMenu={(event) => event.preventDefault()}
         onPointerDown={(event) => {
           const point = navigation.screen(event);

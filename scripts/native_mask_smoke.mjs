@@ -3,21 +3,26 @@ import path from "node:path";
 import { mkdir, writeFile } from "node:fs/promises";
 import { pathToFileURL } from "node:url";
 import { chromium, webkit } from "playwright";
+import { withWebkit } from "./ui_browsers.mjs";
 import { nativeClient, root } from "./native_backend_client.mjs";
 
 const artifacts = path.join(root, "artifacts/native-mask");
 await mkdir(artifacts, { recursive: true });
 const receipts = [];
-for (const [name, type] of [
-  ["chromium", chromium],
-  ["webkit", webkit],
-]) {
+for (const [name, type] of [["chromium", chromium], ...withWebkit(webkit)]) {
   const native = nativeClient();
   let browser;
   const errors = [],
     commandErrors = [];
   try {
-    assert.equal((await native.invoke("example")).ok, true);
+    assert.equal(
+      (
+        await native.invoke("open_image", {
+          path: path.join(root, "tests/data/CeO2_Pilatus1M.tif"),
+        })
+      ).ok,
+      true,
+    );
     assert.equal(
       (
         await native.invoke("open_calibration", {

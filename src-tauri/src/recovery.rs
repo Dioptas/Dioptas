@@ -1,6 +1,6 @@
 //! Native automatic recovery. No legacy ~/.Dioptas files are read or written.
 use crate::processor_reload::ProcessorHost;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::{
     path::{Path, PathBuf},
     sync::{Arc, Condvar, Mutex},
@@ -10,21 +10,42 @@ use std::{
 /// must drain even calls that have not yet acquired the processor's gate.
 #[derive(Default)]
 pub struct ActiveCommands {
-    state: Mutex<(bool, usize)>,
+    state: Mutex<(bool, usize, usize)>,
     changed: Condvar,
 }
-pub struct ActiveCommand(Arc<ActiveCommands>);
+pub struct ActiveCommand {
+    commands: Arc<ActiveCommands>,
+    non_cancellable: bool,
+}
 impl ActiveCommands {
     pub fn enter(self: &Arc<Self>) -> Result<ActiveCommand, String> {
+        self.enter_with_policy(false)
+    }
+    pub fn enter_with_policy(
+        self: &Arc<Self>,
+        non_cancellable: bool,
+    ) -> Result<ActiveCommand, String> {
         let mut state = self.state.lock().unwrap();
         if state.0 {
             return Err("Saving the session before closing…".into());
         }
         state.1 += 1;
-        Ok(ActiveCommand(self.clone()))
+        if non_cancellable {
+            state.2 += 1;
+        }
+        Ok(ActiveCommand {
+            commands: self.clone(),
+            non_cancellable,
+        })
+    }
+    pub fn has_non_cancellable(&self) -> bool {
+        self.state.lock().unwrap().2 > 0
     }
     pub fn stop(&self) {
         self.state.lock().unwrap().0 = true;
+    }
+    pub fn resume(&self) {
+        self.state.lock().unwrap().0 = false;
     }
     pub fn wait(&self) {
         let mut state = self.state.lock().unwrap();
@@ -35,8 +56,12 @@ impl ActiveCommands {
 }
 impl Drop for ActiveCommand {
     fn drop(&mut self) {
-        self.0.state.lock().unwrap().1 -= 1;
-        self.0.changed.notify_all();
+        let mut state = self.commands.state.lock().unwrap();
+        state.1 -= 1;
+        if self.non_cancellable {
+            state.2 -= 1;
+        }
+        self.commands.changed.notify_all();
     }
 }
 
@@ -107,7 +132,6 @@ impl Recovery {
             operations: Mutex::new(()),
         }
     }
-    #[cfg(any(target_os = "macos", target_os = "ios"))]
     pub fn opened_files(&self, files: Vec<String>) {
         let mut args = vec!["dioptas".to_owned()];
         args.extend(files);
@@ -147,11 +171,14 @@ impl Recovery {
                 }
                 let startup = std::mem::take(&mut state.startup);
                 let available = self.path.as_ref().is_some_and(|p| p.exists());
-                // Explicit startup work takes priority and must succeed before
-                // it can replace a retained checkpoint on close.
+                // Explicit startup work takes priority on fresh launch and must succeed
+                // before it can replace a retained checkpoint on close. Forwarded opens
+                // on an already-ready session must not freeze recovery protection if cancelled.
                 if !startup.is_empty() {
-                    state.ready = true;
-                    state.protected_revision = Some(state.revision);
+                    if !state.ready {
+                        state.ready = true;
+                        state.protected_revision = Some(state.revision);
+                    }
                     return Ok(json!({"available":false,"startup":startup}));
                 }
                 if !available {
@@ -284,14 +311,15 @@ mod tests {
             waiting.wait();
             tx.send(()).unwrap();
         });
-        assert!(rx
-            .recv_timeout(std::time::Duration::from_millis(30))
-            .is_err());
+        assert!(
+            rx.recv_timeout(std::time::Duration::from_millis(30))
+                .is_err()
+        );
         drop(admitted);
         rx.recv_timeout(std::time::Duration::from_secs(2)).unwrap();
     }
     fn new_host() -> std::sync::Arc<ProcessorHost> {
-        ProcessorHost::start(false, Backend::Rust, None).unwrap()
+        ProcessorHost::start(Backend::Rust, None).unwrap()
     }
     fn edit(host: &ProcessorHost, bins: usize) {
         let result = host

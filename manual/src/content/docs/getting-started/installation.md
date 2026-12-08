@@ -1,21 +1,21 @@
 ---
 title: Installation and first start
-description: Install the native Dioptas desktop on macOS, Windows or Linux and open the example.
+description: Install the native Dioptas desktop on macOS, Windows or Linux and start your first session.
 ---
 
-Dioptas is installed with a native installer. It contains the processing engine, example data and scientific resources. You do not need Python, Node or Rust.
+Dioptas is installed with a native installer. It contains the processing engine and scientific resources. You do not need Python, Node or Rust.
 
-Download the installer for your system from the [Dioptas releases page](https://github.com/Dioptas/Dioptas/releases). The 0.14 release candidates are prereleases; the latest stable 0.13 downloads are still the Qt edition.
+Download the installer for your system from the [Dioptas releases page](https://github.com/Dioptas/Dioptas/releases).
 
 ## macOS
 
-Choose the DMG that matches your Mac: **Apple Silicon (arm64)** or **Intel (x64)**. Both need macOS 14 or newer. Open the DMG, drag **Dioptas Desktop** to **Applications**, then open it from there. The application is signed and notarized, so the normal first-launch confirmation is all you should see.
+Choose the DMG that matches your Mac: **Apple Silicon (arm64)** or **Intel (x64)**. Both need macOS 14 or newer. Open the DMG, drag **Dioptas** to **Applications**, then open it from there. The application is signed and notarized, so the normal first-launch confirmation is all you should see.
 
 ## Windows
 
-On 64-bit x86 Windows, run the `-setup.exe` installer and start **Dioptas Desktop** from the Start menu. The installer includes the WebView2 runtime installer and the Visual C++ runtime libraries.
+On 64-bit x86 Windows, run the `-setup.exe` installer and start **Dioptas** from the Start menu. The installer includes the WebView2 runtime installer and the Visual C++ runtime libraries.
 
-The current candidate is **unsigned**, so Windows may show a publisher or SmartScreen warning.
+The `0.14.0` Windows installer is currently **unsigned** and may show publisher or SmartScreen warnings (Authenticode signing through SignPath Foundation is planned for the next release).
 
 ## Linux
 
@@ -24,16 +24,16 @@ Both formats are for 64-bit x86 systems.
 **Debian package** (Ubuntu 22.04 or 24.04). Install it through APT so that its GTK and WebKitGTK dependencies are resolved, using the name of the file you downloaded:
 
 ```sh
-sudo apt install './Dioptas Desktop_VERSION_amd64.deb'
+sudo apt install './Dioptas_VERSION_linux_amd64.deb'
 ```
 
-Start **Dioptas Desktop** from the applications menu, or run `dioptas-desktop` in a terminal.
+Start **Dioptas** from the applications menu, or run `dioptas-desktop` in a terminal.
 
 **AppImage** (Ubuntu 24.04 or a compatible system with glibc 2.39 or newer). Make the file executable and run it:
 
 ```sh
-chmod +x './Dioptas Desktop_VERSION_amd64.AppImage'
-'./Dioptas Desktop_VERSION_amd64.AppImage'
+chmod +x './Dioptas_VERSION_linux_amd64.AppImage'
+'./Dioptas_VERSION_linux_amd64.AppImage'
 ```
 
 The AppImage needs FUSE 2. Where FUSE is unavailable, add `--appimage-extract-and-run`.
@@ -42,13 +42,25 @@ The AppImage needs FUSE 2. Where FUSE is unavailable, add `--appimage-extract-an
 
 `pip install dioptas` installs the legacy Qt/Python application. It does not install the desktop edition described here, and updating it does not update an installed desktop application. The two editions keep separate settings.
 
+## JupyterLab and JupyterHub
+
+To run Dioptas in a browser tab on a remote server, **JupyterLab**, or a shared **JupyterHub** (launched from JupyterLab's **`+` Launcher** via `jupyter-server-proxy`), install the self-contained `dioptas_jupyter` Linux wheel (`manylinux_2_28_x86_64`) from the [Dioptas releases page](https://github.com/Dioptas/Dioptas/releases):
+
+```sh
+pip install dioptas_jupyter-*.whl
+# or on a shared JupyterHub without write access to system site-packages:
+pip install --user dioptas_jupyter-*.whl
+```
+
+Restart your JupyterLab or JupyterHub server (**File → Hub Control Panel → Stop My Server → Start My Server** on JupyterHub), then open the **`+` Launcher** and click **Dioptas**. See [JupyterLab and Web](/Dioptas/manual/guides/jupyterlab/) for hub-wide administrator installs, one-command source builds (`python3 jupyter/install.py`), server file browsing, EuXFEL/Maxwell integration, and security options.
+
 ## First start
 
 Dioptas opens in **Calibration** mode with no image loaded.
 
-![Empty Dioptas window in Calibration mode: the image area is empty and the Image tab offers Open image.](../../../assets/screenshots/first-start.jpg)
+![Empty Dioptas window in Calibration mode: the image area is empty and the Calibrate tab offers Open image.](../../../assets/screenshots/first-start.jpg)
 
-*The window directly after start. **Open image** is at the top of the Image tab; **Load .poni** and **Enter manually** are at the bottom of the panel.*
+*The window directly after start. **Open image** is at the top of the Calibrate tab; **Load .poni** and **Enter manually** are at the bottom of the panel.*
 
 From here you can:
 

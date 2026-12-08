@@ -15,6 +15,16 @@ let native;
 try {
   const app = path.join(directory, "Relocated Dioptas.app");
   await cp(application, app, { recursive: true });
+  const fixtures = path.join(directory, "fixtures");
+  await mkdir(fixtures);
+  await cp(
+    path.join(root, "tests/data/CeO2_Pilatus1M.tif"),
+    path.join(fixtures, "CeO2_Pilatus1M.tif"),
+  );
+  await cp(
+    path.join(root, "tests/data/CeO2_Pilatus1M.poni"),
+    path.join(fixtures, "CeO2_Pilatus1M.poni"),
+  );
   const profile = `(version 1) (allow default)\n(deny file-read* (subpath ${JSON.stringify(root)}))\n(deny process-exec (regex #".*/[Pp]ython[^/]*$"))\n`;
   native = nativeClient({
     command: "/usr/bin/sandbox-exec",
@@ -27,12 +37,11 @@ try {
     return r;
   };
   assert.equal((await call("__host__")).runtime, "rust");
-  await call("example");
+  await call("open_image", {
+    path: path.join(fixtures, "CeO2_Pilatus1M.tif"),
+  });
   await call("open_calibration", {
-    path: path.join(
-      app,
-      "Contents/Resources/dioptas/examples/CeO2_Pilatus1M.poni",
-    ),
+    path: path.join(fixtures, "CeO2_Pilatus1M.poni"),
   });
   await call("integration_settings", {
     bins: 128,

@@ -157,8 +157,17 @@
       [554.3, 367.9, 1],
     ];
     for (const fixture of ["CeO2", "LaB6"]) {
-      if (fixture === "CeO2") await call("example");
-      else {
+      if (fixture === "CeO2") {
+        await call("open_image", {
+          path: config.root + "/tests/data/CeO2_Pilatus1M.tif",
+        });
+        await call("calibration_setup", {
+          calibrant: "CeO2",
+          wavelength: 0.406626,
+          pixel_x: 172,
+          pixel_y: 172,
+        });
+      } else {
         await call("open_image", {
           path: config.root + "/tests/data/LaB6_40keV_MarCCD.tif",
           reset_calibration: true,
@@ -188,7 +197,16 @@
     for (const automatic of [false, true])
       for (const rings of automatic ? [4, 15] : [4])
         for (let i = 0; i < 3; i++) {
-          await call("example");
+          await call("open_image", {
+            path: config.root + "/tests/data/CeO2_Pilatus1M.tif",
+          });
+          await call("calibration_setup", {
+            calibrant: "CeO2",
+            wavelength: 0.406626,
+            pixel_x: 172,
+            pixel_y: 172,
+          });
+          await call("clear_peaks");
           await call("workflow_settings", { autoIncrement: false });
           for (const p of seeds) await pick(...p, "setup");
           await call("workflow_settings", {

@@ -751,8 +751,19 @@ impl Session {
             // The outer selection publishes the completed state. Building an
             // intermediate open-image reply duplicates metadata and ring paths.
             let loaded = self.open_image_model(&args, defer).and_then(|reply| {
-                if let Some(r) = reply { Err(if r.result.get("imageChange").is_some() { "Detector dimensions changed; open this image manually to reset calibration.".into() } else { "HDF5 source files are missing; open the master to select its companions.".into() }) }
-                else { Ok(()) }
+                if let Some(r) = reply
+                    && r.result.get("state").is_none()
+                {
+                    Err(if r.result.get("imageChange").is_some() {
+                        "Detector dimensions changed; open this image manually to reset calibration."
+                            .into()
+                    } else {
+                        "HDF5 source files are missing; open the master to select its companions."
+                            .into()
+                    })
+                } else {
+                    Ok(())
+                }
             });
             if loaded.is_ok() {
                 self.revision += 1;
@@ -886,6 +897,9 @@ impl Session {
                 let mut reply = Reply::metadata(json!({"ok":true}));
                 self.attach_batch(&mut reply);
                 return Ok(Some(reply));
+            }
+            "batch_glassure_profiles" => {
+                return self.batch_glassure_profiles(args).map(Some);
             }
             "integration_save_batch" => {
                 return self.save_batch_export(args).map(Some);
@@ -1026,7 +1040,27 @@ impl Session {
                     .ok_or("Choose previous or next folder.")?;
                 let target = file_workflow::numbered(folder, direction)
                     .ok_or("No numbered neighboring scan folder.")?;
-                let paths = folder_paths(&target)?;
+                let first_ext = file_workflow::image_suffix(Path::new(first));
+                let all_paths = folder_paths(&target)?;
+                let paths: Vec<String> = if let Some(ext) = &first_ext {
+                    let matching: Vec<String> = all_paths
+                        .iter()
+                        .filter(|p| {
+                            file_workflow::image_suffix(Path::new(p)).as_deref()
+                                == Some(ext.as_str())
+                        })
+                        .cloned()
+                        .collect();
+                    if matching.is_empty() {
+                        return Err(format!(
+                            "No matching .{ext} detector images found in {}.",
+                            target.display()
+                        ));
+                    }
+                    matching
+                } else {
+                    all_paths
+                };
                 self.batch = Some(self.integrate_batch_with_background(paths, &json!({}))?);
                 self.batch.as_mut().unwrap().selected = 0;
                 let b = self.batch.as_ref().unwrap().clone();

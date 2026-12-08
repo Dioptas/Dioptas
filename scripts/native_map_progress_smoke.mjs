@@ -5,20 +5,18 @@ import os from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 import { chromium, webkit } from "playwright";
+import { withWebkit } from "./ui_browsers.mjs";
 import { nativeClient, root } from "./native_backend_client.mjs";
 const artifacts = path.join(root, "artifacts/native-map-progress");
 await mkdir(artifacts, { recursive: true });
 const temp = await mkdtemp(path.join(os.tmpdir(), "dioptas-map-progress-"));
 const source = path.join(temp, "scan.h5");
 // Keep real native work long enough for progress polling in fast kernels.
-const frameCount = 8192;
+const frameCount = Number(process.env.DIOPTAS_MAP_TEST_FRAMES || 8192);
 testFixture("series", source, "bitshuffle-lz4", frameCount);
 const receipts = [];
 try {
-  for (const [name, type] of [
-    ["chromium", chromium],
-    ["webkit", webkit],
-  ]) {
+  for (const [name, type] of [["chromium", chromium], ...withWebkit(webkit)]) {
     const native = nativeClient();
     const browser = await type.launch({ headless: true });
     const errors = [],

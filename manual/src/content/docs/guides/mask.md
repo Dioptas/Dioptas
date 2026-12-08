@@ -57,10 +57,16 @@ Tick a plugin to enable it. The gear opens its settings, the question mark expla
 
 *Spot Mask enabled with its settings open. The red pixels on the rings are the spots it found in this image.*
 
+## Automatic tiled-detector gap masking
+
+When you first load an image from a tiled detector (such as Pilatus or Eiger), Dioptas automatically detects inter-module sentinel gaps and masks them. If you do not want the automatic gap mask, click **Undo mask** in the footer immediately after loading.
+
 ## Display and files
 
-**Transparent** draws the mask semi-transparently so that the data underneath stays visible.
+- **Use mask** toggles whether the mask is applied to calibration and integration.
+- **Transparent** draws the mask semi-transparently so that the data underneath stays visible.
+- **Flip vertically (file I/O)** flips mask rows vertically when loading, adding or saving mask files.
 
-The three icons at the bottom of the panel are **Load Mask**, **Add Mask** and **Save Mask**. Load replaces the current mask with a file; Add merges a file into it. In Mask mode, Ctrl/⌘ + S saves the mask file.
+The three icons at the bottom of the panel are **Load Mask**, **Add Mask** and **Save Mask**. Load replaces the current mask with a file (`.mask`, `.npy`, `.tif`, `.edf`, `.txt`, `.dat`); Add merges a file into it. In Mask mode, Ctrl/⌘ + S saves the mask file.
 
-In Integration, the **Mask** checkbox below the image decides whether the mask is applied; the same choice is **Use mask** in Calibration.
+In Integration, the **Mask** checkbox below the image decides whether the mask is applied; the same choice is **Use mask** in Calibration and Mask.

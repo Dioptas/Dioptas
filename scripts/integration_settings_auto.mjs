@@ -105,8 +105,19 @@ export async function verifyIntegrationSettingsAuto(page, invoke) {
   );
   await open();
   await field("Radial bins").fill("131");
+  // First Escape blurs the focused field (flushing the edit) while keeping Settings open;
+  // second Escape closes Settings.
   await page.keyboard.press("Escape");
   await until((s) => s.bins === 131);
+  assert.equal(
+    await page.getByRole("region", { name: "Settings", exact: true }).count(),
+    1,
+  );
+  await page.keyboard.press("Escape");
+  assert.equal(
+    await page.getByRole("region", { name: "Settings", exact: true }).count(),
+    0,
+  );
   await open();
   await field("Radial bins").fill("132");
   await button("Calibration").click();

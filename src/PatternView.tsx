@@ -181,7 +181,7 @@ export function PatternView<U extends PlotUnit = Unit>({
   hoverHint?: string;
   linkedPosition?: number;
   activeRing?: number;
-  calibrantLines?: { x: number; ring: number }[];
+  calibrantLines?: { x: number; ring: number; intensity?: number }[];
   showNumbers?: boolean;
   overlayLegend?: { name: string; color: string }[];
   curves?: NonNullable<Pattern["curves"]>;
@@ -471,22 +471,32 @@ export function PatternView<U extends PlotUnit = Unit>({
     onViewChange?.({ xMin: xmin, xMax: xmax, yMin: ymin, yMax: ymax });
   }, [xmin, xmax, ymin, ymax, onViewChange]);
   const yspan = ymax - ymin;
-  const regionAt = (x: number) => {
-    const tolerance = ((xmax - xmin) * 9) / w;
-    return [...regions]
-      .sort((a, b) => {
-        const edge = (r: PatternRegion) =>
-          Math.min(Math.abs(x - r.min), Math.abs(x - r.max));
-        const ae = edge(a),
-          be = edge(b);
-        if (ae <= tolerance || be <= tolerance) return ae - be;
-        return Number(!!b.active) - Number(!!a.active);
+  const regionHitAt = (pixel: number) => {
+    return regions
+      .flatMap((region) => {
+        const min = left + ((region.min - xmin) / (xmax - xmin)) * w;
+        const max = left + ((region.max - xmin) / (xmax - xmin)) * w;
+        // Every interior pixel stays available for moving, even in tiny windows.
+        const inside = pixel > min && pixel < max;
+        const distance = Math.min(Math.abs(pixel - min), Math.abs(pixel - max));
+        const mode: "min" | "max" | "move" =
+          inside && region.movable !== false
+            ? "move"
+            : Math.abs(pixel - min) <= Math.abs(pixel - max)
+              ? "min"
+              : "max";
+        // Fixed regions retain their edge-only editing on both sides of the line.
+        if (mode !== "move" && distance > (region.movable === false ? 9 : 8))
+          return [];
+        return [{ region, mode, distance }];
       })
-      .find((r) =>
-        r.movable === false
-          ? Math.min(Math.abs(x - r.min), Math.abs(x - r.max)) <= tolerance
-          : x >= r.min - tolerance && x <= r.max + tolerance,
-      );
+      .sort((a, b) => {
+        // An adjacent window's outside resize zone must not steal the interior.
+        if ((a.mode === "move") !== (b.mode === "move"))
+          return a.mode === "move" ? -1 : 1;
+        if (a.mode !== "move") return a.distance - b.distance;
+        return Number(!!b.region.active) - Number(!!a.region.active);
+      })[0];
   };
   const updateRegionDrag = (point: { x: number; y: number }) => {
     const drag = regionDrag.current;
@@ -526,25 +536,17 @@ export function PatternView<U extends PlotUnit = Unit>({
     }
   };
   latestRegionInput.current = updateRegionDrag;
-  const hoveredRegion =
-    editRegions && hover !== null
-      ? regionAt(xmin + ((hover - left) / w) * (xmax - xmin))
-      : undefined;
+  const hoveredRegionHit =
+    editRegions && hover !== null ? regionHitAt(hover) : undefined;
+  const hoveredRegion = hoveredRegionHit?.region;
   const regionCursor = regionDrag.current
     ? regionDrag.current.mode === "move"
       ? "grabbing"
       : "ew-resize"
-    : hoveredRegion
-      ? Math.min(
-          Math.abs(
-            hover! - (left + ((hoveredRegion.min - xmin) / (xmax - xmin)) * w),
-          ),
-          Math.abs(
-            hover! - (left + ((hoveredRegion.max - xmin) / (xmax - xmin)) * w),
-          ),
-        ) < 9
-        ? "ew-resize"
-        : "grab"
+    : hoveredRegionHit
+      ? hoveredRegionHit.mode === "move"
+        ? "grab"
+        : "ew-resize"
       : undefined;
   // Submit the pattern in the same commit as the detector, before WebKit paints.
   const renderPattern = (exporting = false) => {
@@ -689,12 +691,8 @@ export function PatternView<U extends PlotUnit = Unit>({
           ? drag.mode === "move"
             ? undefined
             : drag.mode
-          : hovered &&
-              hover !== null &&
-              Math.min(Math.abs(hover - x0), Math.abs(hover - x1)) < 9
-            ? Math.abs(hover - x0) <= Math.abs(hover - x1)
-              ? "min"
-              : "max"
+          : hovered && hoveredRegionHit?.mode !== "move"
+            ? hoveredRegionHit?.mode
             : undefined;
         drawRangeSelection(
           context,
@@ -786,11 +784,14 @@ export function PatternView<U extends PlotUnit = Unit>({
         curve: { x: number[]; y: (number | null)[] },
         color: string,
         width: number,
+        dashed = false,
       ) => {
         if (curveRecording) curveRecording.crispEdges = !antialias;
         curveContext.strokeStyle = color;
         curveContext.fillStyle = color;
         curveContext.lineWidth = width;
+        curveContext.setLineDash(dashed ? [6, 4] : []);
+        const useStroke = antialias || exporting || dashed;
         const pixelWidth = width > 2 ? Math.round(width) : 1;
         curveContext.beginPath();
         let previous: [number, number] | null = null;
@@ -811,7 +812,7 @@ export function PatternView<U extends PlotUnit = Unit>({
             left + ((x - xmin) / (xmax - xmin)) * w,
             top + h - ((transform(y) - ymin) / yspan) * h,
           ];
-          if (antialias || exporting) {
+          if (useStroke) {
             if (previous) curveContext.lineTo(...point);
             else curveContext.moveTo(...point);
           } else if (previous) {
@@ -851,7 +852,8 @@ export function PatternView<U extends PlotUnit = Unit>({
           }
           previous = point;
         }
-        if (antialias || exporting) curveContext.stroke();
+        if (useStroke) curveContext.stroke();
+        if (dashed) curveContext.setLineDash([]);
         if (curveRecording) curveRecording.crispEdges = false;
       };
       let usingGPU = false;
@@ -864,12 +866,14 @@ export function PatternView<U extends PlotUnit = Unit>({
         const ordered: PatternCurve[] = [];
         if (showPattern && !emphasizePattern)
           ordered.push({ ...pattern, color: patternColor, width: 1.4 });
-        for (const curve of curves.filter((c) => !c.selected))
+        for (const curve of curves.filter((c) => !c.selected && !c.foreground))
           ordered.push({ ...curve, width: 1.2 });
-        for (const curve of curves.filter((c) => c.selected))
+        for (const curve of curves.filter((c) => c.selected && !c.foreground))
           ordered.push({ ...curve, width: 2.4 });
         if (showPattern && emphasizePattern)
           ordered.push({ ...pattern, color: patternColor, width: 2.4 });
+        for (const curve of curves.filter((c) => c.foreground && !c.dashed))
+          ordered.push({ ...curve, width: 1.6 });
         try {
           const frame: PatternFrame = {
             curves: ordered,
@@ -891,13 +895,25 @@ export function PatternView<U extends PlotUnit = Unit>({
           drawCurve(pattern, patternColor, 1.4);
         // Measured curves and background inspection share the same axes and drawing mode.
         // Draw the selected overlay last so it remains identifiable where curves overlap.
-        for (const curve of curves.filter((curve) => !curve.selected))
+        for (const curve of curves.filter(
+          (curve) => !curve.selected && !curve.foreground,
+        ))
           drawCurve(curve, curve.color, 1.2);
-        for (const curve of curves.filter((curve) => curve.selected))
+        for (const curve of curves.filter(
+          (curve) => curve.selected && !curve.foreground,
+        ))
           drawCurve(curve, curve.color, 2.4);
         if (showPattern && emphasizePattern)
           drawCurve(pattern, patternColor, 2.4);
+        for (const curve of curves.filter(
+          (curve) => curve.foreground && !curve.dashed,
+        ))
+          drawCurve(curve, curve.color, 1.6);
       }
+      // Dashed foreground curves (e.g. detector contributions) render on the 2D overlay layer
+      // so they always appear crisply dashed in front of both WebGL2 and Canvas2D curves.
+      for (const curve of curves.filter((curve) => curve.dashed))
+        drawCurve(curve, curve.color, 1.6, true);
       const phaseLineTops = scalePhaseLines(
         pattern,
         referenceLines,
@@ -919,37 +935,170 @@ export function PatternView<U extends PlotUnit = Unit>({
         );
         curveContext.stroke();
       }
-      const ringLabelBoxes: { left: number; right: number; row: number }[] = [];
-      for (const reference of calibrantLines) {
+      const hasCalibrantIntensities = calibrantLines.some(
+        (reference) =>
+          typeof reference.intensity === "number" &&
+          Number.isFinite(reference.intensity),
+      );
+      const calibrantLineTops = hasCalibrantIntensities
+        ? scalePhaseLines(
+            pattern,
+            calibrantLines.map((reference) => ({
+              x: reference.x,
+              intensity: reference.intensity ?? 0,
+              name: "calibrant",
+              color: "#ff4040",
+              hkl: [],
+            })),
+            navigation.view,
+            (y) => (log && y <= 0 ? NaN : transform(y)),
+          )
+        : null;
+      const pendingLabels: {
+        ring: number;
+        x: number;
+        lineTop: number;
+        intensity: number;
+      }[] = [];
+      for (const [index, reference] of calibrantLines.entries()) {
         const x = left + ((reference.x - xmin) / (xmax - xmin)) * w;
         if (x < left || x > left + w) continue;
         const active = reference.ring === activeRing;
         curveContext.strokeStyle = active ? "#ff4040d9" : "#ff4040b3";
-        curveContext.lineWidth = active ? 2.2 : 1;
+        curveContext.lineWidth = active ? 2.2 : 1.3;
+        const lineTop = calibrantLineTops
+          ? Math.max(
+              top,
+              Math.min(
+                top + h,
+                top + h - ((calibrantLineTops[index] - ymin) / yspan) * h,
+              ),
+            )
+          : top;
         curveContext.beginPath();
-        curveContext.moveTo(x, top);
-        curveContext.lineTo(x, top + h);
+        curveContext.moveTo(x, top + h);
+        curveContext.lineTo(x, lineTop);
         curveContext.stroke();
         if (showNumbers) {
-          curveContext.fillStyle = "#ff4040";
-          const text = String(reference.ring),
+          pendingLabels.push({
+            ring: reference.ring,
+            x,
+            lineTop,
+            intensity: reference.intensity ?? 1,
+          });
+        }
+      }
+      if (showNumbers && pendingLabels.length) {
+        if (calibrantLineTops) {
+          // Label strongest peaks first so crowded weak rings drop cleanly.
+          pendingLabels.sort(
+            (a, b) => b.intensity - a.intensity || a.ring - b.ring,
+          );
+        }
+        const labelHeight = 13;
+        const placed: {
+          left: number;
+          right: number;
+          top: number;
+          bottom: number;
+        }[] = [];
+        const curveCeiling = (bx0: number, bx1: number) => {
+          const x0 = xmin + ((bx0 - 2 - left) / w) * (xmax - xmin);
+          const x1 = xmin + ((bx1 + 2 - left) / w) * (xmax - xmin);
+          const [start, end] = visibleSamples(
+            pattern.x,
+            Math.min(x0, x1),
+            Math.max(x0, x1),
+            false,
+          );
+          let highestY = top + h;
+          for (let i = start; i < end; i++) {
+            const y = pattern.y[i];
+            if (y == null || !Number.isFinite(y) || (log && y <= 0)) continue;
+            const ty = transform(y);
+            if (!Number.isFinite(ty)) continue;
+            const py = top + h - ((ty - ymin) / yspan) * h;
+            if (py < highestY) highestY = py;
+          }
+          return highestY;
+        };
+        const hitsCurve = (
+          bx0: number,
+          bx1: number,
+          by0: number,
+          by1: number,
+        ) => {
+          const x0 = xmin + ((bx0 - 2 - left) / w) * (xmax - xmin);
+          const x1 = xmin + ((bx1 + 2 - left) / w) * (xmax - xmin);
+          const [start, end] = visibleSamples(
+            pattern.x,
+            Math.min(x0, x1),
+            Math.max(x0, x1),
+            false,
+          );
+          for (let i = start; i < end; i++) {
+            const y = pattern.y[i];
+            if (y == null || !Number.isFinite(y) || (log && y <= 0)) continue;
+            const ty = transform(y);
+            if (!Number.isFinite(ty)) continue;
+            const py = top + h - ((ty - ymin) / yspan) * h;
+            if (py >= by0 - 2 && py <= by1 + 2) return true;
+          }
+          return false;
+        };
+        curveContext.fillStyle = "#ff4040";
+        for (const item of pendingLabels) {
+          const text = String(item.ring),
             width = curveContext.measureText(text).width;
-          const labelX = Math.max(
-            left + 2,
-            Math.min(x + 4, left + w - width - 2),
-          );
-          const row = Array.from({ length: 4 }, (_, i) => i).find(
-            (row) =>
-              !ringLabelBoxes.some(
-                (box) =>
-                  box.row === row &&
-                  labelX < box.right + 5 &&
-                  labelX + width > box.left - 5,
-              ),
-          );
-          if (row !== undefined) {
-            ringLabelBoxes.push({ left: labelX, right: labelX + width, row });
-            curveContext.fillText(text, labelX, top + 14 + row * 16);
+          const candidateXs = calibrantLineTops
+            ? [item.x + 5, item.x - width - 5]
+            : [item.x + 4];
+          let chosen: {
+            left: number;
+            right: number;
+            top: number;
+            bottom: number;
+          } | null = null;
+          for (const rawX of candidateXs) {
+            const labelX = Math.max(
+              left + 2,
+              Math.min(rawX, left + w - width - 2),
+            );
+            const preferredY = calibrantLineTops
+              ? Math.min(
+                  item.lineTop - 7,
+                  curveCeiling(labelX, labelX + width) - 5,
+                )
+              : top + labelHeight + 1;
+            const baselineY = Math.max(
+              top + labelHeight,
+              Math.min(preferredY, top + h - 4),
+            );
+            const box = {
+              left: labelX,
+              right: labelX + width,
+              top: baselineY - labelHeight,
+              bottom: baselineY,
+            };
+            const overlapsLabel = placed.some(
+              (other) =>
+                box.left < other.right + 5 &&
+                box.right > other.left - 5 &&
+                box.top < other.bottom + 2 &&
+                box.bottom > other.top - 2,
+            );
+            if (
+              !overlapsLabel &&
+              (!calibrantLineTops ||
+                !hitsCurve(box.left, box.right, box.top, box.bottom))
+            ) {
+              chosen = box;
+              break;
+            }
+          }
+          if (chosen) {
+            placed.push(chosen);
+            curveContext.fillText(text, chosen.left, chosen.bottom);
           }
         }
       }
@@ -1316,6 +1465,16 @@ export function PatternView<U extends PlotUnit = Unit>({
             setHover(null);
           }
           navigation.onKeyDown(event);
+          if (!event.altKey && !event.metaKey && !event.ctrlKey) {
+            const key = event.key.toLowerCase();
+            if (key === "f" || key === "home") onAutoRange?.(true);
+            else if (
+              ["+", "=", "-", "arrowleft", "arrowright"].includes(key) ||
+              (zoomMode !== "horizontal" &&
+                ["arrowup", "arrowdown"].includes(key))
+            )
+              onAutoRange?.(false);
+          }
         }}
         onBlur={() => {
           if (keyboardSample) {
@@ -1373,10 +1532,9 @@ export function PatternView<U extends PlotUnit = Unit>({
             point.y >= top &&
             point.y <= top + h
           ) {
-            const x = navigation.data(point).x;
-            const tolerance = ((xmax - xmin) * 9) / w;
-            const region = regionAt(x);
-            if (region) {
+            const hit = regionHitAt(point.x);
+            if (hit) {
+              const { region, mode } = hit;
               regionDrag.current = {
                 name: region.name,
                 startPixel: point.x,
@@ -1386,13 +1544,7 @@ export function PatternView<U extends PlotUnit = Unit>({
                 bounds: region.bounds,
                 minWidth: region.minWidth,
                 next: null,
-                mode:
-                  Math.min(Math.abs(x - region.min), Math.abs(x - region.max)) <
-                  tolerance
-                    ? Math.abs(x - region.min) <= Math.abs(x - region.max)
-                      ? "min"
-                      : "max"
-                    : "move",
+                mode,
               };
               onRegionDragStart?.();
               e.currentTarget.focus({ preventScroll: true });

@@ -7,7 +7,7 @@ description: Save and reopen your work, recover a session, and work with several
 
 A project is one `.dio` file that holds a whole session: the image references, calibration, mask, integration options, background and corrections, overlays, phases, and a loaded Batch series or map.
 
-The two icons above **Settings** in the left sidebar are **Open project** and **Save project**. Ctrl/⌘ + S saves as well. Once a project has a name, it is shown above the icons.
+The project controls above **Settings** in the left sidebar provide **Open project**, **Save project** (saves in place once a project has a filename, or prompts for a file the first time), **Save project as** (`⌘ / Ctrl + Shift + S`, pre-filling the current filename and folder), and **New project** (clears the workspace). Once a project has a name, it is shown above the icons, and Dioptas asks for confirmation before replacing unsaved applied work on Open or New Project.
 
 Good to know:
 
@@ -22,7 +22,7 @@ In Mask mode, Ctrl/⌘ + S saves the mask file instead, and in Single Crystal XR
 
 Dioptas keeps an automatic checkpoint of the current session, separate from your project files. It is written when you close the application normally, and every ten minutes while there are changes.
 
-At the next ordinary start, if a checkpoint exists, you are asked to **Restore** it or **Start fresh**. Escape chooses Start fresh. Restoring also brings back Undo and Redo steps, within a size limit. Starting Dioptas with a file to open skips the question.
+At the next ordinary start, if a checkpoint exists, you are asked to **Restore** it or **Start fresh** (an explicit choice is required; `Escape` does not dismiss the recovery dialog). Restoring also brings back Undo and Redo steps, within a size limit. Starting Dioptas with a file to open skips the question.
 
 The checkpoint never touches your saved `.dio` files. It is a safety net; save a project for anything you want to keep.
 

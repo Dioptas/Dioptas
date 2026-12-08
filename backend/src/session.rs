@@ -26,6 +26,8 @@ mod combination;
 pub(crate) mod file_workflow;
 #[path = "geometric_mask.rs"]
 mod geometric_mask;
+#[path = "glassure_bridge.rs"]
+mod glassure_bridge;
 #[path = "image_batch.rs"]
 mod image_batch;
 #[path = "image_change.rs"]
@@ -98,6 +100,10 @@ struct Settings {
     csc: bool,
     #[serde(default)]
     auto_layout: bool,
+    #[serde(default)]
+    compute_backend: crate::gpu::ComputeBackend,
+    #[serde(default)]
+    gpu_precision: crate::gpu::GpuPrecision,
     roi: Option<[usize; 4]>,
     auto_save: bool,
     formats: Vec<String>,
@@ -130,6 +136,8 @@ impl Default for Settings {
             spottiness_relative: false,
             csc: false,
             auto_layout: false,
+            compute_backend: crate::gpu::ComputeBackend::Auto,
+            gpu_precision: crate::gpu::GpuPrecision::F32Compensated,
             roi: None,
             auto_save: false,
             formats: vec![".xy".into()],
@@ -199,9 +207,13 @@ pub struct Session {
     #[cfg(feature = "dioptrin")]
     massif_cache: std::cell::RefCell<Option<calibration::MassifCache>>,
     #[cfg(feature = "dioptrin")]
+    pending_distortion: Option<calibration::PendingDistortion>,
+    #[cfg(feature = "dioptrin")]
     sigma: Option<Vec<f64>>,
     #[cfg(feature = "dioptrin")]
     engine: crate::integration::Engine,
+    #[cfg(feature = "dioptrin")]
+    glassure_engine: std::sync::Mutex<crate::integration::Engine>,
     #[cfg(feature = "dioptrin")]
     prepared: Option<crate::integration::Prepared>,
 }
@@ -213,15 +225,6 @@ struct MaskSnapshot {
     plugins: Vec<PluginState>,
 }
 impl Session {
-    fn example_path(&self) -> PathBuf {
-        let packaged = self.root.join("examples/CeO2_Pilatus1M.tif");
-        if packaged.is_file() {
-            packaged
-        } else {
-            // Explicit source-root clients and reference tests retain their fixture layout.
-            self.root.join("tests/data/CeO2_Pilatus1M.tif")
-        }
-    }
     pub fn new(root: PathBuf) -> Self {
         Self {
             scxrd: Default::default(),
@@ -283,9 +286,13 @@ impl Session {
             #[cfg(feature = "dioptrin")]
             massif_cache: Default::default(),
             #[cfg(feature = "dioptrin")]
+            pending_distortion: None,
+            #[cfg(feature = "dioptrin")]
             sigma: None,
             #[cfg(feature = "dioptrin")]
             engine: Default::default(),
+            #[cfg(feature = "dioptrin")]
+            glassure_engine: Default::default(),
             #[cfg(feature = "dioptrin")]
             prepared: None,
         }
@@ -336,13 +343,12 @@ impl Session {
             self.control.request_cake(true);
             self.control.request_calibration_rings(true);
         }
-        let project_checkpoint = self.project.clone();
-        let shared_before = (
-            self.phases.clone(),
-            self.patterns.overlays.clone(),
-            self.patterns.separation,
-        );
-        let checkpoint = (!matches!(
+        if let Some(defer_value) = request.payload.get("defer_integration")
+            && !defer_value.is_boolean()
+        {
+            return Reply::error("Defer integration must be true or false.");
+        }
+        let read_only = matches!(
             request.action.as_str(),
             "state"
                 | "pixel"
@@ -352,8 +358,26 @@ impl Session {
                 | "__host__"
                 | "integration_diagnostics"
                 | "integration_phase_guides"
-        ))
-        .then(|| self.checkpoint());
+                | "integration_glassure_patterns"
+                | "batch_glassure_profiles"
+        );
+        let project_checkpoint = (!read_only).then(|| self.project.clone());
+        let shared_before = (!read_only).then(|| {
+            (
+                self.phases.clone(),
+                self.patterns.overlays.clone(),
+                self.patterns.separation,
+            )
+        });
+        #[cfg(debug_assertions)]
+        let debug_read_only_shared = read_only.then(|| {
+            (
+                self.phases.clone(),
+                self.patterns.overlays.clone(),
+                self.patterns.separation,
+            )
+        });
+        let checkpoint = (!read_only).then(|| self.checkpoint());
         let integration_before =
             integration_history::is_edit(&request.action).then(|| self.integration_snapshot());
         if matches!(
@@ -422,12 +446,24 @@ impl Session {
             });
         match dispatched {
             Ok(mut reply) => {
-                if !matches!(
-                    request.action.as_str(),
-                    "development_restore" | "recovery_restore"
-                ) && (self.phases != shared_before.0
-                    || self.patterns.overlays != shared_before.1
-                    || self.patterns.separation != shared_before.2)
+                #[cfg(debug_assertions)]
+                if let Some(before) = debug_read_only_shared {
+                    debug_assert!(
+                        self.phases == before.0
+                            && self.patterns.overlays == before.1
+                            && self.patterns.separation == before.2,
+                        "read-only action `{}` mutated shared phase or overlay state",
+                        request.action
+                    );
+                }
+                if let Some(shared_before) = shared_before
+                    && !matches!(
+                        request.action.as_str(),
+                        "development_restore" | "recovery_restore"
+                    )
+                    && (!self.phases.same_user_state(&shared_before.0)
+                        || self.patterns.overlays != shared_before.1
+                        || self.patterns.separation != shared_before.2)
                 {
                     self.forget_other_shared_history();
                 }
@@ -490,7 +526,9 @@ impl Session {
                 // Disposable work from a rejected edit must not be announced
                 // by a later, unrelated successful response.
                 self.processing.cancel_preview_preparation();
-                self.project = project_checkpoint;
+                if let Some(project) = project_checkpoint {
+                    self.project = project;
+                }
                 if let Some(checkpoint) = checkpoint {
                     self.restore_checkpoint(checkpoint);
                 }
@@ -501,9 +539,11 @@ impl Session {
                         || request.action == "open_project"
                         || request.action == "save_project"
                         || request.action == "configuration"
+                        || request.action == "combination_settings"
                         || request.action == "mask_edit"
                         || request.action == "image_transform"
                         || request.action == "integration_batch"
+                        || request.action == "integration_glassure_patterns"
                         || (request.action == "open_image"
                             && request.payload["paths"]
                                 .as_array()
@@ -692,31 +732,6 @@ impl Session {
                 }
                 return Ok(self.snapshot(false));
             }
-            "example" => {
-                let path = self.example_path();
-                let candidate = Image::open(&path, &json!({}))?;
-                let mut settings = Settings::default();
-                settings.geometry.pixel1 = 172e-6;
-                settings.geometry.pixel2 = 172e-6;
-                settings.geometry.wavelength = 0.406626e-10;
-                self.settings = settings;
-                self.calibration = Calibration::default();
-                self.calibration.reference = self.calibration.choose("CeO2")?;
-                self.calibration.reference_chosen = true;
-                self.calibration.start[6] = self.settings.geometry.wavelength;
-                self.calibration.reference_wavelength = self.settings.geometry.wavelength;
-                self.calibration.confirmed = true;
-                self.workflow = Workflow::default();
-                self.plugins = Plugins::default();
-                self.processing = Default::default();
-                self.patterns = Default::default();
-                self.calibration_history = History::default();
-                self.undo.clear();
-                self.redo.clear();
-                self.image = None;
-                self.publish_image(candidate)?;
-                self.refresh_masks(&Control::default())?;
-            }
             "select_image_source" => {
                 check_keys(args, &["dataset", "defer_integration"])?;
                 let dataset = args["dataset"].as_str().ok_or("Choose an image source.")?;
@@ -751,8 +766,71 @@ impl Session {
                     return Ok(reply);
                 }
             }
+            "open_external_frame" => {
+                check_keys(
+                    args,
+                    &[
+                        "data_path",
+                        "display_path",
+                        "frame",
+                        "frames",
+                        "sources",
+                        "selected_source",
+                        "file_info",
+                        "defer_integration",
+                    ],
+                )?;
+                let data_path = args["data_path"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .ok_or("open_external_frame requires data_path.")?;
+                let display_path = args["display_path"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(data_path);
+                let frame = args["frame"].as_u64().unwrap_or(0) as usize;
+                let frames = args["frames"].as_u64().unwrap_or(1).max(1) as usize;
+                let selected_source = args["selected_source"].as_str().unwrap_or("");
+                let sources: Vec<crate::hdf5_sources::Source> = args
+                    .get("sources")
+                    .cloned()
+                    .map(serde_json::from_value)
+                    .transpose()
+                    .map_err(|e| format!("Invalid external sources: {e}"))?
+                    .unwrap_or_default();
+                self.control.check()?;
+                let mut candidate = Image::prepare(Path::new(data_path), &json!({}))?;
+                candidate.read(0)?;
+                let coordinates_changed = self
+                    .image
+                    .as_ref()
+                    .is_some_and(|old| old.source_shape != candidate.source_shape);
+                if coordinates_changed {
+                    self.reset_image_coordinates(candidate.source_shape);
+                }
+                self.assign_image_detector(&candidate)?;
+                candidate.orient(&self.settings.transformations, &self.control)?;
+                self.settings.geometry.sync_shape(candidate.shape)?;
+                candidate.path = PathBuf::from(display_path);
+                candidate.frame = frame.min(frames - 1);
+                candidate.frames = frames;
+                candidate.sources = sources;
+                candidate.automatic_source = false;
+                candidate.source_discovery_error = None;
+                candidate.options = json!({
+                    "dataset": selected_source,
+                    "external": true,
+                });
+                if let Some(info) = args["file_info"].as_str() {
+                    candidate.file_info = Arc::new(info.to_owned());
+                }
+                self.publish_image(candidate)?;
+                self.calculate(defer)?;
+                self.revision += 1;
+                return Ok(self.snapshot(true));
+            }
             "reset_calibration" => {
-                check_keys(args, &[])?;
+                check_keys(args, &["defer_integration"])?;
                 self.reset_detector_state()?;
                 self.calculate(defer)?;
                 self.revision += 1;
@@ -869,7 +947,6 @@ impl Session {
                 check_keys(args, &["path", "defer_integration", "clear_image"])?;
                 let file = path(args)?;
                 let (mut candidate, comments) = Geometry::load_with_comments(file)?;
-                let calibrant = comments.calibrant;
                 let clear = args
                     .get("clear_image")
                     .map(|v| boolean(v, "Clear image"))
@@ -949,29 +1026,32 @@ impl Session {
                     }
                 }
                 self.settings.geometry = candidate;
-                // A calibrant recorded in the file wins when it is one we know;
-                // unknown names keep the current selection. Ring picks belong to
-                // the previous calibrant's reflections, so a switch drops them
-                // (loading is one undo step, picks included).
+                // A recorded calibrant takes precedence over the filename,
+                // including when its spacings are unavailable in this session.
                 let mut calibrant_notice = None;
-                if let Some(name) = calibrant {
-                    match self.calibration.choose(&name) {
-                        Ok(reference) => {
-                            if reference.name != self.calibration.reference.name {
-                                calibrant_notice =
-                                    Some(format!("calibrant {} from file", reference.name));
-                                self.calibration.picks.clear();
-                            }
-                            self.calibration.reference = reference;
-                            self.calibration.reference_chosen = true;
-                        }
+                let (reference, source) = match comments.calibrant {
+                    Some(name) => match self.calibration.choose(&name) {
+                        Ok(reference) => (Some(reference), "file"),
                         Err(_) => {
                             calibrant_notice = Some(format!(
                                 "recorded calibrant {name} is not available; kept {}",
                                 self.calibration.reference.name
-                            ))
+                            ));
+                            (None, "file")
                         }
+                    },
+                    None => (self.calibration.reference_from_filename(file), "filename"),
+                };
+                if let Some(reference) = reference {
+                    if reference.name != self.calibration.reference.name {
+                        calibrant_notice =
+                            Some(format!("calibrant {} from {source}", reference.name));
+                        // Ring numbers belong to the previous reference. Undo
+                        // restores both that reference and its picks.
+                        self.calibration.picks.clear();
                     }
+                    self.calibration.reference = reference;
+                    self.calibration.reference_chosen = true;
                 }
                 self.settings.original_pixels = None;
                 self.settings.calibration_path = Some(file.to_string_lossy().into_owned());
@@ -1038,6 +1118,11 @@ impl Session {
                     );
                 }
                 let file = path(args)?;
+                let file = if file.extension().is_none() {
+                    file.with_extension("poni")
+                } else {
+                    file.to_path_buf()
+                };
                 let notes = crate::geometry::PoniNotes {
                     calibrant: self
                         .calibration
@@ -1061,7 +1146,7 @@ impl Session {
                     detector.max_shape = Some(image.shape);
                     geometry.detector = Some(Arc::new(detector));
                 }
-                geometry.save_to(file, notes)?;
+                geometry.save_to(&file, notes)?;
                 self.calibration.saved = true;
                 self.settings.calibration_path = Some(file.to_string_lossy().into_owned());
                 self.settings.calibration_name = Some(
@@ -1118,6 +1203,18 @@ impl Session {
                                 }
                             };
                             candidate.auto_layout = value.as_str() == Some("auto");
+                        }
+                        "compute_backend" => {
+                            let raw = value
+                                .as_str()
+                                .ok_or("Choose automatic, CPU or GPU compute backend.")?;
+                            candidate.compute_backend = crate::gpu::ComputeBackend::parse(raw)?;
+                        }
+                        "gpu_precision" => {
+                            let raw = value
+                                .as_str()
+                                .ok_or("Choose f32, f32_compensated or f64 GPU precision.")?;
+                            candidate.gpu_precision = crate::gpu::GpuPrecision::parse(raw)?;
                         }
                         "azimuth_range" => candidate.azimuth = optional_azimuth(value)?,
                         "cake_azimuth_range" => candidate.cake_azimuth = optional_azimuth(value)?,
@@ -1244,7 +1341,10 @@ impl Session {
             | "integration_transfer"
             | "integration_correction" => {
                 self.require_image()?;
-                let shape = self.image.as_ref().unwrap().source_shape;
+                let (shape, primary_orientation) = {
+                    let img = self.image.as_ref().unwrap();
+                    (img.source_shape, img.source_orientation.as_slice())
+                };
                 match action {
                     "integration_image_background" => {
                         check_keys(
@@ -1258,18 +1358,36 @@ impl Session {
                                 "defer_integration",
                             ],
                         )?;
-                        self.processing.background(args, shape)?;
+                        self.processing.background(
+                            args,
+                            shape,
+                            primary_orientation,
+                            &self.settings.transformations,
+                            &self.control,
+                        )?;
                     }
                     "integration_transfer" => {
                         check_keys(
                             args,
                             &["source", "path", "enabled", "reset", "defer_integration"],
                         )?;
-                        self.processing.transfer(args, shape)?;
+                        self.processing.transfer(
+                            args,
+                            shape,
+                            primary_orientation,
+                            &self.settings.transformations,
+                            &self.control,
+                        )?;
                     }
                     "integration_flat_field" => {
                         check_keys(args, &["path", "enabled", "reset", "defer_integration"])?;
-                        self.processing.flat_field(args, shape)?;
+                        self.processing.flat_field(
+                            args,
+                            shape,
+                            primary_orientation,
+                            &self.settings.transformations,
+                            &self.control,
+                        )?;
                     }
                     _ => {
                         check_keys(
@@ -1319,7 +1437,34 @@ impl Session {
                 return Ok(self.pattern_reply(true));
             }
             "integration_overlay" => {
-                self.patterns.edit_overlay(args, self.pattern.as_deref())?;
+                if self.combination.patterns
+                    && args["operation"].as_str() == Some("capture_background")
+                {
+                    return Err(
+                        "Turn off Combine patterns to capture a 1D pattern background, or use image background per configuration."
+                            .into(),
+                    );
+                }
+                let is_capture = args["operation"].as_str() == Some("capture");
+                if is_capture
+                    && self.combination.patterns
+                    && self.combination.pattern.is_none()
+                    && self.combination_state()["ready"] == true
+                {
+                    #[cfg(feature = "dioptrin")]
+                    self.refresh_combination()?;
+                }
+                let (displayed, capture_name) = if self.combination.patterns {
+                    let count = self.combination_configurations().len();
+                    (
+                        self.combination.pattern.as_deref(),
+                        Some(format!("Combined ({count} detectors)")),
+                    )
+                } else {
+                    (self.pattern.as_deref(), None)
+                };
+                self.patterns
+                    .edit_overlay_with_name(args, displayed, capture_name.as_deref())?;
                 self.rebuild_pattern()?;
                 self.revision += 1;
                 return Ok(self.pattern_reply(false));
@@ -1375,6 +1520,7 @@ impl Session {
                     Some(file.to_string_lossy().into_owned()),
                     true,
                 );
+                self.extend_phase_reflections_for_range();
                 self.rebuild_pattern()?;
             }
             "integration_pattern_navigation" => {
@@ -1466,14 +1612,24 @@ impl Session {
                 ));
             }
             "pixel" => {
-                let image = self.image.as_ref().ok_or("Open an image first.")?;
-                let x = finite(&args["x"], "x", 0.0, image.shape[1] as f64 - f64::EPSILON)?.floor()
-                    as usize;
-                let y = finite(&args["y"], "y", 0.0, image.shape[0] as f64 - f64::EPSILON)?.floor()
-                    as usize;
-                if x >= image.shape[1] || y >= image.shape[0] {
-                    return Err("Pixel is outside the detector.".into());
+                let x = args["x"]
+                    .as_f64()
+                    .filter(|v| v.is_finite() && *v >= 0.0)
+                    .ok_or("x must be finite and non-negative.")?;
+                let y = args["y"]
+                    .as_f64()
+                    .filter(|v| v.is_finite() && *v >= 0.0)
+                    .ok_or("y must be finite and non-negative.")?;
+                let Some(image) = self.image.as_ref() else {
+                    return Ok(Reply::metadata(json!({"ok":true,"pixel":null})));
+                };
+                let xf = x.floor();
+                let yf = y.floor();
+                if xf >= image.shape[1] as f64 || yf >= image.shape[0] as f64 {
+                    return Ok(Reply::metadata(json!({"ok":true,"pixel":null})));
                 }
+                let x = xf as usize;
+                let y = yf as usize;
                 let pixel = if args["source"] == "geometry" {
                     json!({"x":x,"y":y,"value":null})
                 } else {
@@ -1544,21 +1700,18 @@ impl Session {
                         .as_array()
                         .filter(|p| p.len() == 2)
                         .ok_or("A brush point needs x and y.")?;
-                    let x = finite(&point[0], "x", 0.0, image.shape[1] as f64)?;
-                    let y = finite(&point[1], "y", 0.0, image.shape[0] as f64)?;
-                    if x >= image.shape[1] as f64 || y >= image.shape[0] as f64 {
-                        return Err("Brush point is outside the detector.".into());
-                    }
+                    let x = finite(&point[0], "x", -1e7, 1e7)?;
+                    let y = finite(&point[1], "y", -1e7, 1e7)?;
                     parsed.push((x, y));
                 }
                 let mut mask = self.mask.as_ref().clone();
                 for (x, y) in parsed {
-                    for row in ((y - radius).max(0.0) as usize)
-                        ..((y + radius + 1.0).ceil() as usize).min(image.shape[0])
-                    {
-                        for col in ((x - radius).max(0.0) as usize)
-                            ..((x + radius + 1.0).ceil() as usize).min(image.shape[1])
-                        {
+                    let r0 = ((y - radius).max(0.0) as usize).min(image.shape[0]);
+                    let r1 = ((y + radius + 1.0).ceil().max(0.0) as usize).min(image.shape[0]);
+                    let c0 = ((x - radius).max(0.0) as usize).min(image.shape[1]);
+                    let c1 = ((x + radius + 1.0).ceil().max(0.0) as usize).min(image.shape[1]);
+                    for row in r0..r1 {
+                        for col in c0..c1 {
                             if (col as f64 - x).powi(2) + (row as f64 - y).powi(2)
                                 <= radius * radius
                             {
@@ -1596,6 +1749,9 @@ impl Session {
             }
             "integration_phase_guides" => {
                 return self.phase_guides(args);
+            }
+            "integration_glassure_patterns" => {
+                return self.integration_glassure_patterns(args);
             }
             #[cfg(feature = "dioptrin")]
             "integration_diagnostics" => {
@@ -1655,8 +1811,14 @@ impl Session {
                 "reset_calibration",
                 "keep_calibration",
                 "reset_image_state",
+                "detect_calibrant",
             ],
         )?;
+        let detect_calibrant = args
+            .get("detect_calibrant")
+            .map(|v| boolean(v, "Detect calibrant"))
+            .transpose()?
+            .unwrap_or(false);
         let file = path(args)?;
         let file = if !file.is_absolute() {
             args["directory"]
@@ -1667,17 +1829,25 @@ impl Session {
         };
         let mut trace =
             crate::frame_trace::FrameTrace::new("open-image", args["frame"].as_u64().unwrap_or(0));
-        let mut image = match Image::prepare(&file, args) {
-            Ok(image) => image,
-            Err(error) => {
-                self.control.check()?;
-                if let Ok(Some(request)) = Image::binding_request(&file, args) {
-                    return Ok(Some(Reply::deferred(
-                        crate::protocol::wire_contract::DecisionKind::Hdf5Source,
-                        request,
-                    )));
+        let mut image = if let Some(reused) = self
+            .image
+            .as_ref()
+            .and_then(|current| current.reuse_same_file(&file, args))
+        {
+            reused?
+        } else {
+            match Image::prepare(&file, args) {
+                Ok(image) => image,
+                Err(error) => {
+                    self.control.check()?;
+                    if let Ok(Some(request)) = Image::binding_request(&file, args) {
+                        return Ok(Some(Reply::deferred(
+                            crate::protocol::wire_contract::DecisionKind::Hdf5Source,
+                            request,
+                        )));
+                    }
+                    return Err(error);
                 }
-                return Err(error);
             }
         };
         if let Some(frame) = args.get("source_frame") {
@@ -1691,14 +1861,17 @@ impl Session {
         if let Some(reply) = self.image_change(&image, args)? {
             return Ok(Some(reply));
         }
+        let first_image = self.image.is_none();
+        let path_changed = self.image.as_ref().is_none_or(|old| old.path != image.path);
         let coordinates_changed = self
             .image
             .as_ref()
             .is_some_and(|old| old.source_shape != image.source_shape);
-        if args["reset_calibration"].as_bool() == Some(true) {
+        let reset_calibration = args["reset_calibration"] == true;
+        if reset_calibration {
             self.reset_detector_state()?;
         }
-        if coordinates_changed && args["reset_calibration"] != true {
+        if coordinates_changed && !reset_calibration {
             self.reset_image_coordinates(image.source_shape);
         }
         self.assign_image_detector(&image)?;
@@ -1737,6 +1910,37 @@ impl Session {
         image.read(image.frame)?;
         trace.mark("decode and warm-plan handoff");
         self.publish_image(image)?;
+        let auto_mask_notice = if first_image || coordinates_changed || reset_calibration {
+            self.auto_mask_detector_gaps()?
+        } else {
+            None
+        };
+        let mut calibrant_notice = None;
+        if detect_calibrant
+            && path_changed
+            && !self.settings.calibrated
+            && let Some(reference) = self.calibration.reference_from_filename(&file)
+        {
+            if reference.name != self.calibration.reference.name {
+                let before_cal = self.calibration_snapshot();
+                calibrant_notice = Some(format!("Calibrant {} from filename", reference.name));
+                self.calibration.picks.clear();
+                self.calibration.reference = reference;
+                self.calibration.reference_chosen = true;
+                self.calibration.reference_wavelength = self.calibration.start[6];
+                let after_cal = self.calibration_snapshot();
+                self.calibration_history.record(
+                    "open_image",
+                    before_cal,
+                    after_cal,
+                    self.revision + 1,
+                );
+            } else {
+                self.calibration.reference = reference;
+                self.calibration.reference_chosen = true;
+                self.calibration.reference_wavelength = self.calibration.start[6];
+            }
+        }
         trace.mark("display preparation");
         #[cfg(feature = "dioptrin")]
         {
@@ -1749,19 +1953,59 @@ impl Session {
                 .map_or(Ok(false), |v| boolean(v, "Pattern only"))?,
         )?;
         trace.mark("processing masks and integration");
-        if args["reset_calibration"].as_bool() == Some(true) {
+        if reset_calibration
+            || coordinates_changed
+            || calibrant_notice.is_some()
+            || auto_mask_notice.is_some()
+        {
             self.revision += 1;
             let mut reply = self.snapshot(true);
-            reply.result["calibrationReset"] = json!(true);
-            return Ok(Some(reply));
-        }
-        if coordinates_changed {
-            self.revision += 1;
-            let mut reply = self.snapshot(true);
-            reply.result["imageStateReset"] = json!(true);
+            if reset_calibration {
+                reply.result["calibrationReset"] = json!(true);
+            } else if coordinates_changed {
+                reply.result["imageStateReset"] = json!(true);
+            }
+            if let Some(notice) = calibrant_notice {
+                reply.result["calibrantNotice"] = json!(notice);
+                if !reset_calibration && !coordinates_changed {
+                    reply.result["nextRing"] = json!(1);
+                }
+            }
+            if let Some(notice) = auto_mask_notice {
+                reply.result["autoMaskNotice"] = json!(notice);
+            }
             return Ok(Some(reply));
         }
         Ok(None)
+    }
+    fn auto_mask_detector_gaps(&mut self) -> Result<Option<String>, String> {
+        let Some(image) = self.image.as_ref() else {
+            return Ok(None);
+        };
+        if self.mask_filename.is_some() || self.mask.iter().any(|&v| v != 0) {
+            return Ok(None);
+        }
+        if self
+            .physical_mask_for(image.shape, Some(image))?
+            .is_some_and(|m| m.iter().any(|&v| v != 0))
+        {
+            return Ok(None);
+        }
+        let Some(layout) = calibration::detect_detector_modules_in_image(
+            &image.values,
+            image.shape,
+            Some(&image.source_dtype),
+            false,
+        ) else {
+            return Ok(None);
+        };
+        let gap_mask = calibration::gap_mask_for_layout(layout, image.shape);
+        self.replace_mask(gap_mask);
+        self.settings.use_mask = true;
+        Ok(Some(format!(
+            "Auto-masked {}×{} detector gaps ({}×{} px)",
+            layout.module_rows, layout.module_cols, layout.gap_height, layout.gap_width,
+        )))
     }
     fn assign_image_detector(&mut self, image: &Image) -> Result<(), String> {
         if self.settings.geometry.auto_assign
@@ -1814,6 +2058,7 @@ impl Session {
         {
             self.settings.roi = None;
             self.mask = Arc::new(vec![0; image.values.len()]);
+            self.mask_filename = None;
             self.undo.clear();
             self.redo.clear();
         }
@@ -2078,8 +2323,14 @@ impl Session {
         #[cfg(feature = "dioptrin")]
         {
             if self.combination.cakes {
-                if self.combination.cake.is_none() {
+                if self.combination.cake.is_none() && self.combination_state()["ready"] == true {
                     self.refresh_combination()?;
+                    if self.combination.patterns
+                        && self.combination.pattern.is_some()
+                        && self.extend_phase_reflections_for_range()
+                    {
+                        self.rebuild_pattern()?;
+                    }
                 }
                 return Ok(());
             }
@@ -2116,6 +2367,7 @@ impl Session {
         self.prepare_processing()?;
         self.refresh_masks(&self.control.clone())?;
         if self.image.is_none() && self.patterns.imported && !defer {
+            self.extend_phase_reflections_for_range();
             return self.rebuild_pattern();
         }
         self.pattern = None;
@@ -2199,6 +2451,7 @@ impl Session {
                     None,
                     false,
                 );
+                self.extend_phase_reflections_for_range();
                 self.rebuild_pattern()?;
                 self.cake = cake;
                 self.cake_values = cake_values;
@@ -2243,6 +2496,8 @@ impl Session {
             dynamic_mask: self.settings.use_mask && self.plugins.states.iter().any(|p| p.enabled),
             csc: self.settings.csc,
             auto_layout: self.settings.auto_layout,
+            compute_backend: self.settings.compute_backend,
+            gpu_precision: self.settings.gpu_precision,
         }
     }
     #[cfg(feature = "dioptrin")]
@@ -2414,12 +2669,12 @@ impl Session {
             "selectedImageSource":self.image.as_ref().and_then(|i|i.options.get("dataset")),
             "automaticImageSource":self.image.as_ref().is_some_and(|i|i.automatic_source),
             "imageSourceError":self.image.as_ref().and_then(|i|i.source_discovery_error.as_ref()),
-            "calibrationName": s.calibration_name, "calibrated": s.calibrated, "projectName": self.project.path.as_ref().and_then(|p|p.file_name()).map(|p|p.to_string_lossy()), "customCommandContext": self.custom_action_context(), "unit": s.unit,
+            "calibrationName": s.calibration_name, "calibrated": s.calibrated, "projectName": self.project.path.as_ref().and_then(|p|p.file_name()).map(|p|p.to_string_lossy()), "projectPath": self.project.path.as_ref().map(|p|p.to_string_lossy()), "customCommandContext": self.custom_action_context(), "unit": s.unit,
             "bins": if s.automatic_binning {Value::Null}else{json!(s.bins)}, "useMask": s.use_mask, "transparentMask": s.transparent_mask,
             "maskedPixels": self.mask_raster.as_ref().and_then(|r|r.cached_mask_count(&self.effective_mask)).unwrap_or_else(||self.effective_mask.iter().filter(|&&v| v != 0).count()), "canUndoMask": !self.undo.is_empty(), "canRedoMask": !self.redo.is_empty(),
-            "maskDetails": {"mode": self.mask_mode, "filename": null, "plugins": self.plugins.details()}, "exampleAvailable": self.example_path().is_file(),
+            "maskDetails": {"mode": self.mask_mode, "filename": null, "plugins": self.plugins.details()}, "exampleAvailable": false,
             "elapsedMs": self.elapsed_ms, "integrationDirty": self.image.is_some() && s.calibrated && self.pattern.is_none(), "configurationCount": self.project.configurations.len(), "configurationIndex": self.project.selected,
-            "configurationLabels": self.project.labels(),"configurationContext":self.project.active_id,
+            "configurationLabels": self.project.labels(),"configurationSummaries": self.configuration_summaries(),"configurationContext":self.project.active_id,
             "geometry": {"dist":g.dist,"poni1":g.poni1,"poni2":g.poni2,"rot1":g.rot1,"rot2":g.rot2,"rot3":g.rot3,"wavelength":g.wavelength},
             "integration": {
                 "roi":s.roi, "automaticBinning": s.automatic_binning, "actualBins": if s.automatic_binning {self.automatic_bins()}else{s.bins}, "supersampling":s.supersampling, "method":if s.pyfai_splitting {"pyfai_full"} else if s.supersampling > 1 {"subpixel"} else {"polygon"}, "azimuthRange":s.azimuth, "cakeAzimuthRange":s.cake_azimuth,
@@ -2445,6 +2700,16 @@ impl Session {
         }, "pattern":self.pattern, "cake":null, "rings":[], "linked":null, "batch":null, "map":null});
         trace.mark("base state");
         let mut buffers = Vec::new();
+        {
+            let gpu = crate::gpu::device_info();
+            let integration = &mut result["state"]["integration"];
+            integration["computeBackend"] = json!(s.compute_backend.as_str());
+            integration["gpuPrecision"] = json!(s.gpu_precision.as_str());
+            integration["gpuAvailable"] = json!(gpu.available);
+            integration["gpuBackend"] = json!(gpu.backend);
+            integration["gpuDevice"] = json!(gpu.device_name);
+            integration["gpuSupportsF64"] = json!(gpu.supports_f64);
+        }
         result["state"]["processingWorkers"] = crate::worker_pool::metadata(self.worker_count);
         for (key, value) in self.patterns.details().as_object().unwrap() {
             result["state"]["integration"][key] = value.clone();

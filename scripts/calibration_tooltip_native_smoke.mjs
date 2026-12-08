@@ -6,6 +6,9 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 const desktop = fileURLToPath(new URL("../", import.meta.url));
+const sampleImage = fileURLToPath(
+  new URL("../tests/data/CeO2_Pilatus1M.tif", import.meta.url),
+);
 const temporary = await mkdtemp(
   path.join(os.tmpdir(), "dioptas-tooltip-smoke-"),
 );
@@ -64,7 +67,7 @@ try {
   await run("npm", ["run", "tauri:build", "--", "--debug", "--config", config]);
   const output = await run(
     "target/debug/dioptas-desktop",
-    ["--example", "--tooltip-smoke"],
+    ["--image", sampleImage, "--tooltip-smoke"],
     true,
   );
   const report = output

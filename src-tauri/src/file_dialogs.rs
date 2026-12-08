@@ -1,0 +1,438 @@
+//! Native file and folder chooser routing for Tauri desktop commands.
+
+use crate::batch_export;
+use crate::processor::Packet;
+use dioptas_contract::file_choices::{
+    batch_image_output_choice, file_choice, folder_choice, is_multi_file_action,
+};
+#[cfg(test)]
+use dioptas_contract::image_formats::{COMPRESSED_IMAGE_EXTENSIONS, DETECTOR_IMAGE_EXTENSIONS};
+use serde_json::{Value, json};
+use tauri_plugin_dialog::DialogExt;
+
+fn choose_batch_image_output(
+    app: &tauri::AppHandle,
+    action: &str,
+    payload: &mut Value,
+) -> Result<bool, String> {
+    if batch_image_output_choice(action, payload) {
+        let Some(folder) = app.dialog().file().blocking_pick_folder() else {
+            return Ok(false);
+        };
+        payload["output_directory"] = json!(
+            folder
+                .into_path()
+                .map_err(|e| e.to_string())?
+                .to_string_lossy()
+        );
+    }
+    Ok(true)
+}
+
+/// Present any required native file or folder chooser for `action`, mutating
+/// `payload` with the selected path(s). Returns `Ok(Some(packet))` when the
+/// dialog was cancelled or handled locally without calling the processor.
+pub fn resolve(
+    app: &tauri::AppHandle,
+    action: &str,
+    payload: &mut Value,
+) -> Result<Option<Packet>, String> {
+    if action == "choose_hdf5_companion" {
+        let mut dialog = app
+            .dialog()
+            .file()
+            .set_title("Choose the declared HDF5 source file");
+        if let Some(directory) = payload["directory"].as_str() {
+            dialog = dialog.set_directory(directory);
+        }
+        let Some(selected) = dialog.blocking_pick_file() else {
+            return Ok(Some(Packet::cancelled()));
+        };
+        let selected = selected.into_path().map_err(|e| e.to_string())?;
+        return Ok(Some(Packet::metadata(
+            json!({"ok":true,"chosenPath":selected.to_string_lossy()}),
+        )));
+    }
+    if folder_choice(action, payload) {
+        let mut dialog = app.dialog().file();
+        if let Some(directory) = payload["directory"].as_str().filter(|d| !d.is_empty()) {
+            dialog = dialog.set_directory(directory);
+        }
+        let Some(selected) = dialog.blocking_pick_folder() else {
+            return Ok(Some(Packet::cancelled()));
+        };
+        payload["path"] = Value::String(
+            selected
+                .into_path()
+                .map_err(|e| e.to_string())?
+                .to_string_lossy()
+                .into_owned(),
+        );
+    }
+    if let Some(choice) = file_choice(action, payload) {
+        let mut dialog = app
+            .dialog()
+            .file()
+            .add_filter(choice.label, choice.extensions);
+        if let Some((label, extensions)) = choice.compressed {
+            dialog = dialog.add_filter(label, extensions);
+        }
+        dialog = dialog.add_filter("All files", &["*"]);
+        if action == "integration_save_batch" {
+            dialog = dialog.set_title(if batch_export::multifile(payload) {
+                "Choose Batch export basename"
+            } else {
+                "Save Batch data"
+            });
+        }
+        if let Some(directory) = payload["directory"].as_str() {
+            dialog = dialog.set_directory(directory);
+        }
+        if is_multi_file_action(action, payload) {
+            let Some(selected) = dialog.blocking_pick_files() else {
+                return Ok(Some(Packet::cancelled()));
+            };
+            let mut paths = Vec::new();
+            for file in selected {
+                paths.push(
+                    file.into_path()
+                        .map_err(|e| e.to_string())?
+                        .to_string_lossy()
+                        .into_owned(),
+                );
+            }
+            payload["paths"] = json!(paths);
+            if !choose_batch_image_output(app, action, payload)? {
+                return Ok(Some(Packet::cancelled()));
+            }
+            return Ok(None);
+        }
+        if let Some(directory) = payload["directory"].as_str().filter(|d| !d.is_empty()) {
+            dialog = dialog.set_directory(directory);
+        }
+        let selected = if choice.save {
+            let name = if action == "integration_save_batch" {
+                batch_export::suggested_name(payload, choice.name)
+            } else if matches!(
+                action,
+                "save_project"
+                    | "integration_save_image"
+                    | "integration_phase_export"
+                    | "save_cake_profile"
+                    | "integration_save_spottiness"
+                    | "integration_save_pattern"
+                    | "scxrd_file"
+            ) {
+                payload["suggested_name"].as_str().unwrap_or(choice.name)
+            } else {
+                choice.name
+            };
+            dialog.set_file_name(name).blocking_save_file()
+        } else {
+            dialog.blocking_pick_file()
+        };
+        let Some(selected) = selected else {
+            return Ok(Some(Packet::cancelled()));
+        };
+        let path = selected.into_path().map_err(|e| e.to_string())?;
+        payload["path"] = Value::String(path.to_string_lossy().into_owned());
+        if action == "save_project"
+            && let Some(obj) = payload.as_object_mut()
+        {
+            obj.remove("suggested_name");
+            obj.remove("directory");
+        }
+    }
+    if !choose_batch_image_output(app, action, payload)? {
+        return Ok(Some(Packet::cancelled()));
+    }
+    Ok(None)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn supported_formats_are_selectable_in_every_detector_image_chooser() {
+        for action in [
+            "open_image",
+            "scxrd_load",
+            "map_load",
+            "batch_load",
+            "batch_load_data",
+            "integration_image_background",
+            "integration_flat_field",
+            "integration_transfer",
+        ] {
+            let choice = file_choice(action, &json!({})).unwrap();
+            assert!(!choice.save, "{action}");
+            assert_eq!(choice.extensions, DETECTOR_IMAGE_EXTENSIONS, "{action}");
+            assert!(
+                !choice
+                    .extensions
+                    .iter()
+                    .any(|e| COMPRESSED_IMAGE_EXTENSIONS.contains(e)),
+                "{action}"
+            );
+            assert_eq!(
+                choice.compressed,
+                Some(("Compressed detector images", COMPRESSED_IMAGE_EXTENSIONS)),
+                "{action}"
+            );
+        }
+        // Other choosers never offer the compressed filter.
+        assert_eq!(
+            file_choice("detector_file", &json!({})).unwrap().compressed,
+            None
+        );
+        assert_eq!(
+            file_choice("scxrd_file", &json!({"operation":"calibration"}))
+                .unwrap()
+                .compressed,
+            None
+        );
+    }
+
+    #[test]
+    fn scxrd_choosers_keep_sources_and_exports_explicit() {
+        assert!(file_choice("scxrd_load", &json!({})).is_some());
+        assert!(file_choice("scxrd_load", &json!({"paths":["frame.tif"]})).is_none());
+        assert!(file_choice("scxrd_file", &json!({"operation":"use_calibration"})).is_none());
+        assert!(
+            !file_choice("scxrd_file", &json!({"operation":"calibration"}))
+                .unwrap()
+                .save
+        );
+        for op in ["save", "reflections", "hkl", "cif"] {
+            assert!(
+                file_choice("scxrd_file", &json!({"operation":op}))
+                    .unwrap()
+                    .save
+            );
+        }
+    }
+
+    #[test]
+    fn pattern_save_chooser_separates_data_and_editor_figures() {
+        let choice = file_choice(
+            "integration_save_pattern",
+            &json!({"png_data":"png", "svg_data":"svg"}),
+        )
+        .unwrap();
+        assert_eq!(choice.extensions, &["xy", "xye", "chi", "dat", "fxye"]);
+        assert_eq!(choice.name, "pattern.xy");
+        for format in ["png", "svg"] {
+            let figure =
+                file_choice("integration_save_pattern", &json!({"format":format})).unwrap();
+            assert_eq!(figure.extensions, &[format]);
+            assert_eq!(figure.name, format!("pattern.{format}"));
+        }
+        assert!(choice.save);
+        for extension in choice.extensions {
+            assert!(
+                file_choice(
+                    "integration_save_pattern",
+                    &json!({"path":format!("/tmp/pattern.{extension}")})
+                )
+                .is_none()
+            );
+        }
+        assert!(
+            !file_choice("integration_open_pattern", &json!({}))
+                .unwrap()
+                .extensions
+                .contains(&"svg")
+        );
+    }
+
+    #[test]
+    fn spottiness_save_uses_csv_dialog() {
+        let choice = file_choice("integration_save_spottiness", &json!({})).unwrap();
+        assert!(choice.save);
+        assert_eq!(choice.extensions, &["csv"]);
+        assert_eq!(choice.name, "pattern_spottiness.csv");
+        assert!(
+            file_choice(
+                "integration_save_spottiness",
+                &json!({"path":"/tmp/spread.csv"})
+            )
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn batch_dialogs_distinguish_sources_and_explicit_payloads() {
+        assert!(batch_image_output_choice(
+            "open_image",
+            &json!({"batch_mode": "save", "paths": ["one.tif", "two.tif"]})
+        ));
+        assert!(!batch_image_output_choice(
+            "open_image",
+            &json!({"batch_mode": "save", "paths": ["one.tif"]})
+        ));
+        assert!(!batch_image_output_choice(
+            "open_image",
+            &json!({"batch_mode": "integrate", "paths": ["one.tif", "two.tif"]})
+        ));
+        assert!(!batch_image_output_choice(
+            "open_image",
+            &json!({"batch_mode": "save", "paths": ["one.tif", "two.tif"], "output_directory": "/tmp"})
+        ));
+        assert!(file_choice("batch_load", &json!({})).is_some());
+        assert!(file_choice("batch_load_data", &json!({})).is_some());
+        assert!(file_choice("batch_load_data", &json!({"paths": ["series.h5"]})).is_none());
+        assert!(file_choice("batch_load", &json!({"paths": ["one.tif", "two.tif"]})).is_none());
+        assert!(file_choice("batch_load", &json!({"reintegrate": true})).is_none());
+        assert!(file_choice("open_image", &json!({"paths": ["one.tif"]})).is_none());
+        assert!(file_choice("open_image", &json!({"multiple": true})).is_some());
+        assert!(file_choice("batch_open", &json!({})).is_some());
+        assert!(folder_choice("batch_folder", &json!({})));
+        assert!(!folder_choice("batch_folder", &json!({"path": "/tmp"})));
+    }
+
+    #[test]
+    fn image_directory_uses_folder_dialog_only_without_explicit_path() {
+        assert!(folder_choice("integration_image_directory", &json!({})));
+        assert!(!folder_choice(
+            "integration_image_directory",
+            &json!({"path": "/tmp/images"})
+        ));
+        assert!(!folder_choice("open_image", &json!({})));
+        assert!(file_choice("open_image", &json!({"directory": "/tmp/images"})).is_some());
+    }
+
+    #[test]
+    fn combined_pattern_save_uses_native_pattern_dialog() {
+        let choice = file_choice("save_combined_pattern", &json!({})).unwrap();
+        assert!(choice.save);
+        assert_eq!(choice.extensions, &["xy", "xye", "chi", "dat", "fxye"]);
+        assert!(
+            file_choice(
+                "save_combined_pattern",
+                &json!({"path": "/tmp/combined.xy"})
+            )
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn dialogs_only_for_file_commands_without_explicit_paths_or_reset() {
+        assert!(file_choice("open_image", &json!({})).is_some());
+        assert!(!file_choice("load_peaks", &json!({})).unwrap().save);
+        assert!(file_choice("save_peaks", &json!({})).unwrap().save);
+        assert!(file_choice("load_peaks", &json!({"path": "/tmp/peaks.json"})).is_none());
+        assert!(file_choice("open_image", &json!({"path": "/tmp/image.tif"})).is_none());
+        assert!(file_choice("distortion_file", &json!({"reset": true})).is_none());
+        assert!(file_choice("detector_file", &json!({"reset": true})).is_none());
+        assert!(
+            file_choice("mask_file", &json!({"save": true}))
+                .unwrap()
+                .save
+        );
+        let profile = file_choice("save_cake_profile", &json!({})).unwrap();
+        assert!(profile.save);
+        assert_eq!(profile.name, "azimuthal-profile.xy");
+        assert_eq!(profile.extensions, &["xy", "dat", "txt", "csv"]);
+        assert!(file_choice("save_cake_profile", &json!({"path":"/tmp/profile.xy"})).is_none());
+        let image = file_choice("integration_save_image", &json!({"source": "image"})).unwrap();
+        assert!(image.save);
+        assert_eq!(image.name, "image.png");
+        assert_eq!(image.extensions, &["png", "tif", "tiff"]);
+        let cake = file_choice("integration_save_image", &json!({"source": "cake"})).unwrap();
+        assert!(cake.save);
+        assert_eq!(cake.name, "cake.png");
+        assert_eq!(cake.extensions, &["png", "tif", "tiff", "txt", "csv"]);
+        assert!(
+            file_choice("integration_save_image", &json!({"path": "/tmp/image.png"})).is_none()
+        );
+        assert!(file_choice("integration_open_pattern", &json!({})).is_some());
+        assert!(file_choice("integration_open_pattern", &json!({"direction": 1})).is_none());
+        assert!(file_choice("integration_overlay", &json!({"operation": "load"})).is_some());
+        assert!(file_choice("integration_overlay", &json!({"operation": "capture"})).is_none());
+        assert!(
+            file_choice(
+                "integration_overlay",
+                &json!({"operation": "load", "paths": ["a.xy", "b.xy"]})
+            )
+            .is_none()
+        );
+        assert!(file_choice("integration_phase", &json!({"operation": "update"})).is_none());
+        assert!(file_choice("integration_phase", &json!({"operation": "load"})).is_some());
+        assert!(
+            file_choice(
+                "integration_phase",
+                &json!({"operation": "load", "paths": ["/tmp/phase.cif"]})
+            )
+            .is_none()
+        );
+        assert!(file_choice("integration_phase_files", &json!({})).is_some());
+        assert!(
+            file_choice(
+                "integration_phase_files",
+                &json!({"paths": ["/tmp/phase.cif"]})
+            )
+            .is_none()
+        );
+        assert!(
+            file_choice("integration_phase_list", &json!({"save": true}))
+                .unwrap()
+                .save
+        );
+        assert!(
+            !file_choice("integration_phase_list", &json!({"save": false}))
+                .unwrap()
+                .save
+        );
+        assert!(
+            file_choice("integration_phase_export", &json!({"index": 0}))
+                .unwrap()
+                .save
+        );
+        assert!(file_choice("integration_image_background", &json!({"scale": 2})).is_none());
+        assert!(file_choice("integration_image_background", &json!({})).is_some());
+        assert!(file_choice("integration_flat_field", &json!({"enabled": true})).is_none());
+        assert!(file_choice("integration_flat_field", &json!({})).is_some());
+        assert!(file_choice("integration_transfer", &json!({"source":"original"})).is_some());
+        assert!(file_choice("integration_transfer", &json!({"source":"response"})).is_some());
+        assert!(file_choice("integration_transfer", &json!({"enabled":true})).is_none());
+        assert!(
+            file_choice(
+                "integration_transfer",
+                &json!({"source":"original","reset":true})
+            )
+            .is_none()
+        );
+        assert!(file_choice("integration_image_background", &json!({"poisson":true})).is_none());
+        assert!(
+            file_choice("integration_save_pattern", &json!({}))
+                .unwrap()
+                .save
+        );
+        assert!(
+            file_choice("integration_save_batch", &json!({}))
+                .unwrap()
+                .save
+        );
+        assert!(
+            !file_choice("mask_file", &json!({"add": true}))
+                .unwrap()
+                .save
+        );
+        let flipped = file_choice("mask_file", &json!({"save": true, "flipud": true})).unwrap();
+        assert_eq!(flipped.name, "mask.npy");
+        assert_eq!(flipped.extensions, &["mask", "npy", "tif", "tiff", "edf"]);
+        assert!(file_choice("state", &json!({})).is_none());
+        assert!(file_choice("map_load", &json!({})).is_some());
+        assert!(file_choice("map_load", &json!({"paths": ["a.tif"]})).is_none());
+        assert!(file_choice("map_load", &json!({"reintegrate": true})).is_none());
+        assert!(file_choice("map_batch", &json!({})).is_some());
+        assert!(file_choice("map_export", &json!({})).unwrap().save);
+        assert_eq!(
+            file_choice("map_export", &json!({"png_data": "png"}))
+                .unwrap()
+                .name,
+            "map.png"
+        );
+    }
+}

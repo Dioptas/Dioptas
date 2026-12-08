@@ -1,3 +1,250 @@
+# 0.14.0 (2026-12-04)
+
+First stable release of the Rust/React/Tauri desktop and `dioptas-web` /
+JupyterLab edition. Changes since 0.14.0-rc.6 are listed below; see
+[the 0.14.0 release notes](docs/release/RELEASE_0.14.0.md) for highlights and
+downloads, and [the rc.6 release notes](docs/release/RELEASE_0.14.0-rc.6.md)
+for the previous candidate.
+
+## New
+
+- **Curved-window (spherical-cap) absorption correction.** Added analytical
+  curved-window absorption to 2D image corrections alongside flat-window,
+  cylinder, and sphere models, with project persistence, flat-limit stability,
+  and grazing-incidence clamping.
+- **JupyterLab, JupyterHub & standalone Web mode (`dioptas-web` / `dioptas-jupyter`).**
+  Added the native Rust web server, `dioptas-jupyter-labextension` Launcher
+  integration (via `jupyter-server-proxy`), one-command source installer
+  (`python3 jupyter/install.py`), `manylinux_2_28` x86_64 Linux wheel workflow,
+  Server File Dialog (search, sorting, mkdir, bookmarks, upload/download,
+  overwrite confirmation), pooled multi-tab sessions with idle sweeping and
+  per-key locked/pruned `.dio` checkpoints, progressive `bf16` WebSocket raster
+  streaming, and Unix-socket / tokenized-TCP auth, Origin/`X-Forwarded-Host`,
+  and `--root` filesystem jail security.
+- **EuXFEL / Maxwell EXtra-data integration.** Added proposal and run browsing,
+  **Auto-latest** settled-run polling, multi-pulse/4D extraction (`step`,
+  `mean`, `sum`), HED pulse-picker transition filtering, and synchronized
+  multi-configuration detector stepping across runs and shots with serialized
+  step locking and stale-generation guards.
+- **Glassure live data bridge.** Added Float64 pattern and Batch series
+  streaming from Web/JupyterLab sessions to a sibling JupyterLab Glassure
+  instance or Glassure Web, with optional Auto-sync and multi-detector combined
+  background support.
+- **Automatic all-ring calibration refinement & resizable validation split.**
+  Automatic calibration now refines all visible detector rings, and the
+  Calibration validation view includes a resizable divider between images and
+  pattern.
+- **Windows signing pipeline.** Added the two-stage SignPath Foundation signing
+  workflow for upcoming Windows releases (`0.14.0` Windows installers remain
+  unsigned while signing setup is finalized).
+
+## Fixes
+
+- **Multi-configuration hardening:** Derived `estimate_distortion` base
+  detector from the target configuration, updated revision/history/raw patterns
+  on inactive-config distortion transactions, combined `d_A` patterns and cakes
+  on wavelength-independent `q_A^-1` (with matching `"q_A^-1"` cake unit
+  metadata), pre-applied differing per-detector background scales/offsets for
+  Glassure combined exports, cleared `pending_distortion` and
+  `combination_plans` on project open/recovery, rolled back grouped navigation
+  on `calibrationChange` and `hdf5SourceRequest`, fixed unpadded folder
+  stepping (`run_10 → run_9`), preserved `Combined cake` display preferences
+  across configuration switches, and reset remove-confirmation state on
+  configuration change.
+- **Desktop lifecycle & recovery:** Hardened unsaved-work guards, quit/update
+  checkpointing, Windows update close handling, and single-line detached map
+  footers; removed bundled `--example` assets in favor of unified empty plot
+  states.
+- **Published crate dependencies & documentation:** Switched `dioptrin`
+  (`0.20.3`), `phasesmith` (`0.9.0`), and `peritheos` (`0.18.0`) to crates.io,
+  and updated the user manual and READMEs for `0.14.0`, curved-window
+  absorption, Glassure, EuXFEL, and JupyterHub deployment.
+
+# 0.14.0-rc.6 (2026-11-29)
+
+Changes since 0.14.0-rc.5. See [the rc.6 release notes](docs/release/RELEASE_0.14.0-rc.6.md)
+for downloads and [the rc.5 release notes](docs/release/RELEASE_0.14.0-rc.5.md)
+for the previous candidate.
+
+## New
+
+- **Project workflow improvements.** Added in-place **Save** when a project is
+  already open, separate **Save As** (`⇧⌘/Ctrl+S`) pre-filling the current
+  filename and directory, a **New project** action to clear the workspace, and
+  an unsaved-changes confirmation before replacing applied work.
+- **Desktop and OS integration.** Configured `.dio` and `.poni` file
+  associations, added a custom macOS native menu bar (`Settings…`, `File`,
+  `Help`), and added lightweight single-instance file forwarding on Windows and
+  Linux.
+- **Mask and export improvements.** Added **Use mask** and **Flip vertically
+  (file I/O)** toggles to Mask mode, added `.txt`/`.dat` to the Load Mask file
+  dialog, added `.xye` support to Combined Pattern and per-frame Batch exports,
+  switched float/corrected TIFF and cake exports to 32-bit float TIFF, and
+  preserved decimal precision in Cake CSV/TXT exports.
+- **Normalized release asset naming.** Installer filenames now use
+  `Dioptas_<version>_...` across macOS, Windows, and Linux.
+
+## Fixes
+
+- **Custom `.cif` calibrant persistence:** `.dio` projects and automatic
+  session-recovery checkpoints now record calibrant format and restore custom
+  `.cif` calibrants cleanly.
+- **Session recovery `Escape` handling:** Pressing `Escape` no longer closes
+  non-dismissible recovery/saving dialogs or strands the workspace.
+- **Map normalization & Mask toggle:** Re-enabled Map range normalization in
+  **Map settings** and fixed the Map detector **Mask** toggle so it reintegrates
+  only the selected image instead of rebuilding the entire map.
+- **Multi-configuration & distortion fixes:** Removing a configuration while
+  combination is active now cleanly turns off combination instead of blanking
+  the plot; multi-configuration `apply_distortion` now records per-configuration
+  Undo history, rebases `Reset image transformations`, validates matching pixel
+  pitch, preserves active detectors on refinement fallback, uses atomic `.spline`
+  writes, and clears stale pending distortion state.
+- **Calibration, Mask, Integration & Plot fixes:** Fixed Calibration **Use mask**
+  overlay visibility, clean cancellation reporting and progress for calibration
+  and distortion/rot3 commands, Cake zoom-button overlap with Azimuthal Profile,
+  Pattern keyboard navigation Auto-Range sync and horizontal Y-lock, Pattern
+  Figure Editor Log-scale switching and overlay-only support, Phase Editor
+  element-picker Undo safety, case-insensitive `.EOSMAT` saving, Batch folder
+  extension filtering, Detached Map/Detector cancel & error dismissal, Settings
+  Phase scrollability, Custom Actions draft retention, and shortcut modifier
+  guards.
+
+# 0.14.0-rc.5 (2026-11-29)
+
+Changes since 0.14.0-rc.4. See [the rc.5 release notes](docs/release/RELEASE_0.14.0-rc.5.md)
+for downloads and [the rc.4 release notes](docs/release/RELEASE_0.14.0-rc.4.md)
+for the previous candidate.
+
+## New
+
+- **Zero-interaction automatic calibration.** **Calibration** now finds
+  calibrant rings and refines full detector geometry automatically from a
+  single click (with live progress, matched ring peaks, filename-based
+  calibrant detection, built-in and CIF calibrants, and ring-band Massif
+  search) (#313, #314, #315, #316).
+- **Single- and multi-configuration detector distortion correction.** Estimate,
+  preview, apply, and export (`.spline` or NeXus `.h5`) spatial detector
+  distortion fields — including out-of-plane bow (`bow_z`), smooth B-spline
+  (`smooth_spline`), radial optical (`radial_optical`), and per-module models —
+  across one or multiple calibrated configurations (#317).
+- **Polarization `rot3` estimation and wavelength mismatch hints.** Validate
+  calibration with automatic `rot3` estimation from azimuthal intensity
+  modulation and diagnostic wavelength mismatch warnings (#317).
+- **Automatic tiled detector module detection and gap masking.** Tiled
+  detectors with strict-sentinel inter-module gaps (e.g., Pilatus, Eiger) are
+  automatically detected and masked on first image load, with 1-click **Undo**
+  in the app footer (#319).
+
+## Improvements
+
+- **Calibration UI redesign and Dioptrin 0.20.1.** Reorganized Calibration
+  into focused **Calibrate**, **Validate**, and **Manual** tabs, powered by
+  Dioptrin 0.20.1 (#317).
+- **UI/UX polish and design system consistency.** Resolved layout, input
+  ergonomics (including Escape handling in Settings), and data-loss edge cases;
+  cleaned up shared dialog/button chrome and CSS tokens with an automated CSS
+  token guard; and refined Settings zoom controls, Calibration tabs/actions,
+  footer priority, and the Distortion dialog layout (#320, #321, #322).
+- **Legacy scientific TIFF support (`dioptrin-io` 0.4.4).** Defaulted missing
+  `PhotometricInterpretation` (TIFF tag 262) on single-channel scalar TIFFs to
+  `BlackIsZero`, enabling older PerkinElmer XRD frames to open cleanly (#324).
+
+## Fixes
+
+- **Distortion reset clears 3D pixel maps.** Resetting or clearing an applied
+  distortion now clears `PixelMap` distortions (`bow_z`, `smooth_spline`,
+  `radial_optical`) in addition to Fit2D `.spline` files, while preserving
+  standalone `.h5` detector definitions (#323).
+- **macOS release license packaging.** Added the `objc2-metal` 0.3.2 license
+  override for macOS release builds (#312).
+
+# 0.14.0-rc.4 (2026-11-26)
+
+Changes since 0.14.0-rc.3. See [the rc.4 release notes](docs/release/RELEASE_0.14.0-rc.4.md)
+for downloads and [the rc.3 release notes](docs/release/RELEASE_0.14.0-rc.3.md)
+for the previous candidate.
+
+## New
+
+- **GPU-accelerated integration (Metal and CUDA).** **Settings → Integration**
+  now offers compute backend and GPU precision controls (compensated float32,
+  float32, and double-precision float64 on CUDA) for 1D and 2D integration,
+  using Apple Metal on macOS and NVIDIA CUDA on Windows and Linux. Volta and
+  newer NVIDIA GPUs run from embedded precompiled PTX with only the NVIDIA
+  display driver installed (no CUDA Toolkit required); unsupported configurations
+  fall back to CPU automatically (#308).
+
+## Improvements
+
+- **Updated the processing engine to Dioptrin 0.16.0.** Default 2D `PixelSplit`
+  cakes now use the unified exact fractional-area `shared_grid` builder, and
+  non-contiguous/gapped detectors use per-pixel angular corners in 2D pixel
+  splitting so pixel quads no longer straddle module gaps.
+
+- **Host and session hardening.** Restored optional project checkpoints on
+  session errors, returned typed contours for phase guides, and aligned the
+  Tauri host crate to Rust 2024 with clippy checks enforced in CI (#310).
+
+# 0.14.0-rc.3 (2026-11-23)
+
+Changes since 0.14.0-rc.2. See [the rc.3 release notes](docs/release/RELEASE_0.14.0-rc.3.md)
+for downloads and [the rc.2 release notes](docs/release/RELEASE_0.14.0-rc.2.md)
+for the previous candidate.
+
+## New
+
+- **Start custom actions detached.** A custom action can now be set to **Start
+  detached · own window, output not captured**. The program then runs in its own
+  window, as a double-click would start it, instead of with captured output. On
+  Windows, this lets `.bat` and `.cmd` scripts and console programs run that
+  previously exited at once and reported "Finished". Output of captured runs is
+  kept in memory only (the last 16 KiB per action); no log files are written
+  (#303).
+
+- **Automatic radial binning by default.** New sessions estimate the number of
+  radial bins from the detector size and beam center. To use a fixed count, turn
+  off **Settings → Integration → Automatic radial binning**. Saved projects keep
+  their binning choice.
+
+## Improvements
+
+- **Much faster Batch and Map on Bliss/Eiger HDF5 masters.** Masters whose frames
+  live in one or several Eiger data files now use the parallel Eiger reader. On a
+  2,500-frame Eiger scan (Apple M4 Pro), Map ran at 500–550 images/s instead of
+  110–122. Eiger data files larger than 8 GiB can now also be opened directly.
+  Results are unchanged (#299, #300).
+
+- **Faster background editing on large maps.** Changing the pattern background in
+  Integration no longer refits the whole loaded map after every edit. The map
+  updates once when the Map view is visible and processing is idle; a detached
+  map offers **Update map**. Refits run in parallel, smoothing is about three
+  times faster, and moving a crop edge without crossing a data point reuses the
+  existing fit. Projects keep a pending map update when saved (#301, #302).
+
+- Updated the processing engine to Dioptrin 0.14.0 and dioptrin-io 0.4.3 (#297,
+  #303).
+
+## Fixes
+
+- Fixed a flat 1D pattern for Varex TIFF images (`ngMultiXRD`). Their
+  dark-subtracted counts are signed, but the files do not say so; negative pixels
+  were read as huge values. Dioptas now matches Qt Dioptas for these images
+  (#303).
+
+- Map now applies the Integration pattern background. Previously the map was
+  built from the raw patterns, while selecting a cell showed the
+  background-subtracted pattern (#298).
+
+- Windows paths are shown without the `\\?\` prefix, for example
+  `G:\data\image.tif` (#293, #296).
+
+- Keyboard shortcuts are listed with **Ctrl** instead of ⌘ on Windows and Linux
+  (#294, #296).
+
+- On Windows, opening an HDF5 master after choosing its companion files no longer
+  fails at random with "HDF5 source changed since it was opened" (#304).
+
 # 0.14.0-rc.2 (2026-11-15)
 
 Changes since 0.14.0-rc.1, the first release candidate of the Rust desktop. See

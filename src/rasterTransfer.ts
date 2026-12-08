@@ -8,6 +8,11 @@ import type {
 import type { Raster, Response } from "./types";
 import { navigationTrace } from "./navigationTiming.ts";
 import { pointBufferSize } from "./phaseGuidePoints.ts";
+import {
+  claimProgressiveRasterBytes,
+  isProgressiveIncomplete,
+  subscribeProgressiveComplete,
+} from "./webTransport.ts";
 
 // Bound retained source buffers, including images we have just browsed away from.
 export class ByteCache<K, V> {
@@ -115,6 +120,9 @@ export class RasterTransfer {
     this.invoke = invoke;
     this.buffers = new ByteCache(maxBytes, maxEntries);
     this.products = new ByteCache(maxProductBytes, 2);
+    subscribeProgressiveComplete((id, bytes) => {
+      this.remember(id, bytes);
+    });
   }
   private remember(id: string, data: RasterBytes) {
     const owner = data instanceof ArrayBuffer ? data : data.buffer;
@@ -141,14 +149,18 @@ export class RasterTransfer {
     // Pin them along with the ordinary per-request advertised buffers.
     for (const product of knownProducts.values())
       for (const [id, bytes] of product.buffers) {
+        if (isProgressiveIncomplete(id)) continue;
         known.delete(id);
         known.set(id, bytes);
       }
+    const advertisedBuffers = [...known.keys()]
+      .filter((id) => !isProgressiveIncomplete(id))
+      .slice(-64);
     navigationTrace("ipc-start", { action });
     const frame = await this.invoke(
       action,
       payload,
-      [...known.keys()].slice(-64),
+      advertisedBuffers,
       Object.fromEntries(
         [...knownProducts].map(([field, product]) => [field, product.id]),
       ),
@@ -214,6 +226,8 @@ export class RasterTransfer {
         .map((r: { bufferId?: string }) => r.bufferId)
         .filter((id: unknown): id is string => typeof id === "string"),
     );
+    const cacheBuffers = action !== "batch_glassure_profiles";
+    const f64Buffers = new Map<string, RasterBytes>();
     for (const { id, length: size } of header.buffers) {
       if (typeof id !== "string" || incoming.has(id))
         throw Error("Invalid binary buffer id.");
@@ -223,21 +237,38 @@ export class RasterTransfer {
         size > frame.byteLength - offset
       )
         throw Error("Truncated binary image buffer.");
+      const claimed = claimProgressiveRasterBytes(id);
       const data =
-        known.get(id) ??
-        this.buffers.get(id) ??
-        // Preloaded corrections need standalone storage to remain cacheable
-        // even when the surrounding source packet exceeds the byte budget.
-        // Keep other large images as views; copy small companions (usually masks).
-        (preparedIds.has(id) || size <= frame.byteLength / 4
-          ? frame.slice(offset, offset + size)
-          : new Uint8Array(frame, offset, size));
+        claimed && claimed.bytes.byteLength === size
+          ? claimed.bytes
+          : (known.get(id) ??
+            this.buffers.get(id) ??
+            // Preloaded corrections need standalone storage to remain cacheable
+            // even when the surrounding source packet exceeds the byte budget.
+            // Keep other large images as views; copy small companions (usually masks).
+            (preparedIds.has(id) || size <= frame.byteLength / 4
+              ? frame.slice(offset, offset + size)
+              : new Uint8Array(frame, offset, size)));
       incoming.set(id, data);
-      this.remember(id, data);
+      // Do not cache or advertise an incomplete progressive pass under the
+      // full-resolution content hash; once Pass 3 finishes it is promoted.
+      if (!isProgressiveIncomplete(id) && cacheBuffers) {
+        this.remember(id, data);
+      }
       offset += size;
     }
     if (offset !== frame.byteLength)
       throw Error("Unexpected binary image data.");
+    const alignedF64 = (data: RasterBytes): RasterBytes => {
+      if (data instanceof ArrayBuffer || (data.byteOffset & 7) === 0) {
+        return data;
+      }
+      return new Uint8Array(
+        data.buffer,
+        data.byteOffset,
+        data.byteLength,
+      ).slice().buffer;
+    };
     const hydrate = (value: unknown): unknown => {
       if (Array.isArray(value)) {
         let result: unknown[] | undefined;
@@ -260,6 +291,23 @@ export class RasterTransfer {
         this.remember(obj.bufferId, data);
         return { ...obj, data };
       }
+      if (typeof obj.bufferId === "string" && obj.dtype === "f64le") {
+        const expectedBytes = f64BufferSize(obj);
+        let data = f64Buffers.get(obj.bufferId);
+        if (!data) {
+          const raw =
+            incoming.get(obj.bufferId) ??
+            known.get(obj.bufferId) ??
+            this.buffers.get(obj.bufferId);
+          if (!raw) throw Error("Missing or invalid cached f64 buffer.");
+          data = alignedF64(raw);
+          f64Buffers.set(obj.bufferId, data);
+          if (cacheBuffers) this.remember(obj.bufferId, data);
+        }
+        if (data.byteLength !== expectedBytes)
+          throw Error("Missing or invalid cached f64 buffer.");
+        return { ...obj, data };
+      }
       if (
         typeof obj.bufferId === "string" &&
         (obj.dtype === "f32le" || obj.dtype === "u8")
@@ -279,7 +327,9 @@ export class RasterTransfer {
           Number(obj.width) * Number(obj.height) * (obj.dtype === "u8" ? 1 : 4);
         if (!data || data.byteLength !== expected)
           throw Error("Missing or invalid cached image buffer.");
-        this.remember(obj.bufferId, data);
+        if (!isProgressiveIncomplete(obj.bufferId)) {
+          this.remember(obj.bufferId, data);
+        }
         return { ...obj, data };
       }
       let result: Record<string, unknown> | undefined;
@@ -323,6 +373,60 @@ export class RasterTransfer {
 }
 
 const littleEndian = new Uint8Array(new Uint32Array([1]).buffer)[0] === 1;
+function f64BufferSize(value: Record<string, unknown>) {
+  const { count, offset = 0, length } = value;
+  if (
+    !Number.isSafeInteger(count) ||
+    Number(count) < 0 ||
+    Number(count) > (256 * 1024 * 1024) / 8 ||
+    !Number.isSafeInteger(offset) ||
+    Number(offset) < 0 ||
+    Number(offset) > Number(count)
+  )
+    throw Error("Invalid binary f64 buffer dimensions.");
+  const resolvedLength =
+    length === undefined ? Number(count) - Number(offset) : length;
+  if (
+    !Number.isSafeInteger(resolvedLength) ||
+    Number(resolvedLength) < 0 ||
+    Number(offset) + Number(resolvedLength) > Number(count)
+  )
+    throw Error("Invalid binary f64 buffer dimensions.");
+  return Number(count) * 8;
+}
+export function decodeF64Slice(
+  packed: import("./types").PackedF64,
+): Float64Array<ArrayBuffer> {
+  const expected = f64BufferSize(packed as unknown as Record<string, unknown>);
+  let data: RasterBytes;
+  if (typeof packed.data === "string") {
+    const raw = atob(packed.data);
+    const bytes = new Uint8Array(raw.length);
+    for (let i = 0; i < raw.length; i++) bytes[i] = raw.charCodeAt(i);
+    data = bytes.buffer;
+  } else {
+    data = packed.data;
+  }
+  if (!data || data.byteLength !== expected)
+    throw Error("Missing or invalid f64 buffer.");
+  const offset = packed.offset ?? 0;
+  const length = packed.length ?? packed.count - offset;
+  const byteOffset =
+    (data instanceof ArrayBuffer ? 0 : data.byteOffset) + offset * 8;
+  const byteLength = length * 8;
+  const buffer = data instanceof ArrayBuffer ? data : data.buffer;
+  if (littleEndian) {
+    if (byteOffset % 8 === 0) {
+      return new Float64Array(buffer, byteOffset, length);
+    }
+    const aligned = new Uint8Array(buffer, byteOffset, byteLength).slice();
+    return new Float64Array(aligned.buffer);
+  }
+  const view = new DataView(buffer, byteOffset, byteLength);
+  const values = new Float64Array(length);
+  for (let i = 0; i < length; i++) values[i] = view.getFloat64(i * 8, true);
+  return values;
+}
 const decoded = new WeakMap<
   RasterBytes,
   Partial<Record<Raster["dtype"], Float32Array | Uint8Array>>
@@ -370,12 +474,26 @@ export function decodeRaster(raster: Raster): Float32Array | Uint8Array {
   return values;
 }
 
+function hasNonNegativeFinitePixelCoords(args: unknown): boolean {
+  if (!args || typeof args !== "object") return false;
+  const { x, y } = args as { x?: unknown; y?: unknown };
+  return (
+    typeof x === "number" &&
+    Number.isFinite(x) &&
+    x >= 0 &&
+    typeof y === "number" &&
+    Number.isFinite(y) &&
+    y >= 0
+  );
+}
+
 /** Compatibility-only expected misses from older workers. Keep normalization at the wire
  * boundary: the original error response is untouched and no stale fields leak
  * into the historical minimal success shape. */
 export function normalizeCompatibilityResult<C extends CommandName>(
   action: C,
   response: CommandResult<C>,
+  args?: unknown,
 ): CommandResult<C> {
   if (
     action === "pick_peak" &&
@@ -390,6 +508,16 @@ export function normalizeCompatibilityResult<C extends CommandName>(
     response.error === "Pixel outside SCXRD detector."
   )
     return { ok: true, scxrdPixel: null } as CommandResult<C>;
+  if (
+    action === "pixel" &&
+    !response.ok &&
+    hasNonNegativeFinitePixelCoords(args) &&
+    typeof response.error === "string" &&
+    (response.error === "Pixel is outside the detector." ||
+      response.error === "Open an image first." ||
+      /^[xy] must be finite and between 0 and /.test(response.error))
+  )
+    return { ok: true, pixel: null } as CommandResult<C>;
   return response;
 }
 

@@ -81,6 +81,45 @@ test("workspace submission adds only transport metadata and Map view context wit
   // Single-crystal commands are never deferred (their payloads are strict).
   await submitWorkspaceCommand(invoke, ["scxrd_snapshot", {}], "mask", true);
   assert.deepEqual(calls.at(-1), ["scxrd_snapshot", {}]);
+  for (const cmd of [
+    ["save_project", { path: "experiment.dio" }],
+    ["open_project", { path: "experiment.dio" }],
+    ["new_project", {}],
+    ["save_calibration", { path: "calib.poni" }],
+    ["save_distortion", { path: "dist.spline", format: "spline" }],
+    ["display_products", { cake: false, rings: true }],
+    ["mask_file", { path: "mask.tiff", save: true }],
+    ["state", {}],
+    ["integration_phase_state", {}],
+  ]) {
+    await submitWorkspaceCommand(invoke, cmd, "mask", true);
+    assert.equal("defer_integration" in calls.at(-1)[1], false);
+  }
+  await submitWorkspaceCommand(
+    invoke,
+    ["mask_file", { path: "mask.tiff", save: false }],
+    "mask",
+    true,
+  );
+  assert.equal(calls.at(-1)[1].defer_integration, true);
+  await submitWorkspaceCommand(
+    invoke,
+    ["map_select", { index: 2, reintegrate: true }],
+    "mask",
+    true,
+  );
+  assert.deepEqual(calls.at(-1), [
+    "map_select",
+    { index: 2, reintegrate: true, integration_view: false },
+  ]);
+  const image = ["open_image", { path: "ceo2_00001.tif" }];
+  await submitWorkspaceCommand(invoke, image, "calibration", false);
+  assert.deepEqual(calls.at(-1), [
+    "open_image",
+    { ...image[1], detect_calibrant: true },
+  ]);
+  await submitWorkspaceCommand(invoke, image, "integration", false);
+  assert.deepEqual(calls.at(-1), image);
   const map = ["map_select", { index: 4, reintegrate: true }];
   await submitWorkspaceCommand(invoke, map, "integration", false);
   assert.deepEqual(calls.at(-1), [

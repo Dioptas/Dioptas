@@ -4,13 +4,16 @@ import { unitLabel } from "./types";
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { Save } from "lucide-react";
 import { RasterView } from "./RasterView";
+import { EmptyPlot } from "./EmptyPlot";
+import { MapModeIcon } from "./ModeIcons";
 import { ImageIntensity } from "./ImageIntensity";
 import { MapLoadActions } from "./MapLoadActions";
 import { LoadCalibrationButton } from "./LoadCalibrationButton";
 import { useMapDisplay, useMapPreference } from "./mapPreferences";
-import { number, type Raster, type Response } from "./types";
+import { type Raster, type Response } from "./types";
+import { intensityValue } from "./readoutNumbers";
 import type { MapData, MapRun } from "./mapDomain";
-import type { ReportPlot } from "./plotReadout";
+import type { PlotField, ReportPlot } from "./plotReadout";
 export function ScanMapPanel({
   map,
   progressPreview,
@@ -189,9 +192,44 @@ export function ScanMapPanel({
               const row = map.raster.height - 1 - Math.floor(point.y),
                 col = Math.floor(point.x),
                 value = map.values[row]?.[col],
-                index = map.indices[row]?.[col];
+                index = map.indices[row]?.[col],
+                label =
+                  index != null && index >= 0 ? map.labels[index] : undefined;
+              const fields: PlotField[] = [
+                {
+                  label: "x",
+                  value: String(col),
+                  title: "Map column",
+                  kind: "pixel",
+                },
+                {
+                  label: "y",
+                  value: String(row),
+                  title: "Map row",
+                  kind: "pixel",
+                },
+                {
+                  label: "Point",
+                  value: index == null || index < 0 ? "blank" : String(index),
+                  title: "Scan point index",
+                  kind: "pixel",
+                },
+                {
+                  label: "I",
+                  value: intensityValue(value),
+                  title: "Map intensity",
+                  kind: "intensity",
+                },
+                ...(label
+                  ? [{ label: "File", value: label, title: label }]
+                  : []),
+              ];
               reportPlot("map", {
-                text: `Row ${row} · column ${col} · ${value == null ? "no value" : `I ${number(value, 5)}`} · ${index == null || index < 0 ? "blank" : `point ${index}`}`,
+                x: col,
+                row,
+                value: value ?? null,
+                fields,
+                text: fields.map((f) => `${f.label} ${f.value}`).join(" · "),
                 hint: "Click a map cell to inspect its detector image and pattern.",
               });
             }}
@@ -218,35 +256,39 @@ export function ScanMapPanel({
           />
         </div>
       ) : (
-        <div className="empty-view">
-          <h3>{allowLoad ? "Build a map" : "No map loaded"}</h3>
-          <p>
-            {allowLoad
+        <EmptyPlot
+          variant={allowLoad ? "primary" : "secondary"}
+          icon={<MapModeIcon size={allowLoad ? 26 : 24} />}
+          title={allowLoad ? "Build a map" : "No map loaded"}
+          description={
+            allowLoad
               ? calibrated
                 ? "Build a map from detector images or a folder."
                 : "Load a calibration to build a map from detector images."
-              : "Build a map in Map mode in the main window."}
-          </p>
-          {allowLoad &&
-            (calibrated ? (
-              <div className="integration-image-tools">
+              : "Build a map in Map mode in the main window."
+          }
+          actions={
+            allowLoad ? (
+              calibrated ? (
                 <MapLoadActions
                   ready={ready}
                   calibrated={calibrated}
                   run={run}
                   empty
                 />
-              </div>
-            ) : (
-              <LoadCalibrationButton
-                ready={ready}
-                label="Load calibration to build a map"
-                onLoad={() =>
-                  void run("open_calibration", {}, "Loading calibration…")
-                }
-              />
-            ))}
-        </div>
+              ) : (
+                <LoadCalibrationButton
+                  variant="primary"
+                  ready={ready}
+                  label="Load calibration to build a map"
+                  onLoad={() =>
+                    void run("open_calibration", {}, "Loading calibration…")
+                  }
+                />
+              )
+            ) : undefined
+          }
+        />
       )}
       <div className="integration-image-tools map-display-controls">
         <label>
@@ -319,7 +361,7 @@ export function ScanMapPanel({
           </Select>
         </label>
         <Button
-          className="plot-tool-button map-icon-button"
+          className="plot-tool-button"
           aria-label="Save PNG…"
           title="Save map viewport as PNG"
           disabled={!ready || !map}

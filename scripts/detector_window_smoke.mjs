@@ -3,6 +3,7 @@ import path from "node:path";
 import { mkdir, writeFile, readFile, rm } from "node:fs/promises";
 import { pathToFileURL } from "node:url";
 import { chromium, webkit } from "playwright";
+import { withWebkit } from "./ui_browsers.mjs";
 import { nativeClient, root } from "./native_backend_client.mjs";
 import { selectIntegrationDisplay } from "./integration_display.mjs";
 import { setInterfaceTextSize } from "./plot_navigation.mjs";
@@ -12,7 +13,7 @@ await mkdir(artifacts, { recursive: true });
 const receipts = [];
 for (const [name, browserType] of [
   ["chromium", chromium],
-  ["webkit", webkit],
+  ...withWebkit(webkit),
 ]) {
   const native = nativeClient();
   let browser;
@@ -38,21 +39,38 @@ for (const [name, browserType] of [
     const exported = new Promise((resolve) => {
       finishExport = resolve;
     });
+    let inFlight = 0;
+    let lastActivity = performance.now();
     context.on("page", (p) => p.on("pageerror", (e) => errors.push(e.message)));
+    await context.exposeBinding("__detectorIdleFor", () =>
+      inFlight === 0 ? performance.now() - lastActivity : 0,
+    );
     await context.exposeBinding(
       "__nativeInvoke",
       async (_, command, args = {}) => {
-        commands.push(command);
-        if (command === "validation_position")
-          positions.push(structuredClone(args));
+        const tracked = !["progress", "pixel"].includes(command);
+        if (tracked) {
+          inFlight++;
+          lastActivity = performance.now();
+        }
+        try {
+          commands.push(command);
 
-        if (command === "integration_save_image")
-          args = { ...args, path: pngPath };
-        const reply = await native.invoke(command, args);
-        if (command === "integration_save_image") finishExport(reply);
-        if (!reply.ok && !reply.cancelled)
-          failures.push(`${command}: ${reply.error}`);
-        return native.browserResult(reply);
+          if (command === "integration_save_image")
+            args = { ...args, path: pngPath };
+          const reply = await native.invoke(command, args);
+          if (command === "validation_position")
+            positions.push(structuredClone(args));
+          if (command === "integration_save_image") finishExport(reply);
+          if (!reply.ok && !reply.cancelled)
+            failures.push(`${command}: ${reply.error}`);
+          return native.browserResult(reply);
+        } finally {
+          if (tracked) {
+            inFlight--;
+            lastActivity = performance.now();
+          }
+        }
       },
     );
     await context.addInitScript(() => {
@@ -69,9 +87,27 @@ for (const [name, browserType] of [
     page.setDefaultTimeout(20000);
     await page.goto(pathToFileURL(path.join(root, "dist/index.html")).href);
     const ready = async () => {
-      await page.waitForTimeout(150);
-      await page.waitForFunction(() => !document.querySelector(".spin"));
-      await page.waitForTimeout(120);
+      // Wait for a continuous quiet period so effect- or timer-scheduled
+      // follow-up commands (such as 25 ms correction-preview polls) settle.
+      await page.waitForFunction(
+        async () =>
+          !document.querySelector(".spin") &&
+          (await window.__detectorIdleFor()) >= 90,
+      );
+      await page.evaluate(
+        () =>
+          new Promise((resolve) =>
+            requestAnimationFrame(() => requestAnimationFrame(resolve)),
+          ),
+      );
+    };
+    const waitForPosition = async (previousCount) => {
+      for (const deadline = Date.now() + 10000; positions.length <= previousCount; ) {
+        if (Date.now() > deadline)
+          throw new Error("Timed out waiting for validation_position to complete");
+        await new Promise((resolve) => setTimeout(resolve, 25));
+      }
+      await ready();
     };
     await page
       .getByRole("button", { name: "Integration", exact: true })
@@ -413,8 +449,9 @@ for (const [name, browserType] of [
       x: Number(el.dataset.plotLeft) + Number(el.dataset.plotWidth) * 0.32,
       y: Number(el.dataset.plotTop) + Number(el.dataset.plotHeight) * 0.5,
     }));
+    const beforePatternClick = positions.length;
     await patternCanvas.click({ position: patternPoint });
-    await ready();
+    await waitForPosition(beforePatternClick);
     const patternSelection = (await native.invoke("state")).linked;
     assert.equal(positions.at(-1).source, "pattern");
     assert.ok(Math.abs(patternSelection.radial - positions.at(-1).x) < 1e-8);
@@ -455,8 +492,9 @@ for (const [name, browserType] of [
         ) === JSON.stringify(fields),
       patternFields,
     );
+    const beforeSecondImageClick = positions.length;
     await child.mouse.click(x + 18, y - 14);
-    await ready();
+    await waitForPosition(beforeSecondImageClick);
     const secondImageSelection = (await native.invoke("state")).linked;
     assert.equal(positions.at(-1).source, "image");
     assert.ok(
@@ -541,8 +579,9 @@ for (const [name, browserType] of [
         x: Number(el.dataset.plotLeft) + Number(el.dataset.plotWidth) * 0.38,
         y: Number(el.dataset.plotTop) + Number(el.dataset.plotHeight) * 0.35,
       }));
+      const beforeCakeClick = positions.length;
       await cakeCanvas.click({ position: cakePoint });
-      await ready();
+      await waitForPosition(beforeCakeClick);
       const cakeState = await native.invoke("state"),
         cakeSelection = cakeState.linked;
       assert.equal(cakeState.state.unit, unit);
@@ -571,8 +610,9 @@ for (const [name, browserType] of [
         x: Number(el.dataset.plotLeft) + Number(el.dataset.plotWidth) * 0.57,
         y: Number(el.dataset.plotTop) + Number(el.dataset.plotHeight) * 0.5,
       }));
+      const beforeNextPatternClick = positions.length;
       await patternCanvas.click({ position: nextPatternPoint });
-      await ready();
+      await waitForPosition(beforeNextPatternClick);
       const fromPattern = await native.invoke("state"),
         selectedCake = fromPattern.cake,
         linkedCake = fromPattern.linked;
@@ -820,8 +860,9 @@ for (const [name, browserType] of [
     );
     assert.ok(previousIdentity);
     await page
-      .getByLabel("Active configuration", { exact: true })
-      .selectOption("0");
+      .getByRole("group", { name: "Active configuration", exact: true })
+      .getByRole("button", { name: "Configuration 1", exact: true })
+      .click();
     await ready();
     await child.waitForFunction(
       () =>
@@ -855,8 +896,9 @@ for (const [name, browserType] of [
       "A stale display event changed the new configuration",
     );
     await page
-      .getByLabel("Active configuration", { exact: true })
-      .selectOption("1");
+      .getByRole("group", { name: "Active configuration", exact: true })
+      .getByRole("button", { name: "Configuration 2", exact: true })
+      .click();
     await ready();
     await child.waitForFunction(
       () =>
@@ -866,9 +908,7 @@ for (const [name, browserType] of [
     await page
       .getByRole("button", { name: "Calibration", exact: true })
       .click();
-    await page
-      .getByRole("tab", { name: "Step 2: Pick rings", exact: true })
-      .click();
+    await page.getByRole("tab", { name: "Manual", exact: true }).click();
     await ready();
     await child.waitForTimeout(200);
     const pickCount = (await native.invoke("state")).state.calibration.picks

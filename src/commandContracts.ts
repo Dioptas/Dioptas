@@ -1,4 +1,4 @@
-import type { Response, State, AutoLevels } from "./types";
+import type { Response, State, AutoLevels, PackedF64 } from "./types";
 import type * as P from "./commandPayloads";
 import type {
   NativePayloadContracts,
@@ -28,12 +28,15 @@ export type WorkspaceDelta = Pick<
   | "clearImage"
   | "calibrationReset"
   | "calibrantNotice"
+  | "autoMaskNotice"
+  | "distortionNotice"
   | "orientationNotice"
   | "imageStateReset"
   | "configurationReset"
   | "nextRing"
   | "noPeakFound"
   | "correctionNotice"
+  | "combinationNotice"
   | "preparedCorrections"
 >;
 type BatchDelta = WorkspaceDelta &
@@ -59,6 +62,43 @@ export type BatchSaved =
   | { savedPath: string; savedPaths?: never; exportedFrames?: number }
   | { savedPaths: string[]; exportedFrames: number; savedPath?: never };
 type Saved = { savedPath: string; savedPaths?: string[] };
+export interface GlassureCurve {
+  q: number[];
+  intensity: number[];
+}
+export type GlassureBackgroundKind =
+  "none" | "image2d" | "overlay1d" | "pattern1d";
+export interface GlassurePatternsResult {
+  sample: GlassureCurve;
+  unsubtractedSample: GlassureCurve;
+  background?: GlassureCurve | null;
+  backgroundKind: GlassureBackgroundKind;
+  backgroundName?: string | null;
+  backgroundScale?: number | null;
+  hasMultipleBackgrounds: boolean;
+  name: string;
+  sourcePath?: string | null;
+  frameIndex?: number | null;
+  wavelengthAngstrom?: number | null;
+}
+export interface BatchGlassureFrame {
+  index: number;
+  name: string;
+  sourcePath?: string | null;
+  frameIndex?: number | null;
+  intensity: PackedF64;
+}
+export interface BatchGlassureProfilesResult {
+  q: number[];
+  frames: BatchGlassureFrame[];
+  startIndex?: number | null;
+  totalFrames: number;
+  hasMore: boolean;
+  wavelengthAngstrom?: number | null;
+  batchBackgroundApplied: boolean;
+  normalized: boolean;
+  exportName?: string | null;
+}
 type Spec<Payload, Success> = { payload: Payload; success: Success };
 
 /** The complete frontend scientific command surface. Host window-management
@@ -144,7 +184,6 @@ export interface CommandContracts {
       qtApplication: boolean;
     }
   >;
-  example: Spec<P.EmptyPayload, ProjectDelta>;
   open_image: Spec<
     P.ImageOpenPayload,
     ProjectDelta &
@@ -173,8 +212,12 @@ export interface CommandContracts {
     NativePayloadContracts["select_image_source"],
     ProjectDelta
   >;
+  new_project: Spec<P.EmptyPayload, ProjectDelta>;
   open_project: Spec<P.FilePayload, ProjectDelta>;
-  save_project: Spec<P.FilePayload, Saved>;
+  save_project: Spec<
+    P.FilePayload & { suggested_name?: string; directory?: string },
+    Saved
+  >;
   open_calibration: Spec<
     P.FilePayload & { clear_image?: boolean },
     WorkspaceDelta
@@ -201,11 +244,49 @@ export interface CommandContracts {
     {
       restart?: boolean;
       refine?: boolean;
+      from_image?: boolean;
+      fit_rot3?: boolean;
       parameters?: P.FitParameters;
       polarization?: number;
       engine?: "rust" | "dioptrin";
     },
     WorkspaceDelta
+  >;
+  auto_calibrate: Spec<
+    {
+      parameters?: P.FitParameters;
+      polarization?: number;
+      use_start_distance?: boolean;
+      fit_rot3?: boolean;
+    },
+    WorkspaceDelta
+  >;
+  estimate_rot3: Spec<{ polarization?: number }, WorkspaceDelta>;
+  estimate_distortion: Spec<
+    {
+      configurations?: number[];
+      model?: "smooth_spline" | "radial_optical" | "bow_z" | "per_module";
+      grid_nx?: number;
+      grid_ny?: number;
+      smoothness?: number;
+      max_order?: number;
+      max_degree?: number;
+      module_height?: number;
+      module_width?: number;
+      gap_height?: number;
+      gap_width?: number;
+      fit_z?: boolean;
+      regularization?: number;
+      n_passes?: number;
+      cv_folds?: number;
+    },
+    WorkspaceDelta
+  >;
+  apply_distortion: Spec<P.EmptyPayload, WorkspaceDelta>;
+  save_distortion: Spec<{ path?: string; format?: "spline" | "h5" }, Saved>;
+  detect_detector_modules: Spec<
+    P.EmptyPayload,
+    { detectedModules: NonNullable<Response["detectedModules"]> }
   >;
   pick_peak: Spec<NativePayloadContracts["pick_peak"], WorkspaceDelta>;
   remove_pick: Spec<{ index: number }, WorkspaceDelta>;
@@ -227,7 +308,7 @@ export interface CommandContracts {
   >;
   pixel: Spec<
     NativePayloadContracts["pixel"] & { raw?: boolean },
-    { pixel: NonNullable<Response["pixel"]> }
+    { pixel: NonNullable<Response["pixel"]> | null }
   >;
   image_levels: Spec<
     P.LevelsPayload & { source?: "detector" | "raw_detector" | "cake" },
@@ -311,6 +392,10 @@ export interface CommandContracts {
   integration_diagnostics: Spec<
     P.EmptyPayload,
     { integrationDiagnostics: P.IntegrationDiagnostics }
+  >;
+  integration_glassure_patterns: Spec<
+    NativePayloadContracts["integration_glassure_patterns"],
+    GlassurePatternsResult
   >;
   processing_workers: Spec<
     NativePayloadContracts["processing_workers"],
@@ -433,6 +518,10 @@ export interface CommandContracts {
   >;
   batch_levels: Spec<P.LevelsPayload, { batchLevels: [number, number] | null }>;
   batch_folder_step: Spec<{ direction: P.Direction }, BatchDelta>;
+  batch_glassure_profiles: Spec<
+    NativePayloadContracts["batch_glassure_profiles"],
+    BatchGlassureProfilesResult
+  >;
   integration_save_batch: Spec<P.BatchExportPayload, BatchSaved>;
   map_load: Spec<P.BatchLoadPayload, MapDelta>;
   map_folder: Spec<P.BatchLoadPayload, MapDelta>;

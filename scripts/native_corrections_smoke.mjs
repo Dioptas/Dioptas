@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 import { chromium, webkit } from "playwright";
+import { withWebkit } from "./ui_browsers.mjs";
 import { nativeClient, root } from "./native_backend_client.mjs";
 
 const temp = await mkdtemp(path.join(tmpdir(), "dioptas-corrections-"));
@@ -33,7 +34,7 @@ const receipts = [];
 try {
   for (const [name, engine] of [
     ["chromium", chromium],
-    ["webkit", webkit],
+    ...withWebkit(webkit),
   ]) {
     const native = nativeClient();
     const browser = await engine.launch({ headless: true });
@@ -372,6 +373,14 @@ try {
       await page
         .getByRole("button", { name: "Open project", exact: true })
         .click();
+      const replaceProject = page.getByRole("dialog", {
+        name: "Replace unsaved workspace changes?",
+      });
+      await replaceProject.waitFor();
+      await replaceProject
+        .getByRole("button", { name: "Open project", exact: true })
+        .click();
+      await replaceProject.waitFor({ state: "detached" });
       await wait((s) => s.integration.transfer.enabled);
       assert.deepEqual((await invoke("state")).pattern, before);
       for (const width of [1440, 1100]) {

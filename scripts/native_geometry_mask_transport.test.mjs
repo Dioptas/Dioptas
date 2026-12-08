@@ -14,7 +14,9 @@ test(
       return r;
     };
     try {
-      await call("example");
+      await call("open_image", {
+        path: path.join(root, "tests/data/CeO2_Pilatus1M.tif"),
+      });
       await call("mask_stroke", { points: [[25, 35]], radius: 3 });
       const baseline = await call("state");
       // A dense polygon gives the real stdio progress/cancel path time to respond.

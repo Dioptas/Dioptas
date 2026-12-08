@@ -529,7 +529,7 @@ export function IntegrationOverlayControls({
         </DataTable>
         {!overlays.length && (
           <p className="qt-overlay-empty">
-            Load overlay files or use As Overlay below the pattern.
+            Load overlay files or use As Overlay above the pattern.
           </p>
         )}
       </div>
