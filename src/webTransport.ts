@@ -225,6 +225,30 @@ function publishEuxfelState(next: EuxfelRunState | null) {
   ) {
     effective = { ...effective, cache: currentEuxfelState.cache };
   }
+  if (
+    effective &&
+    effective.proposal != null &&
+    currentEuxfelState?.proposal === effective.proposal &&
+    (currentEuxfelState.data || "all") === (effective.data || "all") &&
+    (!effective.siblingRuns || effective.siblingRuns.length === 0) &&
+    (currentEuxfelState.siblingRuns?.length ?? 0) > 0
+  ) {
+    let preserved = currentEuxfelState.siblingRuns!;
+    const activeRun = effective.run;
+    if (
+      activeRun != null &&
+      !preserved.some((r) => r.run === activeRun)
+    ) {
+      preserved = [
+        ...preserved,
+        {
+          run: activeRun,
+          name: `r${String(activeRun).padStart(4, "0")}`,
+        },
+      ].sort((a, b) => a.run - b.run);
+    }
+    effective = { ...effective, siblingRuns: preserved };
+  }
   currentEuxfelState = effective;
   for (const listener of euxfelListeners) listener(effective);
 }

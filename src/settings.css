@@ -329,12 +329,13 @@
   flex-wrap: wrap;
   align-items: center;
   justify-content: flex-start;
-  column-gap: 10px;
-  row-gap: 6px;
+  column-gap: 6px;
+  row-gap: 5px;
   flex-shrink: 0;
-  padding: 6px 14px;
+  min-height: 38px;
+  padding: 5px 10px;
   border-bottom: 1px solid var(--border);
-  background: #202225;
+  background: var(--ui-panel);
   font-size: var(--text-small);
 }
 .configuration-selector,
@@ -349,23 +350,44 @@
   margin: 0;
 }
 .configuration-selector {
-  gap: 8px;
+  gap: 6px;
 }
 .configuration-selector-label {
   color: var(--ui-muted);
+  font-size: var(--text-meta);
   font-weight: 500;
+  letter-spacing: 0.01em;
   white-space: nowrap;
+  user-select: none;
+}
+@media (max-width: 1320px) {
+  .configuration-controls:has(.configuration-combination)
+    .configuration-selector-label {
+    display: none;
+  }
+}
+@media (max-width: 1520px) {
+  .configuration-controls.is-confirming:has(.configuration-combination)
+    .configuration-selector-label {
+    display: none;
+  }
 }
 .configuration-divider {
   width: 1px;
-  height: 18px;
-  background: #ffffff1a;
+  height: 16px;
+  background: var(--bar-well-divider);
   flex-shrink: 0;
 }
 .configuration-toggle-group {
   display: inline-flex;
   align-items: center;
-  gap: 3px;
+  gap: 2px;
+  height: 28px;
+  padding: 2px;
+  background: var(--bar-well);
+  border: 1px solid var(--bar-well-border);
+  border-radius: 6px;
+  box-sizing: border-box;
 }
 .configuration-toggle-measure {
   position: absolute;
@@ -375,56 +397,203 @@
   left: 0;
   top: 0;
 }
-.configuration-toggle-button,
+.configuration-controls .configuration-toggle-button,
 .configuration-toggle-sample {
   min-width: 30px;
   max-width: 148px;
-  padding: 0 9px;
-  height: 30px;
-  line-height: 28px;
+  padding: 0 8px;
+  height: 22px;
+  min-height: 22px;
+  line-height: 20px;
+  gap: 6px;
+  border-radius: 4px;
   box-sizing: border-box;
   display: inline-flex;
   align-items: center;
   justify-content: center;
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+}
+.configuration-controls .configuration-toggle-button {
+  --button-fill: transparent;
+  --button-edge: transparent;
+  color: var(--ui-muted);
+  font-weight: 500;
+}
+.configuration-controls .configuration-toggle-button:not(:disabled):hover {
+  --button-fill: rgb(255 255 255 / 5%);
+  --button-edge: transparent;
+  color: var(--ui-text);
+}
+.configuration-controls .configuration-toggle-button[aria-pressed="true"] {
+  --button-fill: var(--bar-pill-active);
+  --button-edge: var(--bar-pill-active-edge);
+  color: var(--bar-text-strong);
+  font-weight: 500;
+  box-shadow: 0 1px 2px rgb(0 0 0 / 28%);
+}
+.configuration-controls
+  .configuration-toggle-button[aria-pressed="true"]:not(:disabled):hover {
+  --button-fill: var(--bar-pill-active-hover);
+  --button-edge: var(--bar-pill-active-edge);
+}
+.configuration-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  flex: 0 0 6px;
+  background: var(--cfg-dot-0);
+  opacity: 0.55;
+  transition:
+    opacity 0.12s ease,
+    box-shadow 0.12s ease;
+}
+.configuration-dot[data-slot="0"] {
+  background: var(--cfg-dot-0);
+}
+.configuration-dot[data-slot="1"] {
+  background: var(--cfg-dot-1);
+}
+.configuration-dot[data-slot="2"] {
+  background: var(--cfg-dot-2);
+}
+.configuration-dot[data-slot="3"] {
+  background: var(--cfg-dot-3);
+}
+.configuration-dot[data-slot="4"] {
+  background: var(--cfg-dot-4);
+}
+.configuration-dot[data-slot="5"] {
+  background: var(--cfg-dot-5);
+}
+.configuration-toggle-button[aria-pressed="true"] .configuration-dot {
+  opacity: 1;
+  box-shadow: 0 0 5px rgb(255 255 255 / 22%);
 }
 .configuration-toggle-text {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
-.configuration-toggle-button[aria-pressed="true"] {
-  color: var(--accent);
-  border-color: var(--accent);
-  background: #ff95001c;
-  font-weight: 600;
+.configuration-controls select,
+.configuration-controls select.ui-select:disabled {
+  width: auto;
+  min-width: 96px;
+  max-width: 210px;
+  padding: 0 26px 0 9px;
+  background-color: var(--bar-well);
+  border-color: var(--bar-well-border);
+  border-style: solid;
 }
-.configuration-controls select {
-  min-width: 68px;
-  max-width: 220px;
+.configuration-controls select.ui-select:disabled {
+  opacity: 0.55;
 }
 .configuration-controls button,
 .configuration-controls input,
 .configuration-controls select {
   font: inherit;
-  height: 30px;
-  min-height: 30px;
+  height: 28px;
+  min-height: 28px;
   box-sizing: border-box;
 }
 .configuration-controls button {
   padding-top: 0;
   padding-bottom: 0;
+  padding-inline: 9px;
   white-space: nowrap;
 }
+.configuration-actions.is-crud {
+  display: inline-flex;
+  align-items: center;
+  gap: 1px;
+  height: 28px;
+  padding: 2px;
+  background: var(--bar-well);
+  border: 1px solid var(--bar-well-border);
+  border-radius: 6px;
+  box-sizing: border-box;
+}
 .configuration-controls .configuration-action-icon {
-  width: 30px;
-  min-width: 30px;
+  width: 25px;
+  min-width: 25px;
+  height: 22px;
+  min-height: 22px;
   padding: 0;
+  border-radius: 4px;
+  --button-fill: transparent;
+  --button-edge: transparent;
+  color: var(--ui-muted);
   display: inline-flex;
   align-items: center;
   justify-content: center;
 }
-.configuration-controls input {
-  width: 180px;
+.configuration-controls .configuration-action-icon:not(:disabled):hover {
+  --button-fill: rgb(255 255 255 / 7%);
+  --button-edge: transparent;
+  color: var(--bar-text-strong);
+}
+.configuration-controls
+  .configuration-action-icon.configuration-action-remove:not(:disabled):hover {
+  --button-fill: var(--bar-danger-fill);
+  --button-edge: transparent;
+  color: var(--ui-danger);
+}
+.configuration-inline-form input {
+  width: 156px;
+  padding: 0 8px;
+  background: var(--bar-well);
+  border-color: var(--bar-well-border);
+}
+.configuration-controls .configuration-inline-form input:not([type="checkbox"]):not([type="radio"]):focus-visible {
+  border-color: var(--ui-focus);
+  outline: 1px solid var(--ui-focus);
+  outline-offset: -1px;
+}
+.configuration-inline-form button.quiet,
+.configuration-rename button.quiet {
+  --button-fill: var(--bar-pill-idle);
+  --button-edge: var(--bar-well-border);
+  color: var(--ui-text);
+}
+.configuration-inline-form button.quiet:not(:disabled):hover,
+.configuration-rename button.quiet:not(:disabled):hover {
+  --button-fill: var(--bar-pill-hover);
+  --button-edge: var(--bar-pill-active-edge);
+  color: var(--bar-text-strong);
+}
+.configuration-controls .configuration-apply-btn {
+  --button-fill: var(--bar-teal-tint);
+  --button-edge: var(--bar-teal-border);
+  color: var(--bar-teal-text);
+  font-weight: 500;
+}
+.configuration-controls .configuration-apply-btn:not(:disabled):hover {
+  --button-fill: var(--bar-teal-tint-hover);
+  --button-edge: var(--bar-teal-border);
+}
+.configuration-remove-prompt {
+  color: var(--ui-muted);
+  font-size: var(--text-meta);
+  max-width: 140px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+@media (max-width: 1220px) {
+  .configuration-controls:has(.configuration-combination)
+    .configuration-remove-prompt {
+    display: none;
+  }
+}
+.configuration-controls .configuration-confirm-remove {
+  --button-fill: var(--bar-danger-fill);
+  --button-edge: var(--bar-danger-border);
+  color: var(--ui-danger);
+  font-weight: 500;
+}
+.configuration-controls .configuration-confirm-remove:not(:disabled):hover {
+  --button-fill: var(--bar-danger-hover);
+  --button-edge: var(--bar-danger-border);
 }
 
 /* A switch leads its setting: switch left, label and description right. */

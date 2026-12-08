@@ -39,6 +39,17 @@ function formatTrimPercent(fraction: number | undefined): string {
   return String(pct);
 }
 
+function formatFactorDisplay(value: number | undefined): string {
+  const num = value ?? 1;
+  if (!Number.isFinite(num)) return "1";
+  if (num === 0) return "0";
+  const abs = Math.abs(num);
+  if (abs >= 0.001 && abs < 10000) {
+    return String(Number(num.toFixed(4)));
+  }
+  return String(Number(num.toPrecision(5)));
+}
+
 /** Qt's configuration factor and combined-result controls; images stay separate. */
 export function ConfigurationCombinationControls({
   state,
@@ -56,7 +67,10 @@ export function ConfigurationCombinationControls({
   onToggleContributions?: () => void;
 }) {
   const combination = state?.combination;
-  const [factor, setFactor] = useState(String(combination?.factor ?? 1));
+  const [factor, setFactor] = useState(() =>
+    formatFactorDisplay(combination?.factor),
+  );
+  const factorEditedRef = useRef(false);
   const [edgeTrimPct, setEdgeTrimPct] = useState(
     formatTrimPercent(combination?.outerEdgeTrim),
   );
@@ -70,10 +84,10 @@ export function ConfigurationCombinationControls({
   const chevronBtnRef = useRef<HTMLButtonElement>(null);
   const popoverRef = useRef<HTMLDivElement>(null);
 
-  useEffect(
-    () => setFactor(String(combination?.factor ?? 1)),
-    [combination?.factor, state?.configurationIndex],
-  );
+  useEffect(() => {
+    factorEditedRef.current = false;
+    setFactor(formatFactorDisplay(combination?.factor));
+  }, [combination?.factor, state?.configurationIndex]);
   useEffect(
     () => setEdgeTrimPct(formatTrimPercent(combination?.outerEdgeTrim)),
     [combination?.outerEdgeTrim],
@@ -108,15 +122,25 @@ export function ConfigurationCombinationControls({
       const anchor = matchGroupRef.current;
       if (!anchor) return;
       const rect = anchor.getBoundingClientRect();
-      const width = 310;
+      const popEl = popoverRef.current;
+      const width = popEl?.offsetWidth || 316;
+      const height = popEl?.offsetHeight || 296;
       const maxLeft = Math.max(8, window.innerWidth - width - 8);
+      const idealTop = rect.bottom + 4;
+      const clampedTop =
+        idealTop + height <= window.innerHeight - 8
+          ? idealTop
+          : rect.top - 4 - height >= 8
+            ? rect.top - 4 - height
+            : Math.max(8, window.innerHeight - height - 8);
       setPopoverPos({
-        top: rect.bottom + 4,
+        top: clampedTop,
         left: Math.min(Math.max(8, rect.left), maxLeft),
       });
     };
     positionPopover();
     const raf = window.requestAnimationFrame(() => {
+      positionPopover();
       const firstFocusable = popoverRef.current?.querySelector<HTMLElement>(
         "button:not(:disabled), select:not(:disabled), input:not(:disabled), [tabindex]:not([tabindex='-1'])",
       );
@@ -177,14 +201,19 @@ export function ConfigurationCombinationControls({
   };
 
   const commit = () => {
-    const value = Number(factor);
     const currentFactor = combination.factor;
+    if (!factorEditedRef.current) {
+      setFactor(formatFactorDisplay(currentFactor));
+      return;
+    }
+    factorEditedRef.current = false;
+    const value = Number(factor);
     if (factor.trim() && Number.isFinite(value) && value !== currentFactor) {
       update({ factor: value }, "Combining detectors…", () =>
-        setFactor(String(currentFactor)),
+        setFactor(formatFactorDisplay(currentFactor)),
       );
     } else {
-      setFactor(String(currentFactor));
+      setFactor(formatFactorDisplay(currentFactor));
     }
   };
 
@@ -273,19 +302,38 @@ export function ConfigurationCombinationControls({
         </label>
       )}
       <>
-        <label className="configuration-factor">
-          Factor
+        <label
+          className="configuration-factor"
+          title={`Multiplicative scale factor applied to this detector configuration before combining (exact: ${combination.factor})`}
+        >
+          <span className="configuration-field-tag">Factor</span>
           <Input
             aria-label="Detector factor"
             type="number"
             step="any"
             value={factor}
+            style={{
+              width: `${Math.max(
+                1.9,
+                Math.min(
+                  6.8,
+                  (factor.includes(".") ? factor.length - 0.55 : factor.length) +
+                    0.45,
+                ),
+              )}ch`,
+            }}
             disabled={!ready}
-            onChange={(e) => setFactor(e.target.value)}
+            onChange={(e) => {
+              factorEditedRef.current = true;
+              setFactor(e.target.value);
+            }}
             onBlur={commit}
             onKeyDown={(e) => {
               if (e.key === "Enter") e.currentTarget.blur();
-              if (e.key === "Escape") setFactor(String(combination.factor));
+              if (e.key === "Escape") {
+                factorEditedRef.current = false;
+                setFactor(formatFactorDisplay(combination.factor));
+              }
             }}
           />
         </label>
@@ -311,13 +359,8 @@ export function ConfigurationCombinationControls({
             }
             onClick={toggleAutoMatch}
           >
-            {autoMatchActive && (
-              <span
-                className="configuration-match-dot"
-                aria-hidden="true"
-              />
-            )}
-            <Wand2 size={14} aria-hidden="true" />
+            <span className="configuration-match-dot" aria-hidden="true" />
+            <Wand2 size={13} aria-hidden="true" />
             Auto match
           </Button>
           <Button
@@ -366,7 +409,11 @@ export function ConfigurationCombinationControls({
                       onClick={() => runMatch(m.id)}
                     >
                       <span className="configuration-match-option-title">
-                        {m.label}
+                        <span>{m.label}</span>
+                        <span
+                          className="configuration-match-radio-dot"
+                          aria-hidden="true"
+                        />
                       </span>
                       <span className="configuration-match-option-desc">
                         {m.description}
@@ -427,7 +474,7 @@ export function ConfigurationCombinationControls({
           className="configuration-edge-trim"
           title="Trim inner and outer % (and sparse corner tails) of each detector inside overlapping regions without cutting the start or end of the full combined pattern. Set 0% to disable."
         >
-          Edge
+          <span className="configuration-field-tag">Edge</span>
           <Input
             aria-label="Outer edge trim percent"
             type="number"
@@ -435,6 +482,9 @@ export function ConfigurationCombinationControls({
             max={50}
             step="any"
             value={edgeTrimPct}
+            style={{
+              width: `${Math.max(2.0, Math.min(4.4, edgeTrimPct.length + 0.8))}ch`,
+            }}
             disabled={!ready}
             onChange={(e) => setEdgeTrimPct(e.target.value)}
             onBlur={commitEdgeTrim}
@@ -446,56 +496,60 @@ export function ConfigurationCombinationControls({
           />
           <span className="configuration-edge-unit">%</span>
         </label>
-        <Button
-          aria-pressed={combination.patterns}
-          disabled={!ready || (!combination.ready && !combination.patterns)}
-          title={
-            combination.reason ??
-            `Combine integrated patterns from all detector configurations${combination.backends.pattern ? ` · ${combination.backends.pattern}` : ""}`
-          }
-          onClick={() => update({ patterns: !combination.patterns })}
-        >
-          Combine patterns
-        </Button>
-        {onToggleContributions && (
+        <div className="configuration-pattern-group">
           <Button
-            className="configuration-save"
-            aria-label="Show detector contributions"
-            aria-pressed={contributionsActive}
-            disabled={!ready || !combination.ready || !combination.patterns}
+            className="configuration-combine-btn"
+            aria-pressed={combination.patterns}
+            disabled={!ready || (!combination.ready && !combination.patterns)}
             title={
-              contributionsActive
-                ? "Hide individual detector contributions on the combined plot"
-                : "Show each detector's scaled contribution on the combined pattern scale"
+              combination.reason ??
+              `Combine integrated patterns from all detector configurations${combination.backends.pattern ? ` · ${combination.backends.pattern}` : ""}`
             }
-            onClick={onToggleContributions}
+            onClick={() => update({ patterns: !combination.patterns })}
           >
-            <Eye size={16} aria-hidden="true" />
+            Combine patterns
           </Button>
-        )}
+          {onToggleContributions && (
+            <Button
+              className="configuration-save configuration-contrib-btn"
+              aria-label="Show detector contributions"
+              aria-pressed={contributionsActive}
+              disabled={!ready || !combination.ready || !combination.patterns}
+              title={
+                contributionsActive
+                  ? "Hide individual detector contributions on the combined plot"
+                  : "Show each detector's scaled contribution on the combined pattern scale"
+              }
+              onClick={onToggleContributions}
+            >
+              <Eye size={14} aria-hidden="true" />
+            </Button>
+          )}
+          <Button
+            aria-label="Save combined pattern"
+            title="Save combined pattern"
+            className="configuration-save configuration-save-btn"
+            disabled={
+              !ready ||
+              !combination.ready ||
+              !combination.patterns ||
+              state.integrationDirty
+            }
+            onClick={() =>
+              void run(
+                "save_combined_pattern",
+                {
+                  suggested_name: `${state.imageName?.replace(/\.[^.]+$/, "") || "pattern"}_combined.xy`,
+                },
+                "Saving combined pattern…",
+              )
+            }
+          >
+            <Save size={14} />
+          </Button>
+        </div>
         <Button
-          aria-label="Save combined pattern"
-          title="Save combined pattern"
-          className="configuration-save"
-          disabled={
-            !ready ||
-            !combination.ready ||
-            !combination.patterns ||
-            state.integrationDirty
-          }
-          onClick={() =>
-            void run(
-              "save_combined_pattern",
-              {
-                suggested_name: `${state.imageName?.replace(/\.[^.]+$/, "") || "pattern"}_combined.xy`,
-              },
-              "Saving combined pattern…",
-            )
-          }
-        >
-          <Save size={17} />
-        </Button>
-        <Button
+          className="configuration-cake-btn"
           aria-pressed={combination.cakes}
           disabled={!ready || (!combination.ready && !combination.cakes)}
           title={
@@ -507,7 +561,9 @@ export function ConfigurationCombinationControls({
           Combined cake
         </Button>
         {combination.reason && (
-          <span className="configuration-reason">{combination.reason}</span>
+          <span className="configuration-reason" title={combination.reason}>
+            {combination.reason}
+          </span>
         )}
       </>
     </div>
