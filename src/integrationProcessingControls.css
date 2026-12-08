@@ -1,8 +1,11 @@
 /* Qt's type list remains on the left; forms use the same compact rows as Image/Fit. */
 .integration-tab-background,
 .integration-tab-corrections {
-  grid-template-columns: 112px minmax(0, 1fr);
-  padding: 8px;
+  grid-template-columns: 128px minmax(0, 1fr);
+  grid-template-rows: minmax(0, 1fr);
+  align-content: stretch;
+  align-items: stretch;
+  padding: 8px 10px;
   gap: 10px;
   overflow: hidden;
   container-type: inline-size;
@@ -11,15 +14,17 @@
   min-width: 0;
   padding-right: 7px;
   gap: 2px;
+  overflow-y: auto;
+  min-height: 0;
 }
 .integration-controls .processing-subnav button {
   display: grid;
   grid-template-columns: minmax(0, 1fr) 6px;
   align-items: center;
   gap: 5px;
-  padding: 6px;
-  min-height: 29px;
-  border-radius: 3px;
+  padding: 4px 7px;
+  min-height: 26px;
+  border-radius: var(--ui-radius-field);
   background: transparent;
   font-size: var(--text-small);
   line-height: 1.3;
@@ -44,12 +49,13 @@
   min-height: 0;
   min-width: 0;
   overflow: auto;
-  padding-right: 3px;
+  scrollbar-gutter: stable;
+  padding-right: 4px;
 }
 .processing-form {
   display: grid;
   align-content: start;
-  gap: 6px;
+  gap: 5px;
   min-width: 0;
 }
 .integration-controls .processing-form .field-label {
@@ -58,12 +64,20 @@
   line-height: 1.25;
   text-align: right;
 }
-.processing-form > .field-label {
-  width: min(100%, 240px);
+.integration-controls .processing-form > .field-label {
+  width: min(100%, 260px);
+  grid-template-columns: 132px 82px;
+  text-align: left;
   justify-self: start;
 }
 .integration-controls .processing-form .processing-field-with-unit {
-  grid-template-columns: minmax(0, 1fr) 82px 24px;
+  grid-template-columns: minmax(0, 1fr) 78px 34px;
+}
+.integration-controls
+  .processing-form
+  > .field-label.processing-field-with-unit {
+  width: min(100%, 296px);
+  grid-template-columns: 132px 82px 34px;
 }
 .processing-field-unit {
   color: var(--muted);
@@ -71,19 +85,29 @@
   text-align: left;
   white-space: nowrap;
 }
-.integration-controls .processing-form input[type="number"] {
-  height: 28px;
-  min-height: 28px;
+.integration-controls
+  .processing-form
+  input:not([type="checkbox"]):not([type="radio"]),
+.integration-controls .processing-form select {
+  height: var(--ui-control-height);
+  min-height: var(--ui-control-height);
   margin: 0;
-  padding: 3px 5px;
+  font-size: var(--text-small);
+}
+.integration-controls .processing-form input[type="number"] {
+  padding: 3px 6px;
   text-align: right;
-  border-radius: 3px;
+}
+.integration-controls .processing-form select {
+  padding-block: 3px;
+  padding-left: 7px;
 }
 .processing-toolbar {
   display: flex;
   align-items: center;
   gap: 4px;
   min-width: 0;
+  max-width: 440px;
 }
 .processing-toolbar > .check-row {
   flex: 1;
@@ -95,8 +119,11 @@
   justify-content: center;
   flex-shrink: 0;
   gap: 4px;
-  min-width: 28px;
-  padding: 4px;
+  min-width: var(--ui-control-height);
+  height: var(--ui-control-height);
+  min-height: var(--ui-control-height);
+  padding: 3px 6px;
+  border-radius: var(--ui-radius-button);
   background: transparent;
 }
 .processing-toolbar button[aria-pressed="true"] {
@@ -110,9 +137,10 @@
 }
 .processing-file {
   display: grid;
-  grid-template-columns: 28px minmax(0, 1fr) 28px;
+  grid-template-columns: var(--ui-control-height) minmax(0, 1fr) var(--ui-control-height);
   align-items: center;
   gap: 6px;
+  max-width: 440px;
 }
 .processing-file .integration-filename {
   font-style: normal;
@@ -121,15 +149,16 @@
   min-width: 0;
 }
 .processing-parameter-group h3 {
-  margin: 0 0 4px;
+  margin: 0 0 3px;
   font-size: var(--text-meta);
   font-weight: 500;
   color: var(--muted);
 }
 .processing-parameter-grid {
   display: grid;
-  grid-template-columns: repeat(2, minmax(0, 250px));
-  gap: 5px 12px;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  max-width: 520px;
+  gap: 5px 10px;
 }
 .processing-range {
   display: grid;
@@ -156,9 +185,9 @@
   margin-left: auto;
   padding: 3px 8px;
 }
-@container (max-width: 580px) {
+@container (max-width: 560px) {
   .processing-parameter-grid {
-    grid-template-columns: minmax(0, 280px);
+    grid-template-columns: minmax(0, 300px);
   }
   .processing-tool-label {
     display: none;
@@ -179,13 +208,9 @@
 }
 
 .integration-controls .processing-form .processing-material-input {
-  width: min(100%, 300px);
-  grid-template-columns: minmax(0, 1fr) 114px;
-}
-
-.integration-controls .processing-subnav {
-  overflow-y: auto;
-  min-height: 0;
+  width: min(100%, 280px);
+  grid-template-columns: 132px minmax(0, 1fr);
+  text-align: left;
 }
 
 .correction-apply-row {
@@ -206,8 +231,9 @@
   gap: 5px;
   width: auto;
   min-width: 0;
-  min-height: 28px;
-  padding: 4px 7px;
+  height: var(--ui-control-height);
+  min-height: var(--ui-control-height);
+  padding: 3px 7px;
   font-size: var(--text-small);
   line-height: 1.2;
 }

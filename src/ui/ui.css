@@ -16,6 +16,12 @@
 .ui-input,
 .ui-select,
 .ui-textarea,
+.ui-button {
+  font-size: var(--text-small);
+}
+.ui-input,
+.ui-select,
+.ui-textarea,
 .ui-dialog,
 .ui-popover {
   color-scheme: dark;
@@ -94,8 +100,9 @@ input[type="radio"] {
   /* Keep WKWebView's active-window native tint from lightening the fill. */
   -webkit-appearance: none;
   appearance: none;
-  width: 13px;
-  height: 13px;
+  width: var(--ui-checkbox-size);
+  height: var(--ui-checkbox-size);
+  min-height: var(--ui-checkbox-size);
   margin: 0;
   padding: 0;
   flex-shrink: 0;
@@ -104,9 +111,6 @@ input[type="radio"] {
   background: var(--ui-choice-background) center / 100% 100% no-repeat;
 }
 input[type="radio"] {
-  width: 17px;
-  height: 17px;
-  min-height: 17px;
   border-radius: 50%;
 }
 input[type="checkbox"]:checked,
@@ -133,6 +137,7 @@ input[type="checkbox"][role="switch"].ui-switch {
   position: relative;
   width: 40px;
   height: 22px;
+  min-height: 22px;
   border-radius: 11px;
   border-color: var(--ui-choice-border);
   background: var(--ui-choice-background);
@@ -565,6 +570,9 @@ button.quiet {
   --text-control-symbol: 20px;
   --ui-radius: 6px;
   --ui-dialog-radius: 10px;
+  --ui-control-height: 28px;
+  --ui-control-height-lg: 34px;
+  --ui-checkbox-size: 16px;
   --text: var(--ui-text);
   --text-main: var(--text-body);
   --panel: var(--ui-panel);
@@ -580,6 +588,8 @@ button.quiet {
   --text-title: 24px;
   --text-display: 28px;
   --text-control-symbol: 22px;
+  --ui-control-height: 32px;
+  --ui-control-height-lg: 38px;
 }
 dialog,
 [data-ui-dialog] {
@@ -736,7 +746,7 @@ input[aria-invalid="true"] {
   color: var(--ui-muted);
 }
 .app :is(.map-tabs, .batch-view-tabs) button[role="tab"][aria-selected="true"] {
-  color: var(--ui-text);
+  color: #f3f5f7;
   border-bottom-color: var(--accent);
 }
 .app .level-inputs label > span,

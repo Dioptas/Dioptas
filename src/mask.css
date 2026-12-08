@@ -20,7 +20,7 @@
   padding: 0;
 }
 .mask-controls {
-  --mask-control-height: 28px;
+  --mask-control-height: var(--ui-control-height);
   display: flex;
   flex-direction: column;
   flex: 1;
@@ -31,6 +31,7 @@
   flex: 1;
   min-height: 0;
   overflow-y: auto;
+  scrollbar-gutter: stable;
   padding: 0 14px;
 }
 .mask-file-actions {
@@ -74,14 +75,6 @@
 .mask-shape-grid > button {
   height: var(--mask-control-height);
 }
-.app[data-text-size="large"] .mask-controls {
-  --mask-control-height: 32px;
-}
-.app[data-text-size="large"] .mask-controls button,
-.app[data-text-size="large"] .mask-controls input,
-.app[data-text-size="large"] .mask-controls select {
-  font-size: var(--text-body);
-}
 .mask-setting {
   display: grid;
   grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
@@ -102,6 +95,9 @@
   align-items: center;
   gap: 6px;
   margin-bottom: 0;
+  letter-spacing: normal;
+  color: var(--ui-text);
+  font-weight: 600;
 }
 .mask-plugin-row {
   display: flex;
@@ -156,8 +152,9 @@
   line-height: 1.4;
 }
 .mask-controls input[type="radio"] {
-  width: 17px;
-  height: 17px;
+  width: var(--ui-checkbox-size);
+  height: var(--ui-checkbox-size);
+  min-height: var(--ui-checkbox-size);
   margin: 0;
 }
 .mask-point-diameter {

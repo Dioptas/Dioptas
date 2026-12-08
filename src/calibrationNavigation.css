@@ -45,8 +45,7 @@
 
 /* Recover the header's space from gaps, keeping image controls readable. */
 .calibration-task-panel .sidebar-scroll {
-  padding-top: 4px;
-  padding-bottom: 4px;
+  padding: 4px 14px;
 }
 .calibration-task-panel .setup-image-source {
   padding: 4px 0 6px;
@@ -85,7 +84,8 @@
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 6px;
+  gap: 4px;
+  white-space: nowrap;
   line-height: 1.2;
 }
 .calibration-inline-fit {
@@ -99,9 +99,9 @@
   cursor: pointer;
 }
 .calibration-inline-fit input[type="checkbox"] {
-  width: 13px;
-  height: 13px;
-  min-height: 13px;
+  width: var(--ui-checkbox-size);
+  height: var(--ui-checkbox-size);
+  min-height: var(--ui-checkbox-size);
   margin: 0;
 }
 .calibration-beam-setup {
@@ -215,9 +215,9 @@
 }
 .calibration-rot3-action button {
   width: 100%;
-  min-height: 30px;
+  min-height: var(--ui-control-height);
   padding: 4px 8px;
-  font-size: var(--text-meta);
+  font-size: var(--text-small);
 }
 .calibration-wavelength-hint {
   margin: 6px 0 8px;

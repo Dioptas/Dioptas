@@ -1387,14 +1387,14 @@ main {
 }
 input,
 select {
-  font-size: var(--text-body);
-  padding: 7px 8px;
-  min-height: 32px;
+  font-size: var(--text-small);
+  padding: 5px 8px;
+  min-height: var(--ui-control-height);
 }
 input[type="checkbox"] {
-  width: 17px;
-  height: 17px;
-  min-height: 17px;
+  width: var(--ui-checkbox-size);
+  height: var(--ui-checkbox-size);
+  min-height: var(--ui-checkbox-size);
 }
 .check-row {
   font-size: var(--text-small);
@@ -1462,7 +1462,7 @@ input[type="checkbox"] {
 }
 .geometry-field input {
   width: 100%;
-  font-size: var(--text-body);
+  font-size: var(--text-small);
 }
 .validation-options {
   display: flex;
@@ -1806,8 +1806,8 @@ input[type="checkbox"] {
   color: #ccd5de;
 }
 .peak-search-options input[type="radio"] {
-  width: 17px;
-  height: 17px;
+  width: var(--ui-checkbox-size);
+  height: var(--ui-checkbox-size);
   margin: 0;
 }
 .search-size {
@@ -2152,9 +2152,9 @@ input[type="checkbox"] {
   gap: 8px;
 }
 .display-settings .display-settings-check input {
-  width: 17px;
-  height: 17px;
-  min-height: 17px;
+  width: var(--ui-checkbox-size);
+  height: var(--ui-checkbox-size);
+  min-height: var(--ui-checkbox-size);
 }
 
 .color-map-backdrop {

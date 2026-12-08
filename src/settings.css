@@ -114,6 +114,7 @@
 .settings-phase,
 .settings-shortcuts {
   overflow-y: auto;
+  scrollbar-gutter: stable;
   padding: 0 3px 28px;
   display: flex;
   flex-direction: column;
@@ -203,10 +204,15 @@
   width: 170px;
   flex-shrink: 0;
   background: var(--ui-input);
+  min-height: var(--ui-control-height-lg);
 }
-.settings-preference-row input[type="checkbox"] {
-  width: 18px;
-  height: 18px;
+.settings-workspace select {
+  min-height: var(--ui-control-height-lg);
+}
+.settings-worker-reset {
+  margin: 10px 0 12px;
+  min-height: var(--ui-control-height-lg);
+  padding: 6px 14px;
 }
 .settings-card .settings-detail,
 .settings-detail {

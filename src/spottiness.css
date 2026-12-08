@@ -1,8 +1,9 @@
 .spottiness-pattern-controls {
   grid-column: 1 / -1;
   display: grid;
-  gap: 4px;
+  gap: 6px;
   min-width: 0;
+  font-size: var(--text-small);
 }
 .spottiness-controls {
   display: flex;
@@ -10,24 +11,24 @@
   align-items: center;
   gap: 6px 12px;
   border-top: 1px solid var(--border, #3d444c);
-  padding-top: 4px;
+  padding-top: 6px;
 }
 .integration-controls .spottiness-help,
 .integration-controls .spottiness-save {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  width: 30px;
-  height: 30px;
-  min-height: 30px;
+  width: var(--ui-control-height);
+  height: var(--ui-control-height);
+  min-height: var(--ui-control-height);
   padding: 0;
-  flex: 0 0 30px;
+  flex: 0 0 var(--ui-control-height);
 }
 .integration-controls .spottiness-save {
   margin-left: auto;
 }
 .spottiness-controls > .check-row {
-  min-height: 30px;
+  min-height: var(--ui-control-height);
 }
 .spottiness-explanation {
   flex-basis: 100%;

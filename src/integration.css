@@ -97,19 +97,22 @@
   display: none;
 }
 .integration-tabs {
-  display: grid;
-  grid-template-columns: repeat(6, minmax(max-content, 1fr));
+  display: flex;
+  align-items: stretch;
   flex-shrink: 0;
   gap: 0;
-  padding: 0 10px;
+  padding: 0 8px;
   border-bottom: 1px solid var(--border);
 }
 .integration-tabs button {
+  flex: 1 1 auto;
+  padding: 9px 8px;
   white-space: nowrap;
 }
 /* Respond to the task panel, including splitter changes and larger text. */
 @container (max-width: 36em) {
   .integration-tabs {
+    display: grid;
     grid-template-columns: repeat(3, minmax(0, 1fr));
   }
 }
@@ -141,6 +144,9 @@
 .integration-controls[data-control-columns="3"] .integration-tab-phase {
   grid-column: 3;
 }
+.integration-controls:not([data-control-columns="1"]) .integration-tabs {
+  display: grid;
+}
 .integration-controls:not([data-control-columns="1"])
   .integration-tabs:first-child {
   grid-template-columns: repeat(4, minmax(0, 1fr));
@@ -159,7 +165,7 @@
   min-height: 0;
   border: 0;
   margin: 0;
-  padding: 10px 12px;
+  padding: 8px 10px;
   overflow: auto;
   display: grid;
   align-content: start;
@@ -197,7 +203,7 @@
   min-width: 0;
 }
 .integration-controls button {
-  min-height: 29px;
+  min-height: var(--ui-control-height);
 }
 .integration-controls .file-actions {
   display: flex;
@@ -223,8 +229,13 @@
 .integration-controls select {
   width: 100%;
   min-width: 0;
-  padding: 5px 7px;
-  height: 30px;
+  padding: 3px 7px;
+  height: var(--ui-control-height);
+  min-height: var(--ui-control-height);
+  font-size: var(--text-small);
+}
+.integration-controls select.ui-select:not([multiple]):not([size]) {
+  padding-right: 26px;
 }
 .integration-fields {
   display: grid;
