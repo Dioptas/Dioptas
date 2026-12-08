@@ -616,7 +616,40 @@ function ServerFileDialogModal({
         const data = (await res.json()) as EuxfelInspectResult;
         if (seq !== inspectSeqRef.current) return;
         setRunInspection(data);
+        if (data.hasShots !== undefined) {
+          setInspectedShotsByRun((prev) => ({
+            ...prev,
+            [runEntry.run]: {
+              hasShots: data.hasShots ?? null,
+              firstShotFrame: data.firstShotFrame ?? null,
+            },
+          }));
+        }
         const sources = data.sources ?? [];
+        const xrd = sources.filter((s) => s.category === "xrd");
+        if (xrd.length > 0 && (!runEntry.detectors || runEntry.detectors.length === 0)) {
+          const hasVx = xrd.some((s) => s.detector === "varex");
+          const jfs = xrd.filter((s) => s.detector === "jungfrau");
+          const jfProc = jfs.some((s) => s.calibrated);
+          const hydrated: string[] = [];
+          if (hasVx) hydrated.push("Varex");
+          if (jfs.length > 0) {
+            hydrated.push(
+              `${jfs.length > 1 ? `Jungfrau ×${jfs.length}` : "Jungfrau"}${jfProc ? " (proc)" : ""}`,
+            );
+          }
+          if (hydrated.length > 0) {
+            setEuxfelRuns((prev) =>
+              prev.map((r) =>
+                r.run === runEntry.run &&
+                r.path === runEntry.path &&
+                (!r.detectors || r.detectors.length === 0)
+                  ? { ...r, detectors: hydrated }
+                  : r,
+              ),
+            );
+          }
+        }
         const detPref = detectorPrefRef.current;
         const preferred = selectedSourceRef.current;
         const prefSourceObj = sources.find((s) => s.dataset === preferred);
@@ -665,11 +698,14 @@ function ServerFileDialogModal({
       }
       const seq = ++euxfelSeqRef.current;
       euxfelAbortRef.current?.abort();
+      inspectAbortRef.current?.abort();
+      inspectSeqRef.current += 1;
       const controller = new AbortController();
       euxfelAbortRef.current = controller;
       setEuxfelLoading(true);
       setEuxfelError("");
       setRunInspection(null);
+      setInspectedShotsByRun({});
       setInspectError("");
       try {
         const url = resolveWebUrl("api/euxfel/runs");
@@ -777,6 +813,13 @@ function ServerFileDialogModal({
     setSelectedSource(match?.dataset ?? "");
   };
 
+  const euxfelListRef = useRef<HTMLDivElement | null>(null);
+  const filesListRef = useRef<HTMLDivElement | null>(null);
+  const lastScrolledRunKeyRef = useRef<string>("");
+  const [inspectedShotsByRun, setInspectedShotsByRun] = useState<
+    Record<number, { hasShots: boolean | null; firstShotFrame: number | null }>
+  >({});
+
   const visibleEuxfelRuns = useMemo(() => {
     const q = euxfelRunSearch.trim().toLowerCase();
     const list = euxfelRuns.filter((r) => {
@@ -789,6 +832,32 @@ function ServerFileDialogModal({
     });
     return [...list].reverse();
   }, [euxfelRuns, euxfelRunSearch]);
+
+  const hasRunModified = useMemo(
+    () => visibleEuxfelRuns.some((r) => r.modifiedMs != null),
+    [visibleEuxfelRuns],
+  );
+
+  useEffect(() => {
+    if (tab !== "euxfel") {
+      lastScrolledRunKeyRef.current = "";
+      return;
+    }
+    if (!selectedRun || visibleEuxfelRuns.length === 0) {
+      return;
+    }
+    const scrollKey = `${loadedRunsMeta?.proposal ?? ""}|${loadedRunsMeta?.data ?? ""}|${euxfelRuns.length}`;
+    if (lastScrolledRunKeyRef.current === scrollKey) return;
+    const raf = window.requestAnimationFrame(() => {
+      lastScrolledRunKeyRef.current = scrollKey;
+      const selectedEl =
+        euxfelListRef.current?.querySelector<HTMLElement>(
+          ".server-file-euxfel-row.selected",
+        );
+      selectedEl?.scrollIntoView({ block: "center" });
+    });
+    return () => window.cancelAnimationFrame(raf);
+  }, [tab, selectedRun, visibleEuxfelRuns.length, loadedRunsMeta, euxfelRuns.length]);
 
   const inspectedXrdSources = useMemo(
     () => (runInspection?.sources ?? []).filter((s) => s.category === "xrd"),
@@ -1031,10 +1100,33 @@ function ServerFileDialogModal({
               return entry ? !entry.isDir : false;
             });
 
+  useEffect(() => {
+    const lists = [euxfelListRef.current, filesListRef.current].filter(
+      (el): el is HTMLDivElement => el !== null,
+    );
+    if (lists.length === 0) return;
+    const syncGutter = () => {
+      for (const el of lists) {
+        const sbw = Math.max(0, el.offsetWidth - el.clientWidth);
+        el.parentElement?.style.setProperty("--list-sbw", `${sbw}px`);
+      }
+    };
+    syncGutter();
+    if (typeof ResizeObserver === "undefined") return;
+    const ro = new ResizeObserver(syncGutter);
+    for (const el of lists) ro.observe(el);
+    return () => ro.disconnect();
+  }, [tab, visibleEuxfelRuns.length, visibleEntries.length]);
+
+  const compactCtaLabel = (label: string) =>
+    label
+      .replace(/\s+JF\d+K\d\s*\(JNGFR\d+\)/i, "")
+      .replace(/\s+\(JNGFR\d+\)/i, "");
+
   const confirmLabel =
     tab === "euxfel"
       ? selectedSourceInfo && !euxfelRunPath.trim()
-        ? `Open ${selectedSourceInfo.label}`
+        ? `Open ${compactCtaLabel(selectedSourceInfo.label)}`
         : "Open Run"
       : isFolderMode
         ? "Choose folder"
@@ -1059,53 +1151,80 @@ function ServerFileDialogModal({
       >
       <div className="server-file-dialog-header">
         <h2 id="server-file-dialog-title">
-          {tab === "euxfel" ? "Open EuXFEL Run (EXtra-data)" : request.title}
+          {tab === "euxfel"
+            ? "Open EuXFEL Run (EXtra-data)"
+            : /euxfel/i.test(request.title)
+              ? "Open Image"
+              : request.title}
         </h2>
-        {showEuxfelTab && (
-          <div className="server-file-tabs">
-            <Button
-              type="button"
-              variant={tab === "euxfel" ? "primary" : undefined}
-              onClick={() => switchTab("euxfel")}
+        <div className="server-file-header-controls">
+          {showEuxfelTab && (
+            <div
+              className="server-file-tabs"
+              role="tablist"
+              aria-label="File browser mode"
             >
-              EuXFEL Run
-            </Button>
-            <Button
-              type="button"
-              variant={tab === "files" ? "primary" : undefined}
-              onClick={() => switchTab("files")}
-            >
-              Files
-            </Button>
-          </div>
-        )}
+              <Button
+                type="button"
+                role="tab"
+                aria-selected={tab === "euxfel"}
+                className={`server-file-tab${tab === "euxfel" ? " is-active" : ""}`}
+                onClick={() => switchTab("euxfel")}
+              >
+                EuXFEL Run
+              </Button>
+              <Button
+                type="button"
+                role="tab"
+                aria-selected={tab === "files"}
+                className={`server-file-tab${tab === "files" ? " is-active" : ""}`}
+                onClick={() => switchTab("files")}
+              >
+                Files
+              </Button>
+            </div>
+          )}
+          <Button
+            type="button"
+            variant="quiet"
+            className="ui-dialog-close server-file-close"
+            aria-label="Close"
+            title="Close"
+            onClick={() => onDone(null, currentDir)}
+          >
+            ×
+          </Button>
+        </div>
       </div>
 
       {tab === "euxfel" ? (
         <>
           <div className="server-file-toolbar server-file-euxfel-toolbar">
-            <Input
-              className="server-file-euxfel-proposal-input"
-              aria-label="EuXFEL proposal number"
-              placeholder="Proposal (e.g. 11658)"
-              value={proposalInput}
-              onChange={(e) => {
-                const nextVal = e.target.value;
-                setProposalInput(nextVal);
-                const parsed = Number(nextVal.trim().replace(/^p/i, ""));
-                if (loadedRunsMeta && parsed !== loadedRunsMeta.proposal) {
-                  setSelectedRun(null);
-                  setRunInspection(null);
-                  setInspectError("");
-                }
-              }}
-              onKeyDown={(e) => {
-                if (e.key === "Enter") {
-                  e.preventDefault();
-                  void fetchEuxfelRuns(proposalInput, euxfelDataType);
-                }
-              }}
-            />
+            <label className="server-file-proposal-field">
+              <span className="server-file-field-tag">Proposal</span>
+              <Input
+                className="server-file-euxfel-proposal-input"
+                aria-label="EuXFEL proposal number"
+                placeholder="11658"
+                value={proposalInput}
+                onChange={(e) => {
+                  const nextVal = e.target.value;
+                  setProposalInput(nextVal);
+                  const parsed = Number(nextVal.trim().replace(/^p/i, ""));
+                  if (loadedRunsMeta && parsed !== loadedRunsMeta.proposal) {
+                    setSelectedRun(null);
+                    setRunInspection(null);
+                    setInspectError("");
+                  }
+                }}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter") {
+                    e.preventDefault();
+                    void fetchEuxfelRuns(proposalInput, euxfelDataType);
+                  }
+                }}
+              />
+            </label>
             {euxfelProposals.length > 0 && (
               <Select
                 aria-label="Detected EuXFEL proposals"
@@ -1139,6 +1258,7 @@ function ServerFileDialogModal({
             )}
             <Select
               aria-label="EuXFEL data type"
+              className="server-file-euxfel-data-select"
               value={euxfelDataType}
               onChange={(e) => {
                 const rawVal = e.target.value;
@@ -1156,16 +1276,17 @@ function ServerFileDialogModal({
             </Select>
             <Button
               type="button"
+              className="server-file-icon-btn"
               aria-label="Refresh proposal runs"
               title="Refresh proposal runs"
               disabled={euxfelLoading || !proposalInput.trim()}
               onClick={() => void fetchEuxfelRuns(proposalInput, euxfelDataType)}
             >
-              <RefreshCw size={15} />
+              <RefreshCw size={14} />
             </Button>
             <Button
               type="button"
-              variant="primary"
+              className="server-file-open-latest"
               disabled={euxfelLoading || !proposalInput.trim()}
               title="Open the newest run in this proposal"
               onClick={() => {
@@ -1221,6 +1342,7 @@ function ServerFileDialogModal({
             {euxfelRunSearch && (
               <Button
                 type="button"
+                className="server-file-icon-btn"
                 aria-label="Clear run filter"
                 title="Clear run filter"
                 onClick={() => setEuxfelRunSearch("")}
@@ -1228,7 +1350,14 @@ function ServerFileDialogModal({
                 <X size={14} />
               </Button>
             )}
-            <div className="server-file-euxfel-det-filters" role="group" aria-label="Preferred detector to open">
+            <div
+              className="server-file-euxfel-det-filters"
+              role="group"
+              aria-label="Preferred detector to open"
+            >
+              <span className="server-file-det-prefix" aria-hidden="true">
+                Open:
+              </span>
               {(
                 [
                   ["auto", "Auto"],
@@ -1239,7 +1368,7 @@ function ServerFileDialogModal({
                 <Button
                   key={key}
                   type="button"
-                  variant={euxfelDetectorPref === key ? "primary" : undefined}
+                  className="server-file-det-pill"
                   aria-pressed={euxfelDetectorPref === key}
                   title={
                     key === "auto"
@@ -1269,13 +1398,18 @@ function ServerFileDialogModal({
 
           <div className="server-file-euxfel-body">
             <div className="server-file-main">
-              <div className="server-file-euxfel-columns">
+              <div
+                className={`server-file-euxfel-columns${!hasRunModified ? " no-modified" : ""}`}
+              >
                 <span>Run</span>
                 <span>Detectors</span>
                 <span className="server-file-col-right">Data</span>
-                <span className="server-file-col-right">Modified</span>
+                {hasRunModified && (
+                  <span className="server-file-col-right">Modified</span>
+                )}
               </div>
               <div
+                ref={euxfelListRef}
                 className="server-file-list"
                 role="listbox"
                 aria-label="EuXFEL runs"
@@ -1309,7 +1443,7 @@ function ServerFileDialogModal({
                         role="option"
                         aria-selected={selected}
                         tabIndex={0}
-                        className={`server-file-euxfel-row${selected ? " selected" : ""}`}
+                        className={`server-file-euxfel-row${selected ? " selected" : ""}${!hasRunModified ? " no-modified" : ""}`}
                         onClick={() => selectRunEntry(entry)}
                         onDoubleClick={() => {
                           setSelectedRun(entry);
@@ -1342,17 +1476,37 @@ function ServerFileDialogModal({
                           {entry.name}
                         </span>
                         <span
-                          className="server-file-euxfel-run-detectors"
+                          className={`server-file-euxfel-run-detectors${!entry.detectors || entry.detectors.length === 0 ? " is-unscanned" : ""}`}
                           title={(entry.detectors ?? []).join(", ")}
                         >
-                          {entry.detectors && entry.detectors.length > 0
-                            ? entry.detectors.join(" · ")
-                            : "—"}
+                          <span className="server-file-euxfel-det-text">
+                            {entry.detectors && entry.detectors.length > 0
+                              ? entry.detectors.join(" · ")
+                              : "—"}
+                          </span>
+                          {inspectedShotsByRun[entry.run]?.hasShots === true ? (
+                            <span className="server-file-inline-ppu is-shots">
+                              PPU
+                            </span>
+                          ) : inspectedShotsByRun[entry.run]?.hasShots ===
+                            false ? (
+                            <span className="server-file-inline-ppu is-dark">
+                              Dark
+                            </span>
+                          ) : null}
                         </span>
-                        <span className="server-file-row-date">{dataTag}</span>
-                        <span className="server-file-row-date">
-                          {formatModified(entry.modifiedMs ?? null)}
+                        <span className="server-file-row-data">
+                          <span
+                            className={`server-file-data-pill${entry.hasProc ? " has-proc" : ""}`}
+                          >
+                            {dataTag}
+                          </span>
                         </span>
+                        {hasRunModified && (
+                          <span className="server-file-row-date">
+                            {formatModified(entry.modifiedMs ?? null)}
+                          </span>
+                        )}
                       </div>
                     );
                   })
@@ -1374,15 +1528,21 @@ function ServerFileDialogModal({
                   {selectedRun ? `Detectors in ${selectedRun.name}` : "Detectors"}
                 </span>
                 {runInspection && (
-                  <span className="server-file-euxfel-inspector-meta">
-                    {runInspection.trainCount.toLocaleString("en-US")} trains
-                    {runInspection.hasShots === true
-                      ? runInspection.firstShotFrame != null
-                        ? ` · PPU from #${runInspection.firstShotFrame}`
-                        : " · PPU active"
-                      : runInspection.hasShots === false
-                        ? " · No PPU shots (dark)"
-                        : ""}
+                  <span className="server-file-euxfel-inspector-badges">
+                    <span className="server-file-euxfel-inspector-meta">
+                      {runInspection.trainCount.toLocaleString("en-US")} trains
+                    </span>
+                    {runInspection.hasShots === true ? (
+                      <span className="server-file-ppu-badge is-shots">
+                        {runInspection.firstShotFrame != null
+                          ? `PPU #${runInspection.firstShotFrame}+`
+                          : "PPU shots"}
+                      </span>
+                    ) : runInspection.hasShots === false ? (
+                      <span className="server-file-ppu-badge is-dark">
+                        Dark · 0 shots
+                      </span>
+                    ) : null}
                   </span>
                 )}
               </div>
@@ -1454,7 +1614,9 @@ function ServerFileDialogModal({
                                   <span className="server-file-euxfel-source-label">
                                     {src.label}
                                   </span>
-                                  <span className="server-file-euxfel-source-tag">
+                                  <span
+                                    className={`server-file-euxfel-source-tag${src.calibrated ? " is-proc" : ""}`}
+                                  >
                                     {src.calibrated ? "proc" : "raw"}
                                   </span>
                                 </div>
@@ -1571,7 +1733,9 @@ function ServerFileDialogModal({
                                     <span className="server-file-euxfel-source-label">
                                       {src.label}
                                     </span>
-                                    <span className="server-file-euxfel-source-tag">
+                                    <span
+                                      className={`server-file-euxfel-source-tag${src.calibrated ? " is-proc" : ""}`}
+                                    >
                                       {src.calibrated ? "proc" : "raw"}
                                     </span>
                                   </div>
@@ -1616,6 +1780,7 @@ function ServerFileDialogModal({
       <div className="server-file-toolbar">
         <Button
           type="button"
+          className="server-file-icon-btn"
           aria-label="Parent folder"
           title="Parent folder"
           disabled={!listing?.parent || loading}
@@ -1637,6 +1802,7 @@ function ServerFileDialogModal({
         />
         <Button
           type="button"
+          className="server-file-icon-btn"
           aria-label={isBookmarked ? "Remove bookmark" : "Bookmark this folder"}
           title={isBookmarked ? "Remove bookmark" : "Bookmark this folder"}
           disabled={!currentDir}
@@ -1650,6 +1816,7 @@ function ServerFileDialogModal({
         </Button>
         <Button
           type="button"
+          className="server-file-icon-btn"
           aria-label="New folder"
           title="New folder"
           disabled={!currentDir || loading}
@@ -1662,6 +1829,7 @@ function ServerFileDialogModal({
         </Button>
         <Button
           type="button"
+          className="server-file-icon-btn"
           aria-label="Upload files"
           title="Upload file(s) from your computer into this folder"
           disabled={!currentDir || loading || Boolean(busyMessage)}
@@ -1671,6 +1839,7 @@ function ServerFileDialogModal({
         </Button>
         <Button
           type="button"
+          className="server-file-icon-btn"
           aria-label="Download selected file"
           title="Download selected file to your computer"
           disabled={!selectedSingleFile}
@@ -1680,6 +1849,7 @@ function ServerFileDialogModal({
         </Button>
         <Button
           type="button"
+          className="server-file-icon-btn"
           aria-label="Refresh"
           title="Refresh"
           disabled={loading}
@@ -1736,6 +1906,7 @@ function ServerFileDialogModal({
         {searchQuery && (
           <Button
             type="button"
+            className="server-file-icon-btn"
             aria-label="Clear filter"
             title="Clear filter"
             onClick={() => setSearchQuery("")}
@@ -1845,6 +2016,7 @@ function ServerFileDialogModal({
           </div>
 
           <div
+            ref={filesListRef}
             className="server-file-list"
             role="listbox"
             aria-multiselectable={isMultiMode}
@@ -1945,6 +2117,8 @@ function ServerFileDialogModal({
           {tab === "files" && (
             <Button
               type="button"
+              className="server-file-hidden-toggle"
+              aria-pressed={showHidden}
               onClick={() => setShowHidden((prev) => !prev)}
             >
               {showHidden ? "Hide hidden" : "Show hidden"}

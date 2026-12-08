@@ -65,38 +65,54 @@ export function ConfigurationControls({
         setUseCombobox(false);
         return;
       }
-      const barWidth = bar.clientWidth;
-      if (barWidth <= 0) return;
-      const buttonsWidth = measure.scrollWidth;
+      const cs = getComputedStyle(bar);
+      const padX =
+        (parseFloat(cs.paddingLeft) || 0) + (parseFloat(cs.paddingRight) || 0);
+      const colGap = parseFloat(cs.columnGap) || 6;
+      const innerWidth = bar.clientWidth - padX;
+      if (innerWidth <= 0) return;
+      const buttonsWidth = Math.ceil(measure.getBoundingClientRect().width);
       if (buttonsWidth <= COMBOBOX_MIN_WIDTH) {
         setUseCombobox(false);
         return;
       }
-      let otherWidth = 36;
+      // Exclude .configuration-combination for 2-3 tabs or narrow viewports where
+      // combination wraps cleanly onto Row 2; include it for 4-6 tabs on wide
+      // desktops so 4-6 long labels collapse to a combobox instead of wrapping.
+      const includeCombo = labels.length >= 4 && innerWidth >= 1180;
+      let row1OtherWidth = 8;
       for (const child of Array.from(bar.children) as HTMLElement[]) {
         if (
           child === measure ||
-          child.classList.contains("configuration-selector")
+          child.classList.contains("configuration-selector") ||
+          (!includeCombo && child.classList.contains("configuration-combination"))
         ) {
           continue;
         }
-        otherWidth += child.getBoundingClientRect().width + 12;
+        row1OtherWidth += child.getBoundingClientRect().width + colGap;
       }
       const labelEl = bar.querySelector<HTMLElement>(
         ".configuration-selector-label",
       );
-      if (labelEl) otherWidth += labelEl.getBoundingClientRect().width + 8;
-      setUseCombobox(buttonsWidth + otherWidth > barWidth);
+      if (labelEl && labelEl.getBoundingClientRect().width > 0) {
+        row1OtherWidth += labelEl.getBoundingClientRect().width + 6;
+      }
+      setUseCombobox(buttonsWidth + row1OtherWidth > innerWidth);
     };
     update();
     if (typeof ResizeObserver === "undefined") return;
     const observer = new ResizeObserver(update);
     observer.observe(bar);
+    const comboEl = bar.querySelector<HTMLElement>(".configuration-combination");
+    if (comboEl) observer.observe(comboEl);
     return () => observer.disconnect();
   }, [
     labels.length,
     labels.join("\0"),
     state.configurationCount,
+    Boolean(state.combination),
+    Boolean(onToggleContributions),
+    state.combination?.reason,
     editing,
     confirmRemove,
   ]);
@@ -112,7 +128,7 @@ export function ConfigurationControls({
   return (
     <div
       ref={barRef}
-      className={`configuration-controls${wrapped ? " is-wrapped" : ""}`}
+      className={`configuration-controls${wrapped ? " is-wrapped" : ""}${editing || confirmRemove ? " is-confirming" : ""}`}
       role="group"
       aria-label="Project configurations"
     >
@@ -123,6 +139,11 @@ export function ConfigurationControls({
       >
         {labels.map((item, index) => (
           <span key={index} className="configuration-toggle-sample">
+            <span
+              className="configuration-dot"
+              data-slot={index % 6}
+              aria-hidden="true"
+            />
             {compactConfigLabel(item)}
           </span>
         ))}
@@ -141,7 +162,7 @@ export function ConfigurationControls({
           >
             {labels.map((item, index) => (
               <option key={index} value={index} title={item}>
-                {compactConfigLabel(item)}
+                {item}
               </option>
             ))}
           </Select>
@@ -165,7 +186,18 @@ export function ConfigurationControls({
                   onClick={() => {
                     if (!active) void action("select", { index });
                   }}
+                  onDoubleClick={() => {
+                    if (active && !selectorDisabled) {
+                      setName(item);
+                      setEditing(true);
+                    }
+                  }}
                 >
+                  <span
+                    className="configuration-dot"
+                    data-slot={index % 6}
+                    aria-hidden="true"
+                  />
                   <span className="configuration-toggle-text">
                     {compactConfigLabel(item)}
                   </span>
@@ -176,12 +208,18 @@ export function ConfigurationControls({
         )}
       </div>
 
-      <span className="configuration-divider" aria-hidden="true" />
-
-      <div className="configuration-actions">
+      <div
+        className={`configuration-actions${!editing && !confirmRemove ? " is-crud" : ""}`}
+      >
         {editing ? (
           <form
             className="configuration-inline-form"
+            onKeyDown={(e) => {
+              if (e.key === "Escape") {
+                e.preventDefault();
+                setEditing(false);
+              }
+            }}
             onSubmit={(e) => {
               e.preventDefault();
               if (name.trim()) void action("rename", { name: name.trim() });
@@ -193,12 +231,33 @@ export function ConfigurationControls({
               value={name}
               maxLength={250}
               onChange={(e) => setName(e.target.value)}
+              onFocus={(e) => {
+                e.currentTarget.setSelectionRange(
+                  0,
+                  e.currentTarget.value.length,
+                  "backward",
+                );
+              }}
+              onKeyDown={(e) => {
+                if (e.key === "Escape") {
+                  e.preventDefault();
+                  setEditing(false);
+                }
+              }}
               autoFocus
             />
-            <Button disabled={!ready || !name.trim()} type="submit">
+            <Button
+              className="configuration-apply-btn"
+              disabled={!ready || !name.trim()}
+              type="submit"
+            >
               Apply
             </Button>
-            <Button type="button" onClick={() => setEditing(false)}>
+            <Button
+              type="button"
+              variant="quiet"
+              onClick={() => setEditing(false)}
+            >
               Cancel
             </Button>
           </form>
@@ -207,11 +266,20 @@ export function ConfigurationControls({
             className="configuration-rename"
             role="group"
             aria-label={`Confirm removing ${label}`}
+            onKeyDown={(e) => {
+              if (e.key === "Escape") {
+                e.preventDefault();
+                setConfirmRemove(false);
+              }
+            }}
           >
-            <span className="muted">Remove “{label}”?</span>
+            <span className="configuration-remove-prompt">
+              Remove “{compactConfigLabel(label)}”?
+            </span>
             <Button
               type="button"
-              variant="primary"
+              className="configuration-confirm-remove"
+              title={`Remove configuration “${label}”`}
               disabled={!ready || labels.length < 2}
               onClick={() => {
                 setConfirmRemove(false);
@@ -222,6 +290,8 @@ export function ConfigurationControls({
             </Button>
             <Button
               type="button"
+              variant="quiet"
+              autoFocus
               disabled={!ready}
               onClick={() => setConfirmRemove(false)}
             >
@@ -237,7 +307,7 @@ export function ConfigurationControls({
               onClick={() => action("add")}
               title="Add configuration (starts with current processed image and calibration, default settings)"
             >
-              <Plus size={16} />
+              <Plus size={14} />
             </Button>
             <Button
               className="configuration-action-icon"
@@ -246,7 +316,7 @@ export function ConfigurationControls({
               onClick={() => action("duplicate")}
               title="Duplicate configuration (copies masks and processing settings)"
             >
-              <Copy size={15} />
+              <Copy size={13} />
             </Button>
             <Button
               className="configuration-action-icon"
@@ -256,18 +326,18 @@ export function ConfigurationControls({
                 setName(label);
                 setEditing(true);
               }}
-              title="Rename configuration"
+              title="Rename configuration (or double-click active tab)"
             >
-              <Pencil size={15} />
+              <Pencil size={13} />
             </Button>
             <Button
-              className="configuration-action-icon"
+              className="configuration-action-icon configuration-action-remove"
               aria-label="Remove"
               disabled={!ready || labels.length < 2}
               onClick={() => setConfirmRemove(true)}
               title="Remove the selected configuration"
             >
-              <Trash2 size={15} />
+              <Trash2 size={13} />
             </Button>
           </>
         )}

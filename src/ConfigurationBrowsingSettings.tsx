@@ -62,7 +62,7 @@ function NumberPreview({
   label: string;
 }) {
   const parts = [...text.matchAll(/\d+/g)];
-  const selected = position > 0 ? parts.at(-position) : undefined;
+  const selected = position > 0 ? parts.at(-position) : parts.at(-1);
   const start = selected?.index ?? 0,
     end = start + (selected?.[0].length ?? 0);
   const before = text.slice(0, start);

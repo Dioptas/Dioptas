@@ -1,4 +1,46 @@
 /* Quiet material and broad tonal variation on the application chrome. */
+:root {
+  --bar-well: #14171b;
+  --bar-well-border: rgb(202 210 218 / 13%);
+  --bar-well-divider: rgb(202 210 218 / 10%);
+  --bar-pill-idle: #262a30;
+  --bar-pill-hover: #30363e;
+  --bar-pill-active: #343a42;
+  --bar-pill-active-hover: #3c434c;
+  --bar-pill-active-edge: rgb(230 235 240 / 16%);
+  --bar-text-strong: #f3f5f7;
+  --bar-popover-bg: #181c22;
+  --bar-popover-border: rgb(202 210 218 / 20%);
+  --bar-popover-field: #101317;
+  --bar-popover-field-border: rgb(202 210 218 / 18%);
+  --bar-popover-shadow:
+    0 16px 40px rgb(0 0 0 / 62%),
+    0 0 0 1px rgb(0 0 0 / 45%);
+  --bar-teal-tint: rgb(121 180 170 / 16%);
+  --bar-teal-tint-hover: rgb(121 180 170 / 24%);
+  --bar-teal-border: rgb(121 180 170 / 48%);
+  --bar-teal-text: #dff3ef;
+  --bar-teal-solid: #63aba0;
+  --bar-teal-solid-hover: #74bcb1;
+  --bar-success-tint: rgb(127 229 178 / 13%);
+  --bar-success-tint-hover: rgb(127 229 178 / 20%);
+  --bar-success-border: rgb(127 229 178 / 38%);
+  --bar-success-text: #dff8eb;
+  --bar-warning-tint: rgb(255 184 77 / 14%);
+  --bar-warning-tint-hover: rgb(255 184 77 / 21%);
+  --bar-warning-border: rgb(255 184 77 / 40%);
+  --bar-warning-text: #ffe7c2;
+  --bar-danger-fill: rgb(255 107 122 / 16%);
+  --bar-danger-hover: rgb(255 107 122 / 25%);
+  --bar-danger-border: rgb(255 179 185 / 40%);
+  /* Match Dioptas 1D detector contribution plot palette so tabs act as a live legend */
+  --cfg-dot-0: #5bc0eb;
+  --cfg-dot-1: #f09d51;
+  --cfg-dot-2: #a395e8;
+  --cfg-dot-3: #e08294;
+  --cfg-dot-4: #76c893;
+  --cfg-dot-5: #6bb8d6;
+}
 .app {
   --surface-grain: url("./assets/surface-grain.svg");
   background: var(--ui-workspace);
@@ -40,9 +82,20 @@
   box-shadow: -6px 0 18px rgb(0 0 0 / 8%);
 }
 .app .task-navigation,
-.app .app-status {
+.app .app-status,
+.app .euxfel-run-bar,
+.app .configuration-toolbar,
+.app .configuration-controls {
   background-color: var(--ui-panel);
   background-image: var(--surface-grain);
+}
+.app .configuration-toolbar .configuration-controls {
+  background: transparent;
+}
+.app .euxfel-run-bar,
+.app .configuration-toolbar,
+.app .workspace-stage > .configuration-controls {
+  border-bottom-color: rgb(202 210 218 / 9%);
 }
 .app .task-navigation {
   border-top-color: rgb(202 210 218 / 9%);

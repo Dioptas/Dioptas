@@ -1,26 +1,68 @@
-.configuration-navigation,
-.configuration-navigation-group {
-  display: flex;
+.configuration-navigation {
+  display: inline-flex;
   align-items: center;
   flex-wrap: nowrap;
-  gap: 4px;
+  gap: 5px;
   min-width: 0;
 }
-.configuration-navigation {
-  gap: 10px;
+.configuration-navigation-group {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: nowrap;
+  gap: 0;
+  height: 28px;
+  padding: 0;
+  background: var(--bar-well);
+  border: 1px solid var(--bar-well-border);
+  border-radius: 6px;
+  overflow: hidden;
+  box-sizing: border-box;
+  min-width: 0;
 }
-.configuration-navigation-group > span {
+.configuration-navigation-tag {
+  display: inline-flex;
+  align-items: center;
+  height: 26px;
+  padding: 0 7px;
   color: var(--ui-muted);
+  font-size: var(--text-meta);
   font-weight: 500;
-  margin-right: 2px;
+  line-height: 1;
+  user-select: none;
+  white-space: nowrap;
 }
-.configuration-navigation-group > button {
-  padding: 0 5px;
-  min-width: 28px;
-  height: 30px;
+.configuration-navigation-group > button,
+.configuration-controls .configuration-navigation-group > button {
+  padding: 0;
+  width: 23px;
+  min-width: 23px;
+  height: 26px;
+  min-height: 26px;
+  border: 0;
+  border-radius: 0;
+  border-left: 1px solid var(--bar-well-divider);
+  --button-fill: transparent;
+  --button-edge: transparent;
+  color: var(--ui-muted);
   display: inline-flex;
   align-items: center;
   justify-content: center;
+}
+.configuration-navigation-group > button:disabled,
+.configuration-controls .configuration-navigation-group > button:disabled {
+  opacity: 1;
+  color: rgb(166 177 188 / 30%);
+}
+.configuration-navigation-group > button:focus-visible {
+  outline-offset: -2px;
+}
+.configuration-navigation-group > button:not(:disabled):hover,
+.configuration-controls
+  .configuration-navigation-group
+  > button:not(:disabled):hover {
+  --button-fill: rgb(255 255 255 / 7%);
+  --button-edge: transparent;
+  color: var(--bar-text-strong);
 }
 /* Scientific browsing preferences share Settings' surfaces and typography. */
 .configuration-browsing-settings {
@@ -76,11 +118,11 @@
   font-size: var(--text-body);
 }
 .configuration-browsing-rule h4 svg {
-  color: var(--accent);
+  color: var(--teal);
 }
 .configuration-browsing-fields {
   display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
+  grid-template-columns: repeat(2, minmax(0, 144px));
   gap: 12px;
 }
 .configuration-browsing-fields label {
@@ -116,13 +158,15 @@
   color: var(--ui-text);
 }
 .configuration-number-preview mark {
-  color: var(--accent);
-  background: #ff95001c;
-  padding: 2px 3px;
+  color: var(--bar-teal-text);
+  background: var(--bar-teal-tint);
+  border: 1px solid var(--bar-teal-border);
+  padding: 1px 4px;
+  margin-inline: 1px;
   border-radius: 3px;
 }
 .configuration-number-preview .configuration-number-missing {
-  color: var(--accent);
+  color: var(--ui-warning);
 }
 .configuration-browsing-settings .configuration-browsing-detail {
   font-size: var(--text-meta);

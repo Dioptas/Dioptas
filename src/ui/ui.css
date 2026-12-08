@@ -871,8 +871,10 @@ dialog:is(
   )::backdrop {
   background: transparent;
 }
-.app button.primary:disabled {
+:is(.app, [data-ui-dialog], .ui-dialog) button.primary:disabled {
   --button-fill: #353a40;
+  background: var(--button-fill);
+  border-color: transparent;
   color: #a6b1bc;
   opacity: 0.7;
 }

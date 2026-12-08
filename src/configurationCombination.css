@@ -2,17 +2,17 @@
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  gap: 7px;
-  padding: 7px 10px;
+  gap: 5px;
+  padding: 5px 10px;
   border-bottom: 1px solid var(--border);
-  background: #202225;
+  background: var(--ui-panel);
   flex: 0 0 auto;
   min-width: 0;
 }
 .configuration-combination label {
-  display: flex;
+  display: inline-flex;
   align-items: center;
-  gap: 7px;
+  gap: 4px;
   margin: 0;
 }
 .configuration-combination .configuration-choice {
@@ -23,26 +23,189 @@
   min-width: 85px;
   max-width: 260px;
   width: 23vw;
+  height: 28px;
+  min-height: 28px;
+  padding-top: 0;
+  padding-bottom: 0;
 }
-.configuration-factor input {
-  width: 78px;
-  min-width: 0;
+.configuration-factor,
+.configuration-edge-trim,
+.configuration-controls .configuration-factor,
+.configuration-controls .configuration-edge-trim {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 28px;
+  padding: 0 7px;
+  background: var(--bar-well);
+  border: 1px solid var(--bar-well-border);
+  border-radius: 6px;
+  box-sizing: border-box;
+  transition: border-color 0.12s ease;
 }
-.configuration-combination button {
-  min-height: 30px;
+.configuration-factor:focus-within,
+.configuration-edge-trim:focus-within {
+  border-color: var(--ui-focus);
+  outline: 1px solid var(--ui-focus);
+  outline-offset: -1px;
+}
+.configuration-factor:has(input:disabled),
+.configuration-edge-trim:has(input:disabled) {
+  opacity: 0.55;
+}
+.configuration-field-tag {
+  color: var(--ui-muted);
+  font-size: var(--text-meta);
+  font-weight: 500;
+  line-height: 22px;
+  user-select: none;
   white-space: nowrap;
 }
+.configuration-factor input,
+.configuration-controls .configuration-factor input,
+.configuration-edge-trim input,
+.configuration-controls .configuration-edge-trim input {
+  height: 22px;
+  min-height: 22px;
+  line-height: 22px;
+  padding: 0 2px;
+  background: transparent;
+  border-color: transparent;
+  box-shadow: none;
+  color: var(--bar-text-strong);
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+  text-align: right;
+}
+/* Override ui.css (0,5,1) disabled field rule so inner inputs never flash gray boxes */
+.app .configuration-combination .configuration-factor input.ui-input:disabled:not([type="checkbox"]),
+.app .configuration-combination .configuration-edge-trim input.ui-input:disabled:not([type="checkbox"]),
+.configuration-combination .configuration-factor input.ui-input:disabled:not([type="checkbox"]),
+.configuration-combination .configuration-edge-trim input.ui-input:disabled:not([type="checkbox"]) {
+  background: transparent;
+  border-color: transparent;
+  border-style: solid;
+}
+.configuration-combination .configuration-factor input:enabled:not([readonly]):not(:focus-visible):not([aria-invalid="true"]):hover,
+.configuration-combination .configuration-edge-trim input:enabled:not([readonly]):not(:focus-visible):not([aria-invalid="true"]):hover,
+.configuration-combination .configuration-factor input:not([type="checkbox"]):not([type="radio"]):focus-visible,
+.configuration-combination .configuration-edge-trim input:not([type="checkbox"]):not([type="radio"]):focus-visible {
+  border-color: transparent;
+  outline: none;
+}
+.configuration-factor input,
+.configuration-controls .configuration-factor input {
+  min-width: 2.4ch;
+  max-width: 7.4ch;
+}
+.configuration-edge-trim input,
+.configuration-controls .configuration-edge-trim input {
+  min-width: 2ch;
+  max-width: 4.5ch;
+}
+.configuration-edge-unit {
+  color: var(--ui-muted);
+  font-size: var(--text-meta);
+  line-height: 22px;
+  user-select: none;
+}
+.configuration-combination button {
+  height: 28px;
+  min-height: 28px;
+  padding: 0 8px;
+  white-space: nowrap;
+  --button-fill: var(--bar-pill-idle);
+  --button-edge: var(--bar-well-border);
+  color: var(--ui-text);
+  font-weight: 500;
+}
+.configuration-combination button:not(:disabled):hover {
+  --button-fill: var(--bar-pill-hover);
+  --button-edge: var(--bar-pill-active-edge);
+  color: var(--bar-text-strong);
+}
+/* Unified active feature-toggle material across Auto match, Combine patterns, Eye, and Combined cake */
 .configuration-combination button[aria-pressed="true"] {
-  color: var(--accent);
-  border-color: var(--accent);
+  --button-fill: var(--bar-teal-tint);
+  --button-edge: var(--bar-teal-border);
+  color: var(--bar-teal-text);
+  font-weight: 500;
+  box-shadow: none;
+}
+.configuration-combination button[aria-pressed="true"]:not(:disabled):hover {
+  --button-fill: var(--bar-teal-tint-hover);
+  --button-edge: var(--bar-teal-border);
+}
+.configuration-combination button[aria-pressed="true"]:not(:disabled) svg {
+  color: var(--teal);
+}
+/* True outer capsules for joined Pattern & Match groups so seams never fade or split */
+.configuration-pattern-group,
+.configuration-match-group {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  height: 28px;
+  background: var(--bar-pill-idle);
+  border: 1px solid var(--bar-well-border);
+  border-radius: 6px;
+  overflow: hidden;
+  box-sizing: border-box;
+}
+.configuration-pattern-group:has(> .configuration-combine-btn[aria-pressed="true"]),
+.configuration-match-group.is-auto-active {
+  border-color: var(--bar-teal-border);
+}
+.configuration-match-group.has-match-warning.is-auto-active {
+  border-color: var(--bar-warning-border);
+}
+.configuration-pattern-group > button,
+.configuration-match-group > button {
+  height: 26px;
+  min-height: 26px;
+  border: 0;
+  border-radius: 0;
+  box-shadow: none;
+}
+.configuration-pattern-group > button:focus-visible,
+.configuration-match-group > button:focus-visible {
+  outline-offset: -2px;
+}
+.configuration-pattern-group > button + button,
+.configuration-match-group > button + button {
+  border-left: 1px solid var(--bar-well-divider);
+}
+.configuration-pattern-group:has(> .configuration-combine-btn[aria-pressed="true"]) > button + button,
+.configuration-match-group.is-auto-active > button + button {
+  border-left-color: rgb(121 180 170 / 28%);
+}
+.configuration-pattern-group > button:disabled,
+.configuration-match-group > button:disabled {
+  opacity: 1;
+  color: rgb(166 177 188 / 34%);
+}
+.configuration-match-group > button:disabled .configuration-match-dot {
+  opacity: 0.4;
 }
 .configuration-combination .configuration-save {
-  padding: 5px 8px;
+  width: 26px;
+  min-width: 26px;
+  padding: 0;
 }
 .configuration-reason {
-  color: #c0c4c9;
-  font-size: var(--text-small);
-  width: 100%;
+  display: inline-flex;
+  align-items: center;
+  height: 24px;
+  max-width: 210px;
+  padding: 0 8px;
+  border-radius: 5px;
+  background: var(--bar-warning-tint);
+  border: 1px solid var(--bar-warning-border);
+  color: var(--ui-warning);
+  font-size: var(--text-meta);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 .workspace-stage:has(> .configuration-combination) {
   flex-direction: column;
@@ -54,7 +217,7 @@
   flex: 0 0 auto;
   align-items: center;
   border-bottom: 1px solid var(--border);
-  background: #202225;
+  background: var(--ui-panel);
 }
 .configuration-toolbar .configuration-controls {
   flex: 1 1 auto;
@@ -69,88 +232,73 @@
   border: 0;
   background: transparent;
   justify-content: flex-start;
-  gap: 6px;
+  gap: 5px;
 }
 .configuration-controls.is-wrapped .configuration-combination {
   margin-left: 0;
-}
-.configuration-controls .configuration-factor {
-  color: var(--ui-muted);
-  font-weight: 500;
-}
-.configuration-controls .configuration-factor input {
-  width: 72px;
-  color: var(--ui-text);
-  font-weight: 400;
-}
-.configuration-edge-trim {
-  color: var(--ui-muted);
-  font-weight: 500;
-  gap: 4px !important;
-}
-.configuration-edge-trim input,
-.configuration-controls .configuration-edge-trim input {
-  width: 48px;
-  min-width: 0;
-  color: var(--ui-text);
-  font-weight: 400;
-  text-align: right;
-}
-.configuration-edge-unit {
-  color: var(--ui-muted);
-  font-size: var(--text-small);
-}
-.configuration-match-group {
-  position: relative;
-  display: inline-flex;
-  align-items: stretch;
 }
 .configuration-match-btn {
   display: inline-flex;
   align-items: center;
   gap: 5px;
-  border-top-right-radius: 0;
-  border-bottom-right-radius: 0;
-  padding-right: 8px;
+  padding: 0 8px !important;
 }
-.configuration-match-btn[aria-pressed="true"] {
-  background: rgba(56, 189, 248, 0.14);
+.configuration-match-group.is-auto-active
+  .configuration-match-chevron:not(:disabled) {
+  --button-fill: var(--bar-teal-tint);
+  color: var(--bar-teal-text);
 }
-.configuration-match-group.is-auto-active .configuration-match-chevron {
-  border-color: var(--accent);
-  color: var(--accent);
+.configuration-match-group.is-auto-active .configuration-match-chevron:not(:disabled):hover {
+  --button-fill: var(--bar-teal-tint-hover);
+}
+.configuration-match-group.has-match-warning .configuration-match-btn[aria-pressed="true"],
+.configuration-match-group.has-match-warning.is-auto-active .configuration-match-chevron {
+  --button-fill: var(--bar-warning-tint);
+  color: var(--bar-warning-text);
+}
+.configuration-match-group.has-match-warning .configuration-match-btn[aria-pressed="true"] svg {
+  color: var(--ui-warning);
 }
 .configuration-match-dot {
   width: 6px;
   height: 6px;
   border-radius: 50%;
-  background: var(--accent);
-  box-shadow: 0 0 6px var(--accent);
-  flex: 0 0 auto;
+  background: rgb(166 177 188 / 38%);
+  flex: 0 0 6px;
+  transition:
+    background-color 0.12s ease,
+    box-shadow 0.12s ease;
 }
-.configuration-match-group.has-match-warning .configuration-match-dot {
-  background: #f59e0b;
-  box-shadow: 0 0 6px #f59e0b;
+.configuration-match-btn[aria-pressed="true"] .configuration-match-dot {
+  background: var(--teal);
+  box-shadow: 0 0 6px rgb(121 180 170 / 65%);
+}
+.configuration-match-group.has-match-warning .configuration-match-btn[aria-pressed="true"] .configuration-match-dot {
+  background: var(--ui-warning);
+  box-shadow: 0 0 6px rgb(255 184 77 / 65%);
 }
 .configuration-match-chevron {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  border-top-left-radius: 0;
-  border-bottom-left-radius: 0;
-  border-left: 0;
-  padding: 0 5px;
-  min-width: 24px;
+  padding: 0 5px !important;
+  min-width: 22px;
 }
 .configuration-match-menu {
   position: fixed;
   z-index: 60;
-  width: 310px;
+  width: 316px;
   max-width: calc(100vw - 16px);
-  padding: 6px;
+  max-height: calc(100dvh - 20px);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  padding: 7px 8px;
   display: flex;
   flex-direction: column;
   gap: 3px;
+  background: var(--bar-popover-bg);
+  border-color: var(--bar-popover-border);
+  box-shadow: var(--bar-popover-shadow);
 }
 .configuration-match-options {
   display: flex;
@@ -161,80 +309,106 @@
   font-size: 11px;
   font-weight: 600;
   text-transform: uppercase;
-  letter-spacing: 0.04em;
+  letter-spacing: 0.05em;
   color: var(--ui-muted);
-  padding: 3px 6px 4px;
+  padding: 2px 6px 3px;
 }
 .configuration-match-menu .configuration-match-option {
   display: flex;
   flex-direction: column;
-  align-items: flex-start;
+  align-items: stretch;
   gap: 1px;
   width: 100%;
   height: auto;
   min-height: auto;
-  padding: 6px 8px;
+  padding: 5px 8px;
   border: 1px solid transparent;
-  border-radius: 4px;
+  border-radius: 5px;
   background: transparent;
   color: var(--ui-text);
   text-align: left;
   cursor: pointer;
   white-space: normal;
+  box-shadow: none;
 }
-.configuration-match-option:hover {
-  background: rgba(255, 255, 255, 0.06);
+.configuration-match-menu .configuration-match-option:not(:disabled):hover {
+  --button-fill: rgb(255 255 255 / 5%);
+  background: rgb(255 255 255 / 5%);
 }
-.configuration-match-option.is-active {
-  border-color: var(--accent);
-  background: rgba(56, 189, 248, 0.12);
+.configuration-match-menu .configuration-match-option.is-active {
+  --button-fill: var(--bar-teal-tint);
+  border-color: var(--bar-teal-border);
+  background: var(--bar-teal-tint);
 }
 .configuration-match-option-title {
-  font-size: 12px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: var(--text-meta);
   font-weight: 600;
 }
 .configuration-match-option.is-active .configuration-match-option-title {
-  color: var(--accent);
+  color: var(--bar-teal-text);
+}
+.configuration-match-radio-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  border: 1px solid rgb(166 177 188 / 45%);
+  background: transparent;
+  flex: 0 0 8px;
+}
+.configuration-match-option.is-active .configuration-match-radio-dot {
+  border-color: var(--teal);
+  background: var(--teal);
+  box-shadow: 0 0 5px rgb(121 180 170 / 60%);
 }
 .configuration-match-option-desc {
-  font-size: 11px;
+  font-size: 11.5px;
   color: var(--ui-muted);
   line-height: 1.25;
 }
 .configuration-match-divider {
   height: 1px;
   background: var(--border);
-  margin: 4px 2px;
+  margin: 3px 2px;
 }
 .configuration-match-ref {
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 8px;
-  padding: 3px 6px;
-  font-size: 12px;
+  padding: 2px 6px;
+  font-size: var(--text-meta);
   color: var(--ui-muted);
 }
 .configuration-match-ref select {
   flex: 1 1 auto;
   min-width: 0;
-  max-width: 190px;
+  max-width: 198px;
+  height: 28px;
+  min-height: 28px;
+  padding: 0 26px 0 8px;
+  background-color: var(--bar-popover-field);
+  border-color: var(--bar-popover-field-border);
 }
 .configuration-match-status {
-  padding: 2px 6px;
-  font-size: 11px;
+  padding: 1px 6px;
+  font-size: 11.5px;
   color: var(--ui-muted);
   line-height: 1.3;
 }
 .configuration-match-summary {
-  padding: 4px 6px 2px;
-  font-size: 11px;
-  color: #9dd6f7;
+  padding: 3px 6px 2px;
+  font-size: 11.5px;
+  color: var(--teal);
+  font-variant-numeric: tabular-nums;
   line-height: 1.3;
 }
 .configuration-match-warning {
-  padding: 4px 6px 2px;
-  font-size: 11px;
-  color: #fbbf24;
+  padding: 3px 6px 2px;
+  font-size: 11.5px;
+  color: var(--ui-warning);
   line-height: 1.3;
 }

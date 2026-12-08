@@ -42,14 +42,16 @@ export function ConfigurationNavigationControls({
           role="group"
           aria-label={`Browse configuration ${target}s`}
         >
-          <span>{target === "file" ? "File" : "Folder"}</span>
+          <span className="configuration-navigation-tag">
+            {target === "file" ? "File" : "Folder"}
+          </span>
           <Button
             aria-label={`Previous ${target}s in ${scope}`}
             title={`Previous ${target} in ${scope}`}
             disabled={!ready}
             onClick={() => navigate(target, -1)}
           >
-            <ChevronLeft size={16} />
+            <ChevronLeft size={14} />
           </Button>
           <Button
             aria-label={`Next ${target}s in ${scope}`}
@@ -57,7 +59,7 @@ export function ConfigurationNavigationControls({
             disabled={!ready}
             onClick={() => navigate(target, 1)}
           >
-            <ChevronRight size={16} />
+            <ChevronRight size={14} />
           </Button>
         </div>
       ))}

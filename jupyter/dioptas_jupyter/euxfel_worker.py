@@ -1472,16 +1472,38 @@ def _discover_proposals(
     }
 
 
-def _scan_run_dir_filenames(run_dir: Path) -> dict[str, Any]:
-    """Fast filename-only scan of a live GPFS run directory (zero per-file stat())."""
+_RUN_DIR_SCAN_CACHE: OrderedDict[str, tuple[int, dict[str, Any]]] = OrderedDict()
+_RUN_DIR_SCAN_CACHE_MAX = 8192
+_RUN_DIR_SCAN_SETTLE_S = 2.0
+
+
+def _scan_run_dir_filenames(
+    run_dir: Path, known_mtime_ns: int | None = None
+) -> dict[str, Any]:
+    """Fast filename-only scan of a live GPFS run directory (zero per-file stat()), cached by mtime_ns."""
+    dir_key = str(run_dir)
+    mtime_ns = known_mtime_ns
+    dir_mtime: float | None = None
+    if mtime_ns is None:
+        try:
+            st = run_dir.stat()
+            mtime_ns = st.st_mtime_ns
+            dir_mtime = st.st_mtime
+        except OSError:
+            pass
+    else:
+        dir_mtime = mtime_ns / 1_000_000_000.0
+
+    if mtime_ns is not None:
+        cached = _RUN_DIR_SCAN_CACHE.get(dir_key)
+        if cached is not None and cached[0] == mtime_ns:
+            _RUN_DIR_SCAN_CACHE.move_to_end(dir_key)
+            return cached[1]
+
     h5_count = 0
     varex_units: set[str] = set()
     jf_units: set[str] = set()
-    dir_mtime: float | None = None
-    try:
-        dir_mtime = run_dir.stat().st_mtime
-    except OSError:
-        pass
+    scan_ok = False
     try:
         with os.scandir(run_dir) as it:
             for entry in it:
@@ -1498,14 +1520,23 @@ def _scan_run_dir_filenames(run_dir: Path) -> dict[str, Any]:
                         agg.startswith("JF") and "CTRL" not in agg
                     ):
                         jf_units.add(agg)
+        scan_ok = True
     except OSError:
         pass
-    return {
+    result = {
         "h5Count": h5_count,
         "newestMtime": dir_mtime,
-        "varexUnits": varex_units,
-        "jfUnits": jf_units,
+        "varexUnits": frozenset(varex_units),
+        "jfUnits": frozenset(jf_units),
     }
+    settled = dir_mtime is not None and (time.time() - dir_mtime) >= _RUN_DIR_SCAN_SETTLE_S
+    if scan_ok and mtime_ns is not None and h5_count > 0 and settled:
+        if dir_key in _RUN_DIR_SCAN_CACHE:
+            _RUN_DIR_SCAN_CACHE.move_to_end(dir_key)
+        elif len(_RUN_DIR_SCAN_CACHE) >= _RUN_DIR_SCAN_CACHE_MAX:
+            _RUN_DIR_SCAN_CACHE.popitem(last=False)
+        _RUN_DIR_SCAN_CACHE[dir_key] = (mtime_ns, result)
+    return result
 
 
 def _list_runs_in_dir(data_dir: Path) -> list[dict[str, Any]]:
@@ -1577,7 +1608,12 @@ def _list_runs_in_dir(data_dir: Path) -> list[dict[str, Any]]:
     return runs
 
 
-def _list_proposal_runs(prop_dir: Path, data_type: str = "all") -> list[dict[str, Any]]:
+def _list_proposal_runs(
+    prop_dir: Path,
+    data_type: str = "all",
+    scan_budget_s: float = 1.5,
+    min_guaranteed: int = 200,
+) -> list[dict[str, Any]]:
     """List runs in a proposal across raw and/or proc with fast detector tags.
 
     Avoids per-file `stat()` syscalls and never descends into archived `/pnfs/`
@@ -1601,7 +1637,8 @@ def _list_proposal_runs(prop_dir: Path, data_type: str = "all") -> list[dict[str
                         continue
                     if not raw_archived and not entry.is_dir():
                         continue
-                    raw_paths[int(m.group(1))] = Path(entry.path)
+                    num = int(m.group(1))
+                    raw_paths[num] = Path(entry.path)
         except OSError:
             pass
 
@@ -1614,7 +1651,8 @@ def _list_proposal_runs(prop_dir: Path, data_type: str = "all") -> list[dict[str
                         continue
                     if not proc_archived and not entry.is_dir():
                         continue
-                    proc_paths[int(m.group(1))] = Path(entry.path)
+                    num = int(m.group(1))
+                    proc_paths[num] = Path(entry.path)
         except OSError:
             pass
 
@@ -1625,34 +1663,42 @@ def _list_proposal_runs(prop_dir: Path, data_type: str = "all") -> list[dict[str
     else:
         run_nums = sorted(set(raw_paths.keys()) | set(proc_paths.keys()))
 
-    # Only scan inner .h5 filenames for the newest 150 live GPFS runs so large
-    # multi-hundred-run proposals stay instantaneous.
-    scan_cutoff = run_nums[-150] if len(run_nums) > 150 else -1
+    scan_deadline = time.monotonic() + max(0.0, scan_budget_s)
+    min_guaranteed_cutoff = (
+        run_nums[-min_guaranteed] if min_guaranteed > 0 and len(run_nums) > min_guaranteed else -1
+    )
+    scanned_raw: dict[int, dict[str, Any]] = {}
+    scanned_proc: dict[int, dict[str, Any]] = {}
+    for num in reversed(run_nums):
+        within_budget = (
+            (min_guaranteed > 0 and num >= min_guaranteed_cutoff)
+            or (scan_budget_s > 0 and time.monotonic() < scan_deadline)
+        )
+        if not within_budget:
+            continue
+        r_p = raw_paths.get(num)
+        if r_p is not None and not raw_archived:
+            scanned_raw[num] = _scan_run_dir_filenames(r_p)
+        p_p = proc_paths.get(num)
+        if p_p is not None and not proc_archived:
+            scanned_proc[num] = _scan_run_dir_filenames(p_p)
 
     runs: list[dict[str, Any]] = []
     for num in run_nums:
         r_path = raw_paths.get(num)
         p_path = proc_paths.get(num)
-        should_scan = num >= scan_cutoff
-
-        r_meta = (
-            _scan_run_dir_filenames(r_path)
-            if (r_path is not None and not raw_archived and should_scan)
-            else None
-        )
-        p_meta = (
-            _scan_run_dir_filenames(p_path)
-            if (p_path is not None and not proc_archived and should_scan)
-            else None
-        )
+        r_meta = scanned_raw.get(num)
+        p_meta = scanned_proc.get(num)
+        r_scanned = r_meta is not None
+        p_scanned = p_meta is not None
 
         has_raw = bool(
             r_path is not None
-            and (raw_archived or not should_scan or (r_meta and r_meta["h5Count"] > 0))
+            and (raw_archived or not r_scanned or (r_meta and r_meta["h5Count"] > 0))
         )
         has_proc = bool(
             p_path is not None
-            and (proc_archived or not should_scan or (p_meta and p_meta["h5Count"] > 0))
+            and (proc_archived or not p_scanned or (p_meta and p_meta["h5Count"] > 0))
         )
 
         mtimes = [
@@ -2708,6 +2754,7 @@ class EuxfelSession:
         self._disk_cache.clear()
         self._sibling_runs_cache = None
         self._inspect_cache = None
+        _RUN_DIR_SCAN_CACHE.clear()
         self._last_cache_hit = False
         return {"ok": True, "cache": self._cache_stats(hit=False)}
 
@@ -6340,7 +6387,9 @@ class EuxfelSession:
             prop_dir = self.proposal_dir or _find_proposal_dir(self.proposal)
             if prop_dir is not None:
                 self.proposal_dir = prop_dir
-                runs = _list_proposal_runs(prop_dir, latest_data_type)
+                runs = _list_proposal_runs(
+                    prop_dir, latest_data_type, scan_budget_s=0.0, min_guaranteed=1
+                )
                 self._store_sibling_runs_cache(prop_dir, latest_data_type, runs)
 
         if not runs:
