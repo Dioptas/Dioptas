@@ -227,9 +227,9 @@
 }
 .calibration-section-tabs button {
   flex: 1;
-  min-height: 32px;
+  min-height: 34px;
   padding: 5px 6px;
-  font-size: var(--text-body);
+  font-size: var(--text-small);
   border-radius: 4px 4px 0 0;
 }
 .calibration-section-tabs button[aria-selected="true"] {
@@ -256,8 +256,9 @@
   margin: 5px 0 8px;
 }
 .calibration-task-panel .geometry-tabs button {
-  min-height: 30px;
+  min-height: 34px;
   padding: 4px;
+  font-size: var(--text-small);
 }
 .calibration-task-panel .geometry-editor .geometry-field {
   margin: 3px 0;
@@ -349,8 +350,9 @@
   align-items: center;
 }
 .calibration-task-panel .peak-table-headers input[type="checkbox"] {
-  width: 17px;
-  height: 17px;
+  width: var(--ui-checkbox-size);
+  height: var(--ui-checkbox-size);
+  min-height: var(--ui-checkbox-size);
   margin: 0;
 }
 .clear-peaks-dialog {

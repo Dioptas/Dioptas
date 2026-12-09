@@ -30,14 +30,14 @@
 }
 .integration-controls .integration-file-order select {
   width: 80px;
-  height: 30px;
-  min-height: 30px;
+  height: var(--ui-control-height);
+  min-height: var(--ui-control-height);
   padding-block: 3px;
   padding-left: 7px;
 }
 .integration-controls .integration-file-controls button {
-  min-height: 30px;
-  height: 30px;
+  min-height: var(--ui-control-height);
+  height: var(--ui-control-height);
   padding: 3px 9px;
   white-space: nowrap;
 }
@@ -65,8 +65,8 @@
 .integration-controls .integration-file-controls .integration-browse-arrow {
   width: 32px;
   min-width: 32px;
-  height: 30px;
-  min-height: 30px;
+  height: var(--ui-control-height);
+  min-height: var(--ui-control-height);
   padding: 0;
   flex: 0 0 32px;
 }
@@ -74,13 +74,13 @@
   display: flex;
   align-items: center;
   gap: 5px;
-  min-height: 28px;
+  min-height: var(--ui-control-height);
   color: var(--muted);
 }
 .integration-controls .integration-file-step input {
   width: 64px;
-  height: 30px;
-  min-height: 30px;
+  height: var(--ui-control-height);
+  min-height: var(--ui-control-height);
   appearance: auto;
   -moz-appearance: auto;
   padding: 3px 4px;
@@ -91,8 +91,8 @@
 .integration-file-controls .integration-file-path {
   width: 100%;
   min-width: 0;
-  height: 30px;
-  min-height: 30px;
+  height: var(--ui-control-height);
+  min-height: var(--ui-control-height);
   padding: 3px 7px;
   font: inherit;
   text-overflow: ellipsis;
@@ -176,8 +176,8 @@
 }
 .integration-controls .integration-image-batch-modes select {
   width: 110px;
-  height: 30px;
-  min-height: 30px;
+  height: var(--ui-control-height);
+  min-height: var(--ui-control-height);
   padding-block: 3px;
 }
 .integration-file-actions button[aria-pressed="true"] {
@@ -219,7 +219,7 @@
   gap: 6px;
 }
 .integration-file-browser-aligned .integration-file-toolbar {
-  margin-left: calc(var(--browse-label-width) + 10px);
+  margin-left: 0;
 }
 .integration-file-browser-aligned .integration-file-order {
   margin-left: auto;
@@ -240,9 +240,8 @@
 }
 .integration-files-aligned .integration-browse-label {
   justify-content: flex-end;
-  align-items: flex-start;
-  padding-top: 5px;
-  min-height: 30px;
+  align-items: center;
+  min-height: var(--ui-control-height);
 }
 .integration-image-files-aligned .integration-frame-content {
   display: flex;
@@ -250,7 +249,7 @@
   align-items: center;
   gap: 6px 10px;
   min-width: 0;
-  min-height: 30px;
+  min-height: var(--ui-control-height);
 }
 .integration-image-files-aligned .integration-frame-navigation {
   flex-wrap: nowrap;
@@ -261,7 +260,7 @@
   gap: 0;
 }
 .integration-files-aligned .integration-file-path {
-  min-height: 30px;
+  min-height: var(--ui-control-height);
 }
 .middle-elided-input {
   position: relative;
@@ -315,15 +314,15 @@
   flex: 1 1 250px;
   width: 250px;
   max-width: min(100%, 320px);
-  min-height: 30px;
-  height: 30px;
+  min-height: var(--ui-control-height);
+  height: var(--ui-control-height);
   padding-block: 3px;
 }
 .integration-image-source-line button {
   white-space: nowrap;
 }
 .integration-source-identity {
-  min-height: 30px;
+  min-height: var(--ui-control-height);
   display: flex;
   align-items: center;
   overflow-wrap: anywhere;
@@ -365,7 +364,7 @@
 .integration-image-options .integration-autoprocess {
   margin-left: auto;
   white-space: nowrap;
-  min-height: 30px;
+  min-height: var(--ui-control-height);
 }
 .integration-image-info dl {
   display: grid;
@@ -392,7 +391,7 @@
 }
 .integration-pattern-options .integration-autocreate {
   margin-left: auto;
-  min-height: 30px;
+  min-height: var(--ui-control-height);
   white-space: nowrap;
 }
 
