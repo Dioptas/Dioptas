@@ -169,6 +169,10 @@
           "nullable": true,
           "validate": false
         },
+        "enabled": {
+          "type": "boolean",
+          "optional": true
+        },
         "reset": {
           "type": "boolean",
           "optional": true

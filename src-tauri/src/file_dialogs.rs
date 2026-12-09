@@ -389,6 +389,8 @@ mod tests {
                 .save
         );
         assert!(file_choice("integration_image_background", &json!({"scale": 2})).is_none());
+        assert!(file_choice("integration_image_background", &json!({"enabled": true})).is_none());
+        assert!(file_choice("integration_image_background", &json!({"enabled": false})).is_none());
         assert!(file_choice("integration_image_background", &json!({})).is_some());
         assert!(file_choice("integration_flat_field", &json!({"enabled": true})).is_none());
         assert!(file_choice("integration_flat_field", &json!({})).is_some());
