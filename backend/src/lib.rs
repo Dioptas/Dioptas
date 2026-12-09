@@ -21,6 +21,8 @@ mod custom_actions;
 mod detector_absorption;
 mod detector_mask;
 pub mod display;
+#[cfg(feature = "dioptrin")]
+mod fluorescence;
 mod frame_trace;
 mod geometry;
 pub mod gpu;

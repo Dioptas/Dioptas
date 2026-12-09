@@ -67,8 +67,13 @@ def _default_target_dir() -> Path:
     # private user cache directory tied to this specific checkout.
     repo_target = REPO_ROOT / "target"
     try:
-        st = REPO_ROOT.stat()
-        if (st.st_mode & 0o200) == 0:
+        probe_dirs = (
+            REPO_ROOT,
+            repo_target,
+            repo_target / "release",
+            repo_target / "release" / "build",
+        )
+        if any(p.exists() and (p.stat().st_mode & 0o200) == 0 for p in probe_dirs):
             cache_base = Path(
                 os.environ.get("XDG_CACHE_HOME") or (Path.home() / ".cache")
             )

@@ -562,10 +562,13 @@ impl Session {
                 |candidate: &mut Snapshot, apply_fixed_starts: bool| -> Result<(), String> {
                     let mut plugins = self.plugins.clone();
                     let mut processing = self.processing.clone();
+                    let proc_mask = self.processing_mask(image)?;
                     let data = processing.values(
                         image,
                         self.image_generation,
                         &candidate.geometry,
+                        self.settings.polarization,
+                        proc_mask.as_ref(),
                         &self.control,
                     )?;
                     let mask_bool: Option<Vec<bool>> = if self.settings.use_mask {

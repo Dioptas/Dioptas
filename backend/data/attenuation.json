@@ -8,12 +8,18 @@
   "retained_tables": [
     "version",
     "elements",
+    "xray_levels",
+    "xray_transitions",
     "photoabsorption",
-    "scattering"
+    "scattering",
+    "waasmaier"
   ],
   "scattering_rows": 98,
   "source": "https://github.com/Ameyanagi/xraydb-rs",
-  "subset_bytes": 329526,
-  "subset_sha256": "a8e21d21474b777cddf89a542fc69d223f80aab5a5d6e19a0b381ca5ed3de1d1",
-  "upstream_data_version": "1.0"
+  "subset_bytes": 456227,
+  "subset_sha256": "4f57f78be93290166b40389bde5f699592f710425023cb2d9e90bd7f08c959c8",
+  "upstream_data_version": "1.0",
+  "waasmaier_rows": 211,
+  "xray_level_rows": 1430,
+  "xray_transition_rows": 1807
 }

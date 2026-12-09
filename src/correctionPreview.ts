@@ -5,7 +5,7 @@ export interface CorrectionPreview {
   kind: import("./commandPayloads").CorrectionPreviewKind;
   label: string;
   units: string;
-  convention: "divisor";
+  convention: "divisor" | "subtrahend";
   raster: Raster;
 }
 

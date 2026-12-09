@@ -355,7 +355,12 @@ impl Maps {
         let current = inner.state.lock().unwrap().latest.get(&job.kind) == Some(&job.ticket);
         let result = if current {
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                if job.values.iter().any(|v| !v.is_finite() || *v <= 0.) {
+                let invalid = if job.kind == "fluorescence" {
+                    job.values.iter().any(|v| !v.is_finite() || *v < 0.)
+                } else {
+                    job.values.iter().any(|v| !v.is_finite() || *v <= 0.)
+                };
+                if invalid {
                     return Err(
                         "Correction preview is not finite and positive across this detector."
                             .to_string(),
@@ -505,7 +510,12 @@ impl Maps {
         let raster = if let Some(raster) = cached {
             raster.relevel_correction(&values, shape, mode, percentile)
         } else {
-            if values.iter().any(|v| !v.is_finite() || *v <= 0.) {
+            let invalid = if kind == "fluorescence" {
+                values.iter().any(|v| !v.is_finite() || *v < 0.)
+            } else {
+                values.iter().any(|v| !v.is_finite() || *v <= 0.)
+            };
+            if invalid {
                 return Err(
                     "Correction preview is not finite and positive across this detector.".into(),
                 );

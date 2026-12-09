@@ -523,6 +523,8 @@ impl Session {
                                 self.processing.series_snapshot(
                                     &image,
                                     &self.settings.geometry,
+                                    self.settings.polarization,
+                                    Some(base_mask.as_slice()),
                                     &self.control,
                                 )
                             })
