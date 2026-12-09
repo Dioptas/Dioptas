@@ -64,6 +64,8 @@ impl Plane {
 struct Cached {
     generation: u64,
     factor: f64,
+    polarization_bits: u64,
+    mask: Option<Arc<Vec<u8>>>,
     geometry: Option<Geometry>,
     values: Arc<Vec<f64>>,
     variance: Arc<Vec<f64>>,
@@ -89,6 +91,9 @@ pub(crate) struct Processing {
     #[cfg(feature = "dioptrin")]
     #[serde(skip)]
     detector_maps: crate::detector_absorption::Maps,
+    #[cfg(feature = "dioptrin")]
+    #[serde(skip)]
+    fluorescence_maps: crate::fluorescence::Maps,
 }
 
 // Development handoffs restore Processing directly instead of going through
@@ -194,10 +199,16 @@ impl Default for Processing {
             maps: crate::correction_maps::Maps::default(),
             #[cfg(feature = "dioptrin")]
             detector_maps: crate::detector_absorption::Maps::default(),
+            #[cfg(feature = "dioptrin")]
+            fluorescence_maps: crate::fluorescence::Maps::default(),
         }
     }
 }
 impl Processing {
+    pub fn fluorescence_enabled(&self) -> bool {
+        self.corrections["fluorescence"]["enabled"] == true
+    }
+
     /// Qt Plot shows get_data(): the divisor, including response/original for
     /// transfer. Extract the actual native operation, never process an image of
     /// ones (which would mix backgrounds, gains and other corrections).
@@ -207,6 +218,7 @@ impl Processing {
         kind: &str,
         image: &Image,
         geometry: &Geometry,
+        polarization: f64,
         control: &crate::control::Control,
     ) -> Result<Arc<Vec<f64>>, String> {
         if kind == "flat" {
@@ -217,6 +229,21 @@ impl Processing {
             let key = self.transfer_key(image)?;
             let gains = self.transfer_map(image, control)?;
             return self.transfer_preview_map(key, gains, control);
+        }
+        if kind == "fluorescence" {
+            let mut selected = self.clone();
+            for (key, entry) in selected.corrections.as_object_mut().unwrap() {
+                let keep = matches!(
+                    key.as_str(),
+                    "fluorescence" | "window" | "plate" | "cbn" | "oiadac"
+                ) && entry["enabled"] == true;
+                entry["enabled"] = json!(keep);
+            }
+            selected.resolve_materials(geometry)?;
+            if selected.corrections["fluorescence"]["enabled"] != true {
+                return Err("This correction has no available map. Enable it first.".into());
+            }
+            return selected.fluorescence_fraction_map(image, geometry, polarization, control);
         }
         let mut selected = self.clone();
         for (key, entry) in selected.corrections.as_object_mut().unwrap() {
@@ -322,6 +349,7 @@ impl Processing {
         &self,
         image: &Image,
         geometry: &Geometry,
+        polarization: f64,
     ) -> (Vec<crate::display::Raster>, bool) {
         use crate::correction_maps::Key;
         let mut specs = vec![];
@@ -345,10 +373,15 @@ impl Processing {
             if entry["enabled"] != true {
                 continue;
             }
-            let mut parameters = entry["parameters"].clone();
-            if kind == "cylinder" && entry["container"]["enabled"] != true {
-                parameters["container_absorption_coefficient"] = json!(0.);
-            }
+            let parameters = if kind == "fluorescence" {
+                self.fluorescence_map_key(polarization)
+            } else {
+                let mut p = entry["parameters"].clone();
+                if kind == "cylinder" && entry["container"]["enabled"] != true {
+                    p["container_absorption_coefficient"] = json!(0.);
+                }
+                p
+            };
             specs.push((
                 kind.clone(),
                 Key::Analytical(parameters, Box::new(geometry.clone()), image.shape),
@@ -362,6 +395,7 @@ impl Processing {
         kind: &str,
         image: &Image,
         geometry: &Geometry,
+        polarization: f64,
         control: &crate::control::Control,
     ) -> Result<(), String> {
         let ready = match kind {
@@ -370,9 +404,80 @@ impl Processing {
             _ => false,
         };
         if ready {
-            self.preview_map(kind, image, geometry, control)?;
+            self.preview_map(kind, image, geometry, polarization, control)?;
         }
         Ok(())
+    }
+    #[cfg(feature = "dioptrin")]
+    fn fluorescence_map_key(&self, polarization: f64) -> Value {
+        let downstream = |k: &str| {
+            let e = &self.corrections[k];
+            if e["enabled"] == true {
+                json!({
+                    "parameters": e["parameters"],
+                    "material": e.get("material").cloned().unwrap_or(Value::Null),
+                })
+            } else {
+                Value::Null
+            }
+        };
+        json!({
+            "parameters": self.corrections["fluorescence"]["parameters"],
+            "material": self.corrections["fluorescence"]["material"],
+            "polarization_bits": polarization.to_bits(),
+            "window": downstream("window"),
+            "plate": downstream("plate"),
+            "cbn": downstream("cbn"),
+            "oiadac": downstream("oiadac"),
+        })
+    }
+    #[cfg(feature = "dioptrin")]
+    fn fluorescence_template(
+        &self,
+        image: &Image,
+        geometry: &Geometry,
+        polarization: f64,
+        control: &crate::control::Control,
+    ) -> Result<Arc<crate::fluorescence::Template>, String> {
+        let key_value = self.fluorescence_map_key(polarization);
+        let (tth, azi) = self.maps.angles(geometry, image.shape, control)?;
+        let template = self.fluorescence_maps.get(
+            &key_value,
+            &self.corrections,
+            geometry,
+            image.shape,
+            polarization,
+            &tth,
+            &azi,
+            control,
+        )?;
+        let map_key = crate::correction_maps::Key::Analytical(
+            key_value,
+            Box::new(geometry.clone()),
+            image.shape,
+        );
+        let fraction = template.fraction.clone();
+        self.maps
+            .get("fluorescence", map_key, control, || Ok(fraction))?;
+        Ok(template)
+    }
+    #[cfg(feature = "dioptrin")]
+    fn fluorescence_fraction_map(
+        &self,
+        image: &Image,
+        geometry: &Geometry,
+        polarization: f64,
+        control: &crate::control::Control,
+    ) -> Result<Arc<Vec<f64>>, String> {
+        let template = self.fluorescence_template(image, geometry, polarization, control)?;
+        let map_key = crate::correction_maps::Key::Analytical(
+            self.fluorescence_map_key(polarization),
+            Box::new(geometry.clone()),
+            image.shape,
+        );
+        self.maps.get("fluorescence", map_key, control, || {
+            Ok(template.fraction.clone())
+        })
     }
     #[cfg(feature = "dioptrin")]
     fn analytical_map(
@@ -429,6 +534,8 @@ impl Processing {
         &self,
         image: &Image,
         geometry: &Geometry,
+        polarization: f64,
+        mask: Option<&[u8]>,
         control: &crate::control::Control,
     ) -> Result<SeriesProcessing, String> {
         let mut processing = self.clone();
@@ -463,8 +570,17 @@ impl Processing {
                 processing.transfer_map(image, control)?,
             ));
         }
+        if processing.corrections["fluorescence"]["enabled"] == true {
+            let template =
+                processing.fluorescence_template(image, geometry, polarization, control)?;
+            if let Some((weights, active)) =
+                crate::fluorescence::normalized_subtraction(&template, mask)
+            {
+                operations.push(SeriesOperation::SubtractNormalized { weights, active });
+            }
+        }
         for (kind, entry) in processing.corrections.as_object().unwrap() {
-            if entry["enabled"] == true {
+            if entry["enabled"] == true && kind != "fluorescence" {
                 operations.push(SeriesOperation::Divide(
                     processing.analytical_map(kind, entry, image, geometry, control)?,
                 ));
@@ -482,7 +598,7 @@ impl Processing {
     pub fn estimated_bytes(&self) -> usize {
         let map_bytes = self.maps.bytes();
         #[cfg(feature = "dioptrin")]
-        let map_bytes = map_bytes + self.detector_maps.bytes();
+        let map_bytes = map_bytes + self.detector_maps.bytes() + self.fluorescence_maps.bytes();
         map_bytes
             + self
                 .cache
@@ -754,7 +870,14 @@ impl Processing {
             .as_str()
             .filter(|v| {
                 [
-                    "cbn", "oiadac", "plate", "window", "slab", "cylinder", "sphere",
+                    "cbn",
+                    "oiadac",
+                    "plate",
+                    "window",
+                    "slab",
+                    "cylinder",
+                    "sphere",
+                    "fluorescence",
                 ]
                 .contains(v)
             })
@@ -800,9 +923,18 @@ impl Processing {
             }
         }
         if let Some(patch) = args.get("material") {
-            if !["plate", "window", "slab", "cylinder", "sphere"].contains(&kind) {
+            if ![
+                "plate",
+                "window",
+                "slab",
+                "cylinder",
+                "sphere",
+                "fluorescence",
+            ]
+            .contains(&kind)
+            {
                 return Err(
-                    "Material lookup is available for plate, window, slab, cylinder and sphere absorption."
+                    "Material lookup is available for plate, window, slab, cylinder, sphere and fluorescence."
                         .into(),
                 );
             }
@@ -891,7 +1023,14 @@ impl Processing {
         Ok(())
     }
     fn resolve_materials(&mut self, geometry: &Geometry) -> Result<(), String> {
-        for kind in ["plate", "window", "slab", "cylinder", "sphere"] {
+        for kind in [
+            "plate",
+            "window",
+            "slab",
+            "cylinder",
+            "sphere",
+            "fluorescence",
+        ] {
             let entry = &mut self.corrections[kind];
             if entry["enabled"] == true && entry["material"]["mode"] == "formula" {
                 let mu = material_mu(&entry["material"], geometry.wavelength)?;
@@ -918,8 +1057,12 @@ impl Processing {
         image: &Image,
         generation: u64,
         geometry: &Geometry,
+        polarization: f64,
+        mask: Option<&Arc<Vec<u8>>>,
         control: &crate::control::Control,
     ) -> Result<Arc<Vec<f64>>, String> {
+        #[cfg(not(feature = "dioptrin"))]
+        let _ = (polarization, mask);
         if self
             .background
             .as_ref()
@@ -963,11 +1106,20 @@ impl Processing {
             .unwrap()
             .values()
             .any(|v| v["enabled"] == true);
+        let fluorescence_on = self.fluorescence_enabled();
+        let pol_bits = if fluorescence_on {
+            polarization.to_bits()
+        } else {
+            0
+        };
+        let cached_mask = if fluorescence_on { mask.cloned() } else { None };
         let g = geometry_active.then(|| geometry.clone());
         if let Some(c) = &self.cache
             && c.generation == generation
             && c.geometry == g
             && c.factor == self.factor
+            && c.polarization_bits == pol_bits
+            && c.mask.as_deref() == cached_mask.as_deref()
         {
             return Ok(c.values.clone());
         }
@@ -1007,8 +1159,26 @@ impl Processing {
         }
         #[cfg(feature = "dioptrin")]
         if geometry_active {
+            if fluorescence_on {
+                let template =
+                    self.fluorescence_template(image, geometry, polarization, control)?;
+                if let Some((weights, active)) = crate::fluorescence::normalized_subtraction(
+                    &template,
+                    cached_mask.as_deref().map(Vec::as_slice),
+                ) {
+                    let mut active_sum = 0.0_f64;
+                    for (&v, &flag) in values.iter().zip(active.iter()) {
+                        if flag != 0 {
+                            active_sum += v;
+                        }
+                    }
+                    for (v, &w) in values.iter_mut().zip(weights.iter()) {
+                        *v -= active_sum * w;
+                    }
+                }
+            }
             for (kind, entry) in self.corrections.as_object().unwrap() {
-                if entry["enabled"] != true {
+                if entry["enabled"] != true || kind == "fluorescence" {
                     continue;
                 }
                 let factors = self.analytical_map(kind, entry, image, geometry, control)?;
@@ -1031,6 +1201,8 @@ impl Processing {
         self.cache = Some(Cached {
             generation,
             factor: self.factor,
+            polarization_bits: pol_bits,
+            mask: cached_mask,
             geometry: g,
             values: values.clone(),
             variance: Arc::new(variance),
@@ -1056,6 +1228,10 @@ pub(crate) struct SeriesProcessing {
 enum SeriesOperation {
     Divide(Arc<Vec<f64>>),
     Multiply(Arc<Vec<f64>>),
+    SubtractNormalized {
+        weights: Arc<Vec<f64>>,
+        active: Arc<Vec<u8>>,
+    },
 }
 #[cfg(feature = "dioptrin")]
 impl SeriesProcessing {
@@ -1082,6 +1258,95 @@ impl SeriesProcessing {
         if let Some(v) = variance.as_mut() {
             v.resize(values.len(), 0.);
         }
+        let subtract_idx = self
+            .operations
+            .iter()
+            .position(|op| matches!(op, SeriesOperation::SubtractNormalized { .. }));
+        if let Some(split) = subtract_idx {
+            let SeriesOperation::SubtractNormalized { weights, active } = &self.operations[split]
+            else {
+                unreachable!();
+            };
+            let pre_ops = &self.operations[..split];
+            let post_ops = &self.operations[split + 1..];
+            let mut local_var = if variance.is_none() {
+                Vec::new()
+            } else {
+                vec![0.0; values.len()]
+            };
+            let mut active_sum = 0.0_f64;
+            for (i, value) in values.iter_mut().enumerate() {
+                if i % 65536 == 0 {
+                    control.check()?;
+                }
+                let mut var = value.max(0.);
+                if let Some(background) = &self.background {
+                    *value -= self.scale * background[i] + self.offset;
+                    if self.background_poisson {
+                        var += self.scale * self.scale * background[i].max(0.);
+                    }
+                }
+                for operation in pre_ops {
+                    match operation {
+                        SeriesOperation::Divide(factors) => {
+                            *value /= factors[i];
+                            var /= factors[i] * factors[i];
+                        }
+                        SeriesOperation::Multiply(factors) => {
+                            *value *= factors[i];
+                            var *= factors[i] * factors[i];
+                        }
+                        SeriesOperation::SubtractNormalized { .. } => {}
+                    }
+                }
+                if active[i] != 0 {
+                    active_sum += *value;
+                }
+                if !local_var.is_empty() {
+                    local_var[i] = var;
+                }
+            }
+            for (i, value) in values.iter_mut().enumerate() {
+                if i % 65536 == 0 {
+                    control.check()?;
+                }
+                let mut var = if !local_var.is_empty() {
+                    local_var[i]
+                } else {
+                    0.0
+                };
+                *value -= active_sum * weights[i];
+                for operation in post_ops {
+                    match operation {
+                        SeriesOperation::Divide(factors) => {
+                            *value /= factors[i];
+                            var /= factors[i] * factors[i];
+                        }
+                        SeriesOperation::Multiply(factors) => {
+                            *value *= factors[i];
+                            var *= factors[i] * factors[i];
+                        }
+                        SeriesOperation::SubtractNormalized {
+                            weights: w2,
+                            active: _,
+                        } => {
+                            *value -= active_sum * w2[i];
+                        }
+                    }
+                }
+                if self.factor != 1. {
+                    *value *= self.factor;
+                    var *= self.factor * self.factor;
+                }
+                if !value.is_finite() || !var.is_finite() {
+                    return Err("Processing produced nonfinite intensities or variances; check correction parameters.".into());
+                }
+                if let Some(v) = variance.as_mut() {
+                    v[i] = var;
+                }
+            }
+            return Ok(());
+        }
         for (i, value) in values.iter_mut().enumerate() {
             if i % 65536 == 0 {
                 control.check()?;
@@ -1103,6 +1368,7 @@ impl SeriesProcessing {
                         *value *= factors[i];
                         var *= factors[i] * factors[i];
                     }
+                    SeriesOperation::SubtractNormalized { .. } => {}
                 }
             }
             if self.factor != 1. {
@@ -1142,8 +1408,17 @@ mod series_tests {
         let (geometry, _) = Geometry::manual(&json!({"dist":0.15,"poni1":0.0012,"poni2":0.0016,
             "rot1":0.01,"rot2":-0.02,"rot3":0.,"pixel1":0.0001,"pixel2":0.0001,"wavelength":0.5e-10,"polarization_factor":0.965})).unwrap();
         let control = crate::control::Control::default();
+        let sample_mask = Arc::new((0..n).map(|i| u8::from(i % 7 == 0)).collect::<Vec<u8>>());
         for kind in [
-            "none", "cbn", "oiadac", "plate", "window", "slab", "cylinder", "sphere",
+            "none",
+            "cbn",
+            "oiadac",
+            "plate",
+            "window",
+            "slab",
+            "cylinder",
+            "sphere",
+            "fluorescence",
         ] {
             let mut processing = Processing::default();
             processing.restore_background(
@@ -1179,24 +1454,41 @@ mod series_tests {
                     processing.factor = factor;
                     processing.cache = None;
                     let prepared = processing
-                        .series_snapshot(&image, &geometry, &control)
+                        .series_snapshot(
+                            &image,
+                            &geometry,
+                            0.965,
+                            Some(sample_mask.as_slice()),
+                            &control,
+                        )
                         .unwrap();
                     if kind != "none" {
                         let map = processing
-                            .preview_map(kind, &image, &geometry, &control)
+                            .preview_map(kind, &image, &geometry, 0.965, &control)
                             .unwrap();
                         let again = processing
-                            .preview_map(kind, &image, &geometry, &control)
+                            .preview_map(kind, &image, &geometry, 0.965, &control)
                             .unwrap();
                         assert!(Arc::ptr_eq(&map, &again), "{kind} Plot rebuilt its map");
-                        let Some(SeriesOperation::Divide(snapshot)) = prepared.operations.last()
-                        else {
-                            panic!("Missing analytical divisor");
-                        };
-                        assert!(
-                            Arc::ptr_eq(&map, snapshot),
-                            "{kind} snapshot and Plot use different maps"
-                        );
+                        if kind == "fluorescence" {
+                            assert!(
+                                prepared.operations.iter().any(|op| matches!(
+                                    op,
+                                    SeriesOperation::SubtractNormalized { .. }
+                                )),
+                                "Missing fluorescence normalized subtraction"
+                            );
+                        } else {
+                            let Some(SeriesOperation::Divide(snapshot)) =
+                                prepared.operations.last()
+                            else {
+                                panic!("Missing analytical divisor");
+                            };
+                            assert!(
+                                Arc::ptr_eq(&map, snapshot),
+                                "{kind} snapshot and Plot use different maps"
+                            );
+                        }
                         let first = processing
                             .preview_raster(kind, &image, map.clone(), "percentile", 2.5, &control)
                             .unwrap();
@@ -1208,7 +1500,9 @@ mod series_tests {
                             "{kind} Plot rebuilt display bytes"
                         );
                     }
-                    let expected = processing.values(&image, 1, &geometry, &control).unwrap();
+                    let expected = processing
+                        .values(&image, 1, &geometry, 0.965, Some(&sample_mask), &control)
+                        .unwrap();
                     let expected_var = processing.variance().unwrap();
                     let mut actual = image.values.as_ref().clone();
                     let mut variance = vec![];
@@ -1252,6 +1546,15 @@ fn validate_material(material: &Value) -> Result<(), String> {
     }
     Ok(())
 }
+pub(crate) fn xray_db() -> Result<&'static xraydb::XrayDb, String> {
+    static DB: std::sync::OnceLock<Result<xraydb::XrayDb, String>> = std::sync::OnceLock::new();
+    DB.get_or_init(|| {
+        xraydb::XrayDb::load_uncompressed(include_bytes!("../data/attenuation.bin"))
+            .map_err(|e| format!("Could not load embedded X-ray reference data: {e}"))
+    })
+    .as_ref()
+    .map_err(Clone::clone)
+}
 fn material_mu(material: &Value, wavelength: f64) -> Result<f64, String> {
     validate_material(material)?;
     let energy = (6.626_070_15e-34 * 299_792_458. / 1.602_176_634e-19) / wavelength;
@@ -1261,14 +1564,7 @@ fn material_mu(material: &Value, wavelength: f64) -> Result<f64, String> {
             "Material attenuation requires photon energy from {low} to {high} eV; check the calibration wavelength."
         ));
     }
-    static DB: std::sync::OnceLock<Result<xraydb::XrayDb, String>> = std::sync::OnceLock::new();
-    let db = DB
-        .get_or_init(|| {
-            xraydb::XrayDb::load_uncompressed(include_bytes!("../data/attenuation.bin"))
-                .map_err(|e| format!("Could not load embedded X-ray reference data: {e}"))
-        })
-        .as_ref()
-        .map_err(Clone::clone)?;
+    let db = xray_db()?;
     let density = material["density"].as_f64().unwrap();
     let mu = db
         .material_mu_named_at(

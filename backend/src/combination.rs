@@ -268,6 +268,7 @@ pub(super) struct CombinationDetectorState {
     pub sub_values: Arc<Vec<f64>>,
     pub variance: Arc<Vec<f64>>,
     pub mask: Vec<u8>,
+    pub proc_mask: Option<Arc<Vec<u8>>>,
     pub shape: [usize; 2],
 }
 
@@ -1964,6 +1965,7 @@ impl Session {
                 empty_variance.clone()
             };
             let frozen_mask = owner.integration_mask(image.shape);
+            let proc_mask = owner.processing_mask(image)?;
             let sub_values = owner.scientific_values();
             let shape = image.shape;
             let checkpoint = owner.checkpoint();
@@ -1978,6 +1980,7 @@ impl Session {
                 sub_values,
                 variance,
                 mask: frozen_mask,
+                proc_mask,
                 shape,
             });
         }

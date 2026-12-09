@@ -1,4 +1,5 @@
-//! Explicit regeneration of the attenuation-only subset. Never run at app startup.
+//! Explicit regeneration of the embedded XrayDB subset (attenuation, edges/lines, f0).
+//! Never run at app startup.
 use sha2::{Digest, Sha256};
 use std::{fs, path::Path};
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -8,11 +9,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let db = xraydb::XrayDb::try_new()?;
     let full = postcard::to_allocvec(db.raw())?;
     let mut subset: xraydb_data::XrayDatabase = postcard::from_bytes(&full)?;
-    subset.xray_levels.clear();
-    subset.xray_transitions.clear();
     subset.coster_kronig.clear();
     subset.chantler.clear();
-    subset.waasmaier.clear();
     subset.compton_energies.incident.clear();
     subset.compton_energies.xray_90deg.clear();
     subset.compton_energies.xray_mean.clear();
@@ -27,9 +25,21 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         "upstream_data_version": db.data_version(), "data_license":"CC0-1.0 (XrayDB)",
         "full_postcard_sha256":format!("{:x}", Sha256::digest(&full)),
         "subset_sha256":format!("{:x}",Sha256::digest(&bytes)), "subset_bytes":bytes.len(),
-        "elements":subset.elements.len(), "photoabsorption_rows":subset.photoabsorption.len(),
+        "elements":subset.elements.len(),
+        "xray_level_rows":subset.xray_levels.len(),
+        "xray_transition_rows":subset.xray_transitions.len(),
+        "photoabsorption_rows":subset.photoabsorption.len(),
         "scattering_rows":subset.scattering.len(),
-        "retained_tables":["version","elements","photoabsorption","scattering"],
+        "waasmaier_rows":subset.waasmaier.len(),
+        "retained_tables":[
+            "version",
+            "elements",
+            "xray_levels",
+            "xray_transitions",
+            "photoabsorption",
+            "scattering",
+            "waasmaier"
+        ],
         "encoding":"xraydb-data 0.4.1 postcard; all retained f64 values unchanged"
     });
     fs::create_dir_all(&output)?;

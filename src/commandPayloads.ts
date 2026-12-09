@@ -119,7 +119,14 @@ export interface PatternBackgroundPayload extends BackgroundParameters {
   range?: [number, number] | null;
 }
 export type CorrectionKind =
-  "cbn" | "oiadac" | "plate" | "window" | "slab" | "cylinder" | "sphere";
+  | "cbn"
+  | "oiadac"
+  | "plate"
+  | "window"
+  | "slab"
+  | "cylinder"
+  | "sphere"
+  | "fluorescence";
 export type CorrectionPreviewKind = CorrectionKind | "flat" | "transfer";
 export type CorrectionParameters = Partial<
   Record<
@@ -158,7 +165,12 @@ export type CorrectionParameters = Partial<
     | "slab_rotation"
     | "beam_width"
     | "axis_tilt"
-    | "axis_rotation",
+    | "axis_rotation"
+    | "scale"
+    | "energy_sensitivity"
+    | "emission_energy"
+    | "emission_absorption_coefficient"
+    | "fluorescence_ratio",
     number
   >
 >;
