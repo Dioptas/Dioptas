@@ -2177,70 +2177,81 @@ async fn run_euxfel_step(
     (out, Some(my_gen))
 }
 
-/// Pick up to 2 sibling run indices to prefetch based on browse direction:
-/// - `dir > 0` (browsing up): `[pos + 1, pos + 2]` (falling back to `pos - 1` at the latest run).
-/// - `dir < 0` (browsing down): `[pos - 1, pos - 2]` (falling back to `pos + 1` at the oldest run).
-/// - `dir == 0` (initial/direct jump): `[pos - 1, pos + 1]` (or two below if at the latest run,
-///   two above if at the oldest run) so both Prev and Next are warm.
+/// Pick up to 5 sibling run indices to prefetch based on browse direction:
+/// - `dir > 0` (browsing up): 4 ahead (`pos+1..=pos+4`) + 1 behind (`pos-1`),
+///   filling remaining slots from further neighbors when near a boundary.
+/// - `dir < 0` (browsing down): 4 ahead (`pos-1..=pos-4`) + 1 behind (`pos+1`).
+/// - `dir == 0` (initial/direct jump): interleaved `pos-1, pos+1, pos-2, pos+2, pos-3`
+///   (or 5 below when starting at the latest run).
 fn select_prefetch_run_indices(pos: usize, total: usize, dir: i8) -> Vec<usize> {
+    const MAX_RUNS: usize = 5;
     if total <= 1 || pos >= total {
         return Vec::new();
     }
-    let mut out = Vec::with_capacity(2);
+    let mut out = Vec::with_capacity(MAX_RUNS);
     let mut push_if = |idx: Option<usize>| {
         if let Some(i) = idx
             && i < total
             && i != pos
             && !out.contains(&i)
-            && out.len() < 2
+            && out.len() < MAX_RUNS
         {
             out.push(i);
         }
     };
     if dir < 0 {
-        push_if(pos.checked_sub(1));
-        push_if(pos.checked_sub(2));
-        push_if(pos.checked_add(1));
+        for d in 1..=4 {
+            push_if(pos.checked_sub(d));
+        }
+        for d in 1..=MAX_RUNS {
+            push_if(pos.checked_add(d));
+        }
     } else if dir > 0 {
-        push_if(pos.checked_add(1));
-        push_if(pos.checked_add(2));
-        push_if(pos.checked_sub(1));
+        for d in 1..=4 {
+            push_if(pos.checked_add(d));
+        }
+        for d in 1..=MAX_RUNS {
+            push_if(pos.checked_sub(d));
+        }
     } else {
-        push_if(pos.checked_sub(1));
-        push_if(pos.checked_add(1));
-        push_if(pos.checked_sub(2));
-        push_if(pos.checked_add(2));
+        for d in 1..=MAX_RUNS {
+            push_if(pos.checked_sub(d));
+            push_if(pos.checked_add(d));
+        }
     }
     out
 }
 
-/// Pick up to 2 frame indices to prefetch based on browse direction (`+1`, `-1`, or `0`).
+/// Pick up to 4 frame indices to prefetch based on browse direction (`+1`, `-1`, or `0`).
 fn select_prefetch_frame_targets(cur_frame: usize, total_frames: usize, dir: i8) -> Vec<usize> {
+    const MAX_FRAMES: usize = 4;
     if total_frames <= 1 || cur_frame >= total_frames {
         return Vec::new();
     }
-    let mut out = Vec::with_capacity(2);
+    let mut out = Vec::with_capacity(MAX_FRAMES);
     let mut push_if = |idx: Option<usize>| {
         if let Some(i) = idx
             && i < total_frames
             && i != cur_frame
             && !out.contains(&i)
-            && out.len() < 2
+            && out.len() < MAX_FRAMES
         {
             out.push(i);
         }
     };
     if dir < 0 {
-        push_if(cur_frame.checked_sub(1));
-        push_if(cur_frame.checked_sub(2));
+        for d in 1..=MAX_FRAMES {
+            push_if(cur_frame.checked_sub(d));
+        }
     } else if dir > 0 {
-        push_if(cur_frame.checked_add(1));
-        push_if(cur_frame.checked_add(2));
+        for d in 1..=MAX_FRAMES {
+            push_if(cur_frame.checked_add(d));
+        }
     } else {
-        push_if(cur_frame.checked_add(1));
-        push_if(cur_frame.checked_sub(1));
-        push_if(cur_frame.checked_add(2));
-        push_if(cur_frame.checked_sub(2));
+        for d in 1..=MAX_FRAMES {
+            push_if(cur_frame.checked_add(d));
+            push_if(cur_frame.checked_sub(d));
+        }
     }
     out
 }
@@ -4240,25 +4251,25 @@ mod tests {
 
     #[test]
     fn directional_prefetch_selects_up_down_and_bidirectional_neighbors() {
-        // Browsing down prefetches the next 2 lower runs; at oldest run falls back upward.
-        assert_eq!(select_prefetch_run_indices(5, 10, -1), vec![4, 3]);
-        assert_eq!(select_prefetch_run_indices(1, 10, -1), vec![0, 2]);
-        assert_eq!(select_prefetch_run_indices(0, 10, -1), vec![1]);
+        // Browsing down prefetches 4 lower runs + 1 above; near oldest falls back upward.
+        assert_eq!(select_prefetch_run_indices(5, 10, -1), vec![4, 3, 2, 1, 6]);
+        assert_eq!(select_prefetch_run_indices(1, 10, -1), vec![0, 2, 3, 4, 5]);
+        assert_eq!(select_prefetch_run_indices(0, 10, -1), vec![1, 2, 3, 4, 5]);
 
-        // Browsing up prefetches the next 2 higher runs; at latest run falls back downward.
-        assert_eq!(select_prefetch_run_indices(5, 10, 1), vec![6, 7]);
-        assert_eq!(select_prefetch_run_indices(9, 10, 1), vec![8]);
+        // Browsing up prefetches 4 higher runs + 1 below; at latest falls back downward.
+        assert_eq!(select_prefetch_run_indices(4, 10, 1), vec![5, 6, 7, 8, 3]);
+        assert_eq!(select_prefetch_run_indices(9, 10, 1), vec![8, 7, 6, 5, 4]);
 
-        // Direct open / neutral direction warms both prev and next (or 2 below when at latest).
-        assert_eq!(select_prefetch_run_indices(5, 10, 0), vec![4, 6]);
-        assert_eq!(select_prefetch_run_indices(9, 10, 0), vec![8, 7]);
-        assert_eq!(select_prefetch_run_indices(0, 10, 0), vec![1, 2]);
+        // Direct open / neutral direction interleaves down & up (or 5 below when at latest).
+        assert_eq!(select_prefetch_run_indices(5, 10, 0), vec![4, 6, 3, 7, 2]);
+        assert_eq!(select_prefetch_run_indices(9, 10, 0), vec![8, 7, 6, 5, 4]);
+        assert_eq!(select_prefetch_run_indices(0, 10, 0), vec![1, 2, 3, 4, 5]);
 
-        // Frames follow the same directional rule.
-        assert_eq!(select_prefetch_frame_targets(4, 10, -1), vec![3, 2]);
-        assert_eq!(select_prefetch_frame_targets(4, 10, 1), vec![5, 6]);
-        assert_eq!(select_prefetch_frame_targets(4, 10, 0), vec![5, 3]);
-        assert_eq!(select_prefetch_frame_targets(0, 10, 0), vec![1, 2]);
-        assert_eq!(select_prefetch_frame_targets(9, 10, 0), vec![8, 7]);
+        // Frames prefetch up to 4 in the active browse direction.
+        assert_eq!(select_prefetch_frame_targets(5, 10, -1), vec![4, 3, 2, 1]);
+        assert_eq!(select_prefetch_frame_targets(4, 10, 1), vec![5, 6, 7, 8]);
+        assert_eq!(select_prefetch_frame_targets(4, 10, 0), vec![5, 3, 6, 2]);
+        assert_eq!(select_prefetch_frame_targets(0, 10, 0), vec![1, 2, 3, 4]);
+        assert_eq!(select_prefetch_frame_targets(9, 10, 0), vec![8, 7, 6, 5]);
     }
 }
