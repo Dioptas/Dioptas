@@ -569,6 +569,104 @@ struct WsRequest {
     cached_buffers: Vec<String>,
     #[serde(default)]
     cached_products: Option<Value>,
+    #[serde(default)]
+    skip_raw_image: bool,
+}
+
+fn json_references_buffer_id(value: &Value, target_id: &str) -> bool {
+    match value {
+        Value::Object(map) => {
+            if map.get("bufferId").and_then(Value::as_str) == Some(target_id) {
+                return true;
+            }
+            map.values()
+                .any(|v| json_references_buffer_id(v, target_id))
+        }
+        Value::Array(items) => items
+            .iter()
+            .any(|v| json_references_buffer_id(v, target_id)),
+        _ => false,
+    }
+}
+
+/// Strip the redundant `rawImage` field and its trailing binary buffer when the
+/// client is displaying the processed `image` and both have distinct buffer IDs.
+fn strip_unused_raw_image(packet: Vec<u8>) -> Vec<u8> {
+    if packet.len() < 4 {
+        return packet;
+    }
+    let header_len = u32::from_le_bytes(packet[..4].try_into().unwrap()) as usize;
+    let Some(header_end) = 4usize.checked_add(header_len) else {
+        return packet;
+    };
+    if header_end > packet.len() {
+        return packet;
+    }
+    let Ok(mut header) = serde_json::from_slice::<Value>(&packet[4..header_end]) else {
+        return packet;
+    };
+    let Some(raw_id) = header["result"]["rawImage"]["bufferId"]
+        .as_str()
+        .map(str::to_owned)
+    else {
+        return packet;
+    };
+    let Some(img_id) = header["result"]["image"]["bufferId"].as_str() else {
+        return packet;
+    };
+    if raw_id == img_id {
+        return packet;
+    }
+    if let Some(res_obj) = header.get_mut("result").and_then(Value::as_object_mut) {
+        res_obj.remove("rawImage");
+    } else {
+        return packet;
+    }
+    let still_referenced = json_references_buffer_id(&header["result"], &raw_id);
+    let Some(buf_entries) = header["buffers"].as_array().cloned() else {
+        return packet;
+    };
+    let mut kept_entries = Vec::with_capacity(buf_entries.len());
+    let mut kept_slices: Vec<(usize, usize)> = Vec::with_capacity(buf_entries.len());
+    let mut offset = header_end;
+    let mut stripped_bytes = 0usize;
+    for entry in buf_entries {
+        let Some(len) = entry["length"].as_u64().map(|v| v as usize) else {
+            return packet;
+        };
+        let Some(end) = offset.checked_add(len) else {
+            return packet;
+        };
+        if end > packet.len() {
+            return packet;
+        }
+        let is_unused_raw = !still_referenced && entry["id"].as_str() == Some(raw_id.as_str());
+        if is_unused_raw {
+            stripped_bytes += len;
+        } else {
+            kept_entries.push(entry);
+            kept_slices.push((offset, end));
+        }
+        offset = end;
+    }
+    if offset != packet.len() {
+        return packet;
+    }
+    header["buffers"] = Value::Array(kept_entries);
+    let Ok(mut header_bytes) = serde_json::to_vec(&header) else {
+        return packet;
+    };
+    header_bytes.resize(header_bytes.len().next_multiple_of(4), b' ');
+    let Ok(new_header_len) = u32::try_from(header_bytes.len()) else {
+        return packet;
+    };
+    let mut out = Vec::with_capacity(packet.len().saturating_sub(stripped_bytes) + 16);
+    out.extend_from_slice(&new_header_len.to_le_bytes());
+    out.extend_from_slice(&header_bytes);
+    for (start, end) in kept_slices {
+        out.extend_from_slice(&packet[start..end]);
+    }
+    out
 }
 
 const FLAG_RAW: u8 = 0;
@@ -2524,6 +2622,11 @@ async fn handle_socket(
                                 .store(false, Ordering::Release);
                         }
                         let use_progressive = allow_progressive && pass_gen.is_some();
+                        let packet = if req.skip_raw_image {
+                            strip_unused_raw_image(packet)
+                        } else {
+                            packet
+                        };
                         send_encoded_reply(
                             req.id,
                             &action_name,
@@ -2807,6 +2910,11 @@ async fn handle_socket(
                     }
                     drop(_config_read_guard);
                     drop(_step_guard);
+                    let packet = if req.skip_raw_image {
+                        strip_unused_raw_image(packet)
+                    } else {
+                        packet
+                    };
                     send_encoded_reply(
                         req.id,
                         &req.action,
@@ -3966,5 +4074,56 @@ mod tests {
             bridge.config_swap_lock.try_read().is_ok(),
             "config_swap_lock read must proceed once active config is restored"
         );
+    }
+
+    #[test]
+    fn strip_unused_raw_image_removes_distinct_raw_buffer_and_keeps_shared_buffer() {
+        let raw_bytes = vec![1u8; 32];
+        let proc_bytes = vec![2u8; 32];
+        let hdr = serde_json::to_vec(&json!({
+            "id": 7,
+            "result": {
+                "ok": true,
+                "rawImage": { "bufferId": "raw-id", "dtype": "f32le", "width": 2, "height": 4 },
+                "image": { "bufferId": "proc-id", "dtype": "f32le", "width": 2, "height": 4 }
+            },
+            "buffers": [
+                { "id": "raw-id", "length": raw_bytes.len() },
+                { "id": "proc-id", "length": proc_bytes.len() }
+            ]
+        }))
+        .unwrap();
+        let mut pkt = (hdr.len() as u32).to_le_bytes().to_vec();
+        pkt.extend_from_slice(&hdr);
+        pkt.extend_from_slice(&raw_bytes);
+        pkt.extend_from_slice(&proc_bytes);
+
+        let stripped = strip_unused_raw_image(pkt);
+        let hlen = u32::from_le_bytes(stripped[..4].try_into().unwrap()) as usize;
+        let parsed: Value = serde_json::from_slice(&stripped[4..4 + hlen]).unwrap();
+        assert!(parsed["result"].get("rawImage").is_none());
+        assert_eq!(parsed["result"]["image"]["bufferId"], "proc-id");
+        assert_eq!(parsed["buffers"].as_array().unwrap().len(), 1);
+        assert_eq!(parsed["buffers"][0]["id"], "proc-id");
+        assert_eq!(&stripped[4 + hlen..], proc_bytes.as_slice());
+
+        // When rawImage and image share the same bufferId, packet is untouched.
+        let shared_hdr = serde_json::to_vec(&json!({
+            "id": 8,
+            "result": {
+                "ok": true,
+                "rawImage": { "bufferId": "same-id", "dtype": "f32le", "width": 2, "height": 4 },
+                "image": { "bufferId": "same-id", "dtype": "f32le", "width": 2, "height": 4 }
+            },
+            "buffers": [
+                { "id": "same-id", "length": raw_bytes.len() }
+            ]
+        }))
+        .unwrap();
+        let mut shared_pkt = (shared_hdr.len() as u32).to_le_bytes().to_vec();
+        shared_pkt.extend_from_slice(&shared_hdr);
+        shared_pkt.extend_from_slice(&raw_bytes);
+        let kept = strip_unused_raw_image(shared_pkt.clone());
+        assert_eq!(kept, shared_pkt);
     }
 }

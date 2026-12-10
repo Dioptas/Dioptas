@@ -277,6 +277,42 @@ type EuxfelExecutor = (
   payload: Record<string, unknown>,
 ) => Promise<EuxfelActionResult>;
 
+let skipRawImageProvider: () => boolean = () => false;
+
+export function setSkipRawImageProvider(provider: (() => boolean) | null): void {
+  skipRawImageProvider = provider ?? (() => false);
+}
+
+export type TransferStatus = {
+  active: boolean;
+  received: number;
+  total: number;
+};
+
+const transferListeners = new Set<(status: TransferStatus | null) => void>();
+let currentTransferStatus: TransferStatus | null = null;
+
+function emitTransferStatus(status: TransferStatus | null) {
+  currentTransferStatus = status;
+  for (const listener of transferListeners) {
+    try {
+      listener(status);
+    } catch {
+      /* ignore listener errors */
+    }
+  }
+}
+
+export function subscribeTransferStatus(
+  listener: (status: TransferStatus | null) => void,
+): () => void {
+  transferListeners.add(listener);
+  listener(currentTransferStatus);
+  return () => {
+    transferListeners.delete(listener);
+  };
+}
+
 let activeWebTransport: WebSocketTransport | null = null;
 let euxfelWorkspaceRefresh: (() => Promise<void>) | null = null;
 let euxfelCommandExecutor: EuxfelExecutor | null = null;
@@ -959,14 +995,19 @@ export class WebSocketTransport {
       return;
     }
     const waiter = this.pending.get(id);
-    if (!waiter) return;
+    if (!waiter) {
+      if (currentTransferStatus) emitTransferStatus(null);
+      return;
+    }
     this.pending.delete(id);
     this.decodeChain = this.decodeChain
       .then(async () => {
         try {
           const buf = await decodeWireBody(body, deflateRaw);
+          if (currentTransferStatus) emitTransferStatus(null);
           waiter.resolve(buf);
         } catch (err) {
+          if (currentTransferStatus) emitTransferStatus(null);
           waiter.reject(err instanceof Error ? err : new Error(String(err)));
         }
       })
@@ -1078,6 +1119,13 @@ export class WebSocketTransport {
             entry.parts[chunkIndex] = slice;
             entry.received += 1;
             entry.totalBytes += slice.byteLength;
+            if (!entry.progressive && entry.total > 1) {
+              emitTransferStatus({
+                active: true,
+                received: entry.received,
+                total: entry.total,
+              });
+            }
           }
           if (entry.received === entry.total) {
             this.chunks.delete(id);
@@ -1114,6 +1162,7 @@ export class WebSocketTransport {
       payload,
       cachedBuffers,
       cachedProducts,
+      ...(skipRawImageProvider() ? { skipRawImage: true } : {}),
     });
     return new Promise<ArrayBuffer>((resolve, reject) => {
       this.pending.set(id, { ws, resolve, reject });

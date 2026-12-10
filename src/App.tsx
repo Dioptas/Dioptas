@@ -123,6 +123,9 @@ import {
   registerEuxfelExecutor,
   registerEuxfelLocalFileOpener,
   registerEuxfelRefresh,
+  setSkipRawImageProvider,
+  subscribeTransferStatus,
+  type TransferStatus,
   webBootstrap,
 } from "./webTransport";
 import { recordAction } from "./errorReporting";
@@ -603,6 +606,7 @@ export default function App() {
   );
   const [busy, setBusy] = useState("Connecting to Dioptas…"),
     [activeCommand, setActiveCommand] = useState<string | null>(null),
+    [transferStatus, setTransferStatus] = useState<TransferStatus | null>(null),
     [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useWorkflowNotice();
   const canSwitchToPick = !!state?.hasImage && !setupDirty && !geometryDirty;
@@ -1120,6 +1124,16 @@ export default function App() {
         return { ok: false, error: msg };
       }
       const trackLoading = action !== "euxfel_poll_latest";
+      const deferrableEuxfel =
+        action === "euxfel_open_run" ||
+        action === "euxfel_step_run" ||
+        action === "euxfel_configure" ||
+        action === "euxfel_open_latest" ||
+        action === "select_image_source";
+      const effectivePayload =
+        deferrableEuxfel && payload.defer_integration === undefined
+          ? { ...payload, defer_integration: true }
+          : payload;
       if (trackLoading) {
         setError(null);
         euxfelBusyCount += 1;
@@ -1134,7 +1148,7 @@ export default function App() {
               act: string,
               args: Record<string, unknown>,
             ) => Promise<Record<string, unknown>>
-          )(action, payload)) as Record<string, unknown> | undefined;
+          )(action, effectivePayload)) as Record<string, unknown> | undefined;
         } catch (err) {
           const msg = err instanceof Error ? err.message : String(err);
           if (trackLoading) setError(msg);
@@ -1259,6 +1273,16 @@ export default function App() {
       registerEuxfelRefresh(null);
     };
   }, [run, apply]);
+  useEffect(() => {
+    setSkipRawImageProvider(
+      () => activeMode.current === "integration" && correctedImageRef.current,
+    );
+    const unsubTransfer = subscribeTransferStatus(setTransferStatus);
+    return () => {
+      setSkipRawImageProvider(null);
+      unsubTransfer();
+    };
+  }, []);
   useEffect(() => {
     if (state?.combination?.patterns || state?.combination?.cakes)
       setShowConfigurationControls(true);
@@ -1932,6 +1956,7 @@ export default function App() {
     mode,
     requestedCake,
     hasCake: Boolean(cake),
+    transfer: transferStatus,
   });
   const glassure = useGlassureBridge({
     state,
@@ -2652,10 +2677,15 @@ export default function App() {
       onShowPhases={() => setShowImagePhases((v) => !v)}
       corrected={correctedImage}
       onCorrected={() => {
-        setCorrectedImage((v) => !v);
+        const nextCorrected = !correctedImage;
+        correctedImageRef.current = nextCorrected;
+        setCorrectedImage(nextCorrected);
         if (detectorAutoActive.current)
-          setLimits((correctedImage ? rawImage : image)?.limits ?? limits);
+          setLimits((nextCorrected ? image : rawImage)?.limits ?? limits);
         onHover(null);
+        if (!nextCorrected && !rawImageSource.current && state?.hasImage) {
+          void run("state", {}, "Loading raw image…");
+        }
       }}
       roi={!!state?.integration.roi}
       onRoi={() => {

@@ -276,6 +276,7 @@ pub struct Session {
     #[cfg(feature = "dioptrin")]
     prepared: Option<crate::integration::Prepared>,
     external_frame_cache: std::collections::VecDeque<ExternalFrameCacheEntry>,
+    last_external_file_hash: Option<(u64, [u8; 32])>,
 }
 #[derive(Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 struct MaskSnapshot {
@@ -355,6 +356,44 @@ impl Session {
             #[cfg(feature = "dioptrin")]
             prepared: None,
             external_frame_cache: std::collections::VecDeque::new(),
+            last_external_file_hash: None,
+        }
+    }
+    fn store_external_frame_cache(&mut self, fh: [u8; 32]) {
+        if let (Some(img), Some(img_raster)) = (self.image.clone(), self.image_raster.clone()) {
+            let new_entry = ExternalFrameCacheEntry {
+                file_hash: fh,
+                settings: self.settings.clone(),
+                mask: self.mask.clone(),
+                plugins_details: self.plugins.details(),
+                processing_details: self.processing.details(),
+                processing_factor_bits: self.processing.factor.to_bits(),
+                processing_planes: self.processing.cache_planes(),
+                image: img,
+                image_raster: img_raster,
+                processed_values: self.processed_values.clone(),
+                processed_raster: self.processed_raster.clone(),
+                effective_mask: self.effective_mask.clone(),
+                mask_raster: self.mask_raster.clone(),
+                raw_curve: self.patterns.raw.clone(),
+                cake: self.cake.clone(),
+                cake_values: self.cake_values.clone(),
+                #[cfg(feature = "dioptrin")]
+                sigma: self.sigma.clone(),
+                elapsed_ms: self.elapsed_ms,
+            };
+            self.external_frame_cache.push_back(new_entry);
+            while self.external_frame_cache.len() > EXTERNAL_FRAME_CACHE_MAX
+                || (self.external_frame_cache.len() > 2
+                    && self
+                        .external_frame_cache
+                        .iter()
+                        .map(ExternalFrameCacheEntry::approx_bytes)
+                        .sum::<usize>()
+                        > EXTERNAL_FRAME_CACHE_MAX_BYTES)
+            {
+                self.external_frame_cache.pop_front();
+            }
         }
     }
     pub fn invoke(&mut self, request: &Request) -> Reply {
@@ -883,9 +922,9 @@ impl Session {
                 }
                 let load_res = (|| -> Result<(), String> {
                     self.control.check()?;
-                    let can_cache =
-                        !defer && !self.settings.auto_save && !self.settings.geometry.auto_assign;
-                    let file_hash = if can_cache {
+                    let can_lookup_cache =
+                        !self.settings.auto_save && !self.settings.geometry.auto_assign;
+                    let file_hash = if can_lookup_cache {
                         hash_file_blake3(Path::new(data_path))
                     } else {
                         None
@@ -1020,42 +1059,15 @@ impl Session {
                     }
                     self.publish_image(candidate)?;
                     self.calculate(defer)?;
-                    if let (Some(fh), Some(img), Some(img_raster)) =
-                        (file_hash, self.image.clone(), self.image_raster.clone())
-                    {
-                        let new_entry = ExternalFrameCacheEntry {
-                            file_hash: fh,
-                            settings: self.settings.clone(),
-                            mask: self.mask.clone(),
-                            plugins_details: self.plugins.details(),
-                            processing_details: self.processing.details(),
-                            processing_factor_bits: self.processing.factor.to_bits(),
-                            processing_planes: self.processing.cache_planes(),
-                            image: img,
-                            image_raster: img_raster,
-                            processed_values: self.processed_values.clone(),
-                            processed_raster: self.processed_raster.clone(),
-                            effective_mask: self.effective_mask.clone(),
-                            mask_raster: self.mask_raster.clone(),
-                            raw_curve: self.patterns.raw.clone(),
-                            cake: self.cake.clone(),
-                            cake_values: self.cake_values.clone(),
-                            #[cfg(feature = "dioptrin")]
-                            sigma: self.sigma.clone(),
-                            elapsed_ms: self.elapsed_ms,
-                        };
-                        self.external_frame_cache.push_back(new_entry);
-                        while self.external_frame_cache.len() > EXTERNAL_FRAME_CACHE_MAX
-                            || (self.external_frame_cache.len() > 2
-                                && self
-                                    .external_frame_cache
-                                    .iter()
-                                    .map(ExternalFrameCacheEntry::approx_bytes)
-                                    .sum::<usize>()
-                                    > EXTERNAL_FRAME_CACHE_MAX_BYTES)
-                        {
-                            self.external_frame_cache.pop_front();
+                    if let Some(fh) = file_hash {
+                        if !defer {
+                            self.store_external_frame_cache(fh);
+                            self.last_external_file_hash = None;
+                        } else {
+                            self.last_external_file_hash = Some((self.image_generation, fh));
                         }
+                    } else {
+                        self.last_external_file_hash = None;
                     }
                     Ok(())
                 })();
@@ -1558,6 +1570,13 @@ impl Session {
                     return Err("This native processor has no numerical engine. Build with --features dioptrin; Python will not be started.".into());
                 }
                 self.calculate(false)?;
+                if let Some((img_gen, fh)) = self.last_external_file_hash.take()
+                    && img_gen == self.image_generation
+                    && !self.settings.auto_save
+                    && !self.settings.geometry.auto_assign
+                {
+                    self.store_external_frame_cache(fh);
+                }
             }
             "integration_roi" => {
                 check_keys(args, &["limits", "defer_integration"])?;
