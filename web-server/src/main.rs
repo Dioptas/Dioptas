@@ -102,10 +102,11 @@ struct SessionPool {
     sessions: Mutex<HashMap<String, Arc<LiveSession>>>,
     checkpoint_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     checkpoint_dir: Option<PathBuf>,
+    initial_project: Option<PathBuf>,
 }
 
 impl SessionPool {
-    fn new(checkpoint_dir: Option<PathBuf>) -> Self {
+    fn new(checkpoint_dir: Option<PathBuf>, initial_project: Option<PathBuf>) -> Self {
         if let Some(dir) = &checkpoint_dir {
             Self::prune_checkpoints(dir);
         }
@@ -113,6 +114,7 @@ impl SessionPool {
             sessions: Mutex::new(HashMap::new()),
             checkpoint_locks: Mutex::new(HashMap::new()),
             checkpoint_dir,
+            initial_project,
         }
     }
 
@@ -270,16 +272,22 @@ impl SessionPool {
             .map_err(|e| e.to_string())??;
         let processor = Arc::new(processor);
 
-        // Restore persisted recovery checkpoint if present, serialized against any
-        // in-flight eviction or disconnect checkpoint for the same session key.
-        // If restore fails, protect the existing file from being overwritten by an
-        // empty workspace on disconnect.
+        let euxfel = Arc::new(euxfel::EuxfelSessionBridge::new(euxfel_cfg.clone(), root));
+
+        // Restore persisted recovery checkpoint first if present, serialized against
+        // any in-flight eviction or disconnect checkpoint for the same session key.
+        // Only preload `--project` when no checkpoint file exists on disk so server
+        // restarts and reconnects never clobber saved user work.
         let mut recovery_failed = false;
+        let mut checkpoint_present = false;
         let mut recovered_euxfel_ui: Option<Value> = None;
         let mut recovered_state: Option<Value> = None;
-        if let Some(path) = &checkpoint_path {
+        {
             let _guard = checkpoint_lock.lock().await;
-            if path.is_file() {
+            if let Some(path) = &checkpoint_path
+                && path.is_file()
+            {
+                checkpoint_present = true;
                 let restored = processor
                     .call(
                         "recovery_restore",
@@ -315,32 +323,79 @@ impl SessionPool {
             }
         }
 
-        let euxfel = Arc::new(euxfel::EuxfelSessionBridge::new(euxfel_cfg.clone(), root));
-        if euxfel.enabled() {
-            let restored_from_ui = recovered_euxfel_ui
-                .as_ref()
-                .is_some_and(|snap| euxfel.restore_recovery_snapshot(snap));
-            if restored_from_ui {
-                if let Some(st) = recovered_state.as_ref()
-                    && let (Some(idx), Some(count)) = (
-                        st.get("configurationIndex")
-                            .and_then(Value::as_u64)
-                            .and_then(|v| usize::try_from(v).ok()),
-                        st.get("configurationCount")
-                            .and_then(Value::as_u64)
-                            .and_then(|v| usize::try_from(v).ok()),
-                    )
-                {
-                    euxfel.sync_configuration_state(idx, count);
+        if checkpoint_present {
+            if euxfel.enabled() {
+                let restored_from_ui = recovered_euxfel_ui
+                    .as_ref()
+                    .is_some_and(|snap| euxfel.restore_recovery_snapshot(snap));
+                if restored_from_ui {
+                    if let Some(st) = recovered_state.as_ref()
+                        && let (Some(idx), Some(count)) = (
+                            st.get("configurationIndex")
+                                .and_then(Value::as_u64)
+                                .and_then(|v| usize::try_from(v).ok()),
+                            st.get("configurationCount")
+                                .and_then(Value::as_u64)
+                                .and_then(|v| usize::try_from(v).ok()),
+                        )
+                    {
+                        euxfel.sync_configuration_state(idx, count);
+                    }
+                } else if let Some(st) = recovered_state.as_ref() {
+                    let _ = euxfel.restore_from_processor_state(st);
                 }
-            } else if let Some(st) = recovered_state.as_ref() {
-                let _ = euxfel.restore_from_processor_state(st);
+                if euxfel.has_any_config() {
+                    let b = euxfel.clone();
+                    let _ = tokio::task::spawn_blocking(move || {
+                        b.prune_inaccessible_restored_configs()
+                    })
+                    .await;
+                }
             }
-            if euxfel.has_any_config() {
-                let b = euxfel.clone();
-                let _ =
-                    tokio::task::spawn_blocking(move || b.prune_inaccessible_restored_configs())
+        } else if let Some(proj_path) = &self.initial_project {
+            let mut open_payload = json!({ "path": proj_path.to_string_lossy() });
+            if euxfel.enabled() {
+                open_payload["include_euxfel"] = json!(true);
+            }
+            match processor
+                .call("open_project", open_payload, Vec::new(), None)
+                .await
+            {
+                Ok(pkt) if euxfel::packet_committed_replacement(&pkt) => {
+                    if euxfel.enabled() {
+                        let (proj_eu, cleaned_pkt) = euxfel::take_project_euxfel(&pkt);
+                        let proc_state = euxfel::packet_state(&cleaned_pkt);
+                        let (active_after, count_after) =
+                            euxfel::packet_configuration_state(&cleaned_pkt).unwrap_or((0, 1));
+                        euxfel.sync_configuration_state(active_after, count_after);
+                        let gen0 = euxfel.generation();
+                        let b = euxfel.clone();
+                        let _ = tokio::task::spawn_blocking(move || {
+                            b.restore_project_checked(
+                                gen0,
+                                proj_eu.as_ref(),
+                                proc_state.as_ref(),
+                                active_after,
+                                count_after,
+                            )
+                        })
                         .await;
+                    }
+                }
+                Ok(pkt) => {
+                    let detail = packet_error_message(&pkt)
+                        .unwrap_or_else(|| "startup project was rejected".to_owned());
+                    eprintln!(
+                        "dioptas-web: failed to preload --project {}: {detail}",
+                        proj_path.display()
+                    );
+                }
+                Err(err) => {
+                    eprintln!(
+                        "dioptas-web: failed to preload --project {}: {err}",
+                        proj_path.display()
+                    );
+                }
             }
         }
         let live = Arc::new(LiveSession {
@@ -479,6 +534,7 @@ struct AppState {
     euxfel: euxfel::EuxfelConfig,
     euxfel_meta: Arc<euxfel::EuxfelMetaWorker>,
     glassure_url: Option<String>,
+    initial_project_name: Option<String>,
     sessions: Arc<SessionPool>,
     auth: AuthConfig,
     allow_custom_commands: bool,
@@ -1425,6 +1481,7 @@ async fn index_html(State(state): State<AppState>) -> Result<Html<String>, (Stat
         "rootDir": state.fs.root.as_ref().map(|r| r.to_string_lossy().into_owned()),
         "euxfel": state.euxfel.enabled,
         "glassureUrl": state.glassure_url,
+        "initialProject": state.initial_project_name,
     });
     let snippet = format!(
         "<script>window.__DIOPTAS_WEB__={};</script>",
@@ -2728,6 +2785,7 @@ struct CliArgs {
     euxfel_python: Option<PathBuf>,
     euxfel_worker: Option<PathBuf>,
     glassure_url: Option<String>,
+    project: Option<PathBuf>,
 }
 
 fn parse_args() -> Result<CliArgs, String> {
@@ -2749,6 +2807,7 @@ fn parse_args() -> Result<CliArgs, String> {
         euxfel_python: None,
         euxfel_worker: None,
         glassure_url: None,
+        project: None,
     };
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -2812,6 +2871,11 @@ fn parse_args() -> Result<CliArgs, String> {
             "--glassure-url" => {
                 cli.glassure_url = Some(args.next().ok_or("--glassure-url requires a value")?);
             }
+            "--project" => {
+                cli.project = Some(PathBuf::from(
+                    args.next().ok_or("--project requires a value")?,
+                ));
+            }
             "-h" | "--help" => {
                 println!(
                     "dioptas-web [OPTIONS]\n\
@@ -2825,6 +2889,7 @@ fn parse_args() -> Result<CliArgs, String> {
                      \x20 --resource-dir <DIR>           Packaged resource directory for dioptas-processor (or DIOPTAS_RESOURCE_DIR)\n\
                      \x20 --root <DIR>                   Optional root jail for /api/fs and WS command paths (or DIOPTAS_WEB_ROOT)\n\
                      \x20 --start-dir <DIR>              Initial directory for the server file browser\n\
+                     \x20 --project <PATH>               Optional .dio project preloaded on fresh sessions (or DIOPTAS_PROJECT)\n\
                      \x20 --token <SECRET>               Explicit access token for TCP mode (or DIOPTAS_WEB_TOKEN)\n\
                      \x20 --allow-unauthenticated-local  Disable token auth in TCP mode (local dev only)\n\
                      \x20 --allowed-host <HOST>          Additional allowed Host/Origin hostname in TCP mode\n\
@@ -2863,6 +2928,35 @@ fn resolve_env_path(
             .filter(|v| !v.to_string_lossy().trim().is_empty())
             .map(PathBuf::from)
     })
+}
+
+fn resolve_initial_project(
+    explicit: Option<PathBuf>,
+    web_root: Option<&Path>,
+    env_get: impl Fn(&str) -> Option<std::ffi::OsString>,
+) -> Result<Option<PathBuf>, String> {
+    let Some(p) = resolve_env_path(explicit, "DIOPTAS_PROJECT", env_get) else {
+        return Ok(None);
+    };
+    let canonical = std::fs::canonicalize(&p)
+        .map_err(|e| format!("cannot resolve --project {}: {e}", p.display()))?;
+    if !canonical.is_file() {
+        return Err(format!(
+            "--project is not a regular file: {}",
+            canonical.display()
+        ));
+    }
+    if let Some(root) = web_root {
+        let canon_root = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+        if !canonical.starts_with(&canon_root) {
+            return Err(format!(
+                "--project {} lies outside --root {}",
+                canonical.display(),
+                canon_root.display()
+            ));
+        }
+    }
+    Ok(Some(canonical))
 }
 
 fn resolve_dist(explicit: Option<PathBuf>, source_root: &Path) -> PathBuf {
@@ -2936,9 +3030,24 @@ async fn main() {
     let euxfel =
         euxfel::EuxfelConfig::detect(cli.euxfel_python, cli.euxfel_worker, cli.euxfel, &root_dir);
 
+    let initial_project =
+        match resolve_initial_project(cli.project, web_root.as_deref(), |k| std::env::var_os(k)) {
+            Ok(p) => p,
+            Err(err) => {
+                eprintln!("dioptas-web: {err}");
+                std::process::exit(2);
+            }
+        };
+    let initial_project_name = initial_project.as_ref().map(|p| {
+        p.file_name()
+            .unwrap_or(p.as_os_str())
+            .to_string_lossy()
+            .into_owned()
+    });
+
     // Namespace checkpoints by a deterministic FNV-1a 64-bit hash of deployment
-    // scope (root/start_dir + transport) so independent servers under the same
-    // OS account do not collide and the path stays stable across Rust upgrades.
+    // scope (root/start_dir + project + transport) so independent servers under the
+    // same OS account do not collide and the path stays stable across Rust upgrades.
     let scope_id = {
         let mut h: u64 = 0xcbf29ce484222325;
         let mut mix = |bytes: &[u8]| {
@@ -2952,6 +3061,10 @@ async fn main() {
             .unwrap_or(&start_dir)
             .to_string_lossy()
             .as_bytes());
+        if let Some(proj) = &initial_project {
+            mix(b"\0project:");
+            mix(proj.to_string_lossy().as_bytes());
+        }
         #[cfg(unix)]
         mix(if cli.unix_socket.is_some() {
             b"\0unix"
@@ -2966,7 +3079,7 @@ async fn main() {
         .map(PathBuf::from)
         .or_else(|| home_dir.as_ref().map(|h| h.join(".cache")))
         .map(|base| base.join("dioptas-web").join(scope_id));
-    let sessions = Arc::new(SessionPool::new(checkpoint_dir));
+    let sessions = Arc::new(SessionPool::new(checkpoint_dir, initial_project));
     let sweeper_sessions = sessions.clone();
     tokio::spawn(async move {
         let mut interval = tokio::time::interval(SESSION_SWEEP_INTERVAL);
@@ -3040,6 +3153,7 @@ async fn main() {
         euxfel,
         euxfel_meta,
         glassure_url,
+        initial_project_name,
         sessions,
         auth,
         allow_custom_commands: cli.allow_custom_commands,
@@ -3389,6 +3503,41 @@ mod tests {
         );
         assert_eq!(resolve_env_path(None, "EMPTY_VAR", env), None);
         assert_eq!(resolve_env_path(None, "UNSET_VAR", env), None);
+    }
+
+    #[test]
+    fn resolve_initial_project_validates_file_env_and_root_jail() {
+        let tmp =
+            std::env::temp_dir().join(format!("dioptas_web_project_test_{}", std::process::id()));
+        let root_dir = tmp.join("root");
+        let outside_dir = tmp.join("outside");
+        std::fs::create_dir_all(&root_dir).unwrap();
+        std::fs::create_dir_all(&outside_dir).unwrap();
+        let inside_proj = root_dir.join("calib.dio");
+        let outside_proj = outside_dir.join("other.dio");
+        std::fs::write(&inside_proj, b"stub").unwrap();
+        std::fs::write(&outside_proj, b"stub").unwrap();
+
+        let no_env = |_: &str| -> Option<std::ffi::OsString> { None };
+        let env_inside = |k: &str| -> Option<std::ffi::OsString> {
+            (k == "DIOPTAS_PROJECT").then(|| inside_proj.as_os_str().to_owned())
+        };
+
+        assert_eq!(resolve_initial_project(None, None, no_env).unwrap(), None);
+        assert_eq!(
+            resolve_initial_project(None, Some(&root_dir), env_inside).unwrap(),
+            Some(std::fs::canonicalize(&inside_proj).unwrap())
+        );
+        assert_eq!(
+            resolve_initial_project(Some(inside_proj.clone()), Some(&root_dir), no_env).unwrap(),
+            Some(std::fs::canonicalize(&inside_proj).unwrap())
+        );
+        assert!(resolve_initial_project(Some(root_dir.clone()), None, no_env).is_err());
+        assert!(
+            resolve_initial_project(Some(outside_proj.clone()), Some(&root_dir), no_env).is_err()
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 
     #[test]

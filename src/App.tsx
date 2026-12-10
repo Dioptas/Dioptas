@@ -123,6 +123,7 @@ import {
   registerEuxfelExecutor,
   registerEuxfelLocalFileOpener,
   registerEuxfelRefresh,
+  webBootstrap,
 } from "./webTransport";
 import { recordAction } from "./errorReporting";
 import { SettingsWorkspace } from "./SettingsWorkspace";
@@ -1452,7 +1453,25 @@ export default function App() {
           supportsRequestedProducts.current
             ? forwardInvoke(displayInvoke, call)
             : forwardInvoke(invoke, call);
-        await run("state", {}, "Opening workspace…");
+        const startupProject = webBootstrap()?.initialProject;
+        await run(
+          "state",
+          {},
+          startupProject ? `Loading ${startupProject}…` : "Opening workspace…",
+          startupProject
+            ? (result: Response) => {
+                if (!result.state) return;
+                resetIntegrationDraft(result.state);
+                resetGeometryDraft(result.state.calibration);
+                resetFitDraft(result.state.calibration);
+                setCleanRevision(result.state.revision);
+                if (result.state.calibrated) setMode("integration");
+                if ((result.state.configurationCount ?? 1) > 1) {
+                  setShowConfigurationControls(true);
+                }
+              }
+            : undefined,
+        );
         if (mounted) await recovery.start();
       })
       .catch((e) => {
@@ -1467,7 +1486,13 @@ export default function App() {
       hoverLatest.current = null;
       if (hoverTimer.current) clearTimeout(hoverTimer.current);
     };
-  }, [run, recovery.start]);
+  }, [
+    run,
+    recovery.start,
+    resetIntegrationDraft,
+    resetGeometryDraft,
+    resetFitDraft,
+  ]);
   useEffect(() => {
     if (!busy && !quietBackgroundProcessing) {
       setProgress(undefined);
