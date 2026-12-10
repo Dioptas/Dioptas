@@ -117,12 +117,17 @@ export function ConfigurationControls({
     confirmRemove,
   ]);
 
-  const action = (...call: OperationCall<CommandPayload<"configuration">>) =>
-    run(
+  const action = (...call: OperationCall<CommandPayload<"configuration">>) => {
+    const label =
+      call[0] === "select"
+        ? "Switching configuration"
+        : "Updating configurations";
+    return run(
       "configuration",
       operationPayload<CommandPayload<"configuration">>(call),
-      "Updating configurations…",
+      label,
     );
+  };
   const selectorDisabled = !ready || editing || confirmRemove;
 
   return (
