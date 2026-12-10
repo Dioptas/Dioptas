@@ -583,8 +583,11 @@ impl Session {
                     .image
                     .as_ref()
                     .map(|image| {
-                        self.processing
-                            .prepared_previews(image, &self.settings.geometry)
+                        self.processing.prepared_previews(
+                            image,
+                            &self.settings.geometry,
+                            self.settings.polarization,
+                        )
                     })
                     .unwrap_or_default();
                 return Ok(Reply {
@@ -625,6 +628,7 @@ impl Session {
                 &self.processing,
                 self.image.as_ref().ok_or("Open an image first.")?,
                 &self.settings.geometry,
+                self.settings.polarization,
                 &self.control,
                 args,
             );
@@ -1407,6 +1411,7 @@ impl Session {
                         },
                         self.image.as_ref().unwrap(),
                         &self.settings.geometry,
+                        self.settings.polarization,
                         &self.control,
                     )?;
                 }
@@ -2535,12 +2540,41 @@ impl Session {
             })
             .flatten()
     }
+    pub(super) fn processing_mask(&self, image: &Image) -> Result<Option<Arc<Vec<u8>>>, String> {
+        if !self.processing.fluorescence_enabled() {
+            return Ok(None);
+        }
+        let n = image.shape[0] * image.shape[1];
+        let mut m = if self.settings.use_mask && self.mask.len() == n {
+            self.mask.as_ref().clone()
+        } else {
+            vec![0; n]
+        };
+        if let Some(built) = self.physical_mask_for(image.shape, Some(image))? {
+            for (v, b) in m.iter_mut().zip(built.iter()) {
+                *v |= *b;
+            }
+        }
+        if let Some([r0, r1, c0, c1]) = self.settings.roi {
+            for row in 0..image.shape[0] {
+                for col in 0..image.shape[1] {
+                    if row < r0 || row >= r1 || col < c0 || col >= c1 {
+                        m[row * image.shape[1] + col] = 1;
+                    }
+                }
+            }
+        }
+        Ok(Some(Arc::new(m)))
+    }
     fn prepare_processing(&mut self) -> Result<(), String> {
         if let Some(image) = &self.image {
+            let mask = self.processing_mask(image)?;
             let values = self.processing.values(
                 image,
                 self.image_generation,
                 &self.settings.geometry,
+                self.settings.polarization,
+                mask.as_ref(),
                 &self.control,
             )?;
             if self

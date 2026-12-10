@@ -222,18 +222,9 @@ pub(crate) fn detector_front_distance_mm(geometry: &Geometry, shape: [usize; 2])
     (geometry.dist + z_det) * 1000.0
 }
 
-/// Absorption transmission of a flat or spherical-cap vacuum window mounted
-/// directly in front of the calibrated detector.
-///
-/// The window inherits the detector's calibrated 3D position and orientation
-/// (`dist`, `poni1`, `poni2`, `rot1`, `rot2`, `rot3` and physical pixel map):
-/// it is parallel to the detector plane, centered on the detector active area,
-/// aligned with the detector width/height axes, and offset by
-/// `detector_distance` in front of the detector along the detector normal.
-/// Working in the detector frame (origin at the sample) makes the calibrated
-/// rotations (`rot1`, `rot2`, `rot3`) cancel out identically for both rays and
-/// the window surface.
-pub(crate) fn build_window(
+/// Effective geometric path length `thickness / cos(alpha)` in millimetres
+/// through a detector-mounted flat or spherical-cap vacuum window.
+pub(crate) fn build_window_path_mm(
     p: &Value,
     geometry: &Geometry,
     shape: [usize; 2],
@@ -247,7 +238,6 @@ pub(crate) fn build_window(
             .ok_or_else(|| format!("Invalid window parameter {key}."))
     };
     let thickness = n("thickness")?;
-    let mu = n("absorption_coefficient")?;
     let detector_distance = n("detector_distance")?;
     let width = n("aperture_width")?;
     let height = n("aperture_height")?;
@@ -301,8 +291,8 @@ pub(crate) fn build_window(
         );
     }
 
-    if thickness == 0.0 || mu == 0.0 {
-        return Ok(vec![1.0; shape[0] * shape[1]]);
+    if thickness == 0.0 {
+        return Ok(vec![0.0; shape[0] * shape[1]]);
     }
 
     let u0 = (x_det - geometry.poni2) * 1000.0;
@@ -317,14 +307,14 @@ pub(crate) fn build_window(
     let inner_w = half_w - corner_r;
     let inner_h = half_h - corner_r;
 
-    let mut values = vec![0.0; shape[0] * shape[1]];
+    let mut paths = vec![0.0; shape[0] * shape[1]];
     crate::worker_pool::install(|| {
-        values
+        paths
             .par_chunks_mut(shape[1])
             .enumerate()
             .try_for_each(|(row, out)| {
                 control.check()?;
-                for (col, value) in out.iter_mut().enumerate() {
+                for (col, path_mm) in out.iter_mut().enumerate() {
                     let [dz, y, x] = native.detector_position(row as f64 + 0.5, col as f64 + 0.5);
                     let pu = (x - geometry.poni2) * 1000.0;
                     let pv = (y - geometry.poni1) * 1000.0;
@@ -373,8 +363,54 @@ pub(crate) fn build_window(
                             }
                         }
                     };
-                    let outgoing = mu / cosine;
-                    *value = (-outgoing * thickness).max(-30.0).exp();
+                    *path_mm = thickness / cosine;
+                    if !path_mm.is_finite() || *path_mm < 0.0 {
+                        return Err(
+                            "Correction is not finite and positive across this detector."
+                                .to_string(),
+                        );
+                    }
+                }
+                Ok(())
+            })
+    })?;
+    Ok(paths)
+}
+
+/// Absorption transmission of a flat or spherical-cap vacuum window mounted
+/// directly in front of the calibrated detector.
+///
+/// The window inherits the detector's calibrated 3D position and orientation
+/// (`dist`, `poni1`, `poni2`, `rot1`, `rot2`, `rot3` and physical pixel map):
+/// it is parallel to the detector plane, centered on the detector active area,
+/// aligned with the detector width/height axes, and offset by
+/// `detector_distance` in front of the detector along the detector normal.
+/// Working in the detector frame (origin at the sample) makes the calibrated
+/// rotations (`rot1`, `rot2`, `rot3`) cancel out identically for both rays and
+/// the window surface.
+pub(crate) fn build_window(
+    p: &Value,
+    geometry: &Geometry,
+    shape: [usize; 2],
+    control: &Control,
+) -> Result<Vec<f64>, String> {
+    let mu = p["absorption_coefficient"]
+        .as_f64()
+        .filter(|v| v.is_finite())
+        .ok_or_else(|| "Invalid window parameter absorption_coefficient.".to_string())?;
+    let paths = build_window_path_mm(p, geometry, shape, control)?;
+    if mu == 0.0 || paths.iter().all(|&d| d == 0.0) {
+        return Ok(vec![1.0; shape[0] * shape[1]]);
+    }
+    let mut values = paths;
+    crate::worker_pool::install(|| {
+        values
+            .par_chunks_mut(16384)
+            .try_for_each(|out| -> Result<(), String> {
+                control.check()?;
+                for value in out {
+                    let outgoing_thickness = mu * *value;
+                    *value = (-outgoing_thickness).max(-30.0).exp();
                     if !value.is_finite() || *value <= 0.0 {
                         return Err(
                             "Correction is not finite and positive across this detector."

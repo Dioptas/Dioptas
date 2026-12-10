@@ -821,9 +821,14 @@ impl Session {
             let pixels: Cow<'_, [f64]> = if !self.processing.active() {
                 Cow::Borrowed(image.values.as_slice())
             } else {
-                let snapshot = self
-                    .processing
-                    .series_snapshot(&image, &geometry, &self.control)?;
+                let proc_mask = self.processing_mask(&image)?;
+                let snapshot = self.processing.series_snapshot(
+                    &image,
+                    &geometry,
+                    self.settings.polarization,
+                    proc_mask.as_deref().map(Vec::as_slice),
+                    &self.control,
+                )?;
                 let mut processed = image.values.as_ref().clone();
                 snapshot.apply(&mut processed, None, &self.control)?;
                 Cow::Owned(processed)
@@ -868,9 +873,14 @@ impl Session {
             );
         }
 
-        let snapshot = self
-            .processing
-            .series_snapshot(&image, &geometry, &self.control)?;
+        let proc_mask = self.processing_mask(&image)?;
+        let snapshot = self.processing.series_snapshot(
+            &image,
+            &geometry,
+            self.settings.polarization,
+            proc_mask.as_deref().map(Vec::as_slice),
+            &self.control,
+        )?;
         let without_bg = snapshot.without_background();
 
         let mut unsub_pixels = image.values.as_ref().clone();
@@ -1103,6 +1113,8 @@ impl Session {
                 let snapshot = state.checkpoint.processing.series_snapshot(
                     image,
                     &state.checkpoint.settings.geometry,
+                    state.checkpoint.settings.polarization,
+                    state.proc_mask.as_deref().map(Vec::as_slice),
                     &self.control,
                 )?;
                 let without_bg = snapshot.without_background();

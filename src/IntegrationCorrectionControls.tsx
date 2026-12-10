@@ -119,6 +119,7 @@ export function IntegrationCorrectionControls({
       slab: "slab self-absorption",
       cylinder: "cylinder absorption",
       sphere: "sphere absorption",
+      fluorescence: "sample fluorescence",
     } as Record<string, string>
   )[tab];
   const field = (key: string) => {
@@ -205,6 +206,7 @@ export function IntegrationCorrectionControls({
             ["sphere", "Sphere"],
             ["cbn", "cBN seat"],
             ["oiadac", "Detector absorption"],
+            ["fluorescence", "Fluorescence"],
           ] as const
         ).map(([key, label]) => (
           <ProcessingType
@@ -371,6 +373,52 @@ export function IntegrationCorrectionControls({
                   " Axis tilt is from vertical; rotation 0° tilts toward the incident beam."}
               </p>
             )}
+            {tab === "fluorescence" && (
+              <>
+                <p className="integration-note">
+                  Subtracts isotropic 2D sample X-ray fluorescence prior to
+                  polarization and incident-energy absorption division,
+                  normalized to unmasked detector counts. Active Window, Plate,
+                  cBN seat, and Detector absorption layers automatically filter
+                  emitted lines at their emission energies (energy weighting: 0
+                  = photon-counting, 1 = energy-integrating).
+                </p>
+                {source.corrections.slab && (
+                  <div>
+                    <Button
+                      variant="quiet"
+                      disabled={!state.hasImage || switching === tab}
+                      onClick={() => {
+                        const slab = source.corrections.slab;
+                        const merged = {
+                          ...(inactiveParameters.fluorescence ??
+                            correction.parameters),
+                          thickness: slab.parameters.thickness,
+                          slab_tilt: slab.parameters.slab_tilt,
+                          slab_rotation: slab.parameters.slab_rotation,
+                          ...(slab.material?.mode === "manual"
+                            ? {
+                                absorption_coefficient:
+                                  slab.parameters.absorption_coefficient,
+                              }
+                            : {}),
+                        };
+                        setInactiveParameters((previous) => ({
+                          ...previous,
+                          fluorescence: merged,
+                        }));
+                        void edit("fluorescence", {
+                          parameters: merged,
+                          ...(slab.material ? { material: slab.material } : {}),
+                        });
+                      }}
+                    >
+                      Copy sample from Slab
+                    </Button>
+                  </div>
+                )}
+              </>
+            )}
             {tab === "cbn" ? (
               groups.map(([title, keys]) => (
                 <section
@@ -392,7 +440,16 @@ export function IntegrationCorrectionControls({
                       ![
                         "container_absorption_coefficient",
                         "wall_thickness",
-                      ].includes(key),
+                      ].includes(key) &&
+                      !(
+                        tab === "fluorescence" &&
+                        correction.material?.mode === "formula" &&
+                        [
+                          "emission_energy",
+                          "emission_absorption_coefficient",
+                          "fluorescence_ratio",
+                        ].includes(key)
+                      ),
                   )
                   .map(field)}
               </div>

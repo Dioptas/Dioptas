@@ -458,7 +458,14 @@ pub(super) fn load(
         let det_z_mm = s.settings.geometry.dist * 1000.0;
         if let Some(drafts) = doc["native_desktop"]["correction_drafts"].as_object() {
             for kind in [
-                "cbn", "oiadac", "plate", "window", "slab", "cylinder", "sphere",
+                "cbn",
+                "oiadac",
+                "plate",
+                "window",
+                "slab",
+                "cylinder",
+                "sphere",
+                "fluorescence",
             ] {
                 if let Some(draft) = drafts.get(kind) {
                     let mut parameters = draft["parameters"].clone();
@@ -604,7 +611,8 @@ pub(super) fn load(
         if let Some(corrections) = img["corrections"].as_object() {
             for (name, parameters) in corrections {
                 match name.as_str() {
-                    "cbn" | "oiadac" | "plate" | "window" | "slab" | "cylinder" | "sphere" => {
+                    "cbn" | "oiadac" | "plate" | "window" | "slab" | "cylinder" | "sphere"
+                    | "fluorescence" => {
                         let mut parameters = parameters.clone();
                         if name == "cbn"
                             && let Some(value) = parameters
@@ -634,6 +642,13 @@ pub(super) fn load(
                                 .is_none()
                         {
                             args["container"] = json!({"enabled":parameters["container_absorption_coefficient"].as_f64().unwrap_or(0.)>0. && parameters["wall_thickness"].as_f64().unwrap_or(0.)>0.});
+                        }
+                        if name == "fluorescence"
+                            && doc["native_desktop"]["correction_drafts"]["fluorescence"]
+                                .get("material")
+                                .is_none()
+                        {
+                            args["material"] = json!({"mode": "manual"});
                         }
                         s.processing.correction(&args, s.settings.calibrated)?;
                     }
@@ -1044,7 +1059,14 @@ pub(super) fn save(
     let processing = s.processing.details();
     let mut corrections = json!({});
     for kind in [
-        "cbn", "oiadac", "plate", "window", "slab", "cylinder", "sphere",
+        "cbn",
+        "oiadac",
+        "plate",
+        "window",
+        "slab",
+        "cylinder",
+        "sphere",
+        "fluorescence",
     ] {
         if processing["corrections"][kind]["enabled"] == true {
             let mut parameters = processing["corrections"][kind]["parameters"].clone();
@@ -1089,6 +1111,7 @@ pub(super) fn save(
         native["sample_absorption"] = crate::sample_absorption::provenance();
         native["detector_absorption"] = json!({"model":"calibrated-pixel-incidence-v1"});
         native["window_absorption"] = json!({"model":"detector-mounted-v1"});
+        native["fluorescence_correction"] = crate::fluorescence::provenance();
     }
     native["attenuation_data"] = serde_json::from_str(include_str!("../data/attenuation.json"))
         .map_err(|e| e.to_string())?;
