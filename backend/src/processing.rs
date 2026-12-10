@@ -2339,7 +2339,9 @@ mod background_tests {
         assert!(proc.active());
         assert!(proc.has_background(shape));
         assert_eq!(proc.details()["imageBackground"]["enabled"], json!(true));
-        let sub = proc.values(&image, 1, &geometry, 0.99, None, &control).unwrap();
+        let sub = proc
+            .values(&image, 1, &geometry, 0.99, None, &control)
+            .unwrap();
         assert!(sub.iter().all(|&v| (v - 90.0).abs() < 1e-12));
 
         // Disabling preserves filename/scale/offset/poisson and skips subtraction.
@@ -2350,7 +2352,9 @@ mod background_tests {
         assert!(proc.project_background().is_some());
         assert_eq!(proc.details()["imageBackground"]["enabled"], json!(false));
         assert!(proc.details()["imageBackground"]["filename"].is_string());
-        let unsub = proc.values(&image, 1, &geometry, 0.99, None, &control).unwrap();
+        let unsub = proc
+            .values(&image, 1, &geometry, 0.99, None, &control)
+            .unwrap();
         assert!(Arc::ptr_eq(&unsub, &image.values));
 
         // Editing scale, offset, and poisson while disabled keeps background disabled.
@@ -2373,7 +2377,9 @@ mod background_tests {
             .unwrap();
         assert!(proc.active());
         assert!(proc.has_background(shape));
-        let updated = proc.values(&image, 1, &geometry, 0.99, None, &control).unwrap();
+        let updated = proc
+            .values(&image, 1, &geometry, 0.99, None, &control)
+            .unwrap();
         assert!(updated.iter().all(|&v| (v - 75.0).abs() < 1e-12));
 
         #[cfg(feature = "dioptrin")]
