@@ -434,6 +434,7 @@ h1 {
   min-height: 600px;
 }
 .panel {
+  position: relative;
   border: 1px solid #2e3843;
   border-radius: 9px;
   background: #10151b;
@@ -2223,3 +2224,96 @@ input[type="checkbox"] {
 .pattern-container canvas[data-testid="pattern-canvas"] {
   position: relative;
 }
+
+.plot-loading-overlay {
+  position: absolute;
+  inset: 0;
+  z-index: 25;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 16px;
+  pointer-events: none;
+}
+.plot-loading-overlay--scrim {
+  background: rgba(16, 21, 27, 0.56);
+  backdrop-filter: blur(1.5px);
+}
+.plot-loading-overlay--pill {
+  opacity: 0;
+  animation: plot-loading-appear 140ms ease 140ms forwards;
+}
+.plot-loading-overlay--immediate {
+  opacity: 1;
+  animation: none;
+}
+.plot-loading-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  max-width: min(360px, 100%);
+  padding: 8px 14px;
+  border-radius: 999px;
+  border: 1px solid #2e3843;
+  background: rgba(20, 26, 33, 0.92);
+  color: #e6edf3;
+  font-size: 14px;
+  line-height: 1.3;
+  box-shadow: 0 6px 20px rgba(0, 0, 0, 0.42);
+}
+.plot-loading-overlay--scrim .plot-loading-badge {
+  border-radius: 10px;
+  padding: 12px 18px;
+}
+.plot-loading-spinner {
+  width: 18px;
+  height: 18px;
+  border-radius: 50%;
+  border: 2.5px solid rgba(255, 255, 255, 0.14);
+  border-top-color: #ea882a;
+  animation: plot-spinner-rotate 0.8s linear infinite;
+  flex-shrink: 0;
+}
+.plot-loading-overlay--scrim .plot-loading-spinner {
+  width: 24px;
+  height: 24px;
+  border-width: 3px;
+}
+.plot-loading-text {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+.plot-loading-label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.plot-loading-detail {
+  color: #8fa1b1;
+  font-size: 12px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+@keyframes plot-spinner-rotate {
+  to {
+    transform: rotate(360deg);
+  }
+}
+@keyframes plot-loading-appear {
+  to {
+    opacity: 1;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .plot-loading-overlay--pill {
+    opacity: 1;
+    animation: none;
+  }
+  .plot-loading-spinner {
+    animation: none;
+    border-color: #ea882a;
+  }
+}
+

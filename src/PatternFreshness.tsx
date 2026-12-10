@@ -5,13 +5,20 @@ import type { State } from "./types";
 export function PatternFreshness({
   state,
   ready,
+  integrating = false,
   onRetry,
 }: {
   state: State | null;
   ready: boolean;
+  integrating?: boolean;
   onRetry: () => void;
 }) {
-  if (!state?.integrationDirty || !state.hasImage || !state.calibrated)
+  if (
+    integrating ||
+    !state?.integrationDirty ||
+    !state.hasImage ||
+    !state.calibrated
+  )
     return null;
   return (
     <span className="pattern-pending" role="status">

@@ -1,0 +1,206 @@
+import {
+  processingProgressText,
+  type ProcessingProgress,
+} from "./processingProgress.ts";
+
+export type PlotLoadingVariant = "scrim" | "pill";
+
+export interface PlotLoadingIndicator {
+  kind: "project" | "image" | "integrating" | "cake";
+  variant: PlotLoadingVariant;
+  label: string;
+  detail?: string;
+  immediate?: boolean;
+}
+
+export interface PlotLoadingState {
+  detector: PlotLoadingIndicator | null;
+  cake: PlotLoadingIndicator | null;
+  pattern: PlotLoadingIndicator | null;
+}
+
+export interface PlotLoadingInputs {
+  activeCommand: string | null;
+  busy: string;
+  progress?: ProcessingProgress;
+  startupProject?: string | null;
+  integrationDirty: boolean;
+  hasImage: boolean;
+  calibrated: boolean;
+  hasError: boolean;
+  mode: string;
+  requestedCake: boolean;
+  hasCake: boolean;
+}
+
+const PATTERN_UPDATING_COMMANDS = new Set([
+  "integrate",
+  "calibrate",
+  "open_calibration",
+  "open_image",
+  "select_image_source",
+  "step_image",
+  "euxfel_load",
+  "integration_settings",
+  "integration_roi",
+  "integration_image_background",
+  "integration_flat_field",
+  "integration_transfer",
+  "integration_correction",
+  "integration_mask_plugin",
+  "integration_transform",
+  "integration_factor",
+  "integration_pattern_background",
+  "select_configuration",
+  "configuration_navigation",
+  "combination_settings",
+  "combination_match_factors",
+  "undo_calibration",
+  "redo_calibration",
+  "apply_geometry",
+]);
+
+const DETECTOR_IMAGE_COMMANDS = new Set([
+  "open_image",
+  "select_image_source",
+  "step_image",
+  "euxfel_load",
+  "integration_image_background",
+  "integration_flat_field",
+  "integration_transfer",
+  "integration_correction",
+  "integration_transform",
+  "select_configuration",
+  "configuration_navigation",
+]);
+
+const CALIBRATION_OR_CONFIG_COMMANDS = new Set([
+  "calibrate",
+  "open_calibration",
+  "select_configuration",
+  "configuration_navigation",
+]);
+
+function progressDetail(
+  progress: ProcessingProgress | undefined,
+  label: string,
+): string | undefined {
+  if (!progress?.running) return undefined;
+  const text = processingProgressText(progress, label);
+  return text === label ? undefined : text;
+}
+
+function isProjectLoading({
+  activeCommand,
+  busy,
+  startupProject,
+}: Pick<
+  PlotLoadingInputs,
+  "activeCommand" | "busy" | "startupProject"
+>): boolean {
+  if (activeCommand === "open_project") return true;
+  if (
+    Boolean(startupProject) &&
+    Boolean(busy) &&
+    (!activeCommand || activeCommand === "state")
+  ) {
+    return true;
+  }
+  return (
+    busy.startsWith("Restoring") ||
+    busy.startsWith("Opening project") ||
+    busy.startsWith("Opening requested project")
+  );
+}
+
+export function resolvePlotLoading(
+  inputs: PlotLoadingInputs,
+): PlotLoadingState {
+  const {
+    activeCommand,
+    busy,
+    progress,
+    integrationDirty,
+    hasImage,
+    calibrated,
+    hasError,
+    mode,
+    requestedCake,
+    hasCake,
+  } = inputs;
+
+  if (isProjectLoading(inputs)) {
+    const label = busy || "Opening project…";
+    const indicator: PlotLoadingIndicator = {
+      kind: "project",
+      variant: "scrim",
+      label,
+      detail: progressDetail(progress, label),
+      immediate: true,
+    };
+    return {
+      detector: indicator,
+      cake: indicator,
+      pattern: indicator,
+    };
+  }
+
+  const commandBusy = Boolean(busy);
+  const progressLabel =
+    progress?.running && progress.label ? progress.label : undefined;
+
+  let detector: PlotLoadingIndicator | null = null;
+  if (
+    commandBusy &&
+    activeCommand &&
+    DETECTOR_IMAGE_COMMANDS.has(activeCommand)
+  ) {
+    const label = progressLabel ?? busy;
+    detector = {
+      kind: "image",
+      variant: "pill",
+      label,
+      detail: progressDetail(progress, label),
+      immediate: Boolean(progress?.running),
+    };
+  }
+
+  let cake: PlotLoadingIndicator | null = null;
+  if (
+    commandBusy &&
+    ((activeCommand === "display_products" && requestedCake && !hasCake) ||
+      (activeCommand === "integrate" && requestedCake))
+  ) {
+    const label = progressLabel ?? (busy || "Preparing cake…");
+    cake = {
+      kind: "cake",
+      variant: "pill",
+      label,
+      detail: progressDetail(progress, label),
+      immediate: Boolean(progress?.running),
+    };
+  }
+
+  const patternCommandPending =
+    commandBusy &&
+    activeCommand !== null &&
+    PATTERN_UPDATING_COMMANDS.has(activeCommand) &&
+    (calibrated || CALIBRATION_OR_CONFIG_COMMANDS.has(activeCommand));
+
+  const integrationPending =
+    integrationDirty && hasImage && calibrated && !hasError && mode !== "mask";
+
+  let pattern: PlotLoadingIndicator | null = null;
+  if (patternCommandPending || integrationPending) {
+    const label = progressLabel ?? (busy || "Integrating…");
+    pattern = {
+      kind: "integrating",
+      variant: "pill",
+      label,
+      detail: progressDetail(progress, label),
+      immediate: Boolean(progress?.running),
+    };
+  }
+
+  return { detector, cake, pattern };
+}
