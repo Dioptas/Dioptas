@@ -1006,7 +1006,7 @@ export function EuxfelRunBar() {
           </Button>
 
           {showShotStepper ? (
-            effTotalShots === 1 && effTotalFrames === 1 ? (
+            effTotalShots === 1 ? (
               <span
                 className="euxfel-shot-check-badge is-inferred"
                 title={

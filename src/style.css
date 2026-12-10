@@ -2240,8 +2240,10 @@ input[type="checkbox"] {
   animation: plot-loading-appear 140ms ease 140ms forwards;
 }
 .plot-loading-overlay--bar {
+  bottom: auto;
+  height: 3px;
   align-items: flex-start;
-  background: rgba(16, 21, 27, 0.22);
+  background: transparent;
   opacity: 0;
   animation: plot-loading-appear 140ms ease 140ms forwards;
 }

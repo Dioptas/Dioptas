@@ -3072,6 +3072,7 @@ export default function App() {
                   request={requestMap}
                   tools={maskTools}
                   resetKey={resetKey}
+                  loadingIndicator={plotLoading.detector}
                   onHover={onHover}
                   onSelectionStatus={setMaskSelection}
                 />
