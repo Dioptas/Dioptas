@@ -1,3 +1,53 @@
+# 0.15.0 (2026-12-10)
+
+Changes since 0.14.0 are listed below; see
+[the 0.15.0 release notes](docs/release/RELEASE_0.15.0.md) for highlights and
+downloads.
+
+## New
+
+- **2D sample X-ray fluorescence correction.** Added native 2D sample X-ray
+  fluorescence modeling using embedded XrayDB cross-sections, downstream
+  window/plate/cBN/OIADAC filtering, and masked subtraction across display,
+  Batch, and Glassure (#366).
+- **Image background enable/disable toggle.** Added a **Subtract background**
+  toggle under Background → Image so loaded 2D backgrounds can be enabled or
+  disabled while keeping filename, scale, offset, counting noise, Undo/Redo,
+  and offline `.dio` project persistence (#365).
+- **Circular plot loading and integration indicators.** Added circular
+  loading/integrating overlays across detector, cake, and pattern plots during
+  project opens, startup `--project` loading, and active or pending
+  integration (#369).
+- **Multi-detector combination & phase extensions.** Added continuous
+  auto-match factor estimation, overlap edge trimming, Config-1 scaling,
+  per-detector contribution displays (#358), combined pattern capture for
+  **As Overlay** (#357), and automatic phase-line calculation/extension across
+  combined pattern ranges (#361).
+- **Curved detector-mounted window & `dioptrin 0.20.4`.** Tied curved
+  vacuum-window absorption to calibrated detector geometry (#353) and updated
+  `dioptrin` to `0.20.4` (#352).
+- **Configurations, EuXFEL, and Web ergonomics.** Redesigned the
+  Configurations and EuXFEL panels (#363), unified control sizing and spacing
+  across Integration tabs (#364), added a two-tier LRU and persistent rolling
+  EuXFEL run cache (#360), persisted EuXFEL metadata in `.dio` projects
+  (#355), added `--project` / `DIOPTAS_PROJECT` startup project preloading to
+  `dioptas-web` (#368), and named combined EuXFEL patterns in Glassure by
+  shared run number (#356).
+
+## Fixes
+
+- **EuXFEL, Web & Mask/Combination hardening:** Collapsed PPU open+close
+  pairs, attached raw PPU controls in `proc`, and switched to median darks
+  (#354); prevented pixel hover races during companion config sync (#362);
+  eliminated web double-image flashes and improved server-disconnect resilience
+  (#351); scoped Mask-mode `defer_integration` to deferrable commands (#350);
+  persisted/restored EuXFEL state across session recovery (#349); cached
+  multi-config integration plans and added EuXFEL frame jump input (#348);
+  fixed averaged runs, rotated TIFF backgrounds, and online-cluster hub
+  detection (#347); allowed outside-image mask drawing, floored negative
+  circle centers, and sped up combined patterns (#345, #346); and refined CI
+  release upload and Windows processor checks (#343, #344, #359).
+
 # 0.14.0 (2026-12-04)
 
 First stable release of the Rust/React/Tauri desktop and `dioptas-web` /

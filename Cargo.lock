@@ -854,7 +854,7 @@ dependencies = [
 
 [[package]]
 name = "dioptas-desktop"
-version = "0.14.0"
+version = "0.15.0"
 dependencies = [
  "block2",
  "dioptas-contract",
@@ -872,7 +872,7 @@ dependencies = [
 
 [[package]]
 name = "dioptas-web"
-version = "0.14.0"
+version = "0.15.0"
 dependencies = [
  "axum",
  "dioptas-contract",
