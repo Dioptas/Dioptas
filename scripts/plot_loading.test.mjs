@@ -141,4 +141,16 @@ test("switching configurations and EuXFEL run/frame loads show inactive scrims w
   assert.equal(euxfel.detector?.detail, "Processing… 1 / 2");
   assert.equal(euxfel.cake?.kind, "cake");
   assert.equal(euxfel.pattern?.kind, "integrating");
+
+  const transferring = resolvePlotLoading({
+    ...idleBase,
+    activeCommand: "euxfel_load",
+    busy: "Loading EuXFEL run…",
+    transfer: { active: true, received: 3, total: 8 },
+    requestedCake: true,
+  });
+  assert.equal(transferring.detector?.label, "Transferring image…");
+  assert.equal(transferring.detector?.detail, "3 / 8 chunks");
+  assert.equal(transferring.detector?.immediate, true);
+  assert.equal(transferring.pattern?.label, "Transferring image…");
 });

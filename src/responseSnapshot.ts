@@ -115,6 +115,8 @@ export function reduceResponseSnapshot(
     next.mask = null;
   }
   if (result.rawImage) next.rawImage = result.rawImage;
+  else if (result.image && result.image.bufferId !== previous.image?.bufferId)
+    next.rawImage = null;
   if (result.image) next.image = result.image;
   if ("linked" in result) next.linked = result.linked;
   if (result.mask)
