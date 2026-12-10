@@ -394,6 +394,7 @@ export function IntegrationPatternActions({
       ? state.calibrationName.split(/[\\/]/).at(-1)
       : source
     : "Load calibration…";
+  const canUseCurrentPattern = Boolean(state) && !integrating;
   return (
     <div
       className="integration-pattern-actions plot-toolbar"
@@ -403,7 +404,7 @@ export function IntegrationPatternActions({
       <Button
         aria-label="Save pattern"
         title="Save pattern data"
-        disabled={!ready || !hasPattern}
+        disabled={!canUseCurrentPattern || !hasPattern}
         onClick={() =>
           void run("integration_save_pattern", { subtract_background: true })
         }
@@ -413,7 +414,7 @@ export function IntegrationPatternActions({
       <Button
         aria-label="Export pattern figure"
         title="Edit and export pattern figure"
-        disabled={!ready || !hasPlottableCurve}
+        disabled={!canUseCurrentPattern || !hasPlottableCurve}
         onClick={onSaveFigure}
       >
         <ImageIcon size={15} />
@@ -421,7 +422,7 @@ export function IntegrationPatternActions({
       <Button
         aria-label="As Overlay"
         title="Capture displayed pattern as an overlay"
-        disabled={!ready || !hasPattern}
+        disabled={!canUseCurrentPattern || !hasPattern}
         onClick={() =>
           void run("integration_overlay", { operation: "capture" })
         }
@@ -432,7 +433,7 @@ export function IntegrationPatternActions({
       <Button
         aria-label="As Bkg"
         title="Capture displayed pattern as background"
-        disabled={!ready || !hasPattern}
+        disabled={!canUseCurrentPattern || !hasPattern}
         onClick={() =>
           void run("integration_overlay", { operation: "capture_background" })
         }
@@ -456,7 +457,9 @@ export function IntegrationPatternActions({
                   : "Send active sample pattern to Glassure"
                 : "Integrate a calibrated image or load a pattern to send to Glassure"
             }
-            disabled={!ready || !canSendGlassure || glassure.sending}
+            disabled={
+              !canUseCurrentPattern || !canSendGlassure || glassure.sending
+            }
             onClick={() => {
               closeGlassureMenu();
               glassure.sendSample();
@@ -477,7 +480,8 @@ export function IntegrationPatternActions({
             aria-expanded={glassureMenuOpen}
             aria-controls={glassureMenuOpen ? glassureMenuId : undefined}
             disabled={
-              !ready || (!canSendGlassure && !glassure.supportsAutoSync)
+              !canUseCurrentPattern ||
+              (!canSendGlassure && !glassure.supportsAutoSync)
             }
             onClick={() => setGlassureMenuOpen((open) => !open)}
           >
@@ -520,7 +524,9 @@ export function IntegrationPatternActions({
           >
             <Button
               type="button"
-              disabled={!ready || !canSendGlassure || glassure.sending}
+              disabled={
+                !canUseCurrentPattern || !canSendGlassure || glassure.sending
+              }
               onClick={() => {
                 closeGlassureMenu();
                 glassureTriggerRef.current?.focus();
@@ -531,7 +537,9 @@ export function IntegrationPatternActions({
             </Button>
             <Button
               type="button"
-              disabled={!ready || !canSendGlassure || glassure.sending}
+              disabled={
+                !canUseCurrentPattern || !canSendGlassure || glassure.sending
+              }
               onClick={() => {
                 closeGlassureMenu();
                 glassureTriggerRef.current?.focus();
@@ -543,7 +551,7 @@ export function IntegrationPatternActions({
             <Button
               type="button"
               disabled={
-                !ready ||
+                !canUseCurrentPattern ||
                 !canSendGlassure ||
                 !hasActiveBackground ||
                 glassure.sending

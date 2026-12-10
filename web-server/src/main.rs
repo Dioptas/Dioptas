@@ -1085,6 +1085,7 @@ fn action_supersedes_progressive(action: &str) -> bool {
             | "integration_correction_preview"
             | "integration_correction_preload"
             | "integration_glassure_patterns"
+            | "integration_overlay"
             | "batch_glassure_profiles"
             | "display_products"
             | "save_project"
@@ -1116,7 +1117,7 @@ fn non_euxfel_lock_mode(
     if always_step_lock {
         return NonEuxfelLockMode::StepLock;
     }
-    let is_read_only_query = matches!(
+    let is_non_blocking_query = matches!(
         action,
         "pixel"
             | "scxrd_pixel"
@@ -1125,8 +1126,11 @@ fn non_euxfel_lock_mode(
             | "integration_phase_guides"
             | "integration_correction_preview"
             | "integration_correction_preload"
+            | "integration_overlay"
+            | "integration_glassure_patterns"
+            | "integration_save_pattern"
     );
-    if euxfel_active && !is_read_only_query {
+    if euxfel_active && !is_non_blocking_query {
         NonEuxfelLockMode::StepLock
     } else {
         NonEuxfelLockMode::ConfigReadLock
@@ -4146,6 +4150,18 @@ mod tests {
         );
         assert_eq!(
             non_euxfel_lock_mode("validation_position", false, true),
+            NonEuxfelLockMode::ConfigReadLock
+        );
+        assert_eq!(
+            non_euxfel_lock_mode("integration_overlay", false, true),
+            NonEuxfelLockMode::ConfigReadLock
+        );
+        assert_eq!(
+            non_euxfel_lock_mode("integration_glassure_patterns", false, true),
+            NonEuxfelLockMode::ConfigReadLock
+        );
+        assert_eq!(
+            non_euxfel_lock_mode("integration_save_pattern", false, true),
             NonEuxfelLockMode::ConfigReadLock
         );
         assert_eq!(

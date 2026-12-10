@@ -42,7 +42,7 @@ test("opening a project shows an immediate bar indicator when data is visible an
     "Restoring project configurations 2 / 4",
   );
   assert.equal(result.cake?.variant, "empty");
-  assert.equal(result.pattern?.variant, "bar");
+  assert.equal(result.pattern, null);
 });
 
 test("startup project preloading triggers the immediate empty-plot spinner", () => {
@@ -111,7 +111,7 @@ test("integrationDirty in mask mode or error state yields to Pattern out of date
   assert.equal(errored.pattern, null);
 });
 
-test("opening an image shows top bar on visible plots and empty spinner when blank", () => {
+test("opening an image shows a single bar on detector (not duplicated on visible pattern) and empty spinner when blank", () => {
   const res = resolvePlotLoading({
     ...idleBase,
     activeCommand: "open_image",
@@ -120,8 +120,7 @@ test("opening an image shows top bar on visible plots and empty spinner when bla
   assert.equal(res.detector?.kind, "image");
   assert.equal(res.detector?.variant, "bar");
   assert.equal(res.detector?.label, "Opening detector image");
-  assert.equal(res.pattern?.kind, "integrating");
-  assert.equal(res.pattern?.variant, "bar");
+  assert.equal(res.pattern, null);
 
   const blank = resolvePlotLoading({
     ...idleBase,
@@ -134,7 +133,7 @@ test("opening an image shows top bar on visible plots and empty spinner when bla
   assert.equal(blank.detector?.immediate, true);
 });
 
-test("switching configurations and EuXFEL run/frame loads use unobtrusive bars with clean labels without ellipsis", () => {
+test("switching configurations and EuXFEL run/frame loads show a single bar on detector with clean labels without ellipsis", () => {
   const cfg = resolvePlotLoading({
     ...idleBase,
     activeCommand: "configuration",
@@ -147,8 +146,7 @@ test("switching configurations and EuXFEL run/frame loads use unobtrusive bars w
   assert.equal(cfg.detector?.label, "Switching configuration");
   assert.equal(cfg.cake?.kind, "cake");
   assert.equal(cfg.cake?.variant, "bar");
-  assert.equal(cfg.pattern?.kind, "integrating");
-  assert.equal(cfg.pattern?.variant, "bar");
+  assert.equal(cfg.pattern, null);
 
   const euxfel = resolvePlotLoading({
     ...idleBase,
@@ -163,7 +161,7 @@ test("switching configurations and EuXFEL run/frame loads use unobtrusive bars w
   assert.equal(euxfel.detector?.label, "Loading EuXFEL run");
   assert.equal(euxfel.detector?.detail, "Processing 1 / 2");
   assert.equal(euxfel.cake?.kind, "cake");
-  assert.equal(euxfel.pattern?.kind, "integrating");
+  assert.equal(euxfel.pattern, null);
 
   const transferring = resolvePlotLoading({
     ...idleBase,
@@ -176,5 +174,5 @@ test("switching configurations and EuXFEL run/frame loads use unobtrusive bars w
   assert.equal(transferring.detector?.label, "Transferring image");
   assert.equal(transferring.detector?.detail, "3 / 8 chunks");
   assert.equal(transferring.detector?.immediate, true);
-  assert.equal(transferring.pattern?.label, "Transferring image");
+  assert.equal(transferring.pattern, null);
 });

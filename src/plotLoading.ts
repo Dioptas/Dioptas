@@ -156,8 +156,16 @@ export function resolvePlotLoading(
     const detail = progressDetail(progress, label);
     const detectorVariant: PlotLoadingVariant = hasImage ? "bar" : "empty";
     const cakeVariant: PlotLoadingVariant = hasCake ? "bar" : "empty";
-    const patternVariant: PlotLoadingVariant =
-      hasImage && calibrated ? "bar" : "empty";
+    const patternIndicator: PlotLoadingIndicator | null =
+      hasImage && calibrated
+        ? null
+        : {
+            kind: "project",
+            variant: "empty",
+            label,
+            detail,
+            immediate: true,
+          };
     return {
       detector: {
         kind: "project",
@@ -173,13 +181,7 @@ export function resolvePlotLoading(
         detail,
         immediate: true,
       },
-      pattern: {
-        kind: "project",
-        variant: patternVariant,
-        label,
-        detail,
-        immediate: true,
-      },
+      pattern: patternIndicator,
     };
   }
 
@@ -250,20 +252,28 @@ export function resolvePlotLoading(
 
   let pattern: PlotLoadingIndicator | null = null;
   if (patternCommandPending || integrationPending) {
-    const label = stripEllipsis(
-      transferring
-        ? "Transferring image"
-        : busy || fallbackProgressLabel || "Integrating",
-    );
     const hasVisiblePattern = hasImage && calibrated;
-    pattern = {
-      kind: "integrating",
-      variant: hasVisiblePattern ? "bar" : "empty",
-      label,
-      detail: transferring ? transferDetail : progressDetail(progress, label),
-      immediate:
-        transferring || Boolean(progress?.running) || !hasVisiblePattern,
-    };
+    // Keep at most one loading bar on screen: when the detector image is
+    // already showing a top bar (loading a run/frame/file/config), leave the
+    // visible pattern calm and only show the pattern bar once the image has
+    // arrived and integration is running on its own.
+    const suppressedByDetectorBar =
+      hasVisiblePattern && detector?.variant === "bar";
+    if (!suppressedByDetectorBar) {
+      const label = stripEllipsis(
+        transferring
+          ? "Transferring image"
+          : busy || fallbackProgressLabel || "Integrating",
+      );
+      pattern = {
+        kind: "integrating",
+        variant: hasVisiblePattern ? "bar" : "empty",
+        label,
+        detail: transferring ? transferDetail : progressDetail(progress, label),
+        immediate:
+          transferring || Boolean(progress?.running) || !hasVisiblePattern,
+      };
+    }
   }
 
   return { detector, cake, pattern };
