@@ -276,8 +276,9 @@ impl SessionPool {
 
         // Restore persisted recovery checkpoint first if present, serialized against
         // any in-flight eviction or disconnect checkpoint for the same session key.
-        // Only preload `--project` when no checkpoint file exists on disk so server
-        // restarts and reconnects never clobber saved user work.
+        // Only preload `--project` when no checkpoint file exists on disk, OR when
+        // `--project` points to a newer or different base `.dio` than the one that
+        // seeded the checkpoint (so beamtime users automatically pick up updated calibrations).
         let mut recovery_failed = false;
         let mut checkpoint_present = false;
         let mut recovered_euxfel_ui: Option<Value> = None;
@@ -287,38 +288,44 @@ impl SessionPool {
             if let Some(path) = &checkpoint_path
                 && path.is_file()
             {
-                checkpoint_present = true;
-                let restored = processor
-                    .call(
-                        "recovery_restore",
-                        json!({ "path": path.to_string_lossy() }),
-                        Vec::new(),
-                        None,
-                    )
-                    .await;
-                let parsed_hdr = restored.ok().and_then(|pkt| {
-                    if pkt.len() < 4 {
-                        return None;
-                    }
-                    let len = u32::from_le_bytes(pkt[..4].try_into().ok()?) as usize;
-                    serde_json::from_slice::<Value>(pkt.get(4..4 + len)?).ok()
-                });
-                let ok = parsed_hdr
-                    .as_ref()
-                    .and_then(|hdr| hdr["result"]["ok"].as_bool())
-                    .unwrap_or(false);
-                if ok {
-                    if let Some(hdr) = parsed_hdr {
-                        let eu = &hdr["result"]["recoveryUi"]["euxfel"];
-                        if eu.is_object() {
-                            recovered_euxfel_ui = Some(eu.clone());
+                let prefer_project = self
+                    .initial_project
+                    .as_deref()
+                    .is_some_and(|proj| should_prefer_initial_project(proj, path));
+                if !prefer_project {
+                    checkpoint_present = true;
+                    let restored = processor
+                        .call(
+                            "recovery_restore",
+                            json!({ "path": path.to_string_lossy() }),
+                            Vec::new(),
+                            None,
+                        )
+                        .await;
+                    let parsed_hdr = restored.ok().and_then(|pkt| {
+                        if pkt.len() < 4 {
+                            return None;
                         }
-                        if hdr["result"]["state"].is_object() {
-                            recovered_state = Some(hdr["result"]["state"].clone());
+                        let len = u32::from_le_bytes(pkt[..4].try_into().ok()?) as usize;
+                        serde_json::from_slice::<Value>(pkt.get(4..4 + len)?).ok()
+                    });
+                    let ok = parsed_hdr
+                        .as_ref()
+                        .and_then(|hdr| hdr["result"]["ok"].as_bool())
+                        .unwrap_or(false);
+                    if ok {
+                        if let Some(hdr) = parsed_hdr {
+                            let eu = &hdr["result"]["recoveryUi"]["euxfel"];
+                            if eu.is_object() {
+                                recovered_euxfel_ui = Some(eu.clone());
+                            }
+                            if hdr["result"]["state"].is_object() {
+                                recovered_state = Some(hdr["result"]["state"].clone());
+                            }
                         }
+                    } else {
+                        recovery_failed = true;
                     }
-                } else {
-                    recovery_failed = true;
                 }
             }
         }
@@ -353,6 +360,9 @@ impl SessionPool {
                 }
             }
         } else if let Some(proj_path) = &self.initial_project {
+            if let Some(ckpt) = &checkpoint_path {
+                record_initial_project_marker(proj_path, ckpt);
+            }
             let mut open_payload = json!({ "path": proj_path.to_string_lossy() });
             if euxfel.enabled() {
                 open_payload["include_euxfel"] = json!(true);
@@ -1085,6 +1095,7 @@ fn action_supersedes_progressive(action: &str) -> bool {
             | "integration_correction_preview"
             | "integration_correction_preload"
             | "integration_glassure_patterns"
+            | "integration_overlay"
             | "batch_glassure_profiles"
             | "display_products"
             | "save_project"
@@ -1116,7 +1127,7 @@ fn non_euxfel_lock_mode(
     if always_step_lock {
         return NonEuxfelLockMode::StepLock;
     }
-    let is_read_only_query = matches!(
+    let is_non_blocking_query = matches!(
         action,
         "pixel"
             | "scxrd_pixel"
@@ -1125,8 +1136,11 @@ fn non_euxfel_lock_mode(
             | "integration_phase_guides"
             | "integration_correction_preview"
             | "integration_correction_preload"
+            | "integration_overlay"
+            | "integration_glassure_patterns"
+            | "integration_save_pattern"
     );
-    if euxfel_active && !is_read_only_query {
+    if euxfel_active && !is_non_blocking_query {
         NonEuxfelLockMode::StepLock
     } else {
         NonEuxfelLockMode::ConfigReadLock
@@ -3239,6 +3253,45 @@ fn resolve_env_path(
     })
 }
 
+fn initial_project_marker_path(checkpoint_path: &Path) -> PathBuf {
+    let mut os = checkpoint_path.as_os_str().to_os_string();
+    os.push(".project");
+    PathBuf::from(os)
+}
+
+fn record_initial_project_marker(proj_path: &Path, checkpoint_path: &Path) {
+    let marker = initial_project_marker_path(checkpoint_path);
+    if let Some(parent) = marker.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let _ = std::fs::write(marker, proj_path.to_string_lossy().as_bytes());
+}
+
+/// Returns `true` when `--project <proj_path>` should supersede an existing
+/// recovery checkpoint: either `<proj_path>` was modified more recently than
+/// the checkpoint, or `--project` now points to a different base `.dio` than
+/// the one that originally seeded this checkpoint.
+fn should_prefer_initial_project(proj_path: &Path, checkpoint_path: &Path) -> bool {
+    if !proj_path.is_file() {
+        return false;
+    }
+    if let (Ok(proj_meta), Ok(ckpt_meta)) = (
+        std::fs::metadata(proj_path),
+        std::fs::metadata(checkpoint_path),
+    ) && let (Ok(proj_mtime), Ok(ckpt_mtime)) = (proj_meta.modified(), ckpt_meta.modified())
+        && proj_mtime > ckpt_mtime
+    {
+        return true;
+    }
+    let marker = initial_project_marker_path(checkpoint_path);
+    if let Ok(saved) = std::fs::read_to_string(marker)
+        && saved.trim() != proj_path.to_string_lossy().trim()
+    {
+        return true;
+    }
+    false
+}
+
 fn resolve_initial_project(
     explicit: Option<PathBuf>,
     web_root: Option<&Path>,
@@ -4149,6 +4202,18 @@ mod tests {
             NonEuxfelLockMode::ConfigReadLock
         );
         assert_eq!(
+            non_euxfel_lock_mode("integration_overlay", false, true),
+            NonEuxfelLockMode::ConfigReadLock
+        );
+        assert_eq!(
+            non_euxfel_lock_mode("integration_glassure_patterns", false, true),
+            NonEuxfelLockMode::ConfigReadLock
+        );
+        assert_eq!(
+            non_euxfel_lock_mode("integration_save_pattern", false, true),
+            NonEuxfelLockMode::ConfigReadLock
+        );
+        assert_eq!(
             non_euxfel_lock_mode("integration_settings", false, true),
             NonEuxfelLockMode::StepLock
         );
@@ -4271,5 +4336,34 @@ mod tests {
         assert_eq!(select_prefetch_frame_targets(4, 10, 0), vec![5, 3, 6, 2]);
         assert_eq!(select_prefetch_frame_targets(0, 10, 0), vec![1, 2, 3, 4]);
         assert_eq!(select_prefetch_frame_targets(9, 10, 0), vec![8, 7, 6, 5]);
+    }
+
+    #[test]
+    fn initial_project_supersedes_older_or_different_checkpoint() {
+        let dir = std::env::temp_dir().join(format!(
+            "dioptas-web-ckpt-project-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let proj_a = dir.join("base_a.dio");
+        let proj_b = dir.join("base_b.dio");
+        let ckpt = dir.join("default.dio");
+        std::fs::write(&proj_a, b"a").unwrap();
+        std::fs::write(&proj_b, b"b").unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        std::fs::write(&ckpt, b"checkpoint").unwrap();
+        record_initial_project_marker(&proj_a, &ckpt);
+
+        // Same base project older than checkpoint -> keep checkpoint.
+        assert!(!should_prefer_initial_project(&proj_a, &ckpt));
+        // Different base project -> supersede checkpoint.
+        assert!(should_prefer_initial_project(&proj_b, &ckpt));
+        // Same base project updated after checkpoint -> supersede checkpoint.
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        std::fs::write(&proj_a, b"a-updated").unwrap();
+        assert!(should_prefer_initial_project(&proj_a, &ckpt));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

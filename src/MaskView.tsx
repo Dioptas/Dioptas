@@ -8,6 +8,8 @@ import type {
 import { DetectorSurface } from "./DetectorWindow";
 import { EmptyPlot } from "./EmptyPlot";
 import { MaskModeIcon } from "./ModeIcons";
+import type { PlotLoadingIndicator } from "./plotLoading";
+import { PlotLoadingOverlay } from "./PlotLoadingOverlay";
 import { Button } from "./ui";
 import { FolderOpen } from "lucide-react";
 import { useCallback, useEffect, useRef, useState } from "react";
@@ -43,6 +45,7 @@ export function MaskView({
   request,
   tools,
   resetKey,
+  loadingIndicator,
   onHover,
   onSelectionStatus,
 }: {
@@ -63,6 +66,7 @@ export function MaskView({
   request?: CommandRequestReader;
   tools: MaskTools;
   resetKey: number;
+  loadingIndicator?: PlotLoadingIndicator | null;
   onHover: (point: { x: number; y: number } | null) => void;
   onSelectionStatus: (
     status: { text: string; cancel: () => void } | null,
@@ -192,8 +196,9 @@ export function MaskView({
     <section
       className="panel detector-panel mask-view"
       aria-label="Mask detector workspace"
-      aria-busy={pending > 0}
+      aria-busy={pending > 0 || Boolean(loadingIndicator)}
     >
+      <PlotLoadingOverlay indicator={loadingIndicator ?? null} />
       {image ? (
         <DetectorSurface interactionKey={`${tools.shape}:${tools.erase}`}>
           <RasterView
@@ -268,7 +273,7 @@ export function MaskView({
             }}
           />
         </DetectorSurface>
-      ) : (
+      ) : loadingIndicator ? null : (
         <EmptyPlot
           icon={<MaskModeIcon size={26} />}
           title="Open a detector image"
