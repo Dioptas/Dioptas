@@ -14,7 +14,7 @@ use std::{
     process::{Child, ChildStdin, ChildStdout, Command, Stdio},
     sync::{
         Mutex,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc,
     },
     thread,
@@ -226,6 +226,7 @@ pub struct EuxfelSessionBridge {
     root: Option<PathBuf>,
     worker: Mutex<Option<EuxfelWorker>>,
     worker_alive: AtomicBool,
+    prefetch_gen: AtomicU64,
     state: Mutex<BridgeState>,
     /// Serializes (worker frame write -> processor open_external_frame) and local file opens per WS session.
     pub step_lock: tokio::sync::Mutex<()>,
@@ -243,6 +244,7 @@ impl EuxfelSessionBridge {
             root,
             worker: Mutex::new(None),
             worker_alive: AtomicBool::new(false),
+            prefetch_gen: AtomicU64::new(1),
             state: Mutex::new(BridgeState {
                 generation: 1,
                 selected_config: 0,
@@ -267,6 +269,51 @@ impl EuxfelSessionBridge {
 
     pub fn has_any_config(&self) -> bool {
         !self.state.lock().unwrap().configs.is_empty()
+    }
+
+    pub fn bump_prefetch_gen(&self) -> u64 {
+        self.prefetch_gen.fetch_add(1, Ordering::AcqRel) + 1
+    }
+
+    pub fn prefetch_gen(&self) -> u64 {
+        self.prefetch_gen.load(Ordering::Acquire)
+    }
+
+    /// Execute a low-priority prefetch request on the already-running worker without
+    /// acquiring `step_lock`. Cancels immediately if `prefetch_gen` changed before
+    /// the worker lock is acquired.
+    pub fn call_prefetch(&self, expected_prefetch_gen: u64, mut request: Value) -> Option<Value> {
+        if self.prefetch_gen.load(Ordering::Acquire) != expected_prefetch_gen || !self.has_worker()
+        {
+            return None;
+        }
+        if let Some(root) = &self.root
+            && let Some(obj) = request.as_object_mut()
+        {
+            obj.insert("root".into(), json!(root.to_string_lossy()));
+        }
+        let mut guard = self.worker.lock().unwrap();
+        if self.prefetch_gen.load(Ordering::Acquire) != expected_prefetch_gen {
+            return None;
+        }
+        let worker = guard.as_mut()?;
+        let reply = match worker.call(&request) {
+            Ok(v) => v,
+            Err(_) => {
+                *guard = None;
+                self.worker_alive.store(false, Ordering::Release);
+                let mut st = self.state.lock().unwrap();
+                if !st.configs.is_empty() {
+                    st.worker_hydrated = false;
+                }
+                return None;
+            }
+        };
+        drop(guard);
+        if let Some(cache) = reply.get("cache").filter(|v| v.is_object()).cloned() {
+            let _ = self.update_cache_stats(cache);
+        }
+        Some(reply)
     }
 
     pub fn recovery_snapshot(&self) -> Option<Value> {
