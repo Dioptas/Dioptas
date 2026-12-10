@@ -269,7 +269,7 @@ impl Session {
         #[cfg(feature = "dioptrin")]
         {
             self.prepared = None;
-            self.combination_plans = None;
+            self.combination_plans.clear();
         }
         let auto_save = self.settings.auto_save;
         self.settings.auto_save = false;

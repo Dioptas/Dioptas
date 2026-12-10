@@ -255,7 +255,7 @@ impl Session {
                 *self.detector_mask.borrow_mut() = None;
                 #[cfg(feature = "dioptrin")]
                 {
-                    self.combination_plans = None;
+                    self.combination_plans.clear();
                     *self.ring_cache.borrow_mut() = None;
                     *self.massif_cache.borrow_mut() = None;
                     *self.native_geometry_cache.borrow_mut() = None;
@@ -440,7 +440,7 @@ impl Session {
                                 self.combination = Default::default();
                                 #[cfg(feature = "dioptrin")]
                                 {
-                                    self.combination_plans = None;
+                                    self.combination_plans.clear();
                                 }
                             }
                         }
@@ -594,7 +594,7 @@ impl Session {
         {
             self.pending_distortion = None;
             std::mem::swap(&mut self.engine, &mut candidate.engine);
-            self.combination_plans = None;
+            self.combination_plans.clear();
         }
         Ok(project_euxfel)
     }

@@ -73,7 +73,7 @@ impl Session {
         {
             self.pending_distortion = None;
             std::mem::swap(&mut self.engine, &mut candidate.engine);
-            self.combination_plans = None;
+            self.combination_plans.clear();
         }
         let mut reply = self.configuration_reply();
         reply.result["recoveryUi"] = metadata["ui"].clone();

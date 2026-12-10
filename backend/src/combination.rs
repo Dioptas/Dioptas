@@ -234,6 +234,63 @@ pub(super) struct DetectorPatternRaw {
 }
 
 #[cfg(feature = "dioptrin")]
+const COMBINATION_PLAN_CACHE_MAX: usize = 4;
+
+#[cfg(feature = "dioptrin")]
+#[derive(Default)]
+pub(super) struct PlanCache {
+    entries: std::collections::VecDeque<Plans>,
+}
+
+#[cfg(feature = "dioptrin")]
+impl PlanCache {
+    pub(super) fn clear(&mut self) {
+        self.entries.clear();
+    }
+
+    pub(super) fn find_coverage(
+        &self,
+        unit_name: &str,
+        detectors: &[DetectorKey],
+    ) -> Option<([f64; 2], [f64; 2])> {
+        self.entries
+            .iter()
+            .rev()
+            .find(|p| {
+                p.key.unit == unit_name
+                    && p.key.detectors.len() == detectors.len()
+                    && p.key
+                        .detectors
+                        .iter()
+                        .zip(detectors)
+                        .all(|(a, b)| a.geometry == b.geometry && a.shape == b.shape)
+            })
+            .map(|p| (p.key.radial, p.key.union_azimuth))
+    }
+
+    pub(super) fn find_reusable_for_pattern(&self, key: &Key, masks: &[&[u8]]) -> Option<&Plans> {
+        self.entries
+            .iter()
+            .rev()
+            .find(|p| p.can_reuse_for_pattern(key, masks))
+    }
+
+    pub(super) fn get_or_build(&mut self, key: Key, masks: &[&[u8]]) -> Result<&mut Plans, String> {
+        if let Some(pos) = self.entries.iter().position(|p| p.key == key) {
+            let entry = self.entries.remove(pos).unwrap();
+            self.entries.push_back(entry);
+            return Ok(self.entries.back_mut().unwrap());
+        }
+        let built = Plans::build(key, masks)?;
+        if self.entries.len() >= COMBINATION_PLAN_CACHE_MAX {
+            self.entries.pop_front();
+        }
+        self.entries.push_back(built);
+        Ok(self.entries.back_mut().unwrap())
+    }
+}
+
+#[cfg(feature = "dioptrin")]
 pub(super) struct Plans {
     pub(super) key: Key,
     native_pattern: Option<Vec<NativeDetector>>,
@@ -1458,8 +1515,7 @@ impl Session {
 
         let reused_plan = self
             .combination_plans
-            .as_ref()
-            .filter(|p| p.can_reuse_for_pattern(&key, &masks));
+            .find_reusable_for_pattern(&key, &masks);
         let owned_plan = if reused_plan.is_none() {
             Some(Plans::build(key, &masks)?)
         } else {
@@ -1986,45 +2042,38 @@ impl Session {
         }
         // Reuse cached radial/azimuth coverage when detector geometries, shapes, and unit match,
         // avoiding full-detector calc_tth_all/calc_azimuth_all scans on every frame or config switch.
-        let (radial, union) = if let Some(cached) = self.combination_plans.as_ref().filter(|p| {
-            p.key.unit == unit_name
-                && p.key.detectors.len() == detectors.len()
-                && p.key
-                    .detectors
-                    .iter()
-                    .zip(&detectors)
-                    .all(|(a, b)| a.geometry == b.geometry && a.shape == b.shape)
-        }) {
-            (cached.key.radial, cached.key.union_azimuth)
-        } else {
-            let (mut rmin, mut rmax, mut amin, mut amax) = (
-                f64::INFINITY,
-                f64::NEG_INFINITY,
-                f64::INFINITY,
-                f64::NEG_INFINITY,
-            );
-            for detector in &detectors {
-                self.control.check()?;
-                let g = detector.geometry.native_geometry(detector.shape)?;
-                for r in unit.convert_from_tth(&g.calc_tth_all(), g.poni.wavelength) {
-                    rmin = rmin.min(r);
-                    rmax = rmax.max(r);
+        let (radial, union) =
+            if let Some(cached) = self.combination_plans.find_coverage(unit_name, &detectors) {
+                cached
+            } else {
+                let (mut rmin, mut rmax, mut amin, mut amax) = (
+                    f64::INFINITY,
+                    f64::NEG_INFINITY,
+                    f64::INFINITY,
+                    f64::NEG_INFINITY,
+                );
+                for detector in &detectors {
+                    self.control.check()?;
+                    let g = detector.geometry.native_geometry(detector.shape)?;
+                    for r in unit.convert_from_tth(&g.calc_tth_all(), g.poni.wavelength) {
+                        rmin = rmin.min(r);
+                        rmax = rmax.max(r);
+                    }
+                    for a in g.calc_azimuth_all() {
+                        amin = amin.min(a);
+                        amax = amax.max(a);
+                    }
                 }
-                for a in g.calc_azimuth_all() {
-                    amin = amin.min(a);
-                    amax = amax.max(a);
+                let radial = [rmin.max(0.), rmax * (1. + f32::EPSILON as f64)];
+                if !radial.iter().all(|v| v.is_finite()) || radial[0] >= radial[1] {
+                    return Err("Combined detector radial coverage is invalid.".into());
                 }
-            }
-            let radial = [rmin.max(0.), rmax * (1. + f32::EPSILON as f64)];
-            if !radial.iter().all(|v| v.is_finite()) || radial[0] >= radial[1] {
-                return Err("Combined detector radial coverage is invalid.".into());
-            }
-            let union = [
-                amin,
-                (amax + amax.abs() * f32::EPSILON as f64).min(std::f64::consts::PI),
-            ];
-            (radial, union)
-        };
+                let union = [
+                    amin,
+                    (amax + amax.abs() * f32::EPSILON as f64).min(std::f64::consts::PI),
+                ];
+                (radial, union)
+            };
         let key = Key {
             detectors,
             unit: unit_name.to_owned(),
@@ -2075,10 +2124,7 @@ impl Session {
             .into_iter()
             .map(|state| (state.sub_values, state.shape, state.variance))
             .collect();
-        if self.combination_plans.as_ref().is_none_or(|p| p.key != key) {
-            self.combination_plans = Some(Plans::build(key, &masks)?);
-        }
-        let plans = self.combination_plans.as_mut().unwrap();
+        let plans = self.combination_plans.get_or_build(key, &masks)?;
         plans.ensure_masks(&masks)?;
         if self.combination.patterns {
             let cached_pattern = self.combination.pattern.is_some()
