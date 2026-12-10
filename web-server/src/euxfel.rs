@@ -629,6 +629,14 @@ impl EuxfelSessionBridge {
         self.state.lock().unwrap().generation
     }
 
+    /// Advance the session generation so any in-flight or queued EuXFEL navigation
+    /// steps are cancelled before mutating the processor or transferring images.
+    pub fn bump_generation(&self) -> u64 {
+        let mut guard = self.state.lock().unwrap();
+        guard.generation = guard.generation.wrapping_add(1);
+        guard.generation
+    }
+
     pub fn selected_config(&self) -> usize {
         self.state.lock().unwrap().selected_config
     }
@@ -2523,6 +2531,38 @@ mod tests {
         assert_eq!(
             bridge.meta_for(1).unwrap()["cache"]["seq"],
             json!(seq_after)
+        );
+    }
+
+    #[test]
+    fn bump_generation_supersedes_older_euxfel_steps() {
+        let bridge = EuxfelSessionBridge::new(
+            EuxfelConfig {
+                python: None,
+                worker_script: None,
+                enabled: false,
+            },
+            None,
+        );
+        let gen0 = bridge.generation();
+        let gen1 = bridge.bump_generation();
+        let gen2 = bridge.bump_generation();
+        assert_ne!(gen0, gen1);
+        assert_ne!(gen1, gen2);
+        assert_eq!(bridge.generation(), gen2);
+        assert!(
+            !bridge.set_config_if_generation(
+                gen1,
+                0,
+                ActiveEuxfel {
+                    selected_source: "varex".into(),
+                    frame: 0,
+                    frames: 1,
+                    display_path: "euxfel://p011658/r0894".into(),
+                },
+                json!({}),
+            ),
+            "superseded generation must be rejected"
         );
     }
 }

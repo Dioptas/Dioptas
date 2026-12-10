@@ -2581,8 +2581,15 @@ async fn handle_socket(
                 }
 
                 if let Some(action) = euxfel_action {
-                    let expected_gen = euxfel_bridge.generation();
-                    let is_live_poll = req.action == "euxfel_open_latest";
+                    let is_live_poll = req.action == "euxfel_poll_latest";
+                    // User-initiated navigation supersedes any queued or in-flight EuXFEL
+                    // load and cancels any in-flight progressive Pass 2 transfer immediately.
+                    let expected_gen = if is_live_poll {
+                        euxfel_bridge.generation()
+                    } else {
+                        progressive_gen.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                        euxfel_bridge.bump_generation()
+                    };
                     let my_prefetch_gen = if is_live_poll {
                         euxfel_bridge.prefetch_gen()
                     } else {

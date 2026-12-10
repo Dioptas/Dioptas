@@ -65,6 +65,10 @@ export function EuxfelRunBar() {
   const [frameDraft, setFrameDraft] = useState("1");
   const [autoLatest, setAutoLatest] = useState(false);
   const [pendingRun, setPendingRun] = useState<number | null>(null);
+  const [pendingTargetRun, setPendingTargetRun] = useState<number | null>(null);
+  const [pendingTargetFrame, setPendingTargetFrame] = useState<number | null>(
+    null,
+  );
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [popoverPos, setPopoverPos] = useState<{ top: number; left: number } | null>(
     null,
@@ -85,6 +89,10 @@ export function EuxfelRunBar() {
   const popoverRef = useRef<HTMLDivElement | null>(null);
   const pollInFlight = useRef(false);
   const busyRef = useRef(false);
+  const inFlightCountRef = useRef(0);
+  const navSeqRef = useRef(0);
+  const pendingTargetRunRef = useRef<number | null>(null);
+  const pendingTargetFrameRef = useRef<number | null>(null);
   const latestFrameRef = useRef(0);
   const lastRunStateKeyRef = useRef<string | null>(null);
   const lastNonAvgNavRef = useRef<{
@@ -164,7 +172,9 @@ export function EuxfelRunBar() {
           setOffsetDraft(String(next.pulsePicker.offset));
           setWindowDraft(String(next.pulsePicker.window));
           setDarkFramesDraft(String(next.autoDark?.frames ?? 5));
-          setFrameDraft(String(displayFrame + 1));
+          if (pendingTargetFrameRef.current === null) {
+            setFrameDraft(String(displayFrame + 1));
+          }
           setPendingRun(null);
         }
       } else {
@@ -172,6 +182,10 @@ export function EuxfelRunBar() {
         lastNonAvgNavRef.current.runKey = "";
         reportEuxfelError(null);
         setPendingRun(null);
+        pendingTargetRunRef.current = null;
+        setPendingTargetRun(null);
+        pendingTargetFrameRef.current = null;
+        setPendingTargetFrame(null);
         setAutoLatest(false);
         setSettingsOpen(false);
       }
@@ -350,13 +364,15 @@ export function EuxfelRunBar() {
     [state?.sources],
   );
 
+  const displayedRun = pendingTargetRun ?? state?.run ?? null;
+
   const activeRunLabel = useMemo(() => {
     if (!state) return "";
-    const found = reversedRuns.find((r) => r.run === state.run);
+    const found = reversedRuns.find((r) => r.run === displayedRun);
     if (found?.name) return found.name;
-    if (state.run != null) return `r${String(state.run).padStart(4, "0")}`;
+    if (displayedRun != null) return `r${String(displayedRun).padStart(4, "0")}`;
     return state.label ?? "";
-  }, [reversedRuns, state?.run, state?.label]);
+  }, [reversedRuns, displayedRun, state?.label]);
 
   const activeDetectorFullLabel = useMemo(() => {
     if (!state) return "";
@@ -427,6 +443,31 @@ export function EuxfelRunBar() {
     averageTrains > 0 &&
     averageFrames > averageTrains;
 
+  const beginNavAction = (label: string): number => {
+    const seq = ++navSeqRef.current;
+    inFlightCountRef.current += 1;
+    busyRef.current = true;
+    setBusyLabel(label);
+    setBusy(true);
+    reportEuxfelError(null);
+    return seq;
+  };
+
+  const endNavAction = (seq: number) => {
+    inFlightCountRef.current = Math.max(0, inFlightCountRef.current - 1);
+    if (inFlightCountRef.current === 0) {
+      busyRef.current = false;
+      setBusy(false);
+      setBusyLabel("Loading…");
+    }
+    if (seq === navSeqRef.current) {
+      pendingTargetRunRef.current = null;
+      setPendingTargetRun(null);
+      pendingTargetFrameRef.current = null;
+      setPendingTargetFrame(null);
+    }
+  };
+
   const applyConfig = async (
     patch: Partial<{
       pulseMode: "step" | "mean" | "sum";
@@ -437,15 +478,12 @@ export function EuxfelRunBar() {
     }>,
   ) => {
     if (busyRef.current) return;
-    busyRef.current = true;
     const willAverage =
       patch.averageRun === true ||
       (averageRun &&
         patch.averageRun !== false &&
         (patch.pulsePicker !== undefined || patch.pulseMode !== undefined));
-    setBusyLabel(willAverage ? "Averaging…" : "Loading…");
-    setBusy(true);
-    reportEuxfelError(null);
+    const seq = beginNavAction(willAverage ? "Averaging…" : "Loading…");
     try {
       const payload: Record<string, unknown> = {};
       if (patch.pulseMode !== undefined) payload.pulseMode = patch.pulseMode;
@@ -454,31 +492,32 @@ export function EuxfelRunBar() {
       if (patch.detectorLock !== undefined) payload.detectorLock = patch.detectorLock;
       if (patch.averageRun !== undefined) payload.averageRun = patch.averageRun;
       const res = await runEuxfelAction("euxfel_configure", payload);
-      if (!res.ok) reportEuxfelError(res.error ?? "Could not update EuXFEL settings.");
+      if (seq === navSeqRef.current && !res.ok) {
+        reportEuxfelError(res.error ?? "Could not update EuXFEL settings.");
+      }
     } catch (err) {
-      reportEuxfelError(err instanceof Error ? err.message : String(err));
+      if (seq === navSeqRef.current) {
+        reportEuxfelError(err instanceof Error ? err.message : String(err));
+      }
     } finally {
-      busyRef.current = false;
-      setBusy(false);
-      setBusyLabel("Loading…");
+      endNavAction(seq);
     }
   };
 
   const handleClearCache = async () => {
     if (busyRef.current) return;
-    busyRef.current = true;
-    setBusyLabel("Clearing…");
-    setBusy(true);
-    reportEuxfelError(null);
+    const seq = beginNavAction("Clearing…");
     try {
       const res = await runEuxfelAction("euxfel_clear_cache", {});
-      if (!res.ok) reportEuxfelError(res.error ?? "Could not clear EuXFEL cache.");
+      if (seq === navSeqRef.current && !res.ok) {
+        reportEuxfelError(res.error ?? "Could not clear EuXFEL cache.");
+      }
     } catch (err) {
-      reportEuxfelError(err instanceof Error ? err.message : String(err));
+      if (seq === navSeqRef.current) {
+        reportEuxfelError(err instanceof Error ? err.message : String(err));
+      }
     } finally {
-      busyRef.current = false;
-      setBusy(false);
-      setBusyLabel("Loading…");
+      endNavAction(seq);
     }
   };
 
@@ -516,36 +555,18 @@ export function EuxfelRunBar() {
     }
   };
 
-  const stepRun = async (direction: -1 | 1) => {
-    if (busyRef.current) return;
-    busyRef.current = true;
-    if (direction < 0) setAutoLatest(false);
-    setBusyLabel(averageRun ? "Averaging…" : "Loading…");
-    setBusy(true);
-    reportEuxfelError(null);
-    try {
-      const res = await runEuxfelAction("euxfel_step_run", { direction });
-      if (!res.ok) reportEuxfelError(res.error ?? "Could not switch EuXFEL run.");
-    } catch (err) {
-      reportEuxfelError(err instanceof Error ? err.message : String(err));
-    } finally {
-      busyRef.current = false;
-      setBusy(false);
-      setBusyLabel("Loading…");
-    }
-  };
-
   const jumpToRun = async (
     runNumber: number,
     dataType?: string,
     strictSource?: boolean,
   ) => {
-    if (busyRef.current) return;
-    busyRef.current = true;
-    if (state.run !== null && runNumber < state.run) setAutoLatest(false);
-    setBusyLabel(averageRun ? "Averaging…" : "Loading…");
-    setBusy(true);
-    reportEuxfelError(null);
+    const currentRun = pendingTargetRunRef.current ?? state.run;
+    if (currentRun !== null && runNumber < currentRun) setAutoLatest(false);
+    pendingTargetRunRef.current = runNumber;
+    setPendingTargetRun(runNumber);
+    pendingTargetFrameRef.current = null;
+    setPendingTargetFrame(null);
+    const seq = beginNavAction(averageRun ? "Averaging…" : "Loading…");
     try {
       const res = await runEuxfelAction("euxfel_open_run", {
         proposal: state.proposal ?? undefined,
@@ -554,68 +575,106 @@ export function EuxfelRunBar() {
         source: state.selectedSource || undefined,
         ...(strictSource !== undefined ? { strictSource } : {}),
       });
-      if (!res.ok) reportEuxfelError(res.error ?? "Could not switch EuXFEL run.");
+      if (seq === navSeqRef.current && !res.ok) {
+        reportEuxfelError(res.error ?? "Could not switch EuXFEL run.");
+      }
     } catch (err) {
-      reportEuxfelError(err instanceof Error ? err.message : String(err));
+      if (seq === navSeqRef.current) {
+        reportEuxfelError(err instanceof Error ? err.message : String(err));
+      }
     } finally {
-      busyRef.current = false;
-      setBusy(false);
-      setBusyLabel("Loading…");
+      endNavAction(seq);
+    }
+  };
+
+  const stepRun = async (direction: -1 | 1) => {
+    const currentRun = pendingTargetRunRef.current ?? state.run;
+    if (currentRun !== null && reversedRuns.length > 0) {
+      const curIdx = reversedRuns.findIndex((r) => r.run === currentRun);
+      const neighbor =
+        direction < 0
+          ? curIdx >= 0 && curIdx + 1 < reversedRuns.length
+            ? reversedRuns[curIdx + 1]
+            : null
+          : curIdx > 0
+            ? reversedRuns[curIdx - 1]
+            : null;
+      if (neighbor) {
+        await jumpToRun(neighbor.run);
+        return;
+      }
+    }
+    if (direction < 0) setAutoLatest(false);
+    const seq = beginNavAction(averageRun ? "Averaging…" : "Loading…");
+    try {
+      const res = await runEuxfelAction("euxfel_step_run", { direction });
+      if (seq === navSeqRef.current && !res.ok) {
+        reportEuxfelError(res.error ?? "Could not switch EuXFEL run.");
+      }
+    } catch (err) {
+      if (seq === navSeqRef.current) {
+        reportEuxfelError(err instanceof Error ? err.message : String(err));
+      }
+    } finally {
+      endNavAction(seq);
     }
   };
 
   const switchDetector = async (dataset: string) => {
-    if (busyRef.current) return;
-    busyRef.current = true;
-    setBusyLabel(averageRun ? "Averaging…" : "Loading…");
-    setBusy(true);
-    reportEuxfelError(null);
+    const seq = beginNavAction(averageRun ? "Averaging…" : "Loading…");
     try {
       const res = await runEuxfelAction("select_image_source", { dataset });
-      if (!res.ok) reportEuxfelError(res.error ?? "Could not switch detector.");
+      if (seq === navSeqRef.current && !res.ok) {
+        reportEuxfelError(res.error ?? "Could not switch detector.");
+      }
     } catch (err) {
-      reportEuxfelError(err instanceof Error ? err.message : String(err));
+      if (seq === navSeqRef.current) {
+        reportEuxfelError(err instanceof Error ? err.message : String(err));
+      }
     } finally {
-      busyRef.current = false;
-      setBusy(false);
-      setBusyLabel("Loading…");
+      endNavAction(seq);
     }
   };
 
   const jumpToFrame = async (targetFrame: number) => {
-    if (busyRef.current) return;
-    busyRef.current = true;
-    setBusy(true);
-    reportEuxfelError(null);
+    const maxFrames = Math.max(1, state.frames);
+    const clamped = Math.max(0, Math.min(maxFrames - 1, targetFrame));
+    pendingTargetFrameRef.current = clamped;
+    setPendingTargetFrame(clamped);
+    setFrameDraft(String(clamped + 1));
+    const seq = beginNavAction("Loading…");
     try {
-      const res = await runEuxfelAction("open_image", { frame: targetFrame });
-      if (!res.ok) {
-        reportEuxfelError(res.error ?? "Could not switch frame.");
-        setFrameDraft(String(latestFrameRef.current + 1));
-      } else if (res.unchanged) {
-        setFrameDraft(String(latestFrameRef.current + 1));
+      const res = await runEuxfelAction("open_image", { frame: clamped });
+      if (seq === navSeqRef.current) {
+        if (!res.ok) {
+          reportEuxfelError(res.error ?? "Could not switch frame.");
+          setFrameDraft(String(latestFrameRef.current + 1));
+        } else if (res.unchanged) {
+          setFrameDraft(String(latestFrameRef.current + 1));
+        }
       }
     } catch (err) {
-      reportEuxfelError(err instanceof Error ? err.message : String(err));
-      setFrameDraft(String(latestFrameRef.current + 1));
+      if (seq === navSeqRef.current) {
+        reportEuxfelError(err instanceof Error ? err.message : String(err));
+        setFrameDraft(String(latestFrameRef.current + 1));
+      }
     } finally {
-      busyRef.current = false;
-      setBusy(false);
+      endNavAction(seq);
     }
   };
 
   const commitFrameJump = (allowSameFrame = false) => {
-    if (busy || busyRef.current) return;
     const maxFrames = Math.max(1, state.frames);
     const trimmed = frameDraft.trim();
     if (!trimmed || !/^\d+$/.test(trimmed)) {
-      setFrameDraft(String(state.frame + 1));
+      setFrameDraft(String((pendingTargetFrameRef.current ?? state.frame) + 1));
       return;
     }
     const parsed = Number(trimmed);
     const clamped = Math.max(1, Math.min(maxFrames, parsed));
     setFrameDraft(String(clamped));
-    if (clamped - 1 !== state.frame || (allowSameFrame && averageRun)) {
+    const currentFrame = pendingTargetFrameRef.current ?? state.frame;
+    if (clamped - 1 !== currentFrame || (allowSameFrame && averageRun)) {
       void jumpToFrame(clamped - 1);
     }
   };
@@ -634,6 +693,16 @@ export function EuxfelRunBar() {
       : null
     : state.shotIndex;
   const effFrame = averageRun ? navSnapshot.frame : state.frame;
+  const displayedFrame = pendingTargetFrame ?? effFrame;
+  const displayedRunIdx =
+    displayedRun !== null
+      ? reversedRuns.findIndex((r) => r.run === displayedRun)
+      : -1;
+  const canStepPrevRun =
+    (displayedRunIdx >= 0 && displayedRunIdx + 1 < reversedRuns.length) ||
+    (pendingTargetRun === null && state.hasPrevRun);
+  const canStepNextRun =
+    displayedRunIdx > 0 || (pendingTargetRun === null && state.hasNextRun);
   const showShotStepper =
     (averageRun
       ? shotsFiltered
@@ -649,7 +718,7 @@ export function EuxfelRunBar() {
       aria-label={ariaLabel}
       className="euxfel-frame-input"
       style={{ width: frameInputWidth }}
-      disabled={busy || averageRun}
+      disabled={averageRun}
       value={frameDraft}
       onChange={(e) => setFrameDraft(e.target.value)}
       onFocus={(e) => {
@@ -689,36 +758,38 @@ export function EuxfelRunBar() {
   );
 
   const browseRuns = async () => {
-    if (busyRef.current) return;
-    busyRef.current = true;
-    setBusy(true);
-    reportEuxfelError(null);
+    const seq = beginNavAction("Loading…");
     try {
       const res = await openEuxfelRunBrowser();
-      if (!res.ok && res.error) reportEuxfelError(res.error);
+      if (seq === navSeqRef.current && !res.ok && res.error) {
+        reportEuxfelError(res.error);
+      }
     } catch (err) {
-      reportEuxfelError(err instanceof Error ? err.message : String(err));
+      if (seq === navSeqRef.current) {
+        reportEuxfelError(err instanceof Error ? err.message : String(err));
+      }
     } finally {
-      busyRef.current = false;
-      setBusy(false);
+      endNavAction(seq);
     }
   };
 
   const openLatestRun = async () => {
-    if (busyRef.current) return;
-    busyRef.current = true;
-    setBusyLabel(averageRun ? "Averaging…" : "Loading…");
-    setBusy(true);
-    reportEuxfelError(null);
+    pendingTargetRunRef.current = null;
+    setPendingTargetRun(null);
+    pendingTargetFrameRef.current = null;
+    setPendingTargetFrame(null);
+    const seq = beginNavAction(averageRun ? "Averaging…" : "Loading…");
     try {
       const res = await runEuxfelAction("euxfel_open_latest", {});
-      if (!res.ok) reportEuxfelError(res.error ?? "Could not load latest EuXFEL run.");
+      if (seq === navSeqRef.current && !res.ok) {
+        reportEuxfelError(res.error ?? "Could not load latest EuXFEL run.");
+      }
     } catch (err) {
-      reportEuxfelError(err instanceof Error ? err.message : String(err));
+      if (seq === navSeqRef.current) {
+        reportEuxfelError(err instanceof Error ? err.message : String(err));
+      }
     } finally {
-      busyRef.current = false;
-      setBusy(false);
-      setBusyLabel("Loading…");
+      endNavAction(seq);
     }
   };
 
@@ -763,7 +834,6 @@ export function EuxfelRunBar() {
           <Button
             type="button"
             className="euxfel-run-browse"
-            disabled={busy}
             title="Browse EuXFEL proposals, runs, and detectors"
             onClick={() => void browseRuns()}
           >
@@ -777,23 +847,22 @@ export function EuxfelRunBar() {
               className="euxfel-run-icon-btn"
               aria-label="Previous EuXFEL run"
               title="Previous EuXFEL run"
-              disabled={busy || !state.hasPrevRun}
+              disabled={!canStepPrevRun}
               onClick={() => void stepRun(-1)}
             >
               <ChevronLeft size={14} />
             </Button>
-            {state.run !== null && state.proposal !== null ? (
+            {displayedRun !== null && state.proposal !== null ? (
               <Select
                 aria-label="Select EuXFEL run"
                 className="euxfel-run-select"
                 style={
                   runSelectWidth ? { width: `${runSelectWidth}px` } : undefined
                 }
-                disabled={busy}
-                value={String(state.run)}
+                value={String(displayedRun)}
                 onChange={(e) => {
                   const nextRun = Number(e.target.value);
-                  if (Number.isInteger(nextRun) && nextRun !== state.run) {
+                  if (Number.isInteger(nextRun) && nextRun !== displayedRun) {
                     void jumpToRun(nextRun);
                   }
                 }}
@@ -812,7 +881,7 @@ export function EuxfelRunBar() {
               className="euxfel-run-icon-btn"
               aria-label="Next EuXFEL run"
               title="Next EuXFEL run"
-              disabled={busy || !state.hasNextRun}
+              disabled={!canStepNextRun}
               onClick={() => void stepRun(1)}
             >
               <ChevronRight size={14} />
@@ -822,7 +891,6 @@ export function EuxfelRunBar() {
               className="euxfel-run-icon-btn euxfel-seg-end"
               aria-label="Jump to latest EuXFEL run"
               title="Jump to latest EuXFEL run"
-              disabled={busy}
               onClick={() => void openLatestRun()}
             >
               <SkipForward size={13} />
@@ -863,7 +931,7 @@ export function EuxfelRunBar() {
                     : undefined
                 }
                 title={activeDetectorFullLabel}
-                disabled={busy || (state.sources?.length ?? 0) <= 1}
+                disabled={(state.sources?.length ?? 0) <= 1}
                 value={state.selectedSource ?? ""}
                 onChange={(e) => {
                   if (e.target.value && e.target.value !== state.selectedSource) {
@@ -960,7 +1028,7 @@ export function EuxfelRunBar() {
                 className="euxfel-run-icon-btn"
                 aria-label="Previous shot"
                 title="Previous shot"
-                disabled={busy || averageRun || state.prevShotFrame == null}
+                disabled={averageRun || state.prevShotFrame == null}
                 onClick={() =>
                   state.prevShotFrame != null &&
                   void jumpToFrame(state.prevShotFrame)
@@ -1009,7 +1077,7 @@ export function EuxfelRunBar() {
                 className="euxfel-run-icon-btn"
                 aria-label="Next shot"
                 title="Next shot"
-                disabled={busy || averageRun || state.nextShotFrame == null}
+                disabled={averageRun || state.nextShotFrame == null}
                 onClick={() =>
                   state.nextShotFrame != null &&
                   void jumpToFrame(state.nextShotFrame)
@@ -1030,8 +1098,8 @@ export function EuxfelRunBar() {
                 className="euxfel-run-icon-btn"
                 aria-label="Previous frame"
                 title="Previous frame"
-                disabled={busy || averageRun || effFrame <= 0}
-                onClick={() => void jumpToFrame(state.frame - 1)}
+                disabled={averageRun || displayedFrame <= 0}
+                onClick={() => void jumpToFrame(displayedFrame - 1)}
               >
                 <ChevronLeft size={14} />
               </Button>
@@ -1040,7 +1108,7 @@ export function EuxfelRunBar() {
                 title={
                   averageRun
                     ? `Averaging ${effTotalFrames} frames`
-                    : `Image ${effFrame + 1} of ${effTotalFrames} — enter number to jump`
+                    : `Image ${displayedFrame + 1} of ${effTotalFrames} — enter number to jump`
                 }
               >
                 <span className="euxfel-frame-prefix">Frm</span>
@@ -1052,8 +1120,8 @@ export function EuxfelRunBar() {
                 className="euxfel-run-icon-btn"
                 aria-label="Next frame"
                 title="Next frame"
-                disabled={busy || averageRun || effFrame + 1 >= effTotalFrames}
-                onClick={() => void jumpToFrame(state.frame + 1)}
+                disabled={averageRun || displayedFrame + 1 >= effTotalFrames}
+                onClick={() => void jumpToFrame(displayedFrame + 1)}
               >
                 <ChevronRight size={14} />
               </Button>

@@ -1102,6 +1102,7 @@ export default function App() {
     );
     registerEuxfelErrorReporter((message) => setError(message));
     let euxfelBusyCount = 0;
+    let euxfelActionSeq = 0;
     const euxfelBusyLabel = (action: string): string => {
       switch (action) {
         case "euxfel_open_run":
@@ -1134,6 +1135,7 @@ export default function App() {
         deferrableEuxfel && payload.defer_integration === undefined
           ? { ...payload, defer_integration: true }
           : payload;
+      const mySeq = trackLoading ? ++euxfelActionSeq : euxfelActionSeq;
       if (trackLoading) {
         setError(null);
         euxfelBusyCount += 1;
@@ -1150,9 +1152,15 @@ export default function App() {
             ) => Promise<Record<string, unknown>>
           )(action, effectivePayload)) as Record<string, unknown> | undefined;
         } catch (err) {
+          if (mySeq !== euxfelActionSeq) {
+            return { ok: true, unchanged: true };
+          }
           const msg = err instanceof Error ? err.message : String(err);
           if (trackLoading) setError(msg);
           return { ok: false, error: msg };
+        }
+        if (mySeq !== euxfelActionSeq) {
+          return { ok: true, unchanged: true };
         }
         if (!raw || raw.ok === false) {
           const msg =
@@ -1209,8 +1217,12 @@ export default function App() {
             return { ok: false, error: msg };
           }
         }
-        // Re-check revision and configuration after awaiting prepareDetectorImage so
-        // a concurrent configuration switch is never overwritten by a stale EuXFEL reply.
+        // Re-check sequence, revision, and configuration after awaiting
+        // prepareDetectorImage so a superseded load or concurrent configuration
+        // switch is never overwritten by a stale EuXFEL reply.
+        if (mySeq !== euxfelActionSeq) {
+          return { ok: true, unchanged: true };
+        }
         const latestCurRev = currentState.current?.revision;
         const nextCfg = prepared.state?.configurationIndex;
         const latestCfg = currentState.current?.configurationIndex;
