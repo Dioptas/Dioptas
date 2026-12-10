@@ -1097,6 +1097,21 @@ export default function App() {
       run("open_image", { path }, "Opening image…"),
     );
     registerEuxfelErrorReporter((message) => setError(message));
+    let euxfelBusyCount = 0;
+    const euxfelBusyLabel = (action: string): string => {
+      switch (action) {
+        case "euxfel_open_run":
+        case "euxfel_step_run":
+        case "euxfel_open_latest":
+          return "Loading EuXFEL run…";
+        case "euxfel_configure":
+          return "Updating EuXFEL view…";
+        case "select_image_source":
+          return "Switching detector…";
+        default:
+          return "Loading EuXFEL frame…";
+      }
+    };
     registerEuxfelExecutor(async (action, payload) => {
       const invoke = bridge.current;
       if (!invoke) {
@@ -1104,116 +1119,138 @@ export default function App() {
         if (action !== "euxfel_poll_latest") setError(msg);
         return { ok: false, error: msg };
       }
-      if (action !== "euxfel_poll_latest") setError(null);
-      let raw: Record<string, unknown> | undefined;
+      const trackLoading = action !== "euxfel_poll_latest";
+      if (trackLoading) {
+        setError(null);
+        euxfelBusyCount += 1;
+        setActiveCommand("euxfel_load");
+        setBusy(euxfelBusyLabel(action));
+      }
       try {
-        raw = (await (
-          invoke as unknown as (
-            act: string,
-            args: Record<string, unknown>,
-          ) => Promise<Record<string, unknown>>
-        )(action, payload)) as Record<string, unknown> | undefined;
-      } catch (err) {
-        const msg = err instanceof Error ? err.message : String(err);
-        if (action !== "euxfel_poll_latest") setError(msg);
-        return { ok: false, error: msg };
-      }
-      if (!raw || raw.ok === false) {
-        const msg =
-          typeof raw?.error === "string" ? raw.error : "EuXFEL command failed.";
-        if (action !== "euxfel_poll_latest") setError(msg);
-        return { ok: false, error: msg };
-      }
-      if (raw.unchanged === true) {
-        return {
-          ok: true,
-          unchanged: true,
-          pendingRun:
-            typeof raw.pendingRun === "number" ? raw.pendingRun : undefined,
-          pendingError:
-            typeof raw.pendingError === "string" ? raw.pendingError : undefined,
-        };
-      }
-      if (raw.cancelled === true) {
-        return { ok: true, unchanged: true };
-      }
-      const nextRev = (raw.state as { revision?: number } | undefined)
-        ?.revision;
-      const curRev = currentState.current?.revision;
-      if (
-        typeof nextRev === "number" &&
-        typeof curRev === "number" &&
-        nextRev < curRev
-      ) {
-        return { ok: true, unchanged: true };
-      }
-      let prepared = raw as unknown as Response;
-      const useRaw =
-        activeMode.current === "integration" && !correctedImageRef.current;
-      const prevRaster = useRaw ? rawImageSource.current : imageSource.current;
-      if (detectorAutoActive.current) {
+        let raw: Record<string, unknown> | undefined;
         try {
-          const display = detectorDisplay.current;
-          prepared = await prepareDetectorImage(
-            invoke,
-            prepared,
-            prevRaster,
-            readImageAutoLevels(display.name, display.filterGaps),
-            useRaw,
-          );
+          raw = (await (
+            invoke as unknown as (
+              act: string,
+              args: Record<string, unknown>,
+            ) => Promise<Record<string, unknown>>
+          )(action, payload)) as Record<string, unknown> | undefined;
         } catch (err) {
           const msg = err instanceof Error ? err.message : String(err);
-          setError(msg);
+          if (trackLoading) setError(msg);
           return { ok: false, error: msg };
         }
-      }
-      // Re-check revision and configuration after awaiting prepareDetectorImage so
-      // a concurrent configuration switch is never overwritten by a stale EuXFEL reply.
-      const latestCurRev = currentState.current?.revision;
-      const nextCfg = prepared.state?.configurationIndex;
-      const latestCfg = currentState.current?.configurationIndex;
-      if (
-        (typeof nextRev === "number" &&
-          typeof latestCurRev === "number" &&
-          nextRev < latestCurRev) ||
-        (typeof nextCfg === "number" &&
-          typeof latestCfg === "number" &&
-          nextCfg !== latestCfg)
-      ) {
-        return { ok: true, unchanged: true };
-      }
-      const nextRaster = useRaw ? prepared.rawImage : prepared.image;
-      const sizeChanged = Boolean(
-        prevRaster &&
-        nextRaster &&
-        (prevRaster.width !== nextRaster.width ||
-          prevRaster.height !== nextRaster.height),
-      );
-      const isFileOpen =
-        action === "open_image" &&
-        typeof payload.path === "string" &&
-        payload.path.length > 0;
-      if (
-        isFileOpen ||
-        action === "euxfel_open_run" ||
-        action === "euxfel_step_run" ||
-        action === "euxfel_open_latest" ||
-        action === "select_image_source"
-      ) {
-        setSelectedPicks((previous) => (previous.length ? [] : previous));
-      }
-      const companionWarnings = (
-        raw.euxfel as { companionWarnings?: unknown } | undefined
-      )?.companionWarnings;
-      if (Array.isArray(companionWarnings) && companionWarnings.length > 0) {
-        setNotice(
-          companionWarnings
-            .filter((w): w is string => typeof w === "string" && w.length > 0)
-            .join(" · "),
+        if (!raw || raw.ok === false) {
+          const msg =
+            typeof raw?.error === "string"
+              ? raw.error
+              : "EuXFEL command failed.";
+          if (trackLoading) setError(msg);
+          return { ok: false, error: msg };
+        }
+        if (raw.unchanged === true) {
+          return {
+            ok: true,
+            unchanged: true,
+            pendingRun:
+              typeof raw.pendingRun === "number" ? raw.pendingRun : undefined,
+            pendingError:
+              typeof raw.pendingError === "string"
+                ? raw.pendingError
+                : undefined,
+          };
+        }
+        if (raw.cancelled === true) {
+          return { ok: true, unchanged: true };
+        }
+        const nextRev = (raw.state as { revision?: number } | undefined)
+          ?.revision;
+        const curRev = currentState.current?.revision;
+        if (
+          typeof nextRev === "number" &&
+          typeof curRev === "number" &&
+          nextRev < curRev
+        ) {
+          return { ok: true, unchanged: true };
+        }
+        let prepared = raw as unknown as Response;
+        const useRaw =
+          activeMode.current === "integration" && !correctedImageRef.current;
+        const prevRaster = useRaw
+          ? rawImageSource.current
+          : imageSource.current;
+        if (detectorAutoActive.current) {
+          try {
+            const display = detectorDisplay.current;
+            prepared = await prepareDetectorImage(
+              invoke,
+              prepared,
+              prevRaster,
+              readImageAutoLevels(display.name, display.filterGaps),
+              useRaw,
+            );
+          } catch (err) {
+            const msg = err instanceof Error ? err.message : String(err);
+            setError(msg);
+            return { ok: false, error: msg };
+          }
+        }
+        // Re-check revision and configuration after awaiting prepareDetectorImage so
+        // a concurrent configuration switch is never overwritten by a stale EuXFEL reply.
+        const latestCurRev = currentState.current?.revision;
+        const nextCfg = prepared.state?.configurationIndex;
+        const latestCfg = currentState.current?.configurationIndex;
+        if (
+          (typeof nextRev === "number" &&
+            typeof latestCurRev === "number" &&
+            nextRev < latestCurRev) ||
+          (typeof nextCfg === "number" &&
+            typeof latestCfg === "number" &&
+            nextCfg !== latestCfg)
+        ) {
+          return { ok: true, unchanged: true };
+        }
+        const nextRaster = useRaw ? prepared.rawImage : prepared.image;
+        const sizeChanged = Boolean(
+          prevRaster &&
+          nextRaster &&
+          (prevRaster.width !== nextRaster.width ||
+            prevRaster.height !== nextRaster.height),
         );
+        const isFileOpen =
+          action === "open_image" &&
+          typeof payload.path === "string" &&
+          payload.path.length > 0;
+        if (
+          isFileOpen ||
+          action === "euxfel_open_run" ||
+          action === "euxfel_step_run" ||
+          action === "euxfel_open_latest" ||
+          action === "select_image_source"
+        ) {
+          setSelectedPicks((previous) => (previous.length ? [] : previous));
+        }
+        const companionWarnings = (
+          raw.euxfel as { companionWarnings?: unknown } | undefined
+        )?.companionWarnings;
+        if (Array.isArray(companionWarnings) && companionWarnings.length > 0) {
+          setNotice(
+            companionWarnings
+              .filter((w): w is string => typeof w === "string" && w.length > 0)
+              .join(" · "),
+          );
+        }
+        apply(prepared, isFileOpen || sizeChanged, false);
+        return { ok: true };
+      } finally {
+        if (trackLoading) {
+          euxfelBusyCount = Math.max(0, euxfelBusyCount - 1);
+          if (euxfelBusyCount === 0) {
+            setActiveCommand((cur) => (cur === "euxfel_load" ? null : cur));
+            setBusy((cur) => (cur.startsWith("Loading EuXFEL") || cur === "Updating EuXFEL view…" || cur === "Switching detector…" ? "" : cur));
+          }
+        }
       }
-      apply(prepared, isFileOpen || sizeChanged, false);
-      return { ok: true };
     });
     return () => {
       registerEuxfelExecutor(null);
@@ -3234,7 +3271,7 @@ export default function App() {
                               onPalette={setPalette}
                             />
                           </DetectorSurface>
-                        ) : (
+                        ) : plotLoading.detector ? null : (
                           <EmptyPlot
                             icon={<FileImage size={26} strokeWidth={1.5} />}
                             title={
@@ -3405,7 +3442,7 @@ export default function App() {
                                 onPalette={setCakePalette}
                               />
                             </DetectorSurface>
-                          ) : (
+                          ) : plotLoading.cake ? null : (
                             <EmptyPlot
                               variant="secondary"
                               icon={<Layers size={24} strokeWidth={1.5} />}
@@ -3614,7 +3651,7 @@ export default function App() {
                             }
                             onPick={patternPlot!.inspect}
                           />
-                        ) : (
+                        ) : plotLoading.pattern ? null : (
                           <EmptyPlot
                             variant="secondary"
                             className="empty-pattern"

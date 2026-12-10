@@ -3109,6 +3109,30 @@ class TestEuxfelWorker(unittest.TestCase):
                 self.assertTrue(step_101["ok"])
                 self.assertTrue(step_101["euxfel"]["cache"]["hit"])
                 self.assertEqual(len(open_calls), opens_before_step)
+
+                # Standalone prefetch_run (dedicated background worker) warms the shared disk
+                # cache without requiring an already-open run_obj and frees its RAM cache afterwards.
+                bg_session = ew.EuxfelSession()
+                bg_session._disk_cache = ew._RollingDiskCache(cache_dir=Path(tmp) / "disk-cache")
+                try:
+                    bg_res = bg_session.handle(
+                        {
+                            "op": "prefetch_run",
+                            "standalone": True,
+                            "proposal": 11658,
+                            "run": 102,
+                            "data": "all",
+                            "source": jf_ds,
+                            "activeConfig": 1,
+                            "companions": [
+                                {"configIndex": 0, "source": varex_ds, "data": "all"}
+                            ],
+                        }
+                    )
+                    self.assertTrue(bg_res["ok"] and bg_res["prefetched"])
+                    self.assertEqual(len(bg_session._run_cache), 0)
+                finally:
+                    bg_session.cleanup()
             finally:
                 session.cleanup()
                 ew.extra_data = orig_ed

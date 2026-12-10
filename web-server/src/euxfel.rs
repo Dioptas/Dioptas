@@ -225,6 +225,7 @@ pub struct EuxfelSessionBridge {
     config: EuxfelConfig,
     root: Option<PathBuf>,
     worker: Mutex<Option<EuxfelWorker>>,
+    prefetch_worker: Mutex<Option<EuxfelWorker>>,
     worker_alive: AtomicBool,
     prefetch_gen: AtomicU64,
     state: Mutex<BridgeState>,
@@ -243,6 +244,7 @@ impl EuxfelSessionBridge {
             config,
             root,
             worker: Mutex::new(None),
+            prefetch_worker: Mutex::new(None),
             worker_alive: AtomicBool::new(false),
             prefetch_gen: AtomicU64::new(1),
             state: Mutex::new(BridgeState {
@@ -279,9 +281,51 @@ impl EuxfelSessionBridge {
         self.prefetch_gen.load(Ordering::Acquire)
     }
 
-    /// Execute a low-priority prefetch request on the already-running worker without
-    /// acquiring `step_lock`. Cancels immediately if `prefetch_gen` changed before
-    /// the worker lock is acquired.
+    /// Build a compact settings snapshot of the active configuration and any
+    /// companion configurations so a dedicated background prefetch worker can
+    /// warm the shared disk cache for upcoming runs without locking `self.worker`.
+    pub fn prefetch_run_context(&self, active_cfg: usize) -> Option<Value> {
+        let guard = self.state.lock().unwrap();
+        let active = guard.configs.get(&active_cfg)?;
+        let extract = |cfg: &ConfigEuxfel| -> Value {
+            json!({
+                "source": cfg.active.selected_source,
+                "data": cfg.meta.get("data").and_then(Value::as_str).unwrap_or("all"),
+                "detectorLock": cfg.meta.get("detectorLock").and_then(Value::as_bool).unwrap_or(true),
+                "pulsePicker": cfg.meta.get("pulsePicker").cloned().unwrap_or(Value::Null),
+                "autoDark": cfg.meta.get("autoDark").cloned().unwrap_or(Value::Null),
+                "pulseMode": cfg.meta.get("pulseMode").and_then(Value::as_str).unwrap_or("step"),
+                "averageRun": cfg.meta.get("averageRun").and_then(Value::as_bool).unwrap_or(false),
+                "lockedLabel": cfg.meta.get("lockedLabel").and_then(Value::as_str).unwrap_or(""),
+                "lockedCalibrated": cfg.meta.get("lockedCalibrated").and_then(Value::as_bool).unwrap_or(false),
+            })
+        };
+        let mut companions = Vec::new();
+        let mut indices: Vec<usize> = guard
+            .configs
+            .keys()
+            .copied()
+            .filter(|&i| i != active_cfg)
+            .collect();
+        indices.sort_unstable();
+        for idx in indices {
+            if let Some(cfg) = guard.configs.get(&idx) {
+                let mut entry = extract(cfg);
+                if let Some(obj) = entry.as_object_mut() {
+                    obj.insert("configIndex".into(), json!(idx));
+                }
+                companions.push(entry);
+            }
+        }
+        let mut ctx = extract(active);
+        if let Some(obj) = ctx.as_object_mut() {
+            obj.insert("companions".into(), Value::Array(companions));
+        }
+        Some(ctx)
+    }
+
+    /// Execute a low-priority in-run frame prefetch on the main worker only when
+    /// it is idle (`try_lock`), so user clicks are never delayed.
     pub fn call_prefetch(&self, expected_prefetch_gen: u64, mut request: Value) -> Option<Value> {
         if self.prefetch_gen.load(Ordering::Acquire) != expected_prefetch_gen || !self.has_worker()
         {
@@ -292,7 +336,9 @@ impl EuxfelSessionBridge {
         {
             obj.insert("root".into(), json!(root.to_string_lossy()));
         }
-        let mut guard = self.worker.lock().unwrap();
+        let Ok(mut guard) = self.worker.try_lock() else {
+            return None;
+        };
         if self.prefetch_gen.load(Ordering::Acquire) != expected_prefetch_gen {
             return None;
         }
@@ -314,6 +360,44 @@ impl EuxfelSessionBridge {
             let _ = self.update_cache_stats(cache);
         }
         Some(reply)
+    }
+
+    /// Execute a run prefetch on a dedicated background worker process so slow
+    /// GPFS `extra_data.open_run()` calls never hold `self.worker` or `step_lock`
+    /// and never block user clicks (e.g. stepping back to a cached run).
+    pub fn call_prefetch_run(
+        &self,
+        expected_prefetch_gen: u64,
+        mut request: Value,
+    ) -> Option<Value> {
+        if !self.config.enabled
+            || self.prefetch_gen.load(Ordering::Acquire) != expected_prefetch_gen
+        {
+            return None;
+        }
+        if let Some(root) = &self.root
+            && let Some(obj) = request.as_object_mut()
+        {
+            obj.insert("root".into(), json!(root.to_string_lossy()));
+        }
+        let mut guard = self.prefetch_worker.lock().unwrap();
+        if self.prefetch_gen.load(Ordering::Acquire) != expected_prefetch_gen {
+            return None;
+        }
+        if guard.is_none() {
+            match EuxfelWorker::spawn(&self.config) {
+                Ok(w) => *guard = Some(w),
+                Err(_) => return None,
+            }
+        }
+        let worker = guard.as_mut()?;
+        match worker.call(&request) {
+            Ok(v) => Some(v),
+            Err(_) => {
+                *guard = None;
+                None
+            }
+        }
     }
 
     pub fn recovery_snapshot(&self) -> Option<Value> {

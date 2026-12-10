@@ -40,7 +40,12 @@ const PATTERN_UPDATING_COMMANDS = new Set([
   "open_image",
   "select_image_source",
   "step_image",
+  "next_image",
   "euxfel_load",
+  "euxfel_open_run",
+  "euxfel_step_run",
+  "euxfel_configure",
+  "euxfel_open_latest",
   "integration_settings",
   "integration_roi",
   "integration_image_background",
@@ -51,6 +56,8 @@ const PATTERN_UPDATING_COMMANDS = new Set([
   "integration_transform",
   "integration_factor",
   "integration_pattern_background",
+  "configuration",
+  "configuration_select",
   "select_configuration",
   "configuration_navigation",
   "combination_settings",
@@ -64,12 +71,19 @@ const DETECTOR_IMAGE_COMMANDS = new Set([
   "open_image",
   "select_image_source",
   "step_image",
+  "next_image",
   "euxfel_load",
+  "euxfel_open_run",
+  "euxfel_step_run",
+  "euxfel_configure",
+  "euxfel_open_latest",
   "integration_image_background",
   "integration_flat_field",
   "integration_transfer",
   "integration_correction",
   "integration_transform",
+  "configuration",
+  "configuration_select",
   "select_configuration",
   "configuration_navigation",
 ]);
@@ -77,6 +91,8 @@ const DETECTOR_IMAGE_COMMANDS = new Set([
 const CALIBRATION_OR_CONFIG_COMMANDS = new Set([
   "calibrate",
   "open_calibration",
+  "configuration",
+  "configuration_select",
   "select_configuration",
   "configuration_navigation",
 ]);
@@ -146,7 +162,7 @@ export function resolvePlotLoading(
   }
 
   const commandBusy = Boolean(busy);
-  const progressLabel =
+  const fallbackProgressLabel =
     progress?.running && progress.label ? progress.label : undefined;
 
   let detector: PlotLoadingIndicator | null = null;
@@ -155,10 +171,12 @@ export function resolvePlotLoading(
     activeCommand &&
     DETECTOR_IMAGE_COMMANDS.has(activeCommand)
   ) {
-    const label = progressLabel ?? busy;
+    // Keep `busy` as the primary label so backend progress sub-phases (e.g. "Processing…")
+    // appear as detail rather than flickering "Loading EuXFEL run…" → "Processing…" → "Loading EuXFEL run…".
+    const label = busy || fallbackProgressLabel || "Loading image…";
     detector = {
       kind: "image",
-      variant: "pill",
+      variant: "scrim",
       label,
       detail: progressDetail(progress, label),
       immediate: Boolean(progress?.running),
@@ -169,12 +187,16 @@ export function resolvePlotLoading(
   if (
     commandBusy &&
     ((activeCommand === "display_products" && requestedCake && !hasCake) ||
-      (activeCommand === "integrate" && requestedCake))
+      (activeCommand === "integrate" && requestedCake) ||
+      (activeCommand !== null &&
+        DETECTOR_IMAGE_COMMANDS.has(activeCommand) &&
+        requestedCake &&
+        calibrated))
   ) {
-    const label = progressLabel ?? (busy || "Preparing cake…");
+    const label = busy || fallbackProgressLabel || "Preparing cake…";
     cake = {
       kind: "cake",
-      variant: "pill",
+      variant: "scrim",
       label,
       detail: progressDetail(progress, label),
       immediate: Boolean(progress?.running),
@@ -192,10 +214,10 @@ export function resolvePlotLoading(
 
   let pattern: PlotLoadingIndicator | null = null;
   if (patternCommandPending || integrationPending) {
-    const label = progressLabel ?? (busy || "Integrating…");
+    const label = busy || fallbackProgressLabel || "Integrating…";
     pattern = {
       kind: "integrating",
-      variant: "pill",
+      variant: "scrim",
       label,
       detail: progressDetail(progress, label),
       immediate: Boolean(progress?.running),
