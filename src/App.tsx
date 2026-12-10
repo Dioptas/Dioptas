@@ -1108,13 +1108,13 @@ export default function App() {
         case "euxfel_open_run":
         case "euxfel_step_run":
         case "euxfel_open_latest":
-          return "Loading EuXFEL run…";
+          return "Loading EuXFEL run";
         case "euxfel_configure":
-          return "Updating EuXFEL view…";
+          return "Updating EuXFEL view";
         case "select_image_source":
-          return "Switching detector…";
+          return "Switching detector";
         default:
-          return "Loading EuXFEL frame…";
+          return "Loading EuXFEL frame";
       }
     };
     registerEuxfelExecutor(async (action, payload) => {
@@ -1273,7 +1273,13 @@ export default function App() {
           euxfelBusyCount = Math.max(0, euxfelBusyCount - 1);
           if (euxfelBusyCount === 0) {
             setActiveCommand((cur) => (cur === "euxfel_load" ? null : cur));
-            setBusy((cur) => (cur.startsWith("Loading EuXFEL") || cur === "Updating EuXFEL view…" || cur === "Switching detector…" ? "" : cur));
+            setBusy((cur) =>
+              cur.startsWith("Loading EuXFEL") ||
+              cur === "Updating EuXFEL view" ||
+              cur === "Switching detector"
+                ? ""
+                : cur,
+            );
           }
         }
       }
@@ -2481,8 +2487,14 @@ export default function App() {
           : fitPoints < Math.max(1, freeFitParameters)
             ? `Select at least ${Math.max(1, freeFitParameters)} peaks for the current free parameters.`
             : "Processing…";
+  const transferStatusMessage = transferStatus?.active
+    ? transferStatus.total > 1
+      ? `Transferring image (${transferStatus.received} / ${transferStatus.total} chunks)`
+      : "Transferring image"
+    : "";
   const powderStatusMessage =
     error ||
+    transferStatusMessage ||
     (progress?.running
       ? processingProgressText(
           progress,

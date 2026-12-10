@@ -3,7 +3,7 @@ import {
   type ProcessingProgress,
 } from "./processingProgress.ts";
 
-export type PlotLoadingVariant = "scrim" | "pill";
+export type PlotLoadingVariant = "empty" | "bar";
 
 export interface PlotLoadingIndicator {
   kind: "project" | "image" | "integrating" | "cake";
@@ -98,13 +98,17 @@ const CALIBRATION_OR_CONFIG_COMMANDS = new Set([
   "configuration_navigation",
 ]);
 
+function stripEllipsis(text: string): string {
+  return text.replace(/\s*(?:\u2026|\.{3})/g, "").trim();
+}
+
 function progressDetail(
   progress: ProcessingProgress | undefined,
   label: string,
 ): string | undefined {
   if (!progress?.running) return undefined;
-  const text = processingProgressText(progress, label);
-  return text === label ? undefined : text;
+  const text = stripEllipsis(processingProgressText(progress, label));
+  return !text || text === label ? undefined : text;
 }
 
 function isProjectLoading({
@@ -148,18 +152,34 @@ export function resolvePlotLoading(
   } = inputs;
 
   if (isProjectLoading(inputs)) {
-    const label = busy || "Opening project…";
-    const indicator: PlotLoadingIndicator = {
-      kind: "project",
-      variant: "scrim",
-      label,
-      detail: progressDetail(progress, label),
-      immediate: true,
-    };
+    const label = stripEllipsis(busy || "Opening project");
+    const detail = progressDetail(progress, label);
+    const detectorVariant: PlotLoadingVariant = hasImage ? "bar" : "empty";
+    const cakeVariant: PlotLoadingVariant = hasCake ? "bar" : "empty";
+    const patternVariant: PlotLoadingVariant =
+      hasImage && calibrated ? "bar" : "empty";
     return {
-      detector: indicator,
-      cake: indicator,
-      pattern: indicator,
+      detector: {
+        kind: "project",
+        variant: detectorVariant,
+        label,
+        detail,
+        immediate: true,
+      },
+      cake: {
+        kind: "project",
+        variant: cakeVariant,
+        label,
+        detail,
+        immediate: true,
+      },
+      pattern: {
+        kind: "project",
+        variant: patternVariant,
+        label,
+        detail,
+        immediate: true,
+      },
     };
   }
 
@@ -178,18 +198,20 @@ export function resolvePlotLoading(
     activeCommand &&
     DETECTOR_IMAGE_COMMANDS.has(activeCommand)
   ) {
-    // Keep `busy` as the primary label so backend progress sub-phases (e.g. "Processing…")
-    // appear as detail rather than flickering "Loading EuXFEL run…" → "Processing…" → "Loading EuXFEL run…".
-    // Once binary chunks are arriving over WebSocket, show "Transferring image…" clearly.
-    const label = transferring
-      ? "Transferring image…"
-      : busy || fallbackProgressLabel || "Loading image…";
+    // Keep `busy` as the primary label so backend progress sub-phases appear as detail
+    // rather than flickering between stages. Once binary chunks are arriving over WebSocket,
+    // show "Transferring image" clearly.
+    const label = stripEllipsis(
+      transferring
+        ? "Transferring image"
+        : busy || fallbackProgressLabel || "Loading image",
+    );
     detector = {
       kind: "image",
-      variant: "scrim",
+      variant: hasImage ? "bar" : "empty",
       label,
       detail: transferring ? transferDetail : progressDetail(progress, label),
-      immediate: transferring || Boolean(progress?.running),
+      immediate: transferring || Boolean(progress?.running) || !hasImage,
     };
   }
 
@@ -203,15 +225,17 @@ export function resolvePlotLoading(
         requestedCake &&
         calibrated))
   ) {
-    const label = transferring
-      ? "Transferring image…"
-      : busy || fallbackProgressLabel || "Preparing cake…";
+    const label = stripEllipsis(
+      transferring
+        ? "Transferring image"
+        : busy || fallbackProgressLabel || "Preparing cake",
+    );
     cake = {
       kind: "cake",
-      variant: "scrim",
+      variant: hasCake ? "bar" : "empty",
       label,
       detail: transferring ? transferDetail : progressDetail(progress, label),
-      immediate: transferring || Boolean(progress?.running),
+      immediate: transferring || Boolean(progress?.running) || !hasCake,
     };
   }
 
@@ -226,15 +250,19 @@ export function resolvePlotLoading(
 
   let pattern: PlotLoadingIndicator | null = null;
   if (patternCommandPending || integrationPending) {
-    const label = transferring
-      ? "Transferring image…"
-      : busy || fallbackProgressLabel || "Integrating…";
+    const label = stripEllipsis(
+      transferring
+        ? "Transferring image"
+        : busy || fallbackProgressLabel || "Integrating",
+    );
+    const hasVisiblePattern = hasImage && calibrated;
     pattern = {
       kind: "integrating",
-      variant: "scrim",
+      variant: hasVisiblePattern ? "bar" : "empty",
       label,
       detail: transferring ? transferDetail : progressDetail(progress, label),
-      immediate: transferring || Boolean(progress?.running),
+      immediate:
+        transferring || Boolean(progress?.running) || !hasVisiblePattern,
     };
   }
 

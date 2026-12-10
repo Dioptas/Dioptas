@@ -2177,7 +2177,91 @@ async fn run_euxfel_step(
     (out, Some(my_gen))
 }
 
-fn spawn_euxfel_prefetch(euxfel_bridge: Arc<euxfel::EuxfelSessionBridge>, expected_gen: u64) {
+/// Pick up to 5 sibling run indices to prefetch based on browse direction:
+/// - `dir > 0` (browsing up): 4 ahead (`pos+1..=pos+4`) + 1 behind (`pos-1`),
+///   filling remaining slots from further neighbors when near a boundary.
+/// - `dir < 0` (browsing down): 4 ahead (`pos-1..=pos-4`) + 1 behind (`pos+1`).
+/// - `dir == 0` (initial/direct jump): interleaved `pos-1, pos+1, pos-2, pos+2, pos-3`
+///   (or 5 below when starting at the latest run).
+fn select_prefetch_run_indices(pos: usize, total: usize, dir: i8) -> Vec<usize> {
+    const MAX_RUNS: usize = 5;
+    if total <= 1 || pos >= total {
+        return Vec::new();
+    }
+    let mut out = Vec::with_capacity(MAX_RUNS);
+    let mut push_if = |idx: Option<usize>| {
+        if let Some(i) = idx
+            && i < total
+            && i != pos
+            && !out.contains(&i)
+            && out.len() < MAX_RUNS
+        {
+            out.push(i);
+        }
+    };
+    if dir < 0 {
+        for d in 1..=4 {
+            push_if(pos.checked_sub(d));
+        }
+        for d in 1..=MAX_RUNS {
+            push_if(pos.checked_add(d));
+        }
+    } else if dir > 0 {
+        for d in 1..=4 {
+            push_if(pos.checked_add(d));
+        }
+        for d in 1..=MAX_RUNS {
+            push_if(pos.checked_sub(d));
+        }
+    } else {
+        for d in 1..=MAX_RUNS {
+            push_if(pos.checked_sub(d));
+            push_if(pos.checked_add(d));
+        }
+    }
+    out
+}
+
+/// Pick up to 4 frame indices to prefetch based on browse direction (`+1`, `-1`, or `0`).
+fn select_prefetch_frame_targets(cur_frame: usize, total_frames: usize, dir: i8) -> Vec<usize> {
+    const MAX_FRAMES: usize = 4;
+    if total_frames <= 1 || cur_frame >= total_frames {
+        return Vec::new();
+    }
+    let mut out = Vec::with_capacity(MAX_FRAMES);
+    let mut push_if = |idx: Option<usize>| {
+        if let Some(i) = idx
+            && i < total_frames
+            && i != cur_frame
+            && !out.contains(&i)
+            && out.len() < MAX_FRAMES
+        {
+            out.push(i);
+        }
+    };
+    if dir < 0 {
+        for d in 1..=MAX_FRAMES {
+            push_if(cur_frame.checked_sub(d));
+        }
+    } else if dir > 0 {
+        for d in 1..=MAX_FRAMES {
+            push_if(cur_frame.checked_add(d));
+        }
+    } else {
+        for d in 1..=MAX_FRAMES {
+            push_if(cur_frame.checked_add(d));
+            push_if(cur_frame.checked_sub(d));
+        }
+    }
+    out
+}
+
+fn spawn_euxfel_prefetch(
+    euxfel_bridge: Arc<euxfel::EuxfelSessionBridge>,
+    expected_gen: u64,
+    prev_run: Option<u64>,
+    prev_frame: Option<usize>,
+) {
     if !euxfel_bridge.has_worker() || euxfel_bridge.prefetch_gen() != expected_gen {
         return;
     }
@@ -2192,12 +2276,33 @@ fn spawn_euxfel_prefetch(euxfel_bridge: Arc<euxfel::EuxfelSessionBridge>, expect
     let proposal = meta["proposal"].as_u64();
     let cur_run = meta["run"].as_u64();
     let data_type = meta["data"].as_str().unwrap_or("all").to_owned();
+    let run_dir: i8 = match (prev_run, cur_run) {
+        (Some(pr), Some(cr)) if cr < pr => -1,
+        (Some(pr), Some(cr)) if cr > pr => 1,
+        _ => 0,
+    };
+    let frame_dir: i8 = if prev_run == cur_run {
+        match prev_frame {
+            Some(pf) if active.frame < pf => -1,
+            Some(pf) if active.frame > pf => 1,
+            _ => 0,
+        }
+    } else {
+        0
+    };
+    let frame_targets = if average_run {
+        Vec::new()
+    } else {
+        select_prefetch_frame_targets(active.frame, active.frames, frame_dir)
+    };
     let mut next_runs: Vec<(u64, Option<String>)> = Vec::new();
     if let (Some(cur), Some(siblings)) = (cur_run, meta["siblingRuns"].as_array())
         && let Some(pos) = siblings.iter().position(|r| r["run"].as_u64() == Some(cur))
     {
-        for entry in siblings.iter().skip(pos + 1).take(2) {
-            if let Some(rnum) = entry["run"].as_u64() {
+        for idx in select_prefetch_run_indices(pos, siblings.len(), run_dir) {
+            if let Some(entry) = siblings.get(idx)
+                && let Some(rnum) = entry["run"].as_u64()
+            {
                 let rpath = entry["path"].as_str().map(str::to_owned);
                 next_runs.push((rnum, rpath));
             }
@@ -2205,25 +2310,22 @@ fn spawn_euxfel_prefetch(euxfel_bridge: Arc<euxfel::EuxfelSessionBridge>, expect
     }
     let run_ctx = euxfel_bridge.prefetch_run_context(active_cfg);
     tokio::spawn(async move {
-        if !average_run {
-            for offset in 1usize..=2usize {
-                let target_frame = active.frame + offset;
-                if target_frame >= active.frames || euxfel_bridge.prefetch_gen() != expected_gen {
-                    break;
-                }
-                let b = euxfel_bridge.clone();
-                let _ = tokio::task::spawn_blocking(move || {
-                    b.call_prefetch(
-                        expected_gen,
-                        json!({
-                            "op": "prefetch_frame",
-                            "activeConfig": active_cfg,
-                            "frame": target_frame,
-                        }),
-                    )
-                })
-                .await;
+        for target_frame in frame_targets {
+            if euxfel_bridge.prefetch_gen() != expected_gen {
+                break;
             }
+            let b = euxfel_bridge.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                b.call_prefetch(
+                    expected_gen,
+                    json!({
+                        "op": "prefetch_frame",
+                        "activeConfig": active_cfg,
+                        "frame": target_frame,
+                    }),
+                )
+            })
+            .await;
         }
         if next_runs.is_empty() || euxfel_bridge.prefetch_gen() != expected_gen {
             return;
@@ -2610,6 +2712,11 @@ async fn handle_socket(
                     tokio::spawn(async move {
                         let _permit = permit;
                         let t_start = std::time::Instant::now();
+                        let prev_cfg = euxfel_bridge.selected_config();
+                        let prev_run = euxfel_bridge
+                            .meta_for(prev_cfg)
+                            .and_then(|m| m["run"].as_u64());
+                        let prev_frame = euxfel_bridge.active().map(|a| a.frame);
                         let (packet, pass_gen) = run_euxfel_step(
                             euxfel_bridge.clone(),
                             session,
@@ -2659,7 +2766,12 @@ async fn handle_socket(
                             } else {
                                 my_prefetch_gen
                             };
-                            spawn_euxfel_prefetch(euxfel_bridge, target_prefetch_gen);
+                            spawn_euxfel_prefetch(
+                                euxfel_bridge,
+                                target_prefetch_gen,
+                                prev_run,
+                                prev_frame,
+                            );
                         }
                     });
                     continue;
@@ -4135,5 +4247,29 @@ mod tests {
         shared_pkt.extend_from_slice(&raw_bytes);
         let kept = strip_unused_raw_image(shared_pkt.clone());
         assert_eq!(kept, shared_pkt);
+    }
+
+    #[test]
+    fn directional_prefetch_selects_up_down_and_bidirectional_neighbors() {
+        // Browsing down prefetches 4 lower runs + 1 above; near oldest falls back upward.
+        assert_eq!(select_prefetch_run_indices(5, 10, -1), vec![4, 3, 2, 1, 6]);
+        assert_eq!(select_prefetch_run_indices(1, 10, -1), vec![0, 2, 3, 4, 5]);
+        assert_eq!(select_prefetch_run_indices(0, 10, -1), vec![1, 2, 3, 4, 5]);
+
+        // Browsing up prefetches 4 higher runs + 1 below; at latest falls back downward.
+        assert_eq!(select_prefetch_run_indices(4, 10, 1), vec![5, 6, 7, 8, 3]);
+        assert_eq!(select_prefetch_run_indices(9, 10, 1), vec![8, 7, 6, 5, 4]);
+
+        // Direct open / neutral direction interleaves down & up (or 5 below when at latest).
+        assert_eq!(select_prefetch_run_indices(5, 10, 0), vec![4, 6, 3, 7, 2]);
+        assert_eq!(select_prefetch_run_indices(9, 10, 0), vec![8, 7, 6, 5, 4]);
+        assert_eq!(select_prefetch_run_indices(0, 10, 0), vec![1, 2, 3, 4, 5]);
+
+        // Frames prefetch up to 4 in the active browse direction.
+        assert_eq!(select_prefetch_frame_targets(5, 10, -1), vec![4, 3, 2, 1]);
+        assert_eq!(select_prefetch_frame_targets(4, 10, 1), vec![5, 6, 7, 8]);
+        assert_eq!(select_prefetch_frame_targets(4, 10, 0), vec![5, 3, 6, 2]);
+        assert_eq!(select_prefetch_frame_targets(0, 10, 0), vec![1, 2, 3, 4]);
+        assert_eq!(select_prefetch_frame_targets(9, 10, 0), vec![8, 7, 6, 5]);
     }
 }
