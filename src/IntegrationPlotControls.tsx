@@ -269,6 +269,7 @@ export function IntegrationPatternActions({
   state,
   patternUnit,
   ready,
+  integrating = false,
   run,
   onSaveFigure,
   glassure,
@@ -276,6 +277,7 @@ export function IntegrationPatternActions({
   state: State | null;
   patternUnit?: Unit | null;
   ready: boolean;
+  integrating?: boolean;
   run: IntegrationRun;
   onSaveFigure: () => void;
   glassure?: GlassureBridgeController;
@@ -590,6 +592,7 @@ export function IntegrationPatternActions({
       <PatternFreshness
         state={state}
         ready={ready}
+        integrating={integrating}
         onRetry={() => void run("integrate")}
       />
       <Button

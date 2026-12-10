@@ -216,6 +216,8 @@ import type { RingOverlay } from "./types";
 import type { ZoomMode } from "./usePlotNavigation";
 import { EmptyPlot } from "./EmptyPlot";
 import { LoadCalibrationButton } from "./LoadCalibrationButton";
+import { resolvePlotLoading } from "./plotLoading";
+import { PlotLoadingOverlay } from "./PlotLoadingOverlay";
 
 const VALIDATION_PATTERN_DEFAULT = 40;
 const VALIDATION_PATTERN_MIN = 20;
@@ -600,6 +602,7 @@ export default function App() {
     state?.geometry.wavelength,
   );
   const [busy, setBusy] = useState("Connecting to Dioptas…"),
+    [activeCommand, setActiveCommand] = useState<string | null>(null),
     [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useWorkflowNotice();
   const canSwitchToPick = !!state?.hasImage && !setupDirty && !geometryDirty;
@@ -846,6 +849,7 @@ export default function App() {
           if (!quiet) {
             ++progressGeneration.current;
             setProgress(undefined);
+            setActiveCommand(command);
             setBusy(message);
             // The automatic display refresh after a load must not wipe the
             // notice of the command that triggered it (e.g. Loaded calibration).
@@ -1034,6 +1038,7 @@ export default function App() {
             if (!quiet) {
               ++progressGeneration.current;
               setProgress(undefined);
+              setActiveCommand(null);
               setBusy("");
             }
           }
@@ -1115,9 +1120,7 @@ export default function App() {
       }
       if (!raw || raw.ok === false) {
         const msg =
-          typeof raw?.error === "string"
-            ? raw.error
-            : "EuXFEL command failed.";
+          typeof raw?.error === "string" ? raw.error : "EuXFEL command failed.";
         if (action !== "euxfel_poll_latest") setError(msg);
         return { ok: false, error: msg };
       }
@@ -1134,7 +1137,8 @@ export default function App() {
       if (raw.cancelled === true) {
         return { ok: true, unchanged: true };
       }
-      const nextRev = (raw.state as { revision?: number } | undefined)?.revision;
+      const nextRev = (raw.state as { revision?: number } | undefined)
+        ?.revision;
       const curRev = currentState.current?.revision;
       if (
         typeof nextRev === "number" &&
@@ -1146,9 +1150,7 @@ export default function App() {
       let prepared = raw as unknown as Response;
       const useRaw =
         activeMode.current === "integration" && !correctedImageRef.current;
-      const prevRaster = useRaw
-        ? rawImageSource.current
-        : imageSource.current;
+      const prevRaster = useRaw ? rawImageSource.current : imageSource.current;
       if (detectorAutoActive.current) {
         try {
           const display = detectorDisplay.current;
@@ -1183,9 +1185,9 @@ export default function App() {
       const nextRaster = useRaw ? prepared.rawImage : prepared.image;
       const sizeChanged = Boolean(
         prevRaster &&
-          nextRaster &&
-          (prevRaster.width !== nextRaster.width ||
-            prevRaster.height !== nextRaster.height),
+        nextRaster &&
+        (prevRaster.width !== nextRaster.width ||
+          prevRaster.height !== nextRaster.height),
       );
       const isFileOpen =
         action === "open_image" &&
@@ -1477,6 +1479,7 @@ export default function App() {
       .catch((e) => {
         if (mounted) {
           setError(String(e.message));
+          setActiveCommand(null);
           setBusy("");
         }
       });
@@ -1880,6 +1883,19 @@ export default function App() {
   );
 
   const ready = !!state && !busy;
+  const plotLoading = resolvePlotLoading({
+    activeCommand,
+    busy,
+    progress,
+    startupProject: webBootstrap()?.initialProject,
+    integrationDirty: !!state?.integrationDirty,
+    hasImage: !!state?.hasImage,
+    calibrated: !!state?.calibrated,
+    hasError: Boolean(error),
+    mode,
+    requestedCake,
+    hasCake: Boolean(cake),
+  });
   const glassure = useGlassureBridge({
     state,
     pattern,
@@ -3065,6 +3081,7 @@ export default function App() {
                       }
                     >
                       <section className="panel detector-panel">
+                        <PlotLoadingOverlay indicator={plotLoading.detector} />
                         {correctionPreview.map && (
                           <CorrectionPreviewDetector
                             key={correctionPreview.map.kind}
@@ -3252,6 +3269,7 @@ export default function App() {
                       </section>
                       {(mode === "integration" || calibrationStep === 1) && (
                         <section className="panel cake-panel">
+                          <PlotLoadingOverlay indicator={plotLoading.cake} />
                           {cake ? (
                             <DetectorSurface
                               enabled={mode === "integration"}
@@ -3458,12 +3476,17 @@ export default function App() {
                     {((pattern && calibrationStep === 1) ||
                       mode === "integration") && (
                       <section className="panel pattern-panel">
+                        <PlotLoadingOverlay indicator={plotLoading.pattern} />
                         {mode === "integration" && (
                           <>
                             <IntegrationPatternActions
                               state={state}
                               patternUnit={pattern?.unit}
                               ready={ready}
+                              integrating={
+                                plotLoading.pattern?.kind === "integrating" ||
+                                plotLoading.pattern?.kind === "project"
+                              }
                               run={run}
                               glassure={glassure}
                               onSaveFigure={() => {
