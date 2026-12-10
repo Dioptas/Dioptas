@@ -2104,6 +2104,7 @@ fn spawn_euxfel_prefetch(euxfel_bridge: Arc<euxfel::EuxfelSessionBridge>, expect
             }
         }
     }
+    let run_ctx = euxfel_bridge.prefetch_run_context(active_cfg);
     tokio::spawn(async move {
         if !average_run {
             for offset in 1usize..=2usize {
@@ -2135,9 +2136,11 @@ fn spawn_euxfel_prefetch(euxfel_bridge: Arc<euxfel::EuxfelSessionBridge>, expect
             }
             let b = euxfel_bridge.clone();
             let dt = data_type.clone();
+            let ctx = run_ctx.clone();
             let _ = tokio::task::spawn_blocking(move || {
                 let mut req = json!({
                     "op": "prefetch_run",
+                    "standalone": true,
                     "activeConfig": active_cfg,
                     "run": next_run,
                     "data": dt,
@@ -2147,7 +2150,16 @@ fn spawn_euxfel_prefetch(euxfel_bridge: Arc<euxfel::EuxfelSessionBridge>, expect
                 } else if let Some(p) = next_path {
                     req["path"] = json!(p);
                 }
-                b.call_prefetch(expected_gen, req)
+                if let Some(ctx_obj) = ctx.as_ref().and_then(Value::as_object)
+                    && let Some(req_obj) = req.as_object_mut()
+                {
+                    for (k, v) in ctx_obj {
+                        if k != "data" {
+                            req_obj.insert(k.clone(), v.clone());
+                        }
+                    }
+                }
+                b.call_prefetch_run(expected_gen, req)
             })
             .await;
         }

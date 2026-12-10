@@ -2238,6 +2238,10 @@ input[type="checkbox"] {
 .plot-loading-overlay--scrim {
   background: rgba(16, 21, 27, 0.56);
   backdrop-filter: blur(1.5px);
+  pointer-events: auto;
+  cursor: progress;
+  opacity: 0;
+  animation: plot-loading-appear 140ms ease 140ms forwards;
 }
 .plot-loading-overlay--pill {
   opacity: 0;
@@ -2250,15 +2254,15 @@ input[type="checkbox"] {
 .plot-loading-badge {
   display: inline-flex;
   align-items: center;
-  gap: 10px;
-  max-width: min(360px, 100%);
-  padding: 8px 14px;
+  gap: 12px;
+  max-width: min(560px, calc(100% - 32px));
+  padding: 10px 16px;
   border-radius: 999px;
   border: 1px solid #2e3843;
-  background: rgba(20, 26, 33, 0.92);
+  background: rgba(20, 26, 33, 0.94);
   color: #e6edf3;
   font-size: 14px;
-  line-height: 1.3;
+  line-height: 1.35;
   box-shadow: 0 6px 20px rgba(0, 0, 0, 0.42);
 }
 .plot-loading-overlay--scrim .plot-loading-badge {
@@ -2285,16 +2289,14 @@ input[type="checkbox"] {
   min-width: 0;
 }
 .plot-loading-label {
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  white-space: normal;
+  overflow-wrap: anywhere;
 }
 .plot-loading-detail {
   color: #8fa1b1;
   font-size: 12px;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  white-space: normal;
+  overflow-wrap: anywhere;
 }
 @keyframes plot-spinner-rotate {
   to {
@@ -2307,6 +2309,7 @@ input[type="checkbox"] {
   }
 }
 @media (prefers-reduced-motion: reduce) {
+  .plot-loading-overlay--scrim,
   .plot-loading-overlay--pill {
     opacity: 1;
     animation: none;

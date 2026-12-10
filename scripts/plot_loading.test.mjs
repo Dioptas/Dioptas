@@ -67,7 +67,7 @@ test("active integrate command shows delayed pill on pattern (and cake when requ
   assert.equal(withoutCake.detector, null);
   assert.equal(withoutCake.cake, null);
   assert.equal(withoutCake.pattern?.kind, "integrating");
-  assert.equal(withoutCake.pattern?.variant, "pill");
+  assert.equal(withoutCake.pattern?.variant, "scrim");
   assert.equal(withoutCake.pattern?.immediate, false);
 
   const withCake = resolvePlotLoading({
@@ -114,4 +114,31 @@ test("opening an image shows loading pills on detector and pattern when calibrat
   });
   assert.equal(res.detector?.kind, "image");
   assert.equal(res.pattern?.kind, "integrating");
+});
+
+test("switching configurations and EuXFEL run/frame loads show inactive scrims with stable labels", () => {
+  const cfg = resolvePlotLoading({
+    ...idleBase,
+    activeCommand: "configuration",
+    busy: "Updating configurations…",
+    requestedCake: true,
+  });
+  assert.equal(cfg.detector?.kind, "image");
+  assert.equal(cfg.detector?.variant, "scrim");
+  assert.equal(cfg.cake?.kind, "cake");
+  assert.equal(cfg.pattern?.kind, "integrating");
+
+  const euxfel = resolvePlotLoading({
+    ...idleBase,
+    activeCommand: "euxfel_load",
+    busy: "Loading EuXFEL run…",
+    progress: { running: true, current: 1, total: 2, label: "Processing…" },
+    requestedCake: true,
+  });
+  assert.equal(euxfel.detector?.kind, "image");
+  assert.equal(euxfel.detector?.variant, "scrim");
+  assert.equal(euxfel.detector?.label, "Loading EuXFEL run…");
+  assert.equal(euxfel.detector?.detail, "Processing… 1 / 2");
+  assert.equal(euxfel.cake?.kind, "cake");
+  assert.equal(euxfel.pattern?.kind, "integrating");
 });

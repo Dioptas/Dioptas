@@ -6424,7 +6424,8 @@ class EuxfelSession:
         """Warm the Tier-1 RAM + Tier-2 disk cache for one upcoming settled run using
         the current session settings (active + companion configs) without mutating
         any active session state or writing temp `.npy` files."""
-        if extra_data is None or not self.run_obj:
+        standalone = bool(req.get("standalone", False))
+        if extra_data is None or (not standalone and not self.run_obj):
             return {"ok": True, "prefetched": False}
         run_num = req.get("run")
         proposal = req.get("proposal", self.proposal)
@@ -6463,18 +6464,66 @@ class EuxfelSession:
         self._pin_run_obj(old_run)
         prefetched = False
         try:
+            if standalone:
+                self.config_states = {}
+                if isinstance(req.get("companions"), list):
+                    for comp in req["companions"]:
+                        if not isinstance(comp, dict) or "configIndex" not in comp:
+                            continue
+                        cidx = int(comp["configIndex"])
+                        if cidx == self.active_config:
+                            continue
+                        self.config_states[cidx] = {
+                            "selected_source": str(comp.get("source") or ""),
+                            "detector_lock": bool(comp.get("detectorLock", True)),
+                            "locked_label": str(comp.get("lockedLabel") or ""),
+                            "locked_calibrated": bool(comp.get("lockedCalibrated", False)),
+                            "auto_dark": (
+                                dict(comp["autoDark"])
+                                if isinstance(comp.get("autoDark"), dict)
+                                else {"enabled": False, "frames": 10}
+                            ),
+                            "pulse_mode": str(comp.get("pulseMode") or "step"),
+                            "average_run": bool(comp.get("averageRun", False)),
+                            "pp_config": (
+                                dict(comp["pulsePicker"])
+                                if isinstance(comp.get("pulsePicker"), dict)
+                                else {"enabled": False, "channel": "", "offset": 0, "window": 0, "check": True}
+                            ),
+                            "current_frame": 0,
+                            "proposal": int(proposal) if proposal is not None else None,
+                            "run_number": int(run_num) if run_num is not None else None,
+                            "data_type": _validate_data_type(comp.get("data"), default=data_type),
+                            "run_dir": None,
+                        }
             open_req: dict[str, Any] = {
                 "proposal": proposal,
                 "run": int(run_num) if run_num is not None else None,
                 "data": data_type,
                 "path": path if proposal is None else None,
                 "root": root,
-                "source": self.selected_source,
-                "detectorLock": self.detector_lock,
-                "pulsePicker": dict(self.pp_config),
-                "autoDark": dict(self.auto_dark),
-                "pulseMode": self.pulse_mode,
-                "averageRun": self.average_run,
+                "source": req.get("source") if standalone else self.selected_source,
+                "detectorLock": (
+                    bool(req.get("detectorLock", True)) if standalone else self.detector_lock
+                ),
+                "pulsePicker": (
+                    dict(req["pulsePicker"])
+                    if standalone and isinstance(req.get("pulsePicker"), dict)
+                    else dict(self.pp_config)
+                ),
+                "autoDark": (
+                    dict(req["autoDark"])
+                    if standalone and isinstance(req.get("autoDark"), dict)
+                    else dict(self.auto_dark)
+                ),
+                "pulseMode": (
+                    req.get("pulseMode")
+                    if standalone and req.get("pulseMode") in ("step", "mean", "sum")
+                    else self.pulse_mode
+                ),
+                "averageRun": (
+                    bool(req.get("averageRun", False)) if standalone else self.average_run
+                ),
                 "frame": 0,
                 "_syncCompanions": True,
                 "_noWriteNpy": True,
@@ -6492,6 +6541,12 @@ class EuxfelSession:
             self._failed_runs = saved_failed
             self._last_cache_hit = saved_last_hit
             self._unpin_run_obj(old_run)
+            if standalone:
+                # Close any cached handles in the dedicated prefetch worker so it
+                # doesn't hold extra GPFS file descriptors or RAM between runs.
+                for entry in list(self._run_cache.values()):
+                    _close_run_obj(entry.run_obj)
+                self._run_cache.clear()
         return {
             "ok": True,
             "prefetched": prefetched,
