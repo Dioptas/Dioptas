@@ -1841,14 +1841,12 @@ async fn run_euxfel_step(
 
     // Update companion configurations FIRST so the active configuration's final
     // `open_external_frame` (or restored snapshot) immediately computes up-to-date
-    // Combine Patterns / Cakes.
+    // Combine Patterns / Cakes once without serializing discarded intermediate rasters.
     if let Some(companions) = reply["companionFrames"].as_array()
         && !companions.is_empty()
     {
-        // Hold write guard across the temporary companion configuration switch so
-        // concurrent read-only queries (`pixel`, `validation_position`, etc.) wait
-        // until the user's active configuration is restored instead of hitting a
-        // companion detector with a different shape or geometry.
+        // Hold write guard across companion updates so concurrent read-only queries
+        // (`pixel`, `validation_position`, etc.) wait until companion updates finish.
         let _swap_guard = euxfel_bridge.config_swap_lock.write().await;
         for comp in companions {
             let Some(comp_idx) = comp["configIndex"].as_u64().map(|v| v as usize) else {
@@ -1862,31 +1860,6 @@ async fn run_euxfel_step(
                 .filter(|s| !s.is_empty())
                 .or_else(|| comp["selectedSource"].as_str().filter(|s| !s.is_empty()))
                 .unwrap_or("detector");
-            let sel_pkt = match session
-                .call(
-                    "configuration",
-                    json!({ "operation": "select", "index": comp_idx }),
-                    Vec::new(),
-                    None,
-                )
-                .await
-            {
-                Ok(pkt) => pkt,
-                Err(err) => {
-                    companion_errors.push(format!(
-                        "Config {} ({comp_label}): failed to select configuration ({err})",
-                        comp_idx + 1
-                    ));
-                    continue;
-                }
-            };
-            if euxfel::packet_configuration_state(&sel_pkt).map(|(idx, _)| idx) != Some(comp_idx) {
-                companion_errors.push(format!(
-                    "Config {} ({comp_label}): configuration unavailable during sync",
-                    comp_idx + 1
-                ));
-                continue;
-            }
             let c_data_path = comp["dataPath"].as_str().unwrap_or("").to_owned();
             let c_display_path = comp["displayPath"].as_str().unwrap_or("").to_owned();
             let c_selected_source = comp["selectedSource"].as_str().unwrap_or("").to_owned();
@@ -1901,6 +1874,8 @@ async fn run_euxfel_step(
                 "selected_source": c_selected_source,
                 "file_info": comp["fileInfo"],
                 "defer_integration": false,
+                "configuration_index": comp_idx,
+                "silent": true,
             });
             match session
                 .call("open_external_frame", c_ext_payload, Vec::new(), None)
@@ -1930,53 +1905,50 @@ async fn run_euxfel_step(
                 }
             }
         }
-        let mut restore_payload = json!({ "operation": "select", "index": active_cfg });
-        let (restore_bufs, restore_prods) = if keep_active_image {
+        if keep_active_image {
+            let mut restore_payload = json!({ "operation": "select", "index": active_cfg });
             if let Some(products) = requested_products.clone() {
                 restore_payload["requested_products"] = products;
             }
-            (cached_buffers.clone(), cached_products.clone())
-        } else {
-            (Vec::new(), None)
-        };
-        let restore_res = session
-            .call(
-                "configuration",
-                restore_payload,
-                restore_bufs,
-                restore_prods,
-            )
-            .await;
-        let restore_pkt = match restore_res {
-            Ok(pkt)
-                if euxfel::packet_configuration_state(&pkt)
-                    .is_some_and(|(idx, _)| idx == active_cfg) =>
-            {
-                pkt
-            }
-            Ok(pkt) => {
-                let detail = packet_error_message(&pkt)
-                    .map(|e| format!(" ({e})"))
-                    .unwrap_or_default();
-                return (
-                    metadata_packet(json!({
-                        "ok": false,
-                        "error": format!("Failed to restore active configuration {} after companion sync{detail}.", active_cfg + 1)
-                    })),
-                    None,
-                );
-            }
-            Err(err) => {
-                return (
-                    metadata_packet(json!({
-                        "ok": false,
-                        "error": format!("Failed to restore active configuration {} after companion sync: {err}", active_cfg + 1)
-                    })),
-                    None,
-                );
-            }
-        };
-        restored_active_packet = Some(restore_pkt);
+            let restore_res = session
+                .call(
+                    "configuration",
+                    restore_payload,
+                    cached_buffers.clone(),
+                    cached_products.clone(),
+                )
+                .await;
+            let restore_pkt = match restore_res {
+                Ok(pkt)
+                    if euxfel::packet_configuration_state(&pkt)
+                        .is_some_and(|(idx, _)| idx == active_cfg) =>
+                {
+                    pkt
+                }
+                Ok(pkt) => {
+                    let detail = packet_error_message(&pkt)
+                        .map(|e| format!(" ({e})"))
+                        .unwrap_or_default();
+                    return (
+                        metadata_packet(json!({
+                            "ok": false,
+                            "error": format!("Failed to refresh active configuration {} after companion sync{detail}.", active_cfg + 1)
+                        })),
+                        None,
+                    );
+                }
+                Err(err) => {
+                    return (
+                        metadata_packet(json!({
+                            "ok": false,
+                            "error": format!("Failed to refresh active configuration {} after companion sync: {err}", active_cfg + 1)
+                        })),
+                        None,
+                    );
+                }
+            };
+            restored_active_packet = Some(restore_pkt);
+        }
     }
 
     if keep_active_image {
@@ -2104,6 +2076,82 @@ async fn run_euxfel_step(
     }
     let out = euxfel::inject_euxfel_metadata(&packet, final_euxfel).unwrap_or(packet);
     (out, Some(my_gen))
+}
+
+fn spawn_euxfel_prefetch(euxfel_bridge: Arc<euxfel::EuxfelSessionBridge>, expected_gen: u64) {
+    if !euxfel_bridge.has_worker() || euxfel_bridge.prefetch_gen() != expected_gen {
+        return;
+    }
+    let active_cfg = euxfel_bridge.selected_config();
+    let Some(active) = euxfel_bridge.active() else {
+        return;
+    };
+    let Some(meta) = euxfel_bridge.meta_for(active_cfg) else {
+        return;
+    };
+    let average_run = meta["averageRun"].as_bool().unwrap_or(false);
+    let proposal = meta["proposal"].as_u64();
+    let cur_run = meta["run"].as_u64();
+    let data_type = meta["data"].as_str().unwrap_or("all").to_owned();
+    let mut next_runs: Vec<(u64, Option<String>)> = Vec::new();
+    if let (Some(cur), Some(siblings)) = (cur_run, meta["siblingRuns"].as_array())
+        && let Some(pos) = siblings.iter().position(|r| r["run"].as_u64() == Some(cur))
+    {
+        for entry in siblings.iter().skip(pos + 1).take(2) {
+            if let Some(rnum) = entry["run"].as_u64() {
+                let rpath = entry["path"].as_str().map(str::to_owned);
+                next_runs.push((rnum, rpath));
+            }
+        }
+    }
+    tokio::spawn(async move {
+        if !average_run {
+            for offset in 1usize..=2usize {
+                let target_frame = active.frame + offset;
+                if target_frame >= active.frames || euxfel_bridge.prefetch_gen() != expected_gen {
+                    break;
+                }
+                let b = euxfel_bridge.clone();
+                let _ = tokio::task::spawn_blocking(move || {
+                    b.call_prefetch(
+                        expected_gen,
+                        json!({
+                            "op": "prefetch_frame",
+                            "activeConfig": active_cfg,
+                            "frame": target_frame,
+                        }),
+                    )
+                })
+                .await;
+            }
+        }
+        if next_runs.is_empty() || euxfel_bridge.prefetch_gen() != expected_gen {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        for (next_run, next_path) in next_runs {
+            if euxfel_bridge.prefetch_gen() != expected_gen {
+                break;
+            }
+            let b = euxfel_bridge.clone();
+            let dt = data_type.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                let mut req = json!({
+                    "op": "prefetch_run",
+                    "activeConfig": active_cfg,
+                    "run": next_run,
+                    "data": dt,
+                });
+                if let Some(prop) = proposal {
+                    req["proposal"] = json!(prop);
+                } else if let Some(p) = next_path {
+                    req["path"] = json!(p);
+                }
+                b.call_prefetch(expected_gen, req)
+            })
+            .await;
+        }
+    });
 }
 
 async fn handle_socket(
@@ -2242,6 +2290,7 @@ async fn handle_socket(
                 let mut euxfel_action: Option<EuxfelAction> = None;
                 match req.action.as_str() {
                     "euxfel_clear_cache" => {
+                        let _ = euxfel_bridge.bump_prefetch_gen();
                         if !euxfel_bridge.enabled() {
                             let packet = metadata_packet(json!({
                                 "ok": false,
@@ -2422,6 +2471,12 @@ async fn handle_socket(
 
                 if let Some(action) = euxfel_action {
                     let expected_gen = euxfel_bridge.generation();
+                    let is_live_poll = req.action == "euxfel_open_latest";
+                    let my_prefetch_gen = if is_live_poll {
+                        euxfel_bridge.prefetch_gen()
+                    } else {
+                        euxfel_bridge.bump_prefetch_gen()
+                    };
                     let euxfel_bridge = euxfel_bridge.clone();
                     let live_for_task = live.clone();
                     let session = session.clone();
@@ -2438,7 +2493,7 @@ async fn handle_socket(
                         let _permit = permit;
                         let t_start = std::time::Instant::now();
                         let (packet, pass_gen) = run_euxfel_step(
-                            euxfel_bridge,
+                            euxfel_bridge.clone(),
                             session,
                             progressive_gen.clone(),
                             action,
@@ -2450,7 +2505,8 @@ async fn handle_socket(
                         )
                         .await;
                         let proc_ms = t_start.elapsed().as_secs_f64() * 1000.0;
-                        if euxfel::packet_committed_replacement(&packet) {
+                        let committed = euxfel::packet_committed_replacement(&packet);
+                        if committed {
                             live_for_task
                                 .recovery_protected
                                 .store(false, Ordering::Release);
@@ -2472,6 +2528,14 @@ async fn handle_socket(
                             trace,
                         )
                         .await;
+                        if committed && pass_gen.is_some() {
+                            let target_prefetch_gen = if is_live_poll {
+                                euxfel_bridge.bump_prefetch_gen()
+                            } else {
+                                my_prefetch_gen
+                            };
+                            spawn_euxfel_prefetch(euxfel_bridge, target_prefetch_gen);
+                        }
                     });
                     continue;
                 }
@@ -2503,6 +2567,9 @@ async fn handle_socket(
                 let replaces_image = req.action == "open_image";
                 let replaces_project =
                     matches!(req.action.as_str(), "new_project" | "open_project");
+                if replaces_image || replaces_project || is_config_cmd {
+                    let _ = euxfel_bridge.bump_prefetch_gen();
+                }
                 // Whenever an EuXFEL worker is active, serialize all non-read-only
                 // processor calls with `step_lock` so edits (masks, calibration,
                 // integration settings, etc.) cannot interleave while `run_euxfel_step`
@@ -2666,13 +2733,12 @@ async fn handle_socket(
                     {
                         let prev_count = euxfel_bridge_for_task.config_count();
                         let (meta, sync_req) = match op.as_str() {
+                            // `euxfel_worker.py` lazily syncs `activeConfig` on the next EuXFEL
+                            // request via `req["activeConfig"]`, so `select` does not need to
+                            // block the UI waiting on a synchronous Python worker round-trip.
                             "select" => (
                                 euxfel_bridge_for_task.on_config_selected(new_cfg, new_count),
-                                Some(json!({
-                                    "op": "sync_config",
-                                    "action": "select",
-                                    "index": new_cfg,
-                                })),
+                                None,
                             ),
                             "add" | "duplicate" => {
                                 let meta = euxfel_bridge_for_task

@@ -836,6 +836,14 @@ impl Processing {
     pub fn details(&self) -> Value {
         json!({"imageBackground":{"filename":self.background.as_ref().map(|p|&p.path),"enabled":self.background_enabled,"scale":self.scale,"offset":self.offset,"poisson":self.background_poisson},"flatField":{"filename":self.flat.as_ref().map(|p|&p.path),"enabled":self.flat_enabled},"transfer":{"original":self.transfer_original.as_ref().map(|p|&p.path),"response":self.transfer_response.as_ref().map(|p|&p.path),"enabled":self.transfer_enabled},"corrections":self.corrections})
     }
+    pub(crate) fn cache_planes(&self) -> [Option<Arc<Vec<f64>>>; 4] {
+        [
+            self.background.as_ref().map(|p| p.values.clone()),
+            self.flat.as_ref().map(|p| p.values.clone()),
+            self.transfer_original.as_ref().map(|p| p.values.clone()),
+            self.transfer_response.as_ref().map(|p| p.values.clone()),
+        ]
+    }
     pub fn background(
         &mut self,
         args: &Value,

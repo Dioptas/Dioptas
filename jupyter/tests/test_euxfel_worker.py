@@ -3002,6 +3002,118 @@ class TestEuxfelWorker(unittest.TestCase):
                 ew.extra_data = orig_ed
                 ew._find_proposal_dir = orig_find
 
+    def test_prefetch_frame_and_prefetch_run_warm_cache_without_mutating_state(self):
+        varex_src = "HED_EXP_VAREX/CAM/1:daqOutput"
+        varex_key = "data.image.pixels"
+        varex_ds = f"{varex_src}::{varex_key}"
+        jf_src = "HED_IA1_JF500K2/CORR/JNGFR03:daqOutput"
+        jf_key = "data.adc"
+        jf_ds = f"{jf_src}::{jf_key}"
+
+        open_calls = []
+
+        def _make_run(run_num, base_val):
+            tids = [run_num * 100 + i for i in range(4)]
+            v_arr = np.stack([np.full((32, 32), base_val + i, dtype=np.float32) for i in range(4)])
+            j_arr = np.stack([np.full((24, 24), base_val * 2 + i, dtype=np.float32) for i in range(4)])
+            return _FakeRun(
+                {
+                    varex_src: {varex_key: _FakeKeyData(tids, v_arr, (32, 32))},
+                    jf_src: {jf_key: _FakeKeyData(tids, j_arr, (24, 24))},
+                },
+                {},
+            )
+
+        runs = {
+            100: _make_run(100, 10.0),
+            101: _make_run(101, 20.0),
+            102: _make_run(102, 30.0),
+        }
+
+        def _fake_open_run(proposal, run, data="all"):
+            open_calls.append((proposal, run, data))
+            return runs[run]
+
+        with tempfile.TemporaryDirectory() as tmp:
+            prop_dir = Path(tmp) / "p011658"
+            old_t = ew.time.time() - 600.0
+            for r in (100, 101, 102):
+                for sub, fname in (
+                    ("raw", f"RAW-R{r:04d}-VAREX1-S00000.h5"),
+                    ("proc", f"CORR-R{r:04d}-JNGFR03-S00000.h5"),
+                ):
+                    d = prop_dir / sub / f"r{r:04d}"
+                    d.mkdir(parents=True, exist_ok=True)
+                    f = d / fname
+                    f.write_bytes(b"h5data")
+                    os.utime(f, (old_t, old_t))
+                    os.utime(d, (old_t, old_t))
+
+            orig_ed = ew.extra_data
+            orig_find = ew._find_proposal_dir
+            ew.extra_data = types.SimpleNamespace(
+                __version__="test",
+                by_id=type("_ById", (), {"__getitem__": staticmethod(lambda ids: ids)})(),
+                open_run=_fake_open_run,
+                RunDirectory=lambda path: runs[100],
+            )
+            ew._find_proposal_dir = lambda _p: prop_dir
+            session = ew.EuxfelSession()
+            session._disk_cache = ew._RollingDiskCache(cache_dir=Path(tmp) / "disk-cache")
+            try:
+                r0 = session.handle(
+                    {"op": "open_run", "proposal": 11658, "run": 100, "data": "all", "source": varex_ds, "activeConfig": 0}
+                )
+                self.assertTrue(r0["ok"])
+                session.handle({"op": "sync_config", "action": "add", "fromIndex": 0, "newIndex": 1})
+                r1 = session.handle(
+                    {"op": "open_run", "proposal": 11658, "run": 100, "data": "all", "source": jf_ds, "activeConfig": 1}
+                )
+                self.assertTrue(r1["ok"])
+                self.assertEqual(session.run_number, 100)
+                self.assertEqual(session.current_frame, 0)
+                npy_before = set(Path(session.tmp_dir).glob("*.npy")) if session.tmp_dir else set()
+
+                # Prefetch next 2 trains on Run 100: must warm frame_cache for both configs
+                # without mutating current_frame or writing temp .npy files.
+                pf1 = session.handle({"op": "prefetch_frame", "frame": 1, "activeConfig": 1})
+                pf2 = session.handle({"op": "prefetch_frame", "frame": 2, "activeConfig": 1})
+                self.assertTrue(pf1["ok"] and pf1["prefetched"])
+                self.assertTrue(pf2["ok"] and pf2["prefetched"])
+                self.assertEqual(session.current_frame, 0)
+                self.assertEqual(session.run_number, 100)
+                self.assertIn((jf_ds, 10001, 0, "step"), session._frame_cache)
+                self.assertIn((jf_ds, 10002, 0, "step"), session._frame_cache)
+                self.assertIn((varex_ds, 10001, 0, "step"), session._frame_cache)
+                self.assertIn((varex_ds, 10002, 0, "step"), session._frame_cache)
+                npy_after_frames = set(Path(session.tmp_dir).glob("*.npy")) if session.tmp_dir else set()
+                self.assertEqual(npy_before, npy_after_frames)
+
+                # Prefetch next 2 runs (101, 102): must populate _run_cache without mutating
+                # active run_number/current_frame/selected_source or writing .npy files.
+                pr1 = session.handle({"op": "prefetch_run", "proposal": 11658, "run": 101, "data": "all", "activeConfig": 1})
+                pr2 = session.handle({"op": "prefetch_run", "proposal": 11658, "run": 102, "data": "all", "activeConfig": 1})
+                self.assertTrue(pr1["ok"] and pr1["prefetched"])
+                self.assertTrue(pr2["ok"] and pr2["prefetched"])
+                self.assertEqual(session.run_number, 100)
+                self.assertEqual(session.current_frame, 0)
+                self.assertEqual(session.selected_source, jf_ds)
+                self.assertIn(("prop", 11658, 101, "all"), session._run_cache)
+                self.assertIn(("prop", 11658, 102, "all"), session._run_cache)
+                npy_after_runs = set(Path(session.tmp_dir).glob("*.npy")) if session.tmp_dir else set()
+                self.assertEqual(npy_before, npy_after_runs)
+
+                # Now stepping to Run 101 must be a 100% RAM cache hit with zero extra open_run calls!
+                opens_before_step = len(open_calls)
+                step_101 = session.handle({"op": "step_run", "direction": 1, "activeConfig": 1})
+                self.assertTrue(step_101["ok"])
+                self.assertTrue(step_101["euxfel"]["cache"]["hit"])
+                self.assertEqual(len(open_calls), opens_before_step)
+            finally:
+                session.cleanup()
+                ew.extra_data = orig_ed
+                ew._find_proposal_dir = orig_find
+
 
 if __name__ == "__main__":
     unittest.main()

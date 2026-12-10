@@ -2766,6 +2766,7 @@ class EuxfelSession:
         *,
         require_same_run: bool,
         target_pulse: int | None = None,
+        no_write_npy: bool = False,
     ) -> tuple[list[dict[str, Any]], list[str]]:
         self._save_active_config()
         other_indices = [
@@ -3011,7 +3012,11 @@ class EuxfelSession:
                         fallback_frame,
                         target_pulse=target_pulse,
                     )
-                    comp_reply = self._read_frame(matched_idx)
+                    comp_reply = (
+                        self._read_frame(matched_idx, no_write_npy=True)
+                        if no_write_npy
+                        else self._read_frame(matched_idx)
+                    )
                     comp_reply["configIndex"] = cfg_idx
                     companions.append(comp_reply)
                     self._browse_run_cursor.pop(cfg_idx, None)
@@ -4376,7 +4381,9 @@ class EuxfelSession:
         self._enforce_cache_budgets()
         return result
 
-    def _read_frame(self, frame_index: int) -> dict[str, Any]:
+    def _read_frame(
+        self, frame_index: int, *, no_write_npy: bool = False
+    ) -> dict[str, Any]:
         if not self.frame_entries:
             raise ValueError(
                 "No frames available for the selected source (check Pulse Picker filter)."
@@ -4510,7 +4517,7 @@ class EuxfelSession:
                     else:
                         frame2d = frame2d.astype(np.float32, copy=False) - dark2d
 
-        data_path = self._write_frame_npy(frame2d)
+        data_path = "" if no_write_npy else self._write_frame_npy(frame2d)
         run_idx = next(
             (i for i, r in enumerate(self.sibling_runs) if r["run"] == self.run_number),
             -1,
@@ -5480,6 +5487,7 @@ class EuxfelSession:
                         None,
                         int(req.get("frame", 0)),
                         require_same_run=False,
+                        no_write_npy=bool(req.get("_noWriteNpy", False)),
                     )
                 except Exception:
                     self._restore_state(snap_comp)
@@ -5715,7 +5723,12 @@ class EuxfelSession:
                     "frames": len(self.frame_entries),
                 }
             else:
-                reply = self._read_frame(int(req.get("frame") or 0))
+                target_frame = int(req.get("frame") or 0)
+                reply = (
+                    self._read_frame(target_frame, no_write_npy=True)
+                    if req.get("_noWriteNpy")
+                    else self._read_frame(target_frame)
+                )
         except Exception:
             self._unpin_run_obj(old_run)
             if run_obj is not old_run:
@@ -5757,6 +5770,7 @@ class EuxfelSession:
                 int(reply.get("frame", 0)),
                 require_same_run=False,
                 target_pulse=ex_meta.get("pulseIndex"),
+                no_write_npy=bool(req.get("_noWriteNpy", False)),
             )
             if companions:
                 reply["companionFrames"] = companions
@@ -6355,7 +6369,135 @@ class EuxfelSession:
             )
         if op == "open_latest":
             return self._open_latest_run(req)
+        if op == "prefetch_frame":
+            return self._handle_prefetch_frame(req)
+        if op == "prefetch_run":
+            return self._handle_prefetch_run(req)
         return {"ok": False, "error": f"Unknown op: {op}"}
+
+    def _handle_prefetch_frame(self, req: dict[str, Any]) -> dict[str, Any]:
+        """Warm the RAM + disk frame cache for one upcoming train (active + synced companions)
+        without mutating current_frame or writing any temp `.npy` files."""
+        if self.average_run or not self.run_obj or not self.frame_entries:
+            return {"ok": True, "prefetched": False}
+        cfg = self.config_states.get(self.active_config)
+        if cfg is not None and not self._config_matches_loaded_run(cfg):
+            return {"ok": True, "prefetched": False}
+        if not any(s["dataset"] == self.selected_source for s in self.sources):
+            return {"ok": True, "prefetched": False}
+        target_frame = int(req.get("frame", -1))
+        if target_frame < 0 or target_frame >= len(self.frame_entries):
+            return {"ok": True, "prefetched": False}
+        prev_frame = self.current_frame
+        saved_cfg_states = {
+            k: {
+                **v,
+                "auto_dark": dict(v.get("auto_dark", {})),
+                "pp_config": dict(v.get("pp_config", {})),
+            }
+            for k, v in self.config_states.items()
+        }
+        try:
+            reply = self._read_frame(target_frame, no_write_npy=True)
+            ex_meta = reply.get("euxfel") or {}
+            self._sync_companion_configs(
+                int(ex_meta.get("trainId", 0)),
+                ex_meta.get("shotIndex"),
+                int(reply.get("frame", target_frame)),
+                require_same_run=True,
+                target_pulse=ex_meta.get("pulseIndex"),
+                no_write_npy=True,
+            )
+        except Exception:
+            return {"ok": True, "prefetched": False}
+        finally:
+            self.current_frame = prev_frame
+            self.config_states = saved_cfg_states
+        return {
+            "ok": True,
+            "prefetched": True,
+            "frame": target_frame,
+            "cache": self._cache_stats(),
+        }
+
+    def _handle_prefetch_run(self, req: dict[str, Any]) -> dict[str, Any]:
+        """Warm the Tier-1 RAM + Tier-2 disk cache for one upcoming settled run using
+        the current session settings (active + companion configs) without mutating
+        any active session state or writing temp `.npy` files."""
+        if extra_data is None or not self.run_obj:
+            return {"ok": True, "prefetched": False}
+        run_num = req.get("run")
+        proposal = req.get("proposal", self.proposal)
+        path = req.get("path")
+        root = req.get("root") or self._root
+        data_type = _validate_data_type(req.get("data") or self.data_type, default="all")
+        if run_num is None and not path:
+            return {"ok": True, "prefetched": False}
+        if proposal is not None and run_num is not None:
+            run_int = int(run_num)
+            prop_dir = (
+                self.proposal_dir
+                if self.proposal == int(proposal) and self.proposal_dir is not None
+                else _find_proposal_dir(int(proposal))
+            )
+            if prop_dir is None or (root and not _validate_within_root(prop_dir, root)):
+                return {"ok": True, "prefetched": False}
+            cand_dirs = self._run_dirs_for_cache(prop_dir, run_int, data_type)
+            if not cand_dirs or not all(_run_dir_ready(d, settle_seconds=2.0) for d in cand_dirs):
+                return {"ok": True, "prefetched": False}
+        elif path:
+            p = Path(path)
+            if (root and not _validate_within_root(p, root)) or not _run_dir_ready(
+                p, settle_seconds=2.0
+            ):
+                return {"ok": True, "prefetched": False}
+
+        snap = self._snapshot_state()
+        saved_browse_cursor = dict(self._browse_run_cursor)
+        saved_latest_seen = self.latest_seen_run
+        saved_latest_scope = self._latest_scope
+        saved_pending = dict(self._pending_snapshots)
+        saved_failed = dict(self._failed_runs)
+        saved_last_hit = self._last_cache_hit
+        old_run = self.run_obj
+        self._pin_run_obj(old_run)
+        prefetched = False
+        try:
+            open_req: dict[str, Any] = {
+                "proposal": proposal,
+                "run": int(run_num) if run_num is not None else None,
+                "data": data_type,
+                "path": path if proposal is None else None,
+                "root": root,
+                "source": self.selected_source,
+                "detectorLock": self.detector_lock,
+                "pulsePicker": dict(self.pp_config),
+                "autoDark": dict(self.auto_dark),
+                "pulseMode": self.pulse_mode,
+                "averageRun": self.average_run,
+                "frame": 0,
+                "_syncCompanions": True,
+                "_noWriteNpy": True,
+            }
+            reply = self.open_run(open_req)
+            prefetched = bool(reply.get("ok"))
+        except Exception:
+            prefetched = False
+        finally:
+            self._restore_state(snap)
+            self._browse_run_cursor = saved_browse_cursor
+            self.latest_seen_run = saved_latest_seen
+            self._latest_scope = saved_latest_scope
+            self._pending_snapshots = saved_pending
+            self._failed_runs = saved_failed
+            self._last_cache_hit = saved_last_hit
+            self._unpin_run_obj(old_run)
+        return {
+            "ok": True,
+            "prefetched": prefetched,
+            "run": int(run_num) if run_num is not None else None,
+            "cache": self._cache_stats(),
+        }
 
     def _open_latest_run(self, req: dict[str, Any]) -> dict[str, Any]:
         cfg = self.config_states.get(self.active_config)
