@@ -1081,8 +1081,7 @@ impl Session {
         }
         let reused_plan = self
             .combination_plans
-            .as_ref()
-            .filter(|p| p.can_reuse_for_pattern(&key, &masks));
+            .find_reusable_for_pattern(&key, &masks);
         let owned_plan = if reused_plan.is_none() {
             Some(combination::Plans::build(key, &masks)?)
         } else {

@@ -218,7 +218,7 @@ pub struct Session {
     project: project::Project,
     combination: combination::State,
     #[cfg(feature = "dioptrin")]
-    combination_plans: Option<combination::Plans>,
+    combination_plans: combination::PlanCache,
     image: Option<Image>,
     image_raster: Option<Raster>,
     processed_raster: Option<Raster>,
@@ -297,7 +297,7 @@ impl Session {
             project: project::Project::default(),
             combination: Default::default(),
             #[cfg(feature = "dioptrin")]
-            combination_plans: None,
+            combination_plans: Default::default(),
             image: None,
             image_raster: None,
             processed_raster: None,

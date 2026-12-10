@@ -938,6 +938,18 @@ export function EuxfelRunBar() {
           </Button>
 
           {showShotStepper ? (
+            effTotalShots === 1 && effTotalFrames === 1 ? (
+              <span
+                className="euxfel-shot-check-badge is-inferred"
+                title={
+                  averageRun
+                    ? "Averaging 1 shot"
+                    : "Shot 1 of 1 in this run"
+                }
+              >
+                Shot 1 / 1
+              </span>
+            ) : (
             <span
               className={`euxfel-shot-stepper${averageRun ? " euxfel-shot-stepper-inactive" : ""}`}
               role="group"
@@ -956,18 +968,7 @@ export function EuxfelRunBar() {
               >
                 <ChevronLeft size={14} />
               </Button>
-              {effTotalShots === 1 && effTotalFrames === 1 ? (
-                <span
-                  className="euxfel-shot-stepper-label"
-                  title={
-                    averageRun
-                      ? "Averaging 1 shot"
-                      : "Shot 1 of 1 in this run"
-                  }
-                >
-                  Shot 1 / 1
-                </span>
-              ) : effTotalFrames === effTotalShots &&
+              {effTotalFrames === effTotalShots &&
                 effShotIndex === effFrame + 1 ? (
                 <span
                   className="euxfel-frame-jump"
@@ -1017,7 +1018,8 @@ export function EuxfelRunBar() {
                 <ChevronRight size={14} />
               </Button>
             </span>
-          ) : effTotalFrames >= 1 ? (
+            )
+          ) : effTotalFrames > 1 ? (
             <span
               className={`euxfel-shot-stepper${averageRun ? " euxfel-shot-stepper-inactive" : ""}`}
               role="group"
@@ -1033,27 +1035,18 @@ export function EuxfelRunBar() {
               >
                 <ChevronLeft size={14} />
               </Button>
-              {effTotalFrames === 1 ? (
-                <span
-                  className="euxfel-shot-stepper-label"
-                  title="Image 1 of 1 in this run"
-                >
-                  Frm 1 / 1
-                </span>
-              ) : (
-                <span
-                  className="euxfel-frame-jump"
-                  title={
-                    averageRun
-                      ? `Averaging ${effTotalFrames} ${effTotalFrames === 1 ? "frame" : "frames"}`
-                      : `Image ${effFrame + 1} of ${effTotalFrames} — enter number to jump`
-                  }
-                >
-                  <span className="euxfel-frame-prefix">Frm</span>
-                  {renderFrameJumpInput("Jump to image number")}
-                  <span className="euxfel-frame-total">/{effTotalFrames}</span>
-                </span>
-              )}
+              <span
+                className="euxfel-frame-jump"
+                title={
+                  averageRun
+                    ? `Averaging ${effTotalFrames} frames`
+                    : `Image ${effFrame + 1} of ${effTotalFrames} — enter number to jump`
+                }
+              >
+                <span className="euxfel-frame-prefix">Frm</span>
+                {renderFrameJumpInput("Jump to image number")}
+                <span className="euxfel-frame-total">/{effTotalFrames}</span>
+              </span>
               <Button
                 type="button"
                 className="euxfel-run-icon-btn"
@@ -1178,11 +1171,17 @@ export function EuxfelRunBar() {
               className="euxfel-shot-check-badge is-warning"
               title={
                 averageRun
-                  ? "No PPU shot transitions in this run (likely a dark/pedestal run); averaging all frames"
-                  : "No PPU shot transitions in this run (likely a dark/pedestal run); showing all frames"
+                  ? "No XFEL PPU shot transitions in this run (likely a dark/pedestal run); averaging all frames"
+                  : effTotalFrames > 1
+                    ? "No XFEL PPU shot transitions in this run (likely a dark/pedestal run); browsing all frames"
+                    : "No XFEL PPU shot transitions in this run (likely a dark/pedestal run)"
               }
             >
-              No PPU shots
+              {averageRun
+                ? "No XFEL PPU shot · averaging all frames"
+                : effTotalFrames > 1
+                  ? "No XFEL PPU shot · browsing all frames"
+                  : "No XFEL PPU shot"}
             </span>
           ) : !averageRun &&
             state.pulsePicker.enabled &&
