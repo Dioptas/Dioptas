@@ -814,8 +814,8 @@ impl Session {
         let bg_2d_name = self
             .processing
             .project_background()
-            .filter(|(_, shape, _)| *shape == image.source_shape)
-            .map(|(p, _, _)| display_file_name(p));
+            .filter(|(_, shape, _, enabled)| *enabled && *shape == image.source_shape)
+            .map(|(p, _, _, _)| display_file_name(p));
 
         if !has_2d_bg {
             let pixels: Cow<'_, [f64]> = if !self.processing.active() {
@@ -1127,7 +1127,7 @@ impl Session {
                     .checkpoint
                     .processing
                     .project_background()
-                    .map(|(p, _, _)| display_file_name(p))
+                    .map(|(p, _, _, _)| display_file_name(p))
                     .unwrap_or_else(|| "Background".into());
                 let bg_scale = state.checkpoint.processing.scale;
                 let bg_offset = state.checkpoint.processing.offset;

@@ -60,6 +60,7 @@ try {
         if (
           action === "integration_image_background" &&
           !payload.path &&
+          payload.enabled === undefined &&
           payload.scale === undefined &&
           payload.offset === undefined &&
           payload.poisson === undefined &&

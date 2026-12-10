@@ -268,9 +268,44 @@ try {
   );
   await page.getByRole("tab", { name: "Background", exact: true }).click();
   await type("Background", "Image").click();
+  assert.equal(await field("Subtract image background").isDisabled(), true);
+  assert.equal(await field("Subtract image background").isChecked(), false);
   assert.equal(await field("Image background scale").isDisabled(), true);
   await button("Load background…").click();
   await ready();
+  assert.equal(await field("Subtract image background").isDisabled(), false);
+  assert.equal(await field("Subtract image background").isChecked(), true);
+  assert.equal(
+    await type("Background", "Image")
+      .getByRole("img", { name: "Active", exact: true })
+      .count(),
+    1,
+  );
+  await field("Subtract image background").uncheck();
+  await ready();
+  assert.equal((await state()).integration.imageBackground.enabled, false);
+  assert.ok((await state()).integration.imageBackground.filename);
+  assert.equal(
+    await type("Background", "Image")
+      .getByRole("img", { name: "Inactive", exact: true })
+      .count(),
+    1,
+  );
+  assert.equal(
+    await page
+      .getByRole("button", { name: "Show corrected image", exact: true })
+      .count(),
+    0,
+  );
+  await field("Subtract image background").check();
+  await ready();
+  assert.equal((await state()).integration.imageBackground.enabled, true);
+  assert.equal(
+    await type("Background", "Image")
+      .getByRole("img", { name: "Active", exact: true })
+      .count(),
+    1,
+  );
   const count = report.commands.filter(
     (c) => c.action === "integration_image_background",
   ).length;

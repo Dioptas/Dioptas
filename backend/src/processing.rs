@@ -71,8 +71,10 @@ struct Cached {
     variance: Arc<Vec<f64>>,
 }
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
+#[serde(from = "ProcessingWire")]
 pub(crate) struct Processing {
     background: Option<Plane>,
+    background_enabled: bool,
     pub scale: f64,
     pub offset: f64,
     pub factor: f64,
@@ -94,6 +96,51 @@ pub(crate) struct Processing {
     #[cfg(feature = "dioptrin")]
     #[serde(skip)]
     fluorescence_maps: crate::fluorescence::Maps,
+}
+
+#[derive(serde::Deserialize)]
+struct ProcessingWire {
+    background: Option<Plane>,
+    #[serde(default)]
+    background_enabled: Option<bool>,
+    scale: f64,
+    offset: f64,
+    factor: f64,
+    flat: Option<Plane>,
+    flat_enabled: bool,
+    transfer_original: Option<Plane>,
+    transfer_response: Option<Plane>,
+    transfer_enabled: bool,
+    background_poisson: bool,
+    #[serde(deserialize_with = "deserialize_corrections")]
+    corrections: Value,
+}
+
+impl From<ProcessingWire> for Processing {
+    fn from(raw: ProcessingWire) -> Self {
+        let background_enabled =
+            raw.background_enabled.unwrap_or(raw.background.is_some()) && raw.background.is_some();
+        Self {
+            background: raw.background,
+            background_enabled,
+            scale: raw.scale,
+            offset: raw.offset,
+            factor: raw.factor,
+            flat: raw.flat,
+            flat_enabled: raw.flat_enabled,
+            transfer_original: raw.transfer_original,
+            transfer_response: raw.transfer_response,
+            transfer_enabled: raw.transfer_enabled,
+            background_poisson: raw.background_poisson,
+            corrections: raw.corrections,
+            cache: None,
+            maps: crate::correction_maps::Maps::default(),
+            #[cfg(feature = "dioptrin")]
+            detector_maps: crate::detector_absorption::Maps::default(),
+            #[cfg(feature = "dioptrin")]
+            fluorescence_maps: crate::fluorescence::Maps::default(),
+        }
+    }
 }
 
 // Development handoffs restore Processing directly instead of going through
@@ -171,6 +218,7 @@ impl PartialEq for Processing {
         self.scale == other.scale
             && self.offset == other.offset
             && self.factor == other.factor
+            && self.background_enabled == other.background_enabled
             && self.flat_enabled == other.flat_enabled
             && self.transfer_enabled == other.transfer_enabled
             && self.background_poisson == other.background_poisson
@@ -185,6 +233,7 @@ impl Default for Processing {
     fn default() -> Self {
         Self {
             background: None,
+            background_enabled: false,
             scale: 1.0,
             offset: 0.0,
             factor: 1.0,
@@ -543,12 +592,16 @@ impl Processing {
         let orient = |p: &Plane| {
             crate::transform::apply(&p.values, p.shape, &image.transformations, control)
         };
-        let background = processing
-            .background
-            .as_ref()
-            .filter(|p| p.shape == image.source_shape)
-            .map(orient)
-            .transpose()?;
+        let background = if processing.background_enabled {
+            processing
+                .background
+                .as_ref()
+                .filter(|p| p.shape == image.source_shape)
+                .map(orient)
+                .transpose()?
+        } else {
+            None
+        };
         let mut operations = vec![];
         if processing.flat_enabled
             && let Some(flat) = processing
@@ -621,7 +674,7 @@ impl Processing {
     }
     pub fn active(&self) -> bool {
         self.factor != 1.0
-            || self.background.is_some()
+            || (self.background_enabled && self.background.is_some())
             || self.flat_enabled
             || self.transfer_enabled
             || self
@@ -631,13 +684,18 @@ impl Processing {
                 .values()
                 .any(|v| v["enabled"] == true)
     }
-    pub fn project_background(&self) -> Option<(&str, [usize; 2], &[f64])> {
-        self.background
-            .as_ref()
-            .map(|p| (p.path.as_str(), p.shape, p.values.as_slice()))
+    pub fn project_background(&self) -> Option<(&str, [usize; 2], &[f64], bool)> {
+        self.background.as_ref().map(|p| {
+            (
+                p.path.as_str(),
+                p.shape,
+                p.values.as_slice(),
+                self.background_enabled,
+            )
+        })
     }
     pub fn has_background(&self, shape: [usize; 2]) -> bool {
-        self.background.as_ref().is_some_and(|p| p.shape == shape)
+        self.background_enabled && self.background.as_ref().is_some_and(|p| p.shape == shape)
     }
     pub fn project_flat(&self) -> Option<(&str, [usize; 2], &[f64], bool)> {
         self.flat.as_ref().map(|p| {
@@ -740,12 +798,19 @@ impl Processing {
         self.cache = None;
         Ok(())
     }
-    pub fn restore_background(&mut self, path: String, shape: [usize; 2], values: Vec<f64>) {
+    pub fn restore_background(
+        &mut self,
+        path: String,
+        shape: [usize; 2],
+        values: Vec<f64>,
+        enabled: bool,
+    ) {
         self.background = Some(Plane {
             path,
             shape,
             values: Arc::new(values),
         });
+        self.background_enabled = enabled;
         self.cache = None;
     }
     pub fn restore_flat(
@@ -769,7 +834,7 @@ impl Processing {
         Ok(())
     }
     pub fn details(&self) -> Value {
-        json!({"imageBackground":{"filename":self.background.as_ref().map(|p|&p.path),"scale":self.scale,"offset":self.offset,"poisson":self.background_poisson},"flatField":{"filename":self.flat.as_ref().map(|p|&p.path),"enabled":self.flat_enabled},"transfer":{"original":self.transfer_original.as_ref().map(|p|&p.path),"response":self.transfer_response.as_ref().map(|p|&p.path),"enabled":self.transfer_enabled},"corrections":self.corrections})
+        json!({"imageBackground":{"filename":self.background.as_ref().map(|p|&p.path),"enabled":self.background_enabled,"scale":self.scale,"offset":self.offset,"poisson":self.background_poisson},"flatField":{"filename":self.flat.as_ref().map(|p|&p.path),"enabled":self.flat_enabled},"transfer":{"original":self.transfer_original.as_ref().map(|p|&p.path),"response":self.transfer_response.as_ref().map(|p|&p.path),"enabled":self.transfer_enabled},"corrections":self.corrections})
     }
     pub fn background(
         &mut self,
@@ -779,9 +844,43 @@ impl Processing {
         transformations: &[crate::transform::Transform],
         control: &crate::control::Control,
     ) -> Result<(), String> {
-        if args.get("reset").is_some_and(|v| v == true) {
+        let reset = args
+            .get("reset")
+            .map(|v| v.as_bool().ok_or("Reset must be a boolean."))
+            .transpose()?
+            .unwrap_or(false);
+        let enabled = args
+            .get("enabled")
+            .map(|v| v.as_bool().ok_or("Background enabled must be a boolean."))
+            .transpose()?;
+        let poisson = args
+            .get("poisson")
+            .map(|v| {
+                v.as_bool()
+                    .ok_or("Background counting noise must be a boolean.")
+            })
+            .transpose()?;
+        let scale = args
+            .get("scale")
+            .map(|v| {
+                v.as_f64()
+                    .filter(|v| v.is_finite() && v.abs() <= 1e12)
+                    .ok_or("Background scale/offset must be finite and within ±1e12.")
+            })
+            .transpose()?;
+        let offset = args
+            .get("offset")
+            .map(|v| {
+                v.as_f64()
+                    .filter(|v| v.is_finite() && v.abs() <= 1e12)
+                    .ok_or("Background scale/offset must be finite and within ±1e12.")
+            })
+            .transpose()?;
+        let path = args.get("path").and_then(Value::as_str);
+        if reset {
             self.background = None;
-        } else if let Some(path) = args.get("path").and_then(Value::as_str) {
+            self.background_enabled = false;
+        } else if let Some(path) = path {
             self.background = Some(Plane::open(
                 Path::new(path),
                 shape,
@@ -789,22 +888,21 @@ impl Processing {
                 transformations,
                 control,
             )?);
-        }
-        if let Some(v) = args.get("poisson") {
-            self.background_poisson = v
-                .as_bool()
-                .ok_or("Background counting noise must be a boolean.")?;
-        }
-        for (key, slot) in [("scale", &mut self.scale), ("offset", &mut self.offset)] {
-            if let Some(v) = args.get(key) {
-                *slot = v
-                    .as_f64()
-                    .filter(|v| v.is_finite() && v.abs() <= 1e12)
-                    .ok_or("Background scale/offset must be finite and within ±1e12.")?;
+            self.background_enabled = enabled.unwrap_or(true);
+        } else if let Some(flag) = enabled {
+            if flag && self.background.is_none() {
+                return Err("Choose a background image first.".into());
             }
+            self.background_enabled = flag;
         }
-        if args.get("reset").is_some_and(|v| !v.is_boolean()) {
-            return Err("Reset must be a boolean.".into());
+        if let Some(v) = poisson {
+            self.background_poisson = v;
+        }
+        if let Some(v) = scale {
+            self.scale = v;
+        }
+        if let Some(v) = offset {
+            self.offset = v;
         }
         self.cache = None;
         Ok(())
@@ -1069,6 +1167,7 @@ impl Processing {
             .is_some_and(|p| p.shape != image.source_shape)
         {
             self.background = None;
+            self.background_enabled = false;
             self.cache = None;
         }
         if self
@@ -1128,7 +1227,9 @@ impl Processing {
             .input_variance()
             .map(|v| v.as_ref().clone())
             .unwrap_or_else(|| values.iter().map(|v| v.max(0.0)).collect());
-        if let Some(background) = &self.background {
+        if self.background_enabled
+            && let Some(background) = &self.background
+        {
             let background = crate::transform::apply(
                 &background.values,
                 background.shape,
@@ -1425,6 +1526,7 @@ mod series_tests {
                 "background".into(),
                 shape,
                 (0..n).map(|i| 80. + (i % 19) as f64).collect(),
+                true,
             );
             processing.scale = 1.3;
             processing.offset = -2.4;
@@ -2187,5 +2289,149 @@ mod tests {
         )
         .unwrap()[0];
         assert!(t_grazing.is_finite() && t_grazing > 0.0 && (t_grazing * t_grazing) > 0.0);
+    }
+}
+
+#[cfg(test)]
+mod background_tests {
+    use super::*;
+
+    fn test_image(dir: &Path, name: &str, fill: f64) -> (std::path::PathBuf, Image) {
+        let path = dir.join(name);
+        let shape = [6, 8];
+        let n = shape[0] * shape[1];
+        let file = hdf5::File::create(&path).unwrap();
+        file.new_dataset::<f64>()
+            .shape(shape)
+            .create("counts")
+            .unwrap()
+            .write_raw(&vec![fill; n])
+            .unwrap();
+        drop(file);
+        let image = Image::open(&path, &json!({"dataset": "/counts"})).unwrap();
+        (path, image)
+    }
+
+    #[test]
+    fn image_background_toggle_preserves_plane_and_migrates_legacy_state() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_raw_path, image) = test_image(dir.path(), "raw.h5", 100.0);
+        let (bg_path, _) = test_image(dir.path(), "bg.h5", 10.0);
+        let shape = image.source_shape;
+        let control = crate::control::Control::default();
+        let geometry = Geometry::default();
+
+        let mut proc = Processing::default();
+        assert!(!proc.active());
+        assert!(!proc.has_background(shape));
+        assert_eq!(proc.details()["imageBackground"]["enabled"], json!(false));
+
+        // Cannot enable before loading a background image.
+        assert!(
+            proc.background(&json!({"enabled": true}), shape, &[], &[], &control)
+                .is_err()
+        );
+        assert!(!proc.active());
+
+        // Loading a background enables it by default.
+        proc.background(&json!({"path": bg_path}), shape, &[], &[], &control)
+            .unwrap();
+        assert!(proc.active());
+        assert!(proc.has_background(shape));
+        assert_eq!(proc.details()["imageBackground"]["enabled"], json!(true));
+        let sub = proc
+            .values(&image, 1, &geometry, 0.99, None, &control)
+            .unwrap();
+        assert!(sub.iter().all(|&v| (v - 90.0).abs() < 1e-12));
+
+        // Disabling preserves filename/scale/offset/poisson and skips subtraction.
+        proc.background(&json!({"enabled": false}), shape, &[], &[], &control)
+            .unwrap();
+        assert!(!proc.active());
+        assert!(!proc.has_background(shape));
+        assert!(proc.project_background().is_some());
+        assert_eq!(proc.details()["imageBackground"]["enabled"], json!(false));
+        assert!(proc.details()["imageBackground"]["filename"].is_string());
+        let unsub = proc
+            .values(&image, 1, &geometry, 0.99, None, &control)
+            .unwrap();
+        assert!(Arc::ptr_eq(&unsub, &image.values));
+
+        // Editing scale, offset, and poisson while disabled keeps background disabled.
+        proc.background(
+            &json!({"scale": 2.0, "offset": 5.0, "poisson": false}),
+            shape,
+            &[],
+            &[],
+            &control,
+        )
+        .unwrap();
+        assert!(!proc.active());
+        assert_eq!(proc.details()["imageBackground"]["enabled"], json!(false));
+        assert_eq!(proc.details()["imageBackground"]["scale"], json!(2.0));
+        assert_eq!(proc.details()["imageBackground"]["offset"], json!(5.0));
+        assert_eq!(proc.details()["imageBackground"]["poisson"], json!(false));
+
+        // Re-enabling applies the edited scale and offset.
+        proc.background(&json!({"enabled": true}), shape, &[], &[], &control)
+            .unwrap();
+        assert!(proc.active());
+        assert!(proc.has_background(shape));
+        let updated = proc
+            .values(&image, 1, &geometry, 0.99, None, &control)
+            .unwrap();
+        assert!(updated.iter().all(|&v| (v - 75.0).abs() < 1e-12));
+
+        #[cfg(feature = "dioptrin")]
+        {
+            let snap_on = proc
+                .series_snapshot(&image, &geometry, 0.99, None, &control)
+                .unwrap();
+            assert!(snap_on.background_plane().is_some());
+            proc.background(&json!({"enabled": false}), shape, &[], &[], &control)
+                .unwrap();
+            let snap_off = proc
+                .series_snapshot(&image, &geometry, 0.99, None, &control)
+                .unwrap();
+            assert!(snap_off.background_plane().is_none());
+            let mut buf = image.values.as_ref().clone();
+            snap_off.apply(&mut buf, None, &control).unwrap();
+            assert!(buf.iter().all(|&v| (v - 100.0).abs() < 1e-12));
+        }
+
+        // Reset clears both plane and enabled flag.
+        proc.background(&json!({"reset": true}), shape, &[], &[], &control)
+            .unwrap();
+        assert!(!proc.active());
+        assert!(proc.project_background().is_none());
+        assert_eq!(proc.details()["imageBackground"]["enabled"], json!(false));
+
+        // Legacy Processing deserialization without background_enabled.
+        let mut without_bg = serde_json::to_value(Processing::default()).unwrap();
+        without_bg
+            .as_object_mut()
+            .unwrap()
+            .remove("background_enabled");
+        let restored_empty: Processing = serde_json::from_value(without_bg).unwrap();
+        assert!(!restored_empty.active());
+        assert_eq!(
+            restored_empty.details()["imageBackground"]["enabled"],
+            json!(false)
+        );
+
+        let mut with_bg_proc = Processing::default();
+        with_bg_proc.restore_background("bg.h5".into(), shape, vec![10.0; 48], true);
+        let mut with_bg = serde_json::to_value(&with_bg_proc).unwrap();
+        with_bg
+            .as_object_mut()
+            .unwrap()
+            .remove("background_enabled");
+        let restored_active: Processing = serde_json::from_value(with_bg).unwrap();
+        assert!(restored_active.active());
+        assert!(restored_active.has_background(shape));
+        assert_eq!(
+            restored_active.details()["imageBackground"]["enabled"],
+            json!(true)
+        );
     }
 }

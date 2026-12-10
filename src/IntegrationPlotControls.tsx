@@ -217,17 +217,18 @@ export function IntegrationImageControls({
           Transparent
         </label>
         <span className="plot-tool-divider" aria-hidden="true" />
-        {state?.integration.imageBackground.filename && (
-          <PlotToggle
-            label="Show corrected image"
-            title="Display the background-subtracted and corrected detector image"
-            pressed={corrected}
-            disabled={!state?.hasImage || value === "cake"}
-            onClick={onCorrected}
-          >
-            bkg
-          </PlotToggle>
-        )}
+        {state?.integration.imageBackground.filename &&
+          (state.integration.imageBackground.enabled ?? true) && (
+            <PlotToggle
+              label="Show corrected image"
+              title="Display the background-subtracted and corrected detector image"
+              pressed={corrected}
+              disabled={!state?.hasImage || value === "cake"}
+              onClick={onCorrected}
+            >
+              bkg
+            </PlotToggle>
+          )}
         <PlotToggle
           label="Show image phases"
           title="Show phase reference lines on the image or cake"

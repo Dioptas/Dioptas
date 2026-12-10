@@ -2162,3 +2162,126 @@ fn round_sample_batch_map_and_combined_errors_survive_offline_projects() {
         close(&values(&actual, "sigma"), &values(&patterns[0], "sigma"));
     }
 }
+
+#[test]
+fn image_background_enable_disable_roundtrips_project_history_and_glassure() {
+    let d = tempfile::tempdir().unwrap();
+    let source = d.path().join("raw.npy");
+    let bg = d.path().join("bg.npy");
+    let cal = d.path().join("cal.poni");
+    let project = d.path().join("bg_toggle.dio");
+    let raw: Vec<f64> = (0..768).map(|i| 100. + (i % 19) as f64).collect();
+    npy(&source, [24, 32], &raw);
+    npy(&bg, [24, 32], &vec![10.; 768]);
+    poni(&cal);
+
+    let mut s = prepared(&source, &cal, "2th_deg");
+    let baseline = call(&mut s, "state", json!({}));
+
+    let loaded = call(
+        &mut s,
+        "integration_image_background",
+        json!({"path": bg, "scale": 1.0, "offset": 0.0}),
+    );
+    assert_eq!(
+        loaded.result["state"]["integration"]["imageBackground"]["enabled"],
+        json!(true)
+    );
+    assert_ne!(values(&loaded, "y"), values(&baseline, "y"));
+
+    // Disable background: pattern and pixel revert to baseline while filename stays loaded.
+    let disabled = call(
+        &mut s,
+        "integration_image_background",
+        json!({"enabled": false}),
+    );
+    assert_eq!(
+        disabled.result["state"]["integration"]["imageBackground"]["enabled"],
+        json!(false)
+    );
+    assert!(disabled.result["state"]["integration"]["imageBackground"]["filename"].is_string());
+    close(&values(&disabled, "y"), &values(&baseline, "y"));
+    let px = call(&mut s, "pixel", json!({"x": 0, "y": 0}));
+    close(
+        &[px.result["pixel"]["value"].as_f64().unwrap()],
+        &[raw[23 * 32]],
+    );
+    let glassure_disabled = call(
+        &mut s,
+        "integration_glassure_patterns",
+        json!({"include_background": true}),
+    );
+    assert!(glassure_disabled.result["background"].is_null());
+    assert_eq!(glassure_disabled.result["backgroundKind"], json!("none"));
+
+    // Edit scale while disabled: still baseline until re-enabled.
+    let scaled_disabled = call(
+        &mut s,
+        "integration_image_background",
+        json!({"scale": 2.0}),
+    );
+    close(&values(&scaled_disabled, "y"), &values(&baseline, "y"));
+
+    // Save project with disabled background, remove external files, and reload offline.
+    call(&mut s, "save_project", json!({"path": project}));
+    fs::remove_file(&bg).unwrap();
+    fs::remove_file(&source).unwrap();
+    fs::remove_file(&cal).unwrap();
+
+    let mut reopened = Session::new(root());
+    let opened = call(&mut reopened, "open_project", json!({"path": project}));
+    assert_eq!(
+        opened.result["state"]["integration"]["imageBackground"]["enabled"],
+        json!(false)
+    );
+    assert!(opened.result["state"]["integration"]["imageBackground"]["filename"].is_string());
+    assert_eq!(
+        opened.result["state"]["integration"]["imageBackground"]["scale"],
+        json!(2.0)
+    );
+    close(&values(&opened, "y"), &values(&baseline, "y"));
+
+    // Re-enable offline using cached background data and updated scale.
+    let reenabled = call(
+        &mut reopened,
+        "integration_image_background",
+        json!({"enabled": true}),
+    );
+    assert_eq!(
+        reenabled.result["state"]["integration"]["imageBackground"]["enabled"],
+        json!(true)
+    );
+    let px_after = call(&mut reopened, "pixel", json!({"x": 0, "y": 0}));
+    close(
+        &[px_after.result["pixel"]["value"].as_f64().unwrap()],
+        &[raw[23 * 32] - 20.0],
+    );
+    let glassure_enabled = call(
+        &mut reopened,
+        "integration_glassure_patterns",
+        json!({"include_background": true}),
+    );
+    assert_eq!(glassure_enabled.result["backgroundKind"], json!("image2d"));
+    assert!(glassure_enabled.result["background"].is_object());
+
+    // Undo / redo toggles enabled cleanly.
+    let undone_scale = call(&mut s, "undo_calibration", json!({}));
+    assert_eq!(
+        undone_scale.result["state"]["integration"]["imageBackground"]["scale"],
+        json!(1.0)
+    );
+    assert_eq!(
+        undone_scale.result["state"]["integration"]["imageBackground"]["enabled"],
+        json!(false)
+    );
+    let undone_enabled = call(&mut s, "undo_calibration", json!({}));
+    assert_eq!(
+        undone_enabled.result["state"]["integration"]["imageBackground"]["enabled"],
+        json!(true)
+    );
+    let redone_disabled = call(&mut s, "redo_calibration", json!({}));
+    assert_eq!(
+        redone_disabled.result["state"]["integration"]["imageBackground"]["enabled"],
+        json!(false)
+    );
+}

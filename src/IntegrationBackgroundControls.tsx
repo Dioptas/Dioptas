@@ -41,10 +41,18 @@ export function IntegrationBackgroundControls({
   onInspectChange: (inspect: boolean) => void;
 }) {
   const source = state.integration;
+  const imageBackgroundEnabled =
+    !!source.imageBackground.filename &&
+    (source.imageBackground.enabled ?? true);
   const current = useRef(source.imageBackground);
   current.current = source.imageBackground;
   const tail = useRef(Promise.resolve());
-  const editImage = (patch: Record<string, number | boolean>) => {
+  const editImage = (patch: {
+    enabled?: boolean;
+    scale?: number;
+    offset?: number;
+    poisson?: boolean;
+  }) => {
     const task = tail.current.then(() =>
       run(
         "integration_image_background",
@@ -87,7 +95,7 @@ export function IntegrationBackgroundControls({
         <ProcessingType
           label="Image"
           selected={tab === "image"}
-          active={!!source.imageBackground.filename}
+          active={imageBackgroundEnabled}
           onClick={() => onTabChange("image")}
         />
         <ProcessingType
@@ -108,6 +116,13 @@ export function IntegrationBackgroundControls({
               onRemove={() =>
                 void run("integration_image_background", { reset: true })
               }
+            />
+            <ProcessingToggle
+              label="Subtract image background"
+              displayLabel="Subtract background"
+              checked={imageBackgroundEnabled}
+              disabled={!source.imageBackground.filename}
+              onCommit={(enabled) => editImage({ enabled })}
             />
             <ProcessingNumberField
               label="Image background scale"

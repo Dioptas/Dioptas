@@ -508,6 +508,9 @@ pub(super) fn load(
             let im = s.image.as_ref().unwrap();
             (im.source_shape, im.source_orientation.clone())
         };
+        let saved_background_enabled = doc["native_desktop"]
+            .get("background_enabled")
+            .and_then(Value::as_bool);
         if let Some((dims, values)) = array(file, "cache", &doc["background_data"])? {
             if dims != source_shape {
                 return Err("Project background dimensions differ from the image.".into());
@@ -516,10 +519,34 @@ pub(super) fn load(
                 text(&img["background_filename"]),
                 source_shape,
                 values,
+                saved_background_enabled.unwrap_or(true),
             );
         } else if !text(&img["background_filename"]).is_empty() {
             s.processing.background(
-                &json!({"path":img["background_filename"]}),
+                &json!({"path":img["background_filename"],"enabled":saved_background_enabled.unwrap_or(true)}),
+                source_shape,
+                &primary_orientation,
+                &s.settings.transformations,
+                &s.control,
+            )?;
+        } else if let Some((dims, values)) =
+            array(file, "cache", &doc["native_desktop"]["background_data"])?
+        {
+            if dims != source_shape {
+                return Err("Project background dimensions differ from the image.".into());
+            }
+            s.processing.restore_background(
+                text(&doc["native_desktop"]["background_filename"]),
+                source_shape,
+                values,
+                saved_background_enabled.unwrap_or(false),
+            );
+        } else if let Some(path) = doc["native_desktop"]["background_filename"]
+            .as_str()
+            .filter(|p| !p.is_empty())
+        {
+            s.processing.background(
+                &json!({"path":path,"enabled":saved_background_enabled.unwrap_or(false)}),
                 source_shape,
                 &primary_orientation,
                 &s.settings.transformations,
@@ -987,8 +1014,14 @@ pub(super) fn save(
     } else {
         Value::Null
     };
-    if let Some((path, shape, values)) = s.processing.project_background() {
-        doc["background_data"] = put(cache, &shape, values)?;
+    let saved_background =
+        if let Some((path, shape, values, enabled)) = s.processing.project_background() {
+            Some((path.to_owned(), put(cache, &shape, values)?, enabled))
+        } else {
+            None
+        };
+    if let Some((ref path, ref key, true)) = saved_background {
+        doc["background_data"] = key.clone();
         doc["img"]["background_filename"] = json!(path);
     } else {
         doc["background_data"] = Value::Null;
@@ -1084,6 +1117,20 @@ pub(super) fn save(
         .map_err(|e| e.to_string())?;
     native["original_detector"] = encode_detector(settings.original_detector.as_deref(), payloads)?;
     doc["native_desktop"] = native;
+    if let Some((path, key, enabled)) = saved_background {
+        doc["native_desktop"]["background_enabled"] = json!(enabled);
+        if enabled {
+            doc["native_desktop"]["background_data"] = Value::Null;
+            doc["native_desktop"]["background_filename"] = Value::Null;
+        } else {
+            doc["native_desktop"]["background_data"] = key;
+            doc["native_desktop"]["background_filename"] = json!(path);
+        }
+    } else {
+        doc["native_desktop"]["background_enabled"] = json!(false);
+        doc["native_desktop"]["background_data"] = Value::Null;
+        doc["native_desktop"]["background_filename"] = Value::Null;
+    }
     if let Some((path, shape, values, enabled)) = s.processing.project_flat() {
         doc["native_desktop"]["flat_response"] = put(cache, &shape, values)?;
         doc["native_desktop"]["flat_filename"] = json!(path);

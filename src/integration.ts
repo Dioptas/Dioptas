@@ -36,6 +36,7 @@ export interface IntegrationState {
   outputDirectory: string;
   imageBackground: {
     filename: string | null;
+    enabled?: boolean;
     scale: number;
     offset: number;
     poisson?: boolean;
