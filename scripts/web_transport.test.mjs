@@ -6,7 +6,11 @@ import {
   encodeMetadataPacket,
   formatWebFetchError,
   readWebFetchError,
+  recordChunkedThroughput,
+  resetAdaptiveProgressiveState,
   resolveWebSocketUrl,
+  shouldRequestProgressive,
+  upscaleBlockMeanPreview,
 } from "../src/webTransport.ts";
 
 function frameReply(id, payloadBuffer) {
@@ -205,5 +209,100 @@ test("WebSocketTransport does not misclassify JSON serialization errors as serve
   } finally {
     globalThis.window = prevWindow;
     globalThis.WebSocket = prevWebSocket;
+  }
+});
+
+test("upscaleBlockMeanPreview bilinearly upsamples 2x2 means and isolates NaN blocks", () => {
+  const f32ToBf16 = (v) => {
+    const buf = new ArrayBuffer(4);
+    new DataView(buf).setFloat32(0, v, true);
+    return new DataView(buf).getUint32(0, true) >>> 16;
+  };
+  // 2x2 preview -> 4x4 output with values [[0, 100], [200, 300]]
+  const preview = new Uint16Array([
+    f32ToBf16(0),
+    f32ToBf16(100),
+    f32ToBf16(200),
+    f32ToBf16(300),
+  ]);
+  const dst = new ArrayBuffer(4 * 4 * 4);
+  upscaleBlockMeanPreview(new DataView(preview.buffer), 4, 4, dst);
+  const out = new Float32Array(dst);
+  // Corners match preview corners exactly.
+  assert.equal(out[0], 0);
+  assert.equal(out[3], 100);
+  assert.equal(out[12], 200);
+  assert.equal(out[15], 300);
+  // Interior pixel (r=1, c=1) has sx=0.25, sy=0.25 -> 0.75*(0.75*0 + 0.25*100) + 0.25*(0.75*200 + 0.25*300) = 75.
+  assert.ok(Math.abs(out[1 * 4 + 1] - 75) < 1.5, `expected ~75, got ${out[5]}`);
+
+  // NaN in block (0, 1) must not bleed into block (0, 0) pixels.
+  const nanPreview = new Uint16Array([
+    f32ToBf16(40),
+    0x7fc0, // quiet NaN
+    f32ToBf16(40),
+    f32ToBf16(40),
+  ]);
+  const nanDst = new ArrayBuffer(4 * 4 * 4);
+  upscaleBlockMeanPreview(new DataView(nanPreview.buffer), 4, 4, nanDst);
+  const nanOut = new Float32Array(nanDst);
+  assert.equal(nanOut[0], 40);
+  assert.equal(nanOut[1], 40);
+  assert.ok(Number.isNaN(nanOut[2]));
+  assert.ok(Number.isNaN(nanOut[3]));
+
+  // Odd 3x3 output from 2x2 preview stays finite and in bounds.
+  const oddDst = new ArrayBuffer(3 * 3 * 4);
+  upscaleBlockMeanPreview(new DataView(preview.buffer), 3, 3, oddDst);
+  const oddOut = new Float32Array(oddDst);
+  assert.equal(oddOut.length, 9);
+  assert.ok(oddOut.every((v) => Number.isFinite(v)));
+});
+
+test("adaptive progressive mode enables on slow links, uses hysteresis, and respects URL overrides", () => {
+  const prevWindow = globalThis.window;
+  try {
+    resetAdaptiveProgressiveState();
+    globalThis.window = {
+      location: { href: "http://127.0.0.1:8080/", search: "" },
+    };
+    assert.equal(shouldRequestProgressive(), false);
+
+    // Fast LAN transfer (4 MiB in 50 ms = 80 MB/s) keeps progressive off.
+    recordChunkedThroughput(4 * 1024 * 1024, 50);
+    assert.equal(shouldRequestProgressive(), false);
+
+    // Slow VPN transfers (4 MiB in 1000 ms = 4 MB/s) drop EMA below 15 MB/s and enable progressive.
+    recordChunkedThroughput(4 * 1024 * 1024, 1000);
+    recordChunkedThroughput(4 * 1024 * 1024, 1000);
+    recordChunkedThroughput(4 * 1024 * 1024, 1000);
+    assert.equal(shouldRequestProgressive(), true);
+
+    // Hysteresis: a 20 MB/s transfer stays progressive while below 25 MB/s.
+    recordChunkedThroughput(4 * 1024 * 1024, 200);
+    assert.equal(shouldRequestProgressive(), true);
+
+    // URL override `?progressive=0` forces off even on slow links.
+    globalThis.window = {
+      location: { href: "http://127.0.0.1:8080/?progressive=0", search: "?progressive=0" },
+    };
+    assert.equal(shouldRequestProgressive(), false);
+
+    // Fast transfers push EMA >= 25 MB/s and disable auto-progressive.
+    globalThis.window = {
+      location: { href: "http://127.0.0.1:8080/", search: "" },
+    };
+    recordChunkedThroughput(4 * 1024 * 1024, 50);
+    recordChunkedThroughput(4 * 1024 * 1024, 50);
+    assert.equal(shouldRequestProgressive(), false);
+
+    // URL override `?progressive=1` forces on even on fast links.
+    globalThis.window = {
+      location: { href: "http://127.0.0.1:8080/?progressive=1", search: "?progressive=1" },
+    };
+    assert.equal(shouldRequestProgressive(), true);
+  } finally {
+    resetAdaptiveProgressiveState();
+    globalThis.window = prevWindow;
   }
 });

@@ -571,6 +571,8 @@ struct WsRequest {
     cached_products: Option<Value>,
     #[serde(default)]
     skip_raw_image: bool,
+    #[serde(default)]
+    progressive: Option<bool>,
 }
 
 fn json_references_buffer_id(value: &Value, target_id: &str) -> bool {
@@ -753,9 +755,9 @@ fn collect_f32_rasters(
 
 /// Convert large `f32` display raster buffers in a `dioptas-processor` packet to
 /// BFloat16 (`bf16`, top 16 bits of IEEE-754 float32) on the web wire.
-/// When `progressive` is true, large 2D rasters emit only Pass 1 (stride 4x4, 1/16
-/// of pixels) inline and return `ProgressiveRasterSpec` entries for Passes 2 & 3
-/// (3/16 and 12/16 of pixels, zero duplicates). Desktop Tauri IPC never runs this path.
+/// When `progressive` is true, large 2D rasters emit Pass 1 inline as a 2x2
+/// block-mean preview (`bf16-p2m`, 1/4 of pixels) and return `ProgressiveRasterSpec`
+/// entries for Pass 2 (full 1x1 `bf16`). Desktop Tauri IPC never runs this path.
 fn encode_bf16_packet_with_mode(
     packet: &[u8],
     progressive: bool,
@@ -773,7 +775,7 @@ fn encode_bf16_packet_with_mode(
     let mut primary_image_id: Option<String> = None;
     if let Some(result) = header.get("result") {
         collect_f32_rasters(result, &mut f32_rasters);
-        // Restrict 3-pass progressive streaming to primary detector images
+        // Restrict 2-pass progressive streaming to primary detector images
         // rendered by RasterView (which observes progressive updates). Batch
         // matrices, shifted cakes, and small previews stay single-shot bf16.
         for key in ["image", "rawImage"] {
@@ -797,7 +799,7 @@ fn encode_bf16_packet_with_mode(
     let mut progressive_specs = Vec::new();
     let mut src_offset = 4 + header_len;
     let mut out_payload = Vec::with_capacity(if progressive {
-        (packet.len() - src_offset) / 16 + 4096
+        (packet.len() - src_offset) / 8 + 4096
     } else {
         (packet.len() - src_offset) / 2 + 1024
     });
@@ -824,19 +826,47 @@ fn encode_bf16_packet_with_mode(
             any_encoded = true;
             let p1_start = out_payload.len();
             let row_bytes = w * 4;
-            for r in (0..h).step_by(4) {
-                let row = &slice[r * row_bytes..(r + 1) * row_bytes];
-                for c in (0..w).step_by(4) {
-                    let off = c * 4;
-                    let bits =
-                        u32::from_le_bytes([row[off], row[off + 1], row[off + 2], row[off + 3]]);
-                    out_payload.extend_from_slice(&f32_bits_to_bf16(bits).to_le_bytes());
+            for r in (0..h).step_by(2) {
+                let r_end = (r + 2).min(h);
+                for c in (0..w).step_by(2) {
+                    let c_end = (c + 2).min(w);
+                    let mut sum = 0.0f32;
+                    let mut finite_count = 0u32;
+                    let mut first_bits = 0u32;
+                    let mut have_first = false;
+                    for rr in r..r_end {
+                        let row = &slice[rr * row_bytes..(rr + 1) * row_bytes];
+                        for cc in c..c_end {
+                            let off = cc * 4;
+                            let bits = u32::from_le_bytes([
+                                row[off],
+                                row[off + 1],
+                                row[off + 2],
+                                row[off + 3],
+                            ]);
+                            if !have_first {
+                                first_bits = bits;
+                                have_first = true;
+                            }
+                            let val = f32::from_bits(bits);
+                            if val.is_finite() {
+                                sum += val;
+                                finite_count += 1;
+                            }
+                        }
+                    }
+                    let out_bits = if finite_count > 0 {
+                        (sum / (finite_count as f32)).to_bits()
+                    } else {
+                        first_bits
+                    };
+                    out_payload.extend_from_slice(&f32_bits_to_bf16(out_bits).to_le_bytes());
                 }
             }
             let p1_len = out_payload.len() - p1_start;
             if let Some(obj) = entry.as_object_mut() {
                 obj.insert("length".into(), json!(p1_len));
-                obj.insert("wireEncoding".into(), json!("bf16-p1"));
+                obj.insert("wireEncoding".into(), json!("bf16-p2m"));
                 obj.insert("width".into(), json!(w));
                 obj.insert("height".into(), json!(h));
             }
@@ -891,44 +921,16 @@ fn encode_progressive_pass(spec: &ProgressiveRasterSpec, packet: &[u8], pass: u8
     let slice = &packet[spec.offset..spec.offset + spec.length];
     let w = spec.width;
     let h = spec.height;
-    let row_bytes = w * 4;
     let id_bytes = spec.buffer_id.as_bytes();
-    let est_pixels = match pass {
-        2 => (w.div_ceil(2) * h.div_ceil(2)).saturating_sub(w.div_ceil(4) * h.div_ceil(4)),
-        _ => (w * h).saturating_sub(w.div_ceil(2) * h.div_ceil(2)),
-    };
-    let mut out = Vec::with_capacity(11 + id_bytes.len() + est_pixels * 2);
+    let mut out = Vec::with_capacity(11 + id_bytes.len() + w * h * 2);
     out.push(pass);
     out.extend_from_slice(&(w as u32).to_le_bytes());
     out.extend_from_slice(&(h as u32).to_le_bytes());
     out.extend_from_slice(&(id_bytes.len() as u16).to_le_bytes());
     out.extend_from_slice(id_bytes);
-    if pass == 2 {
-        for r in (0..h).step_by(2) {
-            let row = &slice[r * row_bytes..(r + 1) * row_bytes];
-            let r_mod4 = r & 3;
-            for c in (0..w).step_by(2) {
-                if r_mod4 == 0 && (c & 3) == 0 {
-                    continue;
-                }
-                let off = c * 4;
-                let bits = u32::from_le_bytes([row[off], row[off + 1], row[off + 2], row[off + 3]]);
-                out.extend_from_slice(&f32_bits_to_bf16(bits).to_le_bytes());
-            }
-        }
-    } else {
-        for r in 0..h {
-            let row = &slice[r * row_bytes..(r + 1) * row_bytes];
-            let even_row = (r & 1) == 0;
-            for c in 0..w {
-                if even_row && (c & 1) == 0 {
-                    continue;
-                }
-                let off = c * 4;
-                let bits = u32::from_le_bytes([row[off], row[off + 1], row[off + 2], row[off + 3]]);
-                out.extend_from_slice(&f32_bits_to_bf16(bits).to_le_bytes());
-            }
-        }
+    for chunk in slice.as_chunks::<4>().0 {
+        let bits = u32::from_le_bytes(*chunk);
+        out.extend_from_slice(&f32_bits_to_bf16(bits).to_le_bytes());
     }
     out
 }
@@ -1753,19 +1755,18 @@ async fn send_encoded_reply(
         // Serialize progressive sends per socket so chunked passes
         // from concurrent replies can never interleave on `out_tx`.
         let _send_guard = progressive_send_lock.lock().await;
-        'passes: for pass in [2u8, 3u8] {
-            if progressive_gen.load(std::sync::atomic::Ordering::Acquire) != pass_gen {
-                if trace {
-                    eprintln!(
-                        "[dioptas-web] progressive pass={} cancelled (superseded)",
-                        pass
-                    );
-                }
-                break;
+        let pass = 2u8;
+        if progressive_gen.load(std::sync::atomic::Ordering::Acquire) != pass_gen {
+            if trace {
+                eprintln!(
+                    "[dioptas-web] progressive pass={} cancelled (superseded)",
+                    pass
+                );
             }
+        } else {
             for spec in &progressive_specs {
                 if progressive_gen.load(std::sync::atomic::Ordering::Acquire) != pass_gen {
-                    break 'passes;
+                    break;
                 }
                 let spec_c = spec.clone();
                 let pkt_c = packet.clone();
@@ -1777,12 +1778,12 @@ async fn send_encoded_reply(
                 })
                 .await
                 else {
-                    break 'passes;
+                    break;
                 };
                 let p_chunks = p_frames.len();
                 if !send_reply_frames_cancellable(out_tx, p_frames, progressive_gen, pass_gen).await
                 {
-                    break 'passes;
+                    break;
                 }
                 if trace {
                     eprintln!(
@@ -2621,7 +2622,9 @@ async fn handle_socket(
                                 .recovery_protected
                                 .store(false, Ordering::Release);
                         }
-                        let use_progressive = allow_progressive && pass_gen.is_some();
+                        let use_progressive = allow_bf16
+                            && req.progressive.unwrap_or(allow_progressive)
+                            && pass_gen.is_some();
                         let packet = if req.skip_raw_image {
                             strip_unused_raw_image(packet)
                         } else {
@@ -2714,7 +2717,8 @@ async fn handle_socket(
                 } else {
                     progressive_gen.load(std::sync::atomic::Ordering::Acquire)
                 };
-                let use_progressive = allow_progressive
+                let use_progressive = allow_bf16
+                    && req.progressive.unwrap_or(allow_progressive)
                     && !matches!(
                         req.action.as_str(),
                         "progress" | "integrate" | "display_products"
@@ -3788,13 +3792,23 @@ mod tests {
     }
 
     #[test]
-    fn progressive_interleaved_passes_cover_every_pixel_once() {
+    fn progressive_two_pass_block_mean_and_full_refinement() {
         let w = 263usize;
         let h = 259usize;
         let count = w * h; // 272,468 bytes > PROGRESSIVE_MIN_BYTES
-        let mut raw = Vec::with_capacity(count * 4);
+        let mut values = Vec::with_capacity(count);
         for i in 0..count {
-            raw.extend_from_slice(&((i as f32) * 0.5 - 100.0).to_le_bytes());
+            values.push((i as f32) * 0.5 - 100.0);
+        }
+        // Inject one NaN in the first 2x2 block and an all-NaN second 2x2 block to verify NaN handling.
+        values[0] = f32::NAN;
+        values[2] = f32::NAN;
+        values[3] = f32::NAN;
+        values[w + 2] = f32::NAN;
+        values[w + 3] = f32::NAN;
+        let mut raw = Vec::with_capacity(count * 4);
+        for v in &values {
+            raw.extend_from_slice(&v.to_le_bytes());
         }
         let header = json!({
             "result": { "ok": true, "image": { "bufferId": "img-prog", "dtype": "f32le", "width": w, "height": h } },
@@ -3811,58 +3825,47 @@ mod tests {
         assert_eq!(specs.len(), 1);
         let p1_hdr_len = u32::from_le_bytes(p1_pkt[..4].try_into().unwrap()) as usize;
         let p1_hdr: Value = serde_json::from_slice(&p1_pkt[4..4 + p1_hdr_len]).unwrap();
-        assert_eq!(p1_hdr["buffers"][0]["wireEncoding"], "bf16-p1");
+        assert_eq!(p1_hdr["buffers"][0]["wireEncoding"], "bf16-p2m");
         let p1_bytes = &p1_pkt[4 + p1_hdr_len..];
+        let pw = w.div_ceil(2);
+        let ph = h.div_ceil(2);
+        assert_eq!(p1_bytes.len(), pw * ph * 2);
+
+        // First 2x2 block had 1 NaN + 3 finite pixels: mean ignores the NaN.
+        let expected_b0 = (values[1] + values[w] + values[w + 1]) / 3.0;
+        let actual_b0 = u16::from_le_bytes([p1_bytes[0], p1_bytes[1]]);
+        assert_eq!(actual_b0, f32_bits_to_bf16(expected_b0.to_bits()));
+
+        // Second 2x2 block was all-NaN: stays canonical quiet NaN.
+        let actual_b1 = u16::from_le_bytes([p1_bytes[2], p1_bytes[3]]);
+        assert!(f32::from_bits((actual_b1 as u32) << 16).is_nan());
+
+        // Bottom-right odd edge 1x1 block equals that single pixel.
+        let last_off = (pw * ph - 1) * 2;
+        let actual_last = u16::from_le_bytes([p1_bytes[last_off], p1_bytes[last_off + 1]]);
+        assert_eq!(actual_last, f32_bits_to_bf16(values[count - 1].to_bits()));
+
+        // Pass 2 must equal contiguous 1x1 bf16 bit-for-bit.
         let p2_pkt = encode_progressive_pass(&specs[0], &packet, 2);
-        let p3_pkt = encode_progressive_pass(&specs[0], &packet, 3);
+        assert_eq!(p2_pkt[0], 2);
         let p2_id_len = u16::from_le_bytes([p2_pkt[9], p2_pkt[10]]) as usize;
         let p2_bytes = &p2_pkt[11 + p2_id_len..];
-        let p3_id_len = u16::from_le_bytes([p3_pkt[9], p3_pkt[10]]) as usize;
-        let p3_bytes = &p3_pkt[11 + p3_id_len..];
-
-        // Total pixel count across all 3 passes must equal w * h with zero duplicates.
-        assert_eq!(
-            (p1_bytes.len() + p2_bytes.len() + p3_bytes.len()) / 2,
-            count
-        );
-
-        // Reconstruct and verify bit-for-bit equality with contiguous bf16.
-        let mut recon = vec![0u16; count];
-        let mut hits = vec![0u8; count];
-        let mut i1 = 0;
-        for r in (0..h).step_by(4) {
-            for c in (0..w).step_by(4) {
-                recon[r * w + c] = u16::from_le_bytes([p1_bytes[i1], p1_bytes[i1 + 1]]);
-                hits[r * w + c] += 1;
-                i1 += 2;
-            }
-        }
-        let mut i2 = 0;
-        for r in (0..h).step_by(2) {
-            for c in (0..w).step_by(2) {
-                if (r & 3) == 0 && (c & 3) == 0 {
-                    continue;
-                }
-                recon[r * w + c] = u16::from_le_bytes([p2_bytes[i2], p2_bytes[i2 + 1]]);
-                hits[r * w + c] += 1;
-                i2 += 2;
-            }
-        }
-        let mut i3 = 0;
-        for r in 0..h {
-            for c in 0..w {
-                if (r & 1) == 0 && (c & 1) == 0 {
-                    continue;
-                }
-                recon[r * w + c] = u16::from_le_bytes([p3_bytes[i3], p3_bytes[i3 + 1]]);
-                hits[r * w + c] += 1;
-                i3 += 2;
-            }
-        }
-        assert!(hits.iter().all(|&h| h == 1));
+        assert_eq!(p2_bytes.len(), count * 2);
         for (idx, chunk) in raw.as_chunks::<4>().0.iter().enumerate() {
-            assert_eq!(recon[idx], f32_bits_to_bf16(u32::from_le_bytes(*chunk)));
+            let got = u16::from_le_bytes([p2_bytes[idx * 2], p2_bytes[idx * 2 + 1]]);
+            assert_eq!(got, f32_bits_to_bf16(u32::from_le_bytes(*chunk)));
         }
+
+        // Per-request progressive flag deserializes cleanly.
+        let req_default: WsRequest =
+            serde_json::from_str(r#"{"id":1,"action":"open_image"}"#).unwrap();
+        assert_eq!(req_default.progressive, None);
+        let req_on: WsRequest =
+            serde_json::from_str(r#"{"id":2,"action":"open_image","progressive":true}"#).unwrap();
+        assert_eq!(req_on.progressive, Some(true));
+        let req_off: WsRequest =
+            serde_json::from_str(r#"{"id":3,"action":"open_image","progressive":false}"#).unwrap();
+        assert_eq!(req_off.progressive, Some(false));
     }
 
     #[test]

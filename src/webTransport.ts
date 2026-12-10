@@ -450,9 +450,9 @@ export function resolveWebSocketUrl(): string {
   }
   url.searchParams.set("bf16", "1");
   const pageParams = new URLSearchParams(window.location.search);
-  // 3-pass progressive streaming causes visible blocky/spot-shifting flashes on
-  // large diffraction images; keep single-shot full-res bf16 by default and allow
-  // opting in via `?progressive=1` on slow WAN links.
+  // 2-pass progressive streaming (2x2 block-mean preview -> full 1x1 bf16)
+  // auto-enables per request when measured WebSocket throughput is below
+  // 15 MB/s (e.g. VPN/WAN), and can be forced on/off via `?progressive=1|0`.
   if (pageParams.get("progressive") === "1") {
     url.searchParams.set("progressive", "1");
   }
@@ -463,13 +463,68 @@ export function resolveWebSocketUrl(): string {
   return url.toString();
 }
 
+const PROGRESSIVE_ENABLE_MBPS = 15;
+const PROGRESSIVE_DISABLE_MBPS = 25;
+const MIN_BANDWIDTH_SAMPLE_BYTES = 256 * 1024;
+let estimatedBandwidthMbps: number | null = null;
+let autoProgressiveEnabled = false;
+
+function readProgressiveUrlOverride(): boolean | null {
+  try {
+    const search =
+      typeof window !== "undefined" && window.location
+        ? window.location.search
+        : "";
+    const param = new URLSearchParams(search).get("progressive");
+    if (param === "1") return true;
+    if (param === "0") return false;
+  } catch {
+    // Ignore malformed URLs in non-browser contexts.
+  }
+  return null;
+}
+
+export function recordChunkedThroughput(
+  bytes: number,
+  elapsedMs: number,
+): void {
+  if (!Number.isFinite(bytes) || bytes < MIN_BANDWIDTH_SAMPLE_BYTES) return;
+  const safeMs = Number.isFinite(elapsedMs) ? Math.max(elapsedMs, 1) : 1;
+  const sampleMbps = Math.min(bytes / (1024 * 1024) / (safeMs / 1000), 60);
+  estimatedBandwidthMbps =
+    estimatedBandwidthMbps === null
+      ? sampleMbps
+      : estimatedBandwidthMbps * 0.5 + sampleMbps * 0.5;
+  if (
+    !autoProgressiveEnabled &&
+    estimatedBandwidthMbps < PROGRESSIVE_ENABLE_MBPS
+  ) {
+    autoProgressiveEnabled = true;
+  } else if (
+    autoProgressiveEnabled &&
+    estimatedBandwidthMbps >= PROGRESSIVE_DISABLE_MBPS
+  ) {
+    autoProgressiveEnabled = false;
+  }
+}
+
+export function shouldRequestProgressive(): boolean {
+  const override = readProgressiveUrlOverride();
+  if (override !== null) return override;
+  return autoProgressiveEnabled;
+}
+
+export function resetAdaptiveProgressiveState(): void {
+  estimatedBandwidthMbps = null;
+  autoProgressiveEnabled = false;
+}
+
 interface ProgressiveRasterEntry {
   bytes: Uint8Array<ArrayBuffer>;
   width: number;
   height: number;
   version: number;
-  pass2Done: boolean;
-  pass3Done: boolean;
+  complete: boolean;
   claimed: boolean;
 }
 
@@ -491,7 +546,7 @@ export function claimProgressiveRasterBytes(
   const entry = progressiveBuffers.get(id);
   if (!entry) return undefined;
   entry.claimed = true;
-  const complete = entry.pass2Done && entry.pass3Done;
+  const complete = entry.complete;
   if (complete) {
     deleteProgressiveBuffer(id);
   }
@@ -576,8 +631,7 @@ function registerProgressiveBuffer(
     width,
     height,
     version,
-    pass2Done: false,
-    pass3Done: false,
+    complete: false,
     claimed: false,
   });
   progressiveTotalBytes += bytes.byteLength;
@@ -634,68 +688,116 @@ async function applyProgressivePass(
         entry.bytes.byteLength,
       );
 
-  let srcByte = 0;
-  if (pass === 2) {
-    // If pass 3 already filled odd pixels, only update the (r, c) samples so
-    // an out-of-order pass 2 can never overwrite full-resolution pixels with 2x2 blocks.
-    const singlePixelOnly = entry.pass3Done;
-    for (let r = 0; r < height; r += 2) {
-      const rMod4 = r & 3;
-      const rEnd = singlePixelOnly ? r + 1 : Math.min(r + 2, height);
-      for (let c = 0; c < width; c += 2) {
-        if (rMod4 === 0 && (c & 3) === 0) continue;
-        if (srcByte + 2 > srcLen) break;
-        const val = srcView.getUint16(srcByte, true) << 16;
-        srcByte += 2;
-        const cEnd = singlePixelOnly ? c + 1 : Math.min(c + 2, width);
-        if (dstU32) {
-          for (let rr = r; rr < rEnd; rr++) {
-            const rowOff = rr * width;
-            for (let cc = c; cc < cEnd; cc++) dstU32[rowOff + cc] = val;
-          }
-        } else if (dstView) {
-          for (let rr = r; rr < rEnd; rr++) {
-            const rowOff = rr * width;
-            for (let cc = c; cc < cEnd; cc++)
-              dstView.setUint32((rowOff + cc) * 4, val, true);
-          }
-        }
-      }
-    }
-    entry.pass2Done = true;
-  } else if (pass === 3) {
-    for (let r = 0; r < height; r++) {
-      const evenRow = (r & 1) === 0;
-      const rowOff = r * width;
-      for (let c = 0; c < width; c++) {
-        if (evenRow && (c & 1) === 0) continue;
-        if (srcByte + 2 > srcLen) break;
-        const val = srcView.getUint16(srcByte, true) << 16;
-        srcByte += 2;
-        if (dstU32) {
-          dstU32[rowOff + c] = val;
-        } else if (dstView) {
-          dstView.setUint32((rowOff + c) * 4, val, true);
-        }
-      }
-    }
-    entry.pass3Done = true;
-  } else {
+  if (pass !== 2) {
     return;
   }
-  entry.version += 1;
-  recordProgressiveVersion(bufferId, entry.version);
-  if (entry.pass2Done && entry.pass3Done) {
-    incompleteProgressiveIds.delete(bufferId);
-    const completedBytes = entry.bytes;
-    if (entry.claimed) {
-      deleteProgressiveBuffer(bufferId);
+  const pixelCount = width * height;
+  if (srcLen < pixelCount * 2) return;
+  if (dstU32) {
+    for (let i = 0; i < pixelCount; i++) {
+      dstU32[i] = srcView.getUint16(i * 2, true) << 16;
     }
-    for (const cb of progressiveCompleteListeners) {
-      cb(bufferId, completedBytes);
+  } else if (dstView) {
+    for (let i = 0; i < pixelCount; i++) {
+      dstView.setUint32(i * 4, srcView.getUint16(i * 2, true) << 16, true);
     }
   }
+  entry.complete = true;
+  entry.version += 1;
+  recordProgressiveVersion(bufferId, entry.version);
+  incompleteProgressiveIds.delete(bufferId);
+  const completedBytes = entry.bytes;
+  if (entry.claimed) {
+    deleteProgressiveBuffer(bufferId);
+  }
+  for (const cb of progressiveCompleteListeners) {
+    cb(bufferId, completedBytes);
+  }
   notifyProgressiveRaster(bufferId, entry.version);
+}
+
+/**
+ * Bilinearly upscale a 2x2 block-mean bf16 preview (`ceil(width/2) x ceil(height/2)`)
+ * into a full-resolution `width x height` little-endian `f32` buffer.
+ * Preserves masked/NaN gaps by falling back to the nearest preview cell when any
+ * of the 4 bilinear neighbors is non-finite.
+ */
+export function upscaleBlockMeanPreview(
+  srcView: DataView,
+  width: number,
+  height: number,
+  dst: ArrayBuffer,
+): void {
+  const pw = Math.ceil(width / 2);
+  const ph = Math.ceil(height / 2);
+  const previewCount = pw * ph;
+  const previewF32 = new Float32Array(previewCount);
+  if (isLittleEndian) {
+    const previewU32 = new Uint32Array(previewF32.buffer);
+    const maxPixels = Math.min(previewCount, srcView.byteLength >>> 1);
+    for (let i = 0; i < maxPixels; i++) {
+      previewU32[i] = srcView.getUint16(i * 2, true) << 16;
+    }
+  } else {
+    const scratch = new ArrayBuffer(4);
+    const scratchView = new DataView(scratch);
+    const maxPixels = Math.min(previewCount, srcView.byteLength >>> 1);
+    for (let i = 0; i < maxPixels; i++) {
+      scratchView.setUint32(0, srcView.getUint16(i * 2, true) << 16, true);
+      previewF32[i] = scratchView.getFloat32(0, true);
+    }
+  }
+
+  const x0Arr = new Int32Array(width);
+  const x1Arr = new Int32Array(width);
+  const wxArr = new Float32Array(width);
+  const maxX = pw - 1;
+  for (let c = 0; c < width; c++) {
+    const sx = Math.max(0, Math.min(maxX, (c - 0.5) * 0.5));
+    const x0 = Math.floor(sx);
+    x0Arr[c] = x0;
+    x1Arr[c] = x0 < maxX ? x0 + 1 : maxX;
+    wxArr[c] = sx - x0;
+  }
+
+  const dstF32 = isLittleEndian
+    ? new Float32Array(dst, 0, width * height)
+    : null;
+  const dstView = isLittleEndian ? null : new DataView(dst);
+  const maxY = ph - 1;
+  for (let r = 0; r < height; r++) {
+    const sy = Math.max(0, Math.min(maxY, (r - 0.5) * 0.5));
+    const y0 = Math.floor(sy);
+    const y1 = y0 < maxY ? y0 + 1 : maxY;
+    const wy = sy - y0;
+    const invWy = 1 - wy;
+    const pRow0 = y0 * pw;
+    const pRow1 = y1 * pw;
+    const nearestPRow = Math.min(maxY, r >> 1) * pw;
+    const dstRow = r * width;
+    for (let c = 0; c < width; c++) {
+      const x0 = x0Arr[c];
+      const x1 = x1Arr[c];
+      const v00 = previewF32[pRow0 + x0];
+      const v01 = previewF32[pRow0 + x1];
+      const v10 = previewF32[pRow1 + x0];
+      const v11 = previewF32[pRow1 + x1];
+      let val: number;
+      if (Number.isFinite(v00 + v01 + v10 + v11)) {
+        const wx = wxArr[c];
+        const invWx = 1 - wx;
+        val =
+          (v00 * invWx + v01 * wx) * invWy + (v10 * invWx + v11 * wx) * wy;
+      } else {
+        val = previewF32[nearestPRow + Math.min(maxX, c >> 1)];
+      }
+      if (dstF32) {
+        dstF32[dstRow + c] = val;
+      } else if (dstView) {
+        dstView.setFloat32((dstRow + c) * 4, val, true);
+      }
+    }
+  }
 }
 
 function expandBf16Packet(packet: ArrayBuffer): ArrayBuffer {
@@ -722,7 +824,7 @@ function expandBf16Packet(packet: ArrayBuffer): ArrayBuffer {
   if (
     !Array.isArray(buffers) ||
     !buffers.some(
-      (b) => b.wireEncoding === "bf16" || b.wireEncoding === "bf16-p1",
+      (b) => b.wireEncoding === "bf16" || b.wireEncoding === "bf16-p2m",
     )
   ) {
     return packet;
@@ -731,7 +833,7 @@ function expandBf16Packet(packet: ArrayBuffer): ArrayBuffer {
   let totalExpandedBytes = 0;
   for (const b of buffers) {
     const len = Number(b.length ?? 0);
-    if (b.wireEncoding === "bf16-p1") {
+    if (b.wireEncoding === "bf16-p2m") {
       totalExpandedBytes += Number(b.width ?? 0) * Number(b.height ?? 0) * 4;
     } else if (b.wireEncoding === "bf16") {
       totalExpandedBytes += len * 2;
@@ -741,7 +843,7 @@ function expandBf16Packet(packet: ArrayBuffer): ArrayBuffer {
   }
 
   const newBuffers = buffers.map((b) => {
-    if (b.wireEncoding === "bf16-p1") {
+    if (b.wireEncoding === "bf16-p2m") {
       const {
         wireEncoding: _dropped,
         width: _w,
@@ -780,13 +882,13 @@ function expandBf16Packet(packet: ArrayBuffer): ArrayBuffer {
     if (len < 0 || srcOffset + len > packet.byteLength) {
       return packet;
     }
-    if (b.wireEncoding === "bf16-p1") {
+    if (b.wireEncoding === "bf16-p2m") {
       const width = Number(b.width ?? 0);
       const height = Number(b.height ?? 0);
       const fullBytes = width * height * 4;
       // If a progressive buffer for this exact bufferId is already live (e.g.
-      // a secondary reply arrived while Pass 2/3 was refining), keep its more
-      // complete pixels instead of flashing back to blocky Pass 1.
+      // a secondary reply arrived while Pass 2 was refining), keep its more
+      // complete pixels instead of reverting to the Pass 1 preview.
       const existing =
         typeof b.id === "string" ? progressiveBuffers.get(b.id) : undefined;
       if (
@@ -806,31 +908,8 @@ function expandBf16Packet(packet: ArrayBuffer): ArrayBuffer {
       // never pins the surrounding packet.
       const standalone = new ArrayBuffer(fullBytes);
       const standaloneBytes = new Uint8Array(standalone);
-      const dstU32 = isLittleEndian
-        ? new Uint32Array(standalone, 0, width * height)
-        : null;
-      const dstView = isLittleEndian ? null : new DataView(standalone);
-      let srcByte = 0;
-      for (let r = 0; r < height; r += 4) {
-        const rEnd = Math.min(r + 4, height);
-        for (let c = 0; c < width; c += 4) {
-          if (srcByte + 2 > len) break;
-          const val = srcView.getUint16(srcByte, true) << 16;
-          srcByte += 2;
-          const cEnd = Math.min(c + 4, width);
-          if (dstU32) {
-            for (let rr = r; rr < rEnd; rr++) {
-              const rowOff = rr * width;
-              for (let cc = c; cc < cEnd; cc++) dstU32[rowOff + cc] = val;
-            }
-          } else if (dstView) {
-            for (let rr = r; rr < rEnd; rr++) {
-              const rowOff = rr * width;
-              for (let cc = c; cc < cEnd; cc++)
-                dstView.setUint32((rowOff + cc) * 4, val, true);
-            }
-          }
-        }
+      if (width > 0 && height > 0) {
+        upscaleBlockMeanPreview(srcView, width, height, standalone);
       }
       outBytes.set(standaloneBytes, dstOffset);
       if (typeof b.id === "string" && width > 0 && height > 0) {
@@ -929,6 +1008,8 @@ interface ChunkAssembly {
   parts: (Uint8Array | undefined)[];
   received: number;
   totalBytes: number;
+  firstChunkAt: number;
+  firstChunkBytes: number;
 }
 
 const RECONNECT_SAFE_ACTIONS = new Set([
@@ -1112,6 +1193,8 @@ export class WebSocketTransport {
               parts: new Array<Uint8Array | undefined>(totalChunks),
               received: 0,
               totalBytes: 0,
+              firstChunkAt: performance.now(),
+              firstChunkBytes: slice.byteLength,
             };
             this.chunks.set(id, entry);
           }
@@ -1129,6 +1212,12 @@ export class WebSocketTransport {
           }
           if (entry.received === entry.total) {
             this.chunks.delete(id);
+            if (entry.total >= 2) {
+              recordChunkedThroughput(
+                entry.totalBytes - entry.firstChunkBytes,
+                performance.now() - entry.firstChunkAt,
+              );
+            }
             const merged = new Uint8Array(entry.totalBytes);
             let offset = 0;
             for (const part of entry.parts) {
@@ -1162,6 +1251,7 @@ export class WebSocketTransport {
       payload,
       cachedBuffers,
       cachedProducts,
+      progressive: shouldRequestProgressive(),
       ...(skipRawImageProvider() ? { skipRawImage: true } : {}),
     });
     return new Promise<ArrayBuffer>((resolve, reject) => {
