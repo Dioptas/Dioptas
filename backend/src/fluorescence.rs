@@ -982,7 +982,7 @@ mod tests {
             .values(&pure_img, 1, &geom, 0.98, Some(&mask), &control)
             .unwrap();
 
-        proc.restore_background("bkg".into(), shape, raw_bkg.clone());
+        proc.restore_background("bkg".into(), shape, raw_bkg.clone(), true);
         proc.scale = bg_scale;
         proc.offset = 0.0;
         let corrected = proc
