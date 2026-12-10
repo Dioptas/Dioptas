@@ -45,7 +45,7 @@
     "macOS": {
       "minimumSystemVersion": "14.0",
       "hardenedRuntime": true,
-      "bundleVersion": "0.14.0"
+      "bundleVersion": "0.15.0"
     }
   },
   "plugins": {
