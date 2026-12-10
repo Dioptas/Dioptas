@@ -1129,7 +1129,6 @@ export default function App() {
         action === "euxfel_step_run" ||
         action === "euxfel_configure" ||
         action === "euxfel_open_latest" ||
-        action === "next_image" ||
         action === "select_image_source";
       const effectivePayload =
         deferrableEuxfel && payload.defer_integration === undefined
