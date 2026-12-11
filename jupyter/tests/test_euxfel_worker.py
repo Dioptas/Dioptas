@@ -3138,6 +3138,63 @@ class TestEuxfelWorker(unittest.TestCase):
                 ew.extra_data = orig_ed
                 ew._find_proposal_dir = orig_find
 
+    def test_shared_shot_cache_isolates_shots_from_personal_browsing_and_survives_clear(self) -> None:
+        import stat
+
+        with tempfile.TemporaryDirectory() as tmp:
+            personal_dir = Path(tmp) / "personal"
+            shared_dir = Path(tmp) / "shared"
+            user1 = ew.EuxfelSession()
+            user1._disk_cache = ew._RollingDiskCache(
+                cache_dir=personal_dir, max_bytes=32 * 1024 * 1024
+            )
+            user1._shared_cache = ew._RollingDiskCache(
+                cache_dir=shared_dir, max_bytes=32 * 1024 * 1024, shared=True
+            )
+            user2 = ew.EuxfelSession()
+            user2._disk_cache = ew._RollingDiskCache(
+                cache_dir=Path(tmp) / "personal2", max_bytes=32 * 1024 * 1024
+            )
+            user2._shared_cache = ew._RollingDiskCache(
+                cache_dir=shared_dir, max_bytes=32 * 1024 * 1024, shared=True
+            )
+            try:
+                shot_arr = np.full((16, 16), 42.0, dtype=np.float32)
+                browse_arr = np.full((16, 16), 7.0, dtype=np.float32)
+
+                # Shareable shot + metadata write ONLY to shared_dir (0 bytes in personal_dir).
+                user1._disk_put_json("run_meta", ["r1000"], {"v": 1, "active_sources": []}, shareable=True)
+                user1._disk_put_array("frame", ["r1000", "shot1"], shot_arr, {"summed_pulses": 1}, shareable=True)
+                # Non-shot frame browsing writes ONLY to personal_dir (never pollutes shared_dir).
+                user1._disk_put_array("frame", ["r1000", "train5"], browse_arr, {"summed_pulses": 1}, shareable=False)
+
+                shared_files = list(shared_dir.glob("*.npz")) + list(shared_dir.glob("*.json"))
+                personal_files = list(personal_dir.glob("*.npz")) + list(personal_dir.glob("*.json"))
+                self.assertEqual(len(shared_files), 2)
+                self.assertEqual(len(personal_files), 1)
+
+                # Shared entries are group-readable/writable (0o664).
+                for f in shared_files:
+                    mode = stat.S_IMODE(os.stat(f).st_mode)
+                    self.assertTrue(mode & 0o040, f"expected group-readable mode on {f}, got {oct(mode)}")
+
+                # User 2 with an empty personal cache gets instant hits on shared shot & metadata,
+                # and does NOT see User 1's personal non-shot browsing frame.
+                self.assertIsNotNone(user2._disk_get_json("run_meta", ["r1000"], shareable=True))
+                hit = user2._disk_get_array("frame", ["r1000", "shot1"], shareable=True)
+                self.assertIsNotNone(hit)
+                self.assertEqual(float(hit[0][0, 0]), 42.0)
+                self.assertIsNone(user2._disk_get_array("frame", ["r1000", "train5"], shareable=False))
+
+                # User 1 clicking Clear Cache wipes personal_dir but leaves shared_dir intact!
+                user1.handle({"op": "clear_cache"})
+                self.assertEqual(list(personal_dir.glob("*.npz")), [])
+                self.assertEqual(len(list(shared_dir.glob("*.npz"))), 1)
+                self.assertIsNotNone(user2._disk_get_array("frame", ["r1000", "shot1"], shareable=True))
+            finally:
+                user1.cleanup()
+                user2.cleanup()
+
 
 if __name__ == "__main__":
     unittest.main()
