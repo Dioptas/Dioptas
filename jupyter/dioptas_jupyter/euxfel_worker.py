@@ -188,6 +188,9 @@ _CACHE_MAX_BYTES = _env_int("DIOPTAS_EUXFEL_CACHE_MB", 1024, 64, 16384) * 1024 *
 _DISK_CACHE_MAX_BYTES = (
     _env_int("DIOPTAS_EUXFEL_DISK_CACHE_MB", 4096, 0, 65536) * 1024 * 1024
 )
+_SHARED_DISK_CACHE_MAX_BYTES = (
+    _env_int("DIOPTAS_EUXFEL_SHARED_CACHE_MB", 16384, 0, 131072) * 1024 * 1024
+)
 
 
 class _LazyRunCollection:
@@ -333,9 +336,15 @@ class _RollingDiskCache:
         self,
         cache_dir: Path | None = None,
         max_bytes: int | None = None,
+        *,
+        shared: bool = False,
     ) -> None:
+        self.shared = bool(shared)
+        default_max = (
+            _SHARED_DISK_CACHE_MAX_BYTES if self.shared else _DISK_CACHE_MAX_BYTES
+        )
         self.max_bytes = (
-            _DISK_CACHE_MAX_BYTES if max_bytes is None else max(0, int(max_bytes))
+            default_max if max_bytes is None else max(0, int(max_bytes))
         )
         self.dir: Path | None = None
         self.kind: str | None = None
@@ -351,6 +360,15 @@ class _RollingDiskCache:
             return
         if os.environ.get("DIOPTAS_EUXFEL_DISK_CACHE") == "0":
             self.max_bytes = 0
+            return
+        if self.shared:
+            explicit_shared = os.environ.get("DIOPTAS_EUXFEL_SHARED_CACHE_DIR", "").strip()
+            if explicit_shared:
+                p = Path(explicit_shared)
+                self.dir = p
+                self.kind = self._classify_kind(p)
+            else:
+                self.max_bytes = 0
             return
         explicit = os.environ.get("DIOPTAS_EUXFEL_DISK_CACHE_DIR")
         if explicit:
@@ -408,6 +426,23 @@ class _RollingDiskCache:
         if self.dir is None or self.max_bytes <= 0:
             return None
         try:
+            if self.shared:
+                try:
+                    self.dir.mkdir(mode=0o2775, parents=True, exist_ok=True)
+                except OSError:
+                    if not self.dir.exists():
+                        return None
+                st = os.lstat(self.dir)
+                if not stat.S_ISDIR(st.st_mode) or stat.S_ISLNK(st.st_mode):
+                    return None
+                if not os.access(self.dir, os.R_OK | os.X_OK):
+                    return None
+                if hasattr(os, "getuid") and st.st_uid == os.getuid():
+                    try:
+                        os.chmod(self.dir, 0o2775)
+                    except OSError:
+                        pass
+                return self.dir
             self.dir.mkdir(mode=0o700, parents=True, exist_ok=True)
             st = os.lstat(self.dir)
             if not stat.S_ISDIR(st.st_mode) or stat.S_ISLNK(st.st_mode):
@@ -456,13 +491,18 @@ class _RollingDiskCache:
                 pass
             raise
 
-    @staticmethod
-    def _create_private_tmp(base: Path, ext: str) -> tuple[Path, int]:
+    def _create_private_tmp(self, base: Path, ext: str) -> tuple[Path, int]:
         flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+        mode = 0o664 if self.shared else 0o600
         for _ in range(4):
             tmp = base / f".tmp_{os.getpid()}_{time.monotonic_ns()}_{secrets.token_hex(6)}{ext}"
             try:
-                fd = os.open(tmp, flags, 0o600)
+                fd = os.open(tmp, flags, mode)
+                if self.shared:
+                    try:
+                        os.fchmod(fd, 0o664)
+                    except OSError:
+                        pass
                 return tmp, fd
             except FileExistsError:
                 continue
@@ -505,16 +545,16 @@ class _RollingDiskCache:
                 pass
             return None
 
-    def put_json(self, kind: str, key_parts: Any, payload: dict[str, Any]) -> None:
+    def put_json(self, kind: str, key_parts: Any, payload: dict[str, Any]) -> bool:
         base = self._ensure_dir()
         if base is None:
-            return
+            return False
         try:
             raw = json.dumps(payload, separators=(",", ":")).encode("utf-8")
         except Exception:
-            return
+            return False
         if not raw or len(raw) > _DISK_CACHE_MAX_JSON_BYTES or len(raw) > self.max_bytes:
-            return
+            return False
         target = self._entry_path(base, kind, key_parts, ext=".json")
         tmp: Path | None = None
         try:
@@ -524,12 +564,14 @@ class _RollingDiskCache:
             os.replace(tmp, target)
             tmp = None
             self._maybe_prune(base, len(raw), target)
+            return True
         except Exception:
             if tmp is not None:
                 try:
                     tmp.unlink(missing_ok=True)
                 except OSError:
                     pass
+            return False
 
     def get_array(
         self, kind: str, key_parts: Any
@@ -564,13 +606,13 @@ class _RollingDiskCache:
 
     def put_array(
         self, kind: str, key_parts: Any, arr: np.ndarray, meta: dict[str, Any]
-    ) -> None:
+    ) -> bool:
         base = self._ensure_dir()
         if base is None:
-            return
+            return False
         max_single = min(self.max_bytes // 4, 256 * 1024 * 1024)
         if arr.nbytes <= 0 or arr.nbytes > max_single:
-            return
+            return False
         target = self._entry_path(base, kind, key_parts, ext=".npz")
         tmp: Path | None = None
         try:
@@ -585,12 +627,14 @@ class _RollingDiskCache:
             os.replace(tmp, target)
             tmp = None
             self._maybe_prune(base, written, target)
+            return True
         except Exception:
             if tmp is not None:
                 try:
                     tmp.unlink(missing_ok=True)
                 except OSError:
                     pass
+            return False
 
     def _prune(self, base: Path, *, keep_path: Path | None = None) -> None:
         try:
@@ -2111,6 +2155,12 @@ class EuxfelSession:
         self._run_cache_max: int = _RUN_CACHE_MAX
         self._cache_max_bytes: int = _CACHE_MAX_BYTES
         self._disk_cache: _RollingDiskCache = _RollingDiskCache()
+        shared_disk = _RollingDiskCache(shared=True)
+        self._shared_cache: _RollingDiskCache | None = (
+            shared_disk
+            if shared_disk.dir is not None and shared_disk.max_bytes > 0
+            else None
+        )
         self._last_cache_hit: bool = False
         self._transient_pins: dict[int, int] = {}
         self._sibling_runs_cache: tuple[tuple[str, str], tuple[float, ...], float, list[dict[str, Any]]] | None = None
@@ -2569,9 +2619,10 @@ class EuxfelSession:
         if lazy_loader is not None and run_dirs:
             cur_snap = _combined_run_snapshot(run_dirs)
             if cur_snap is not None:
-                disk_meta = self._disk_cache.get_json(
+                disk_meta = self._disk_get_json(
                     "run_meta",
                     [list(key), self._canonical_run_dirs(run_dirs), list(cur_snap)],
+                    shareable=True,
                 )
                 if (
                     isinstance(disk_meta, dict)
@@ -2608,7 +2659,7 @@ class EuxfelSession:
         self._run_cache[entry.key] = entry
         self._run_cache.move_to_end(entry.key)
         if entry.snapshot is not None and not entry.persisted_meta:
-            self._disk_cache.put_json(
+            self._disk_put_json(
                 "run_meta",
                 [
                     list(entry.key),
@@ -2622,6 +2673,7 @@ class EuxfelSession:
                     "pp_priority": entry.pp_priority,
                     "pp_other": entry.pp_other,
                 },
+                shareable=True,
             )
             entry.persisted_meta = True
         pinned.add(id(entry.run_obj))
@@ -2694,6 +2746,53 @@ class EuxfelSession:
                     total -= int(arr.nbytes)
                 if total <= self._cache_max_bytes:
                     return
+
+    def _disk_get_json(
+        self, kind: str, key_parts: Any, *, shareable: bool = False
+    ) -> dict[str, Any] | None:
+        hit = self._disk_cache.get_json(kind, key_parts)
+        if hit is not None:
+            return hit
+        if shareable and self._shared_cache is not None:
+            return self._shared_cache.get_json(kind, key_parts)
+        return None
+
+    def _disk_put_json(
+        self,
+        kind: str,
+        key_parts: Any,
+        payload: dict[str, Any],
+        *,
+        shareable: bool = False,
+    ) -> None:
+        if shareable and self._shared_cache is not None:
+            if self._shared_cache.put_json(kind, key_parts, payload):
+                return
+        self._disk_cache.put_json(kind, key_parts, payload)
+
+    def _disk_get_array(
+        self, kind: str, key_parts: Any, *, shareable: bool = False
+    ) -> tuple[np.ndarray, dict[str, Any]] | None:
+        hit = self._disk_cache.get_array(kind, key_parts)
+        if hit is not None:
+            return hit
+        if shareable and self._shared_cache is not None:
+            return self._shared_cache.get_array(kind, key_parts)
+        return None
+
+    def _disk_put_array(
+        self,
+        kind: str,
+        key_parts: Any,
+        arr: np.ndarray,
+        meta: dict[str, Any],
+        *,
+        shareable: bool = False,
+    ) -> None:
+        if shareable and self._shared_cache is not None:
+            if self._shared_cache.put_array(kind, key_parts, arr, meta):
+                return
+        self._disk_cache.put_array(kind, key_parts, arr, meta)
 
     def _disk_cache_scope(self) -> list[Any] | None:
         entry = self._active_run_entry
@@ -3280,7 +3379,7 @@ class EuxfelSession:
             [disk_scope, list(idx_cache_key)] if disk_scope is not None else None
         )
         if disk_idx_key is not None:
-            disk_idx = self._disk_cache.get_json("frame_idx", disk_idx_key)
+            disk_idx = self._disk_get_json("frame_idx", disk_idx_key, shareable=True)
             if (
                 isinstance(disk_idx, dict)
                 and disk_idx.get("v") == 1
@@ -3450,7 +3549,7 @@ class EuxfelSession:
             dict(self.shot_checks_by_tid),
         )
         if disk_idx_key is not None:
-            self._disk_cache.put_json(
+            self._disk_put_json(
                 "frame_idx",
                 disk_idx_key,
                 {
@@ -3462,6 +3561,7 @@ class EuxfelSession:
                         str(k): v for k, v in self.shot_checks_by_tid.items()
                     },
                 },
+                shareable=True,
             )
 
     def _subsample_2d(self, arr: np.ndarray) -> np.ndarray | None:
@@ -3888,7 +3988,7 @@ class EuxfelSession:
             else None
         )
         if disk_key is not None:
-            disk_hit = self._disk_cache.get_array("dark", disk_key)
+            disk_hit = self._disk_get_array("dark", disk_key, shareable=True)
             if disk_hit is not None:
                 try:
                     arr_d, meta_d = disk_hit
@@ -4052,8 +4152,12 @@ class EuxfelSession:
             del self._dark_cache[oldest]
         self._dark_cache[cache_key] = result
         if disk_key is not None:
-            self._disk_cache.put_array(
-                "dark", disk_key, dark2d, {"used": used, "basis": basis}
+            self._disk_put_array(
+                "dark",
+                disk_key,
+                dark2d,
+                {"used": used, "basis": basis},
+                shareable=True,
             )
         self._enforce_cache_budgets()
         return result
@@ -4225,7 +4329,7 @@ class EuxfelSession:
             else None
         )
         if disk_key is not None:
-            disk_hit = self._disk_cache.get_array("avg", disk_key)
+            disk_hit = self._disk_get_array("avg", disk_key, shareable=True)
             if disk_hit is not None:
                 try:
                     arr_a, meta_a = disk_hit
@@ -4367,7 +4471,7 @@ class EuxfelSession:
             del self._average_cache[oldest]
         self._average_cache[cache_key] = result
         if disk_key is not None:
-            self._disk_cache.put_array(
+            self._disk_put_array(
                 "avg",
                 disk_key,
                 avg2d,
@@ -4377,6 +4481,7 @@ class EuxfelSession:
                     "dark_scale": dark_scale,
                     "contributing_tids": sorted(contributing_tids),
                 },
+                shareable=True,
             )
         self._enforce_cache_budgets()
         return result
@@ -4427,8 +4532,11 @@ class EuxfelSession:
                     if disk_scope is not None
                     else None
                 )
+                is_shot_frame = shot_num is not None
                 disk_hit = (
-                    self._disk_cache.get_array("frame", disk_frame_key)
+                    self._disk_get_array(
+                        "frame", disk_frame_key, shareable=is_shot_frame
+                    )
                     if disk_frame_key is not None
                     else None
                 )
@@ -4493,11 +4601,12 @@ class EuxfelSession:
                         del self._frame_cache[oldest]
                     self._frame_cache[frame_key] = (owned_frame, summed_pulses)
                     if disk_frame_key is not None:
-                        self._disk_cache.put_array(
+                        self._disk_put_array(
                             "frame",
                             disk_frame_key,
                             owned_frame,
                             {"summed_pulses": summed_pulses},
+                            shareable=is_shot_frame,
                         )
                     self._enforce_cache_budgets()
                     frame2d = owned_frame
