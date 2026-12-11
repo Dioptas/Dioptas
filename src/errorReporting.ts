@@ -34,6 +34,7 @@ const quiet = new Set([
   "integration_phase_guides",
   "validation_position",
   "integration_autoprocess_poll",
+  "live_stream_poll",
   "euxfel_poll_latest",
   "integration_glassure_patterns",
   "batch_glassure_profiles",

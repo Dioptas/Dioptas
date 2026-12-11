@@ -53,7 +53,11 @@ export function responseState(
   result: Response,
 ): State | null {
   const next = result.state;
-  if (!next) return previous;
+  if (!next) {
+    if (previous && result.liveStream)
+      return { ...previous, liveStream: result.liveStream };
+    return previous;
+  }
   if (!previous || !result.patternOnly) return next;
   // A pattern-only reply carries current undo state but must not replace
   // detector inputs/drafts or reconstruct the existing plot geometry.

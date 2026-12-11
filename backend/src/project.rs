@@ -245,6 +245,7 @@ impl Session {
             }
             "new_project" => {
                 check_keys(args, &["defer_integration"])?;
+                self.live_stream.disconnect(true);
                 let mut fresh = Session::new(self.root.clone());
                 fresh.revision = self.revision;
                 std::mem::swap(&mut self.project, &mut fresh.project);

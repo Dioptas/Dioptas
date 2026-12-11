@@ -157,9 +157,7 @@ export interface EuxfelOpenRequest {
 }
 
 export type WebChooserResult =
-  | string[]
-  | { euxfelRun: EuxfelOpenRequest }
-  | null;
+  string[] | { euxfelRun: EuxfelOpenRequest } | null;
 
 export interface WebFileFilter {
   label: string;
@@ -236,10 +234,7 @@ function publishEuxfelState(next: EuxfelRunState | null) {
   ) {
     let preserved = currentEuxfelState.siblingRuns!;
     const activeRun = effective.run;
-    if (
-      activeRun != null &&
-      !preserved.some((r) => r.run === activeRun)
-    ) {
+    if (activeRun != null && !preserved.some((r) => r.run === activeRun)) {
       preserved = [
         ...preserved,
         {
@@ -279,7 +274,9 @@ type EuxfelExecutor = (
 
 let skipRawImageProvider: () => boolean = () => false;
 
-export function setSkipRawImageProvider(provider: (() => boolean) | null): void {
+export function setSkipRawImageProvider(
+  provider: (() => boolean) | null,
+): void {
   skipRawImageProvider = provider ?? (() => false);
 }
 
@@ -639,7 +636,8 @@ function registerProgressiveBuffer(
   recordProgressiveVersion(id, version);
   while (
     progressiveBuffers.size > PROGRESSIVE_MAX_ENTRIES ||
-    (progressiveTotalBytes > PROGRESSIVE_MAX_BYTES && progressiveBuffers.size > 1)
+    (progressiveTotalBytes > PROGRESSIVE_MAX_BYTES &&
+      progressiveBuffers.size > 1)
   ) {
     const oldest = progressiveBuffers.keys().next().value;
     if (oldest === undefined) break;
@@ -786,8 +784,7 @@ export function upscaleBlockMeanPreview(
       if (Number.isFinite(v00 + v01 + v10 + v11)) {
         const wx = wxArr[c];
         const invWx = 1 - wx;
-        val =
-          (v00 * invWx + v01 * wx) * invWy + (v10 * invWx + v11 * wx) * wy;
+        val = (v00 * invWx + v01 * wx) * invWy + (v10 * invWx + v11 * wx) * wy;
       } else {
         val = previewF32[nearestPRow + Math.min(maxX, c >> 1)];
       }
@@ -844,12 +841,7 @@ function expandBf16Packet(packet: ArrayBuffer): ArrayBuffer {
 
   const newBuffers = buffers.map((b) => {
     if (b.wireEncoding === "bf16-p2m") {
-      const {
-        wireEncoding: _dropped,
-        width: _w,
-        height: _h,
-        ...rest
-      } = b;
+      const { wireEncoding: _dropped, width: _w, height: _h, ...rest } = b;
       return {
         ...rest,
         length: Number(b.width ?? 0) * Number(b.height ?? 0) * 4,
@@ -957,9 +949,7 @@ async function decodeWireBody(
   return expandBf16Packet(decoded);
 }
 
-type ChooserHandler = (
-  request: WebChooserRequest,
-) => Promise<WebChooserResult>;
+type ChooserHandler = (request: WebChooserRequest) => Promise<WebChooserResult>;
 
 let chooserHandler: ChooserHandler | null = null;
 
@@ -1027,6 +1017,7 @@ const RECONNECT_SAFE_ACTIONS = new Set([
   "integration_phase_guides",
   "validation_position",
   "integration_autoprocess_poll",
+  "live_stream_poll",
   "euxfel_poll_latest",
   "integration_glassure_patterns",
   "batch_glassure_profiles",

@@ -1,0 +1,152 @@
+.live-stream-dialog {
+  width: min(520px, calc(100vw - 32px));
+}
+
+.live-stream-form {
+  display: grid;
+  gap: 12px;
+}
+
+.live-stream-field {
+  display: grid;
+  gap: 5px;
+  min-width: 0;
+}
+
+.live-stream-field > span {
+  font-size: var(--text-small);
+  color: var(--ui-muted);
+}
+
+.live-stream-endpoint-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: 6px;
+  align-items: center;
+}
+
+.live-stream-grid-2 {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+}
+
+.live-stream-note {
+  margin: 0;
+  font-size: var(--text-small);
+  color: var(--ui-muted);
+  line-height: 1.4;
+}
+
+.live-stream-config-map {
+  display: grid;
+  gap: 6px;
+  padding-top: 8px;
+  border-top: 1px solid var(--border);
+}
+
+.live-stream-config-map-title {
+  font-size: var(--text-small);
+  color: var(--ui-muted);
+}
+
+.live-stream-config-row {
+  display: grid;
+  grid-template-columns: minmax(0, 140px) minmax(0, 1fr);
+  align-items: center;
+  gap: 8px;
+}
+
+.live-stream-config-label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: var(--text-small);
+}
+
+.live-stream-dialog-actions {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 8px;
+  padding-top: 4px;
+}
+
+/* Inline status/control strip inside Integration -> Image controls */
+.live-stream-strip {
+  display: grid;
+  gap: 6px;
+  padding: 7px 9px;
+  border-radius: 5px;
+  border: 1px solid var(--border);
+  background: rgba(255, 255, 255, 0.025);
+}
+
+.live-stream-strip-top {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px 10px;
+  min-width: 0;
+}
+
+.live-stream-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.live-stream-dot {
+  display: inline-block;
+  width: 7px;
+  height: 7px;
+  border-radius: 999px;
+  background: var(--muted);
+  flex: 0 0 auto;
+}
+
+.live-stream-dot-live {
+  background: #4cc38a;
+}
+
+.live-stream-dot-paused {
+  background: var(--accent);
+}
+
+.live-stream-dot-connecting,
+.live-stream-dot-reconnecting {
+  background: #e5a93b;
+}
+
+.live-stream-dot-buffered,
+.live-stream-dot-disconnected {
+  background: var(--muted);
+}
+
+.live-stream-metrics {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px 10px;
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+  margin-left: auto;
+}
+
+.live-stream-strip-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.live-stream-strip-endpoint {
+  color: var(--muted);
+  font-size: var(--text-small);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  margin-right: auto;
+}

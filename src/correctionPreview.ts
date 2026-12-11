@@ -56,6 +56,7 @@ export function retainsCorrectionPreview(command: string) {
     "integration_phase_guides",
     "integration_diagnostics",
     "integration_autoprocess_poll",
+    "live_stream_poll",
     "save_project",
     "save_combined_pattern",
     "batch_snapshot",

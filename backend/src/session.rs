@@ -277,6 +277,7 @@ pub struct Session {
     prepared: Option<crate::integration::Prepared>,
     external_frame_cache: std::collections::VecDeque<ExternalFrameCacheEntry>,
     last_external_file_hash: Option<(u64, [u8; 32])>,
+    pub(super) live_stream: crate::live_stream::LiveStreamManager,
 }
 #[derive(Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 struct MaskSnapshot {
@@ -285,6 +286,15 @@ struct MaskSnapshot {
     user: Arc<Vec<u8>>,
     plugins: Vec<PluginState>,
 }
+struct LivePlaneContext<'a> {
+    endpoint: &'a str,
+    train: &'a crate::live_stream::BufferedTrain,
+    source_key: &'a str,
+    plane: &'a crate::live_stream::BufferedPlane,
+    buffer_index: usize,
+    buffer_count: usize,
+}
+
 impl Session {
     pub fn new(root: PathBuf) -> Self {
         Self {
@@ -357,7 +367,158 @@ impl Session {
             prepared: None,
             external_frame_cache: std::collections::VecDeque::new(),
             last_external_file_hash: None,
+            live_stream: Default::default(),
         }
+    }
+    fn apply_live_plane_to_current_config(
+        &mut self,
+        ctx: LivePlaneContext<'_>,
+        sources: Vec<crate::hdf5_sources::Source>,
+        defer: bool,
+    ) -> Result<bool, String> {
+        let LivePlaneContext {
+            endpoint,
+            train,
+            source_key,
+            plane,
+            buffer_index,
+            buffer_count,
+        } = ctx;
+        if self.settings.calibrated
+            && self
+                .image
+                .as_ref()
+                .is_some_and(|old| old.source_shape != plane.shape)
+        {
+            let old_shape = self.image.as_ref().unwrap().source_shape;
+            self.live_stream.pause_with_error(format!(
+                "Live stream dimensions changed ({}x{} -> {}x{}). Paused to protect calibration.",
+                old_shape[0], old_shape[1], plane.shape[0], plane.shape[1]
+            ));
+            return Ok(false);
+        }
+        let coordinates_changed = self
+            .image
+            .as_ref()
+            .is_some_and(|old| old.source_shape != plane.shape);
+        if !self.settings.calibrated && coordinates_changed {
+            self.reset_image_coordinates(plane.shape);
+        }
+        let host = endpoint
+            .trim()
+            .strip_prefix("tcp://")
+            .unwrap_or(endpoint.trim())
+            .trim_end_matches('/');
+        let train_label = train
+            .train_id
+            .map(|tid| format!("train_{tid}"))
+            .unwrap_or_else(|| format!("seq_{}", train.seq));
+        let display_path = PathBuf::from(format!("zmq://{host}/{train_label}"));
+        let file_info = format!(
+            "Live ZeroMQ stream\nEndpoint: {endpoint}\nSource: {source_key}\nTrain ID: {}\nShape: {} × {} px · {} (pulses: {})",
+            train
+                .train_id
+                .map(|t| t.to_string())
+                .unwrap_or_else(|| "n/a".into()),
+            plane.shape[1],
+            plane.shape[0],
+            plane.dtype,
+            plane.pulses
+        );
+        let candidate = Image::from_in_memory(
+            display_path,
+            plane.shape,
+            (*plane.data).clone(),
+            plane.dtype.clone(),
+            buffer_index,
+            buffer_count,
+            source_key,
+            sources,
+            file_info,
+        )?;
+        self.assign_image_detector(&candidate)?;
+        self.publish_image(candidate)?;
+        self.calculate(defer)?;
+        Ok(true)
+    }
+
+    pub(super) fn apply_live_train(
+        &mut self,
+        train: &crate::live_stream::BufferedTrain,
+        buffer_index: usize,
+        buffer_count: usize,
+        defer: bool,
+    ) -> Result<bool, String> {
+        let (endpoint, selected_source, config_sources) = self.live_stream.metadata_snapshot();
+        if train.planes.is_empty() {
+            return Ok(false);
+        }
+        let sources: Vec<crate::hdf5_sources::Source> = train
+            .planes
+            .iter()
+            .map(|(key, plane)| crate::hdf5_sources::Source {
+                dataset: key.clone(),
+                frames: Some(buffer_count),
+                shape: Some(plane.shape),
+                needs_bindings: false,
+            })
+            .collect();
+
+        let original_selected = self.project.selected;
+        for (&cfg_idx, src_key) in &config_sources {
+            if cfg_idx == original_selected || cfg_idx >= self.project.configurations.len() {
+                continue;
+            }
+            let Some(plane) = train.planes.get(src_key) else {
+                continue;
+            };
+            self.select_configuration(cfg_idx)?;
+            let companion_res = self.apply_live_plane_to_current_config(
+                LivePlaneContext {
+                    endpoint: &endpoint,
+                    train,
+                    source_key: src_key,
+                    plane,
+                    buffer_index,
+                    buffer_count,
+                },
+                sources.clone(),
+                true,
+            );
+            let restore = self.select_configuration(original_selected);
+            companion_res?;
+            restore?;
+        }
+
+        let active_key = config_sources
+            .get(&original_selected)
+            .filter(|k| train.planes.contains_key(k.as_str()))
+            .cloned()
+            .or_else(|| {
+                selected_source
+                    .as_deref()
+                    .filter(|k| train.planes.contains_key(*k))
+                    .map(str::to_owned)
+            })
+            .or_else(|| train.planes.keys().next().cloned())
+            .ok_or("Incoming train does not contain any 2D detector planes.")?;
+        let active_plane = &train.planes[&active_key];
+        let applied = self.apply_live_plane_to_current_config(
+            LivePlaneContext {
+                endpoint: &endpoint,
+                train,
+                source_key: &active_key,
+                plane: active_plane,
+                buffer_index,
+                buffer_count,
+            },
+            sources,
+            defer,
+        )?;
+        if applied {
+            self.live_stream.mark_applied(train.seq);
+        }
+        Ok(applied)
     }
     fn store_external_frame_cache(&mut self, fh: [u8; 32]) {
         if let (Some(img), Some(img_raster)) = (self.image.clone(), self.image_raster.clone()) {
@@ -833,6 +994,18 @@ impl Session {
                 check_keys(args, &["dataset", "defer_integration"])?;
                 let dataset = args["dataset"].as_str().ok_or("Choose an image source.")?;
                 let image = self.image.as_ref().ok_or("Open an image first.")?;
+                if image.options.get("live_stream") == Some(&json!(true)) {
+                    let Some((train, idx, count)) =
+                        self.live_stream.select_source(dataset.to_owned())
+                    else {
+                        return Err("Live stream buffer is empty.".into());
+                    };
+                    if self.apply_live_train(&train, idx, count, defer)? {
+                        self.revision += 1;
+                        return Ok(self.snapshot(true));
+                    }
+                    return Ok(self.snapshot(false));
+                }
                 if !(dataset.is_empty() && image.automatic_source)
                     && !image.sources.iter().any(|s| s.dataset == dataset)
                 {
@@ -859,11 +1032,17 @@ impl Session {
                 return self.dispatch("open_image", &options);
             }
             "open_image" => {
+                if self.live_stream.is_following() {
+                    self.live_stream.pause();
+                }
                 if let Some(reply) = self.open_image_model(args, defer)? {
                     return Ok(reply);
                 }
             }
             "open_external_frame" => {
+                if self.live_stream.is_following() {
+                    self.live_stream.pause();
+                }
                 check_keys(
                     args,
                     &[
@@ -2035,6 +2214,204 @@ impl Session {
                     json!({"ok": true, "customCommands": [], "customCommandRuns": {}}),
                 ));
             }
+            "live_stream_connect" => {
+                check_keys(
+                    args,
+                    &[
+                        "endpoint",
+                        "protocol",
+                        "socket_type",
+                        "topic",
+                        "pulse_mode",
+                        "max_frames",
+                        "max_memory_mb",
+                        "selected_source",
+                        "config_sources",
+                        "defer_integration",
+                    ],
+                )?;
+                let endpoint = args["endpoint"]
+                    .as_str()
+                    .filter(|s| !s.trim().is_empty())
+                    .ok_or("Enter a ZeroMQ endpoint (for example tcp://host:4545).")?
+                    .to_owned();
+                let protocol = crate::live_stream::StreamProtocol::parse(
+                    args["protocol"].as_str().unwrap_or("karabo_bridge"),
+                )?;
+                let socket_type = crate::live_stream::SocketKind::parse(
+                    args["socket_type"].as_str().unwrap_or("REQ"),
+                )?;
+                let topic = args["topic"].as_str().unwrap_or("").to_owned();
+                let pulse_mode = crate::live_stream::PulseReduction::parse(
+                    args["pulse_mode"].as_str().unwrap_or("first"),
+                )?;
+                let max_frames = args
+                    .get("max_frames")
+                    .and_then(|v| v.as_u64())
+                    .map(|v| v as usize)
+                    .unwrap_or(50);
+                let max_memory_mb = args
+                    .get("max_memory_mb")
+                    .and_then(|v| v.as_u64())
+                    .map(|v| v as usize)
+                    .unwrap_or(512);
+                let selected_source = args
+                    .get("selected_source")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned);
+                let mut config_sources = std::collections::BTreeMap::new();
+                if let Some(map) = args.get("config_sources").and_then(|v| v.as_object()) {
+                    for (k, v) in map {
+                        if let (Ok(idx), Some(src)) = (k.parse::<usize>(), v.as_str()) {
+                            let s = src.trim();
+                            if !s.is_empty() {
+                                config_sources.insert(idx, s.to_owned());
+                            }
+                        }
+                    }
+                }
+                self.live_stream
+                    .connect(crate::live_stream::LiveStreamConnectOptions {
+                        endpoint,
+                        protocol,
+                        socket_type,
+                        topic,
+                        pulse_mode,
+                        max_frames,
+                        max_memory_mb,
+                        selected_source,
+                        config_sources,
+                    })?;
+                self.revision += 1;
+                return Ok(self.snapshot(false));
+            }
+            "live_stream_disconnect" => {
+                check_keys(args, &["clear_buffer", "defer_integration"])?;
+                let clear = args["clear_buffer"].as_bool().unwrap_or(false);
+                self.live_stream.disconnect(clear);
+                self.revision += 1;
+                return Ok(self.snapshot(false));
+            }
+            "live_stream_control" => {
+                check_keys(
+                    args,
+                    &[
+                        "operation",
+                        "source",
+                        "frame",
+                        "direction",
+                        "step",
+                        "configuration_index",
+                        "pulse_mode",
+                        "defer_integration",
+                    ],
+                )?;
+                let op = args["operation"]
+                    .as_str()
+                    .ok_or("live_stream_control requires operation.")?;
+                match op {
+                    "pause" => {
+                        self.live_stream.pause();
+                        self.revision += 1;
+                        return Ok(self.snapshot(false));
+                    }
+                    "resume" => {
+                        self.live_stream.resume();
+                        if let Some((train, idx, count)) =
+                            self.live_stream.take_latest_for_poll(true)
+                            && self.apply_live_train(&train, idx, count, defer)?
+                        {
+                            self.revision += 1;
+                            return Ok(self.snapshot(true));
+                        }
+                        self.revision += 1;
+                        return Ok(self.snapshot(false));
+                    }
+                    "clear_buffer" => {
+                        self.live_stream.clear_buffer();
+                        self.revision += 1;
+                        return Ok(self.snapshot(false));
+                    }
+                    "select_source" => {
+                        let source = args["source"]
+                            .as_str()
+                            .ok_or("select_source requires a source string.")?
+                            .to_owned();
+                        if let Some((train, idx, count)) = self.live_stream.select_source(source)
+                            && self.apply_live_train(&train, idx, count, defer)?
+                        {
+                            self.revision += 1;
+                            return Ok(self.snapshot(true));
+                        }
+                        self.revision += 1;
+                        return Ok(self.snapshot(false));
+                    }
+                    "select_frame" => {
+                        let frame = integer(&args["frame"], "Frame", 1, 100_000)?;
+                        let (train, idx, count) = self.live_stream.select_buffer_frame(frame)?;
+                        if self.apply_live_train(&train, idx, count, defer)? {
+                            self.revision += 1;
+                            return Ok(self.snapshot(true));
+                        }
+                        self.revision += 1;
+                        return Ok(self.snapshot(false));
+                    }
+                    "step_frame" => {
+                        let direction = args["direction"]
+                            .as_i64()
+                            .filter(|&d| d == -1 || d == 1)
+                            .ok_or("step_frame direction must be -1 or 1.")?;
+                        let step = args
+                            .get("step")
+                            .map(|v| integer(v, "Frame step", 1, 100_000))
+                            .transpose()?
+                            .unwrap_or(1);
+                        let (train, idx, count) =
+                            self.live_stream.step_buffer_frame(direction, step)?;
+                        if self.apply_live_train(&train, idx, count, defer)? {
+                            self.revision += 1;
+                            return Ok(self.snapshot(true));
+                        }
+                        self.revision += 1;
+                        return Ok(self.snapshot(false));
+                    }
+                    "set_config_source" => {
+                        let cfg_idx = integer(
+                            &args["configuration_index"],
+                            "Configuration",
+                            0,
+                            self.project.configurations.len().saturating_sub(1),
+                        )?;
+                        let source = args
+                            .get("source")
+                            .and_then(|v| v.as_str())
+                            .map(str::to_owned);
+                        self.live_stream.set_config_source(cfg_idx, source);
+                        self.revision += 1;
+                        return Ok(self.snapshot(false));
+                    }
+                    other => {
+                        return Err(format!(
+                            "Unsupported live_stream_control operation '{other}'."
+                        ));
+                    }
+                }
+            }
+            "live_stream_poll" => {
+                if let Some((train, idx, count)) = self.live_stream.take_latest_for_poll(false)
+                    && self.apply_live_train(&train, idx, count, defer)?
+                {
+                    self.revision += 1;
+                    return Ok(self.snapshot(true));
+                }
+                return Ok(Reply::metadata(json!({
+                    "ok": true,
+                    "unchanged": true,
+                    "liveStream": self.live_stream.snapshot_json(),
+                })));
+            }
             _ => {
                 return Err(format!(
                     "Command {action} is not migrated to the Rust backend yet. No Python fallback was used."
@@ -2295,9 +2672,9 @@ impl Session {
     fn publish_image(&mut self, mut image: Image) -> Result<(), String> {
         image.orient(&self.settings.transformations, &self.control)?;
         self.integration_history = Default::default();
-        // Opening a reference image must not redirect an active acquisition
-        // watcher. Folder selection is the explicit boundary for changing it.
-        if !self.files.auto_process {
+        // Opening a reference image or live ZMQ stream must not redirect an
+        // active acquisition watcher or local input folder.
+        if !self.files.auto_process && image.options.get("live_stream") != Some(&json!(true)) {
             self.files.image_directory = image
                 .path
                 .parent()
@@ -3014,6 +3391,7 @@ impl Session {
         result["state"]["integration"]["fileIteration"] = json!(self.files.image_mode);
         result["state"]["integration"]["autoProcess"] = json!(self.files.auto_process);
         result["state"]["integration"]["autoProcessError"] = json!(self.files.auto_error);
+        result["state"]["liveStream"] = self.live_stream.snapshot_json();
         result["state"]["integration"]["fileInfo"] = json!(
             self.image
                 .as_ref()
@@ -3307,5 +3685,111 @@ mod external_frame_cache_tests {
             Some(r1_buf_id.as_str())
         );
         assert_eq!(session.external_frame_cache.len(), 2);
+    }
+
+    #[test]
+    fn live_stream_poll_navigation_source_switch_and_dimension_guard() {
+        let mut session = Session::new(std::env::temp_dir());
+        let make_train = |v1: f32, v2: f32, shape1: [usize; 2]| {
+            let mut m = std::collections::BTreeMap::new();
+            m.insert(
+                "CAM/1::pixels".to_owned(),
+                crate::live_stream::BufferedPlane {
+                    shape: shape1,
+                    dtype: "F32".into(),
+                    data: Arc::new(vec![v1; shape1[0] * shape1[1]]),
+                    pulses: 1,
+                },
+            );
+            m.insert(
+                "CAM/2::adc".to_owned(),
+                crate::live_stream::BufferedPlane {
+                    shape: [6, 6],
+                    dtype: "F32".into(),
+                    data: Arc::new(vec![v2; 36]),
+                    pulses: 1,
+                },
+            );
+            m
+        };
+
+        session
+            .live_stream
+            .push_test_train(Some(5001), make_train(10.0, 20.0, [4, 4]));
+        session
+            .live_stream
+            .push_test_train(Some(5002), make_train(30.0, 40.0, [4, 4]));
+
+        // Poll applies the latest train (5002) and exposes all sources + buffer frame metadata.
+        let p1 = session.invoke(&Request {
+            id: 1,
+            action: "live_stream_poll".into(),
+            payload: json!({}),
+            cached_buffers: vec![],
+        });
+        assert_eq!(p1.result["ok"], true);
+        assert!(p1.result.get("unchanged").is_none());
+        assert_eq!(p1.result["state"]["liveStream"]["trainId"], 5002);
+        assert_eq!(p1.result["state"]["liveStream"]["bufferCount"], 2);
+        assert_eq!(p1.result["state"]["liveStream"]["bufferIndex"], 2);
+        assert_eq!(p1.result["state"]["integration"]["frame"], 2);
+        assert_eq!(p1.result["state"]["integration"]["frames"], 2);
+
+        // Second poll with no new train returns fast `unchanged: true`.
+        let p2 = session.invoke(&Request {
+            id: 2,
+            action: "live_stream_poll".into(),
+            payload: json!({}),
+            cached_buffers: vec![],
+        });
+        assert_eq!(p2.result["unchanged"], true);
+
+        // Existing IntegrationFrameNavigator (`integration_navigation`) steps backward in buffer and auto-pauses.
+        let back = session.invoke(&Request {
+            id: 3,
+            action: "integration_navigation".into(),
+            payload: json!({ "direction": -1, "step": 1 }),
+            cached_buffers: vec![],
+        });
+        assert_eq!(back.result["ok"], true);
+        assert_eq!(back.result["state"]["liveStream"]["paused"], true);
+        assert_eq!(back.result["state"]["liveStream"]["trainId"], 5001);
+        assert_eq!(back.result["state"]["integration"]["frame"], 1);
+
+        // Existing IntegrationImageSourceControl (`select_image_source`) switches detector inside buffered train.
+        let sw = session.invoke(&Request {
+            id: 4,
+            action: "select_image_source".into(),
+            payload: json!({ "dataset": "CAM/2::adc" }),
+            cached_buffers: vec![],
+        });
+        assert_eq!(sw.result["ok"], true);
+        assert_eq!(sw.result["state"]["selectedImageSource"], "CAM/2::adc");
+        assert_eq!(sw.result["state"]["shape"], json!([6, 6]));
+
+        // Dimension mismatch while calibrated auto-pauses cleanly rather than corrupting calibration.
+        session.settings.calibrated = true;
+        session
+            .live_stream
+            .select_source("CAM/1::pixels".to_owned());
+        session.live_stream.resume();
+        session
+            .live_stream
+            .push_test_train(Some(5003), make_train(50.0, 60.0, [8, 8]));
+        let mismatch = session.invoke(&Request {
+            id: 5,
+            action: "live_stream_poll".into(),
+            payload: json!({}),
+            cached_buffers: vec![],
+        });
+        assert_eq!(mismatch.result["ok"], true);
+        assert_eq!(mismatch.result["unchanged"], true);
+        assert_eq!(mismatch.result["liveStream"]["paused"], true);
+        assert!(
+            mismatch.result["liveStream"]["error"]
+                .as_str()
+                .unwrap_or("")
+                .contains("dimensions changed")
+        );
     }
 }

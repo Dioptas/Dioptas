@@ -203,6 +203,38 @@ pub struct IntegrationGlassurePatternsPayloadFields {
 
 #[derive(Debug, Deserialize)]
 #[allow(dead_code)]
+pub struct LiveStreamConnectPayloadFields<'a> {
+    pub endpoint: Option<&'a str>,
+    pub protocol: Option<&'a str>,
+    pub socket_type: Option<&'a str>,
+    pub topic: Option<&'a str>,
+    pub pulse_mode: Option<&'a str>,
+    pub max_frames: Option<f64>,
+    pub max_memory_mb: Option<f64>,
+    pub selected_source: Option<&'a str>,
+}
+
+#[derive(Debug, Deserialize)]
+#[allow(dead_code)]
+pub struct LiveStreamDisconnectPayloadFields {
+    pub clear_buffer: Option<bool>,
+}
+
+#[derive(Debug, Deserialize)]
+#[allow(dead_code)]
+pub struct LiveStreamControlPayloadFields<'a> {
+    pub operation: Option<&'a str>,
+    pub source: Option<&'a str>,
+    pub frame: Option<f64>,
+    pub direction: Option<f64>,
+    pub step: Option<f64>,
+    pub configuration_index: Option<f64>,
+    pub pulse_mode: Option<&'a str>,
+    pub requested_products: Option<RequestedProducts>,
+}
+
+#[derive(Debug, Deserialize)]
+#[allow(dead_code)]
 pub struct BatchGlassureProfilesPayloadFields {
     pub start_index: Option<f64>,
     pub count: Option<f64>,
@@ -236,6 +268,10 @@ pub fn validate_fields(action: &str, payload: &Value) -> Result<PayloadCoverage,
             fields::<IntegrationGlassurePatternsPayloadFields>(payload)?
         }
         "batch_glassure_profiles" => fields::<BatchGlassureProfilesPayloadFields>(payload)?,
+        "live_stream_connect" => fields::<LiveStreamConnectPayloadFields<'_>>(payload)?,
+        "live_stream_disconnect" => fields::<LiveStreamDisconnectPayloadFields>(payload)?,
+        "live_stream_control" => fields::<LiveStreamControlPayloadFields<'_>>(payload)?,
+        "live_stream_poll" => fields::<EmptyPayloadFields>(payload)?,
         "configuration" => {
             match payload["operation"].as_str().unwrap_or("select") {
                 "select" => fields::<ConfigurationSelectPayloadFields>(payload)?,

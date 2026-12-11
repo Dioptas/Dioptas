@@ -859,7 +859,11 @@ export default function App() {
             // notice of the command that triggered it (e.g. Loaded calibration).
             if (command !== "display_products") setNotice(null);
           }
-          if (command !== "integration_autoprocess_poll") setError(null);
+          if (
+            command !== "integration_autoprocess_poll" &&
+            command !== "live_stream_poll"
+          )
+            setError(null);
           if (command === "workflow_settings")
             setState((s) =>
               s
@@ -1359,6 +1363,16 @@ export default function App() {
     }, 1000);
     return () => clearInterval(timer);
   }, [mode, state?.integration.autoProcess, settingsOpen, run]);
+  const liveConnected = Boolean(state?.liveStream?.connected);
+  const livePaused = Boolean(state?.liveStream?.paused);
+  useEffect(() => {
+    if (!liveConnected) return;
+    const intervalMs = livePaused ? 500 : 200;
+    const timer = setInterval(() => {
+      if (!settingsOpen) void run("live_stream_poll", {}, "");
+    }, intervalMs);
+    return () => clearInterval(timer);
+  }, [liveConnected, livePaused, settingsOpen, run]);
   useEffect(() => {
     if (
       state?.integrationDirty &&

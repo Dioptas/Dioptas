@@ -55,6 +55,10 @@ pub fn execution(action: &str) -> CommandExecution {
         | "integration_settings"
         | "integration_navigation"
         | "integration_autoprocess_poll"
+        | "live_stream_connect"
+        | "live_stream_disconnect"
+        | "live_stream_control"
+        | "live_stream_poll"
         | "integration_roi"
         | "integration_background"
         | "integration_clear_background"
@@ -118,6 +122,10 @@ mod tests {
             "select_image_source",
             "integration_navigation",
             "integration_autoprocess_poll",
+            "live_stream_connect",
+            "live_stream_disconnect",
+            "live_stream_control",
+            "live_stream_poll",
             "configuration_navigation",
             "configuration_select",
             "combination_settings",

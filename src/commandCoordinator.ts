@@ -69,6 +69,11 @@ export function commandPolicy({
     action === "settings" &&
     typeof args.transparent_mask === "boolean" &&
     Object.keys(args).length === 1;
+  const liveStepOrToggle =
+    action === "live_stream_control" &&
+    ["pause", "resume", "clear_buffer", "select_frame", "step_frame"].includes(
+      String(args.operation ?? ""),
+    );
   const quiet =
     displayOnly ||
     overlay ||
@@ -78,10 +83,12 @@ export function commandPolicy({
     correction ||
     phaseConditions ||
     frame ||
+    liveStepOrToggle ||
     [
       "integration_phase_state",
       "integration_phase_guides",
       "integration_autoprocess_poll",
+      "live_stream_poll",
       "cake_profile",
       "detect_detector_modules",
       "validation_position",
@@ -101,6 +108,7 @@ export function commandPolicy({
       background ||
       phaseConditions ||
       frame ||
+      liveStepOrToggle ||
       [
         "cake_profile",
         "detect_detector_modules",
@@ -144,12 +152,17 @@ export class CommandCoordinator {
   }
 
   accepts(policy: CommandPolicy) {
-    if (policy.action === "integration_autoprocess_poll" && this.pending)
+    if (
+      (policy.action === "integration_autoprocess_poll" ||
+        policy.action === "live_stream_poll") &&
+      this.pending
+    )
       return false;
     return (
       !this.active ||
       this.active.quiet ||
       this.active.action === "integration_autoprocess_poll" ||
+      this.active.action === "live_stream_poll" ||
       this.interactivePending > 0 ||
       policy.mayQueue
     );

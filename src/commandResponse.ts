@@ -80,9 +80,14 @@ export function commandCompletion(
   if (result.correctionNotice) notice(result.correctionNotice);
   if (command === "pick_peak" && result.noPeakFound)
     notice("No peaks found in this area");
-  if (command === "open_image" && (result.calibrantNotice || result.autoMaskNotice))
+  if (
+    command === "open_image" &&
+    (result.calibrantNotice || result.autoMaskNotice)
+  )
     notice(
-      [result.calibrantNotice, result.autoMaskNotice].filter(Boolean).join(" · "),
+      [result.calibrantNotice, result.autoMaskNotice]
+        .filter(Boolean)
+        .join(" · "),
     );
   else if (result.autoMaskNotice) notice(result.autoMaskNotice);
   if (command === "auto_calibrate" && result.autoCalibrateNotice)
@@ -251,11 +256,17 @@ export async function handleCommandResponse(
       }
       throw new Error(result.error || "The operation could not be completed.");
     }
-    const unitOnly =
-      ["settings", "integration_settings"].includes(command) &&
-      Object.keys(args).length === 1 &&
-      "unit" in args;
-    ports.apply(result, !unitOnly, retainMapClick);
+    const hasPreviousImage = !!context.detector.previous(raw);
+    const preserveView =
+      (["settings", "integration_settings"].includes(command) &&
+        Object.keys(args).length === 1 &&
+        "unit" in args) ||
+      (hasPreviousImage &&
+        !result.imageStateReset &&
+        (command === "live_stream_poll" ||
+          (command === "live_stream_control" &&
+            args.operation !== "select_source")));
+    ports.apply(result, !preserveView, retainMapClick);
     ports.trace("command-applied", result);
     complete(
       commandCompletion(

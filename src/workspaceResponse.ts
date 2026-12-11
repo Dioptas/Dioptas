@@ -94,6 +94,11 @@ export function applyWorkspaceResponse(
     ports.session.canDefer.current = "integrationDirty" in result.state;
     if (result.patternOnly && !result.phaseOnly)
       ports.session.phaseGuideRevision.current = result.state.revision;
+  } else if (result.liveStream && ports.session.current.current) {
+    ports.session.current.current = {
+      ...ports.session.current.current,
+      liveStream: result.liveStream,
+    };
   }
   if (result.phaseGuides) ports.products.guides(result.phaseGuides);
   if (result.clearImage) {

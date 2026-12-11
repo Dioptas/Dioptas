@@ -8,6 +8,7 @@ import type { State } from "./types";
 import type { IntegrationState } from "./integration";
 import { IntegrationFileNavigator } from "./IntegrationFileNavigator";
 import { IntegrationFrameNavigator } from "./IntegrationFrameNavigator";
+import { LiveStreamDialog } from "./LiveStreamDialog";
 import "./integrationFileControls.css";
 
 /** File → source → frame, with the processor's committed folder as the authority. */
@@ -43,8 +44,22 @@ export function IntegrationImageControls({
   const filename = state.imageName ?? "";
   const [fileDraft, setFileDraft] = useState(filename);
   const [infoOpen, setInfoOpen] = useState(false);
+  const [streamOpen, setStreamOpen] = useState(false);
   const [frameError, setFrameError] = useState<string | null>(null);
   const [sourceNotice, setSourceNotice] = useState<string | null>(null);
+  const live = state.liveStream;
+  const liveActive = Boolean(live?.active || (live?.bufferCount ?? 0) > 0);
+  const liveStatusLabel = live?.paused
+    ? "Paused"
+    : live?.status === "live"
+      ? "Live"
+      : live?.status === "reconnecting"
+        ? "Reconnecting"
+        : live?.status === "connecting"
+          ? "Connecting"
+          : live?.status === "buffered"
+            ? "Buffered"
+            : "Disconnected";
   const id = useId();
   const statusId = `${id}-status`;
   const previous = useRef({
@@ -210,6 +225,95 @@ export function IntegrationImageControls({
           </span>
         )}
       </div>
+      {liveActive && live && (
+        <div
+          className="live-stream-strip"
+          aria-label="Live ZeroMQ stream status"
+        >
+          <div className="live-stream-strip-top">
+            <span className="live-stream-badge">
+              <span
+                className={`live-stream-dot live-stream-dot-${live.paused ? "paused" : live.status}`}
+                aria-hidden="true"
+              />
+              {liveStatusLabel}
+            </span>
+            <span className="live-stream-metrics">
+              <span>
+                {live.trainId !== null
+                  ? `Train ${live.trainId}`
+                  : live.seq > 0
+                    ? `Seq #${live.seq}`
+                    : "Waiting…"}
+              </span>
+              {live.connected && <span>{live.rateHz.toFixed(1)} Hz</span>}
+              <span>
+                {live.bufferCount}/{live.maxFrames} · {live.bufferMb.toFixed(1)}{" "}
+                MB
+              </span>
+            </span>
+          </div>
+          <div className="live-stream-strip-actions">
+            <span className="live-stream-strip-endpoint" title={live.endpoint}>
+              {live.endpoint}
+            </span>
+            {live.connected && (
+              <Button
+                type="button"
+                aria-pressed={live.paused}
+                title={
+                  live.paused
+                    ? "Resume showing incoming trains live"
+                    : "Freeze displayed train while still buffering"
+                }
+                onClick={() =>
+                  send("live_stream_control", {
+                    operation: live.paused ? "resume" : "pause",
+                  })
+                }
+              >
+                {live.paused ? "Live" : "Pause"}
+              </Button>
+            )}
+            <Button
+              type="button"
+              disabled={live.bufferCount === 0}
+              title="Clear buffered live frames"
+              onClick={() =>
+                send("live_stream_control", { operation: "clear_buffer" })
+              }
+            >
+              Clear
+            </Button>
+            {live.connected ? (
+              <Button
+                type="button"
+                title="Disconnect socket (keep buffered frames)"
+                onClick={() =>
+                  send("live_stream_disconnect", { clear_buffer: false })
+                }
+              >
+                Stop
+              </Button>
+            ) : (
+              <Button
+                type="button"
+                title="Discard buffered live frames and close strip"
+                onClick={() =>
+                  send("live_stream_disconnect", { clear_buffer: true })
+                }
+              >
+                Close
+              </Button>
+            )}
+          </div>
+          {live.error && (
+            <span className="ui-field-error" role="alert">
+              {live.error}
+            </span>
+          )}
+        </div>
+      )}
       <div className="integration-file-options integration-image-options">
         <div className="integration-file-actions">
           <Button
@@ -234,6 +338,25 @@ export function IntegrationImageControls({
             onClick={onOpenBatch}
           >
             Batch…
+          </Button>
+          <Button
+            type="button"
+            aria-label="Live ZeroMQ stream…"
+            aria-pressed={Boolean(live?.connected || streamOpen)}
+            title={
+              live?.connected
+                ? `Live stream (${liveStatusLabel}): ${live.endpoint}`
+                : "Connect to a live ZeroMQ detector stream"
+            }
+            onClick={() => setStreamOpen(true)}
+          >
+            {live?.connected && (
+              <span
+                className={`live-stream-dot live-stream-dot-${live.paused ? "paused" : live.status}`}
+                aria-hidden="true"
+              />
+            )}
+            Stream…
           </Button>
         </div>
         <label className="integration-image-batch-modes">
@@ -286,6 +409,12 @@ export function IntegrationImageControls({
         </dl>
         <pre>{source.fileInfo}</pre>
       </div>
+      <LiveStreamDialog
+        open={streamOpen}
+        onClose={() => setStreamOpen(false)}
+        state={state}
+        send={send}
+      />
     </div>
   );
 }
