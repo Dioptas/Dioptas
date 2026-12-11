@@ -2974,6 +2974,7 @@ export default function App() {
         <div
           className={`workspace-stage ${configurationControlsVisible && mode !== "scxrd" ? "has-configurations" : ""}`}
         >
+          <PlotLoadingOverlay indicator={plotLoading.workspace} />
           {configurationControlsVisible && mode !== "scxrd" && state && (
             <div className="configuration-toolbar">
               <ConfigurationControls
@@ -3575,10 +3576,7 @@ export default function App() {
                               state={state}
                               patternUnit={pattern?.unit}
                               ready={ready}
-                              integrating={
-                                plotLoading.pattern?.kind === "integrating" ||
-                                plotLoading.pattern?.kind === "project"
-                              }
+                              integrating={plotLoading.patternUpdating}
                               run={run}
                               glassure={glassure}
                               onSaveFigure={() => {

@@ -14,9 +14,11 @@ export interface PlotLoadingIndicator {
 }
 
 export interface PlotLoadingState {
+  workspace: PlotLoadingIndicator | null;
   detector: PlotLoadingIndicator | null;
   cake: PlotLoadingIndicator | null;
   pattern: PlotLoadingIndicator | null;
+  patternUpdating: boolean;
 }
 
 export interface PlotLoadingInputs {
@@ -154,34 +156,27 @@ export function resolvePlotLoading(
   if (isProjectLoading(inputs)) {
     const label = stripEllipsis(busy || "Opening project");
     const detail = progressDetail(progress, label);
-    const detectorVariant: PlotLoadingVariant = hasImage ? "bar" : "empty";
-    const cakeVariant: PlotLoadingVariant = hasCake ? "bar" : "empty";
-    const patternIndicator: PlotLoadingIndicator | null =
-      hasImage && calibrated
-        ? null
-        : {
+    const emptyIndicator: PlotLoadingIndicator = {
+      kind: "project",
+      variant: "empty",
+      label,
+      detail,
+      immediate: true,
+    };
+    return {
+      workspace: hasImage
+        ? {
             kind: "project",
-            variant: "empty",
+            variant: "bar",
             label,
             detail,
             immediate: true,
-          };
-    return {
-      detector: {
-        kind: "project",
-        variant: detectorVariant,
-        label,
-        detail,
-        immediate: true,
-      },
-      cake: {
-        kind: "project",
-        variant: cakeVariant,
-        label,
-        detail,
-        immediate: true,
-      },
-      pattern: patternIndicator,
+          }
+        : null,
+      detector: hasImage ? null : emptyIndicator,
+      cake: hasCake ? null : emptyIndicator,
+      pattern: hasImage && calibrated ? null : emptyIndicator,
+      patternUpdating: true,
     };
   }
 
@@ -194,12 +189,13 @@ export function resolvePlotLoading(
   const fallbackProgressLabel =
     progress?.running && progress.label ? progress.label : undefined;
 
+  let workspace: PlotLoadingIndicator | null = null;
   let detector: PlotLoadingIndicator | null = null;
-  if (
+  const detectorPending =
     commandBusy &&
-    activeCommand &&
-    DETECTOR_IMAGE_COMMANDS.has(activeCommand)
-  ) {
+    activeCommand !== null &&
+    DETECTOR_IMAGE_COMMANDS.has(activeCommand);
+  if (detectorPending) {
     // Keep `busy` as the primary label so backend progress sub-phases appear as detail
     // rather than flickering between stages. Once binary chunks are arriving over WebSocket,
     // show "Transferring image" clearly.
@@ -208,13 +204,25 @@ export function resolvePlotLoading(
         ? "Transferring image"
         : busy || fallbackProgressLabel || "Loading image",
     );
-    detector = {
-      kind: "image",
-      variant: hasImage ? "bar" : "empty",
-      label,
-      detail: transferring ? transferDetail : progressDetail(progress, label),
-      immediate: transferring || Boolean(progress?.running) || !hasImage,
-    };
+    const detail = transferring ? transferDetail : progressDetail(progress, label);
+    const immediate = transferring || Boolean(progress?.running);
+    if (hasImage) {
+      workspace = {
+        kind: "image",
+        variant: "bar",
+        label,
+        detail,
+        immediate,
+      };
+    } else {
+      detector = {
+        kind: "image",
+        variant: "empty",
+        label,
+        detail,
+        immediate: true,
+      };
+    }
   }
 
   let cake: PlotLoadingIndicator | null = null;
@@ -232,13 +240,24 @@ export function resolvePlotLoading(
         ? "Transferring image"
         : busy || fallbackProgressLabel || "Preparing cake",
     );
-    cake = {
-      kind: "cake",
-      variant: hasCake ? "bar" : "empty",
-      label,
-      detail: transferring ? transferDetail : progressDetail(progress, label),
-      immediate: transferring || Boolean(progress?.running) || !hasCake,
-    };
+    const detail = transferring ? transferDetail : progressDetail(progress, label);
+    if (!hasCake) {
+      cake = {
+        kind: "cake",
+        variant: "empty",
+        label,
+        detail,
+        immediate: true,
+      };
+    } else if (!workspace) {
+      workspace = {
+        kind: "cake",
+        variant: "bar",
+        label,
+        detail,
+        immediate: transferring || Boolean(progress?.running),
+      };
+    }
   }
 
   const patternCommandPending =
@@ -251,30 +270,37 @@ export function resolvePlotLoading(
     integrationDirty && hasImage && calibrated && !hasError && mode !== "mask";
 
   let pattern: PlotLoadingIndicator | null = null;
+  let patternUpdating = false;
   if (patternCommandPending || integrationPending) {
     const hasVisiblePattern = hasImage && calibrated;
-    // Keep at most one loading bar on screen: when the detector image is
-    // already showing a top bar (loading a run/frame/file/config), leave the
-    // visible pattern calm and only show the pattern bar once the image has
-    // arrived and integration is running on its own.
-    const suppressedByDetectorBar =
-      hasVisiblePattern && detector?.variant === "bar";
-    if (!suppressedByDetectorBar) {
-      const label = stripEllipsis(
-        transferring
-          ? "Transferring image"
-          : busy || fallbackProgressLabel || "Integrating",
-      );
+    const label = stripEllipsis(
+      transferring
+        ? "Transferring image"
+        : busy || fallbackProgressLabel || "Integrating",
+    );
+    const detail = transferring ? transferDetail : progressDetail(progress, label);
+    if (!hasVisiblePattern) {
       pattern = {
         kind: "integrating",
-        variant: hasVisiblePattern ? "bar" : "empty",
+        variant: "empty",
         label,
-        detail: transferring ? transferDetail : progressDetail(progress, label),
-        immediate:
-          transferring || Boolean(progress?.running) || !hasVisiblePattern,
+        detail,
+        immediate: true,
       };
+      patternUpdating = !detectorPending;
+    } else if (!detectorPending) {
+      patternUpdating = true;
+      if (!workspace) {
+        workspace = {
+          kind: "integrating",
+          variant: "bar",
+          label,
+          detail,
+          immediate: transferring || Boolean(progress?.running),
+        };
+      }
     }
   }
 
-  return { detector, cake, pattern };
+  return { workspace, detector, cake, pattern, patternUpdating };
 }
