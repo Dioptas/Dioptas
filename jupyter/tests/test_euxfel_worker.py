@@ -3195,6 +3195,61 @@ class TestEuxfelWorker(unittest.TestCase):
                 user1.cleanup()
                 user2.cleanup()
 
+    def test_shared_cache_auto_resolves_per_proposal_usr_shared_directory(self) -> None:
+        orig_find = ew._find_proposal_dir
+        orig_env = os.environ.get("DIOPTAS_EUXFEL_DISK_CACHE")
+        with tempfile.TemporaryDirectory() as tmp:
+            prop_a = Path(tmp) / "p011658"
+            prop_b = Path(tmp) / "p012345"
+            (prop_a / "raw" / "r0100").mkdir(parents=True)
+            (prop_a / "usr" / "Shared").mkdir(parents=True)
+            (prop_b / "raw" / "r0200").mkdir(parents=True)
+            (prop_b / "usr" / "Shared").mkdir(parents=True)
+
+            ew._find_proposal_dir = lambda p: prop_a if int(p) == 11658 else prop_b
+            os.environ["DIOPTAS_EUXFEL_DISK_CACHE"] = "1"
+            session = ew.EuxfelSession()
+            session._disk_cache = ew._RollingDiskCache(
+                cache_dir=Path(tmp) / "personal", max_bytes=32 * 1024 * 1024
+            )
+            session._shared_cache = None
+            try:
+                # Proposal A resolves to p011658/usr/Shared/dioptas-cache
+                session._disk_put_json(
+                    "run_meta",
+                    ["propA", 100],
+                    {"v": 1, "active_sources": []},
+                    shareable=True,
+                    run_dirs=[prop_a / "raw" / "r0100"],
+                )
+                self.assertTrue((prop_a / "usr" / "Shared" / "dioptas-cache").is_dir())
+                self.assertEqual(
+                    len(list((prop_a / "usr" / "Shared" / "dioptas-cache").glob("*.json"))),
+                    1,
+                )
+                self.assertFalse((prop_b / "usr" / "Shared" / "dioptas-cache").exists())
+
+                # Switching to Proposal B resolves to p012345/usr/Shared/dioptas-cache
+                session._disk_put_json(
+                    "run_meta",
+                    ["propB", 200],
+                    {"v": 1, "active_sources": []},
+                    shareable=True,
+                    run_dirs=[prop_b / "raw" / "r0200"],
+                )
+                self.assertTrue((prop_b / "usr" / "Shared" / "dioptas-cache").is_dir())
+                self.assertEqual(
+                    len(list((prop_b / "usr" / "Shared" / "dioptas-cache").glob("*.json"))),
+                    1,
+                )
+            finally:
+                session.cleanup()
+                ew._find_proposal_dir = orig_find
+                if orig_env is None:
+                    os.environ.pop("DIOPTAS_EUXFEL_DISK_CACHE", None)
+                else:
+                    os.environ["DIOPTAS_EUXFEL_DISK_CACHE"] = orig_env
+
 
 if __name__ == "__main__":
     unittest.main()
