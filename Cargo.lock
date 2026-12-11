@@ -886,8 +886,9 @@ dependencies = [
 
 [[package]]
 name = "dioptrin"
-version = "0.20.5"
-source = "git+https://github.com/CPrescher/Dioptrin?rev=cbd0562873a3bbcbe9e3dfa9d45cdd06a985367c#cbd0562873a3bbcbe9e3dfa9d45cdd06a985367c"
+version = "0.21.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1eea4be44d5963eb92495832afd04f2aa4f1ae8a4b99ecdc8057321ef61ea2ae"
 dependencies = [
  "cudarc",
  "flate2",
