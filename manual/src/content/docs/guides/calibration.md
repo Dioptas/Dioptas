@@ -23,9 +23,11 @@ Open a calibrant image in the **Calibrate** tab. Dioptas auto-detects known cali
 | **Calibrant**, folder button | Select a built-in calibrant or load a custom `.D` or `.cif` file |
 | **Detector**, **Pixel width / height** | Choose a known detector or **Custom** pixel size in µm |
 | **Wavelength / Energy**, **Distance** | Set the X-ray wavelength (or energy in keV) and approximate starting distance |
-| **Auto calibrate** | Automatically find rings, identify indices and refine the full geometry across all visible detector rings in one step |
+| **Auto-calibrate** | Automatically find rings, identify indices and refine the full geometry across all visible detector rings in one step |
 
-Check the pixel size and wavelength before running **Auto calibrate**. A wrong pixel size does not stop the fit; it gives a wrong distance. If the wavelength is off, Dioptas reports a wavelength-mismatch diagnostic after calibration.
+Check the pixel size and wavelength before running **Auto-calibrate**. A wrong pixel size does not stop the fit; it gives a wrong distance. If the wavelength is off, Dioptas reports a wavelength-mismatch diagnostic after calibration.
+
+In the **Calibrate** tab, you can also expand **Detector & distortion files** to load or reset a saved NeXus `.h5` **Detector file** or `.spline` **Distortion spline** before calibrating.
 
 The readout and the peak table count image rows downward from the top.
 
@@ -45,47 +47,27 @@ The readout and the peak table count image rows downward from the top.
 
 Additional tools in **Validate**:
 
-- **Estimate rot3**: estimates the polarization plane rotation `rot3` from azimuthal intensity variation when a non-zero polarization factor is set.
+- **Fit Rotation 3 (polarization)**: estimates the polarization plane rotation `rot3` from azimuthal intensity variation when a non-zero polarization factor is set.
 - **Distortion correction…**: opens the spatial detector distortion dialog described below.
 
 The geometry is listed in two conventions, **pyFAI** and **Fit2D**. Values can be edited directly via **Enter manually**.
 
 ## Detector distortion correction
 
-If the cake lines still show small, systematic waves or step offsets after a good rigid-plane calibration, the physical detector may have geometric distortion (for example, a fiber-optic taper, out-of-plane panel bow, or slight module-to-module misalignment). Open **Validate → Distortion correction…** to fit, inspect, apply and export a distortion field.
+If the cake lines still show small, systematic waves or step offsets across panel seams after a good rigid-plane calibration, the physical detector may have geometric distortion (for example, a fiber-optic taper, out-of-plane panel bow, or module-to-module misalignment on a tiled detector). Open **Validate → Distortion correction…** to fit, inspect, apply and export a distortion field.
 
-### Choosing a model
+For a complete guide—including why multiple shifted beam-center positions decouple in-plane shifts, per-module rotations, and out-of-plane steps, plus a worked multi-exposure **Eiger2 CdTe 9M** walkthrough—see [Detector distortion correction](/Dioptas/manual/guides/distortion-correction/).
+
+### Models and multi-configuration fitting
 
 | Model | Best for | Export format |
 | --- | --- | --- |
-| **Smooth spline** (`smooth_spline`) | General-purpose smooth 2D in-plane displacement fields — fiber-optic tapers (MAR CCD, Rayonix) or unknown smooth distortions | Fit2D / pyFAI `.spline` or NeXus `.h5` |
-| **Radial optical** (`radial_optical`) | Low-parameter radial pincushion/barrel distortion on CCD or image-plate tapers, especially when fitting from a single exposure | Fit2D / pyFAI `.spline` or NeXus `.h5` |
-| **Out-of-plane bow** (`bow_z`) | Smooth out-of-plane panel curvature (Δz) on large flat-panel detectors (PerkinElmer, Varex, Dexela) | NeXus `.h5` |
-| **Per-module** (`per_module`) | Independent rigid tile offsets (and optional Δz) for tiled pixel detectors (Pilatus, Eiger, Jungfrau). Known module dimensions and gaps are filled in automatically | NeXus `.h5` |
+| **Smooth B-spline (.spline)** | General-purpose smooth 2D in-plane displacement fields — fiber-optic tapers (MAR CCD, Rayonix) or unknown smooth distortions | Fit2D / pyFAI `.spline` or NeXus `.h5` |
+| **Radial optical / taper (.spline)** | Low-parameter radial pincushion/barrel distortion on CCD or image-plate tapers, especially from a single exposure | Fit2D / pyFAI `.spline` or NeXus `.h5` |
+| **Detector bow Δz (.h5)** | Smooth out-of-plane panel curvature (Δz) on large flat-panel detectors (PerkinElmer, Varex, Dexela) | NeXus `.h5` |
+| **Per-module rigid offsets (.h5)** | Independent rigid tile shifts, optional in-plane rotations, and optional Δz for tiled pixel detectors (Pilatus, Eiger, Jungfrau). Known module dimensions and gaps are filled in automatically or via **Auto-detect modules from image** | NeXus `.h5` |
 
-### Single- vs. multi-configuration fitting
-
-A single calibrated exposure is often enough for low-parameter models such as **Radial optical** or **Smooth spline**. For **Out-of-plane bow** or **Per-module** fits — where detector geometry can trade off against sample-to-detector distance — recording calibrant images at two or more detector distances or positions gives a much stronger constraint:
-
-1. Enable **Settings → Configurations → Enable configurations** (or press **Shift+C**).
-2. Add one configuration per calibrant exposure (with matching detector shape and pixel size) and calibrate each exposure.
-3. Open **Validate → Distortion correction…**, tick the configurations to include, choose the model, and click **Estimate**.
-
-Dioptas jointly fits one shared detector distortion field across all selected configurations while refining each exposure's PONI geometry.
-
-### Evaluating the preview, applying and exporting
-
-After **Estimate** finishes, the dialog displays a 2D preview of the displacement vectors (or out-of-plane Δz map) alongside the fit metrics:
-
-- **RMS before / after** (in pixels and degrees of 2θ): compares residuals before and after applying the distortion field.
-- **CV RMS** (cross-validation residual): checks whether the model generalizes to held-out ring points rather than overfitting noise. Dioptas highlights whether the improvement is statistically significant.
-- **Max displacement / Max Δz**: shows the peak correction magnitude across the detector.
-
-From the preview you can:
-
-- **Apply**: attaches the fitted distortion field and updated PONI geometry to every selected configuration (covered by Undo/Redo in each configuration).
-- **Save .spline** / **Save NeXus .h5**: exports the distortion for reuse in Dioptas or pyFAI. Models with 3D out-of-plane pixel coordinates (`bow_z`, `per_module`) export as NeXus `.h5`; 2D in-plane models (`smooth_spline`, `radial_optical`) can export as either `.spline` or NeXus `.h5`.
-- **Clear active distortion**: removes the active distortion field and restores the uniform detector.
+A single calibrated exposure is often enough for **Radial optical / taper (.spline)** or **Smooth B-spline (.spline)**. For **Detector bow Δz (.h5)** or **Per-module rigid offsets (.h5)**, calibrate exposures at two or more shifted beam-center positions (or detector distances) using **Configurations** (**Shift + C**), select them under **Exposures (configurations)**, click **Estimate distortion**, and then **Apply** or **Save .h5** / **Save .spline**.
 
 ## Manual: peak picking, refinement and image setup
 
@@ -98,7 +80,6 @@ Switch to **Manual** (or press **P** anywhere in the workspace) for manual ring 
 | **Ring selections** table | Inspect, reassign, load/save JSON peaks, delete selected rows (**Delete**/**Backspace**), or clear all peaks |
 | **Starting values & Fit checkboxes** | Set starting values and choose which geometry parameters are refined vs. fixed, then run **Calibrate** or **Refine** |
 | **Rotate −90° / +90°**, **Flip horizontal / vertical**, **Reset transformations** | Orient the image consistently for calibration and integration |
-| **Detector file**, **Distortion spline** | Load or reset a NeXus `.h5` detector definition or `.spline` distortion file |
 | **Use mask**, **Transparent**, load icon | Apply the mask in Calibration, display it semi-transparently, or load a mask file |
 
 Progress is shown while calibration or refinement runs, and it can be cancelled.
