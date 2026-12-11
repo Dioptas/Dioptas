@@ -2161,6 +2161,8 @@ class EuxfelSession:
             if shared_disk.dir is not None and shared_disk.max_bytes > 0
             else None
         )
+        self._shared_caches_by_dir: dict[str, _RollingDiskCache] = {}
+        self._prop_dir_cache: dict[int, Path | None] = {}
         self._last_cache_hit: bool = False
         self._transient_pins: dict[int, int] = {}
         self._sibling_runs_cache: tuple[tuple[str, str], tuple[float, ...], float, list[dict[str, Any]]] | None = None
@@ -2623,6 +2625,7 @@ class EuxfelSession:
                     "run_meta",
                     [list(key), self._canonical_run_dirs(run_dirs), list(cur_snap)],
                     shareable=True,
+                    run_dirs=run_dirs,
                 )
                 if (
                     isinstance(disk_meta, dict)
@@ -2674,6 +2677,7 @@ class EuxfelSession:
                     "pp_other": entry.pp_other,
                 },
                 shareable=True,
+                run_dirs=entry.run_dirs,
             )
             entry.persisted_meta = True
         pinned.add(id(entry.run_obj))
@@ -2747,14 +2751,71 @@ class EuxfelSession:
                 if total <= self._cache_max_bytes:
                     return
 
+    def _resolve_shared_cache(
+        self, run_dirs: list[Path] | None = None
+    ) -> _RollingDiskCache | None:
+        if self._shared_cache is not None:
+            return self._shared_cache
+        if (
+            os.environ.get("DIOPTAS_EUXFEL_DISK_CACHE") == "0"
+            or os.environ.get("DIOPTAS_EUXFEL_SHARED_CACHE") == "0"
+            or _SHARED_DISK_CACHE_MAX_BYTES <= 0
+        ):
+            return None
+        candidates: list[Path] = []
+        dirs_to_check = run_dirs
+        if dirs_to_check is None and self._active_run_entry is not None:
+            dirs_to_check = self._active_run_entry.run_dirs
+        if dirs_to_check:
+            for rd in dirs_to_check:
+                # Standard EuXFEL layout: <prop_dir>/{raw,proc}/rXXXX
+                if rd.parent.name in ("raw", "proc") and rd.parent.parent != rd.parent:
+                    p = rd.parent.parent
+                    if p not in candidates:
+                        candidates.append(p)
+        if not candidates and self.proposal is not None:
+            prop_int = int(self.proposal)
+            if prop_int not in self._prop_dir_cache:
+                self._prop_dir_cache[prop_int] = _find_proposal_dir(prop_int)
+            found = self._prop_dir_cache[prop_int]
+            if found is not None:
+                candidates.append(found)
+        for prop_dir in candidates:
+            shared_parent = prop_dir / "usr" / "Shared"
+            try:
+                if not shared_parent.is_dir() or _is_archived_path(shared_parent):
+                    continue
+                if self._root and not _validate_within_root(shared_parent, self._root):
+                    continue
+                if not os.access(shared_parent, os.R_OK | os.X_OK):
+                    continue
+                cache_path = shared_parent / "dioptas-cache"
+                cache_key = str(cache_path)
+                cached = self._shared_caches_by_dir.get(cache_key)
+                if cached is None:
+                    cached = _RollingDiskCache(cache_dir=cache_path, shared=True)
+                    self._shared_caches_by_dir[cache_key] = cached
+                if cached.dir is not None and cached.max_bytes > 0:
+                    return cached
+            except OSError:
+                continue
+        return None
+
     def _disk_get_json(
-        self, kind: str, key_parts: Any, *, shareable: bool = False
+        self,
+        kind: str,
+        key_parts: Any,
+        *,
+        shareable: bool = False,
+        run_dirs: list[Path] | None = None,
     ) -> dict[str, Any] | None:
         hit = self._disk_cache.get_json(kind, key_parts)
         if hit is not None:
             return hit
-        if shareable and self._shared_cache is not None:
-            return self._shared_cache.get_json(kind, key_parts)
+        if shareable:
+            shared = self._resolve_shared_cache(run_dirs=run_dirs)
+            if shared is not None:
+                return shared.get_json(kind, key_parts)
         return None
 
     def _disk_put_json(
@@ -2764,20 +2825,29 @@ class EuxfelSession:
         payload: dict[str, Any],
         *,
         shareable: bool = False,
+        run_dirs: list[Path] | None = None,
     ) -> None:
-        if shareable and self._shared_cache is not None:
-            if self._shared_cache.put_json(kind, key_parts, payload):
+        if shareable:
+            shared = self._resolve_shared_cache(run_dirs=run_dirs)
+            if shared is not None and shared.put_json(kind, key_parts, payload):
                 return
         self._disk_cache.put_json(kind, key_parts, payload)
 
     def _disk_get_array(
-        self, kind: str, key_parts: Any, *, shareable: bool = False
+        self,
+        kind: str,
+        key_parts: Any,
+        *,
+        shareable: bool = False,
+        run_dirs: list[Path] | None = None,
     ) -> tuple[np.ndarray, dict[str, Any]] | None:
         hit = self._disk_cache.get_array(kind, key_parts)
         if hit is not None:
             return hit
-        if shareable and self._shared_cache is not None:
-            return self._shared_cache.get_array(kind, key_parts)
+        if shareable:
+            shared = self._resolve_shared_cache(run_dirs=run_dirs)
+            if shared is not None:
+                return shared.get_array(kind, key_parts)
         return None
 
     def _disk_put_array(
@@ -2788,9 +2858,11 @@ class EuxfelSession:
         meta: dict[str, Any],
         *,
         shareable: bool = False,
+        run_dirs: list[Path] | None = None,
     ) -> None:
-        if shareable and self._shared_cache is not None:
-            if self._shared_cache.put_array(kind, key_parts, arr, meta):
+        if shareable:
+            shared = self._resolve_shared_cache(run_dirs=run_dirs)
+            if shared is not None and shared.put_array(kind, key_parts, arr, meta):
                 return
         self._disk_cache.put_array(kind, key_parts, arr, meta)
 
