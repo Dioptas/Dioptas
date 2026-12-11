@@ -2242,7 +2242,7 @@ input[type="checkbox"] {
 }
 .plot-loading-overlay--bar {
   bottom: auto;
-  height: 3px;
+  height: 2px;
   align-items: flex-start;
   background: transparent;
   opacity: 0;
@@ -2255,7 +2255,7 @@ input[type="checkbox"] {
 .plot-loading-bar {
   position: relative;
   width: 100%;
-  height: 3px;
+  height: 2px;
   overflow: hidden;
   background: rgba(234, 136, 42, 0.16);
 }
