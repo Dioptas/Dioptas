@@ -145,6 +145,39 @@ export interface DistortionPreview {
   grid: Array<[number, number, number, number, number]>;
 }
 
+export interface LiveStreamState {
+  active: boolean;
+  connected: boolean;
+  status:
+    | "disconnected"
+    | "connecting"
+    | "live"
+    | "reconnecting"
+    | "buffered"
+    | string;
+  paused: boolean;
+  endpoint: string;
+  protocol: "karabo_bridge" | "metro" | string;
+  socketType: "REQ" | "SUB" | "PULL" | string;
+  topic: string;
+  pulseMode: "first" | "mean" | "sum" | string;
+  maxFrames: number;
+  maxMemoryMb: number;
+  bufferCount: number;
+  bufferIndex: number;
+  bufferMb: number;
+  seq: number;
+  trainId: number | null;
+  receivedMs: number;
+  rateHz: number;
+  receivedCount: number;
+  droppedCount: number;
+  sources: string[];
+  selectedSource: string | null;
+  configSources: Record<string, string>;
+  error: string | null;
+}
+
 export interface State {
   processingWorkers?: {
     requested: number | null;
@@ -235,6 +268,7 @@ export interface State {
   };
   integration: import("./integration").IntegrationState;
   calibration: Calibration;
+  liveStream?: LiveStreamState;
 }
 export interface Calibration {
   setupConfirmed: boolean;
@@ -402,9 +436,11 @@ export interface Response {
   ok: boolean;
   error?: string;
   cancelled?: boolean;
+  unchanged?: boolean;
   patternOnly?: boolean;
   phaseOnly?: boolean;
   state?: State;
+  liveStream?: LiveStreamState;
   image?: Raster;
   correctionPreview?: import("./correctionPreview").CorrectionPreview;
   /** Prepared during correction calculation and preloaded into the byte cache. */

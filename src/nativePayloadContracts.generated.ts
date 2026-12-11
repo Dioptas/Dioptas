@@ -128,6 +128,38 @@ export interface IntegrationGlassurePatternsPayload {
   include_background?: boolean;
 }
 
+export interface LiveStreamConnectPayload {
+  endpoint: string;
+  protocol?: string;
+  socket_type?: string;
+  topic?: string;
+  pulse_mode?: string;
+  max_frames?: number;
+  max_memory_mb?: number;
+  selected_source?: string | null;
+  config_sources?: Record<string, string>;
+}
+
+export interface LiveStreamDisconnectPayload {
+  clear_buffer?: boolean;
+}
+
+export interface LiveStreamControlPayload {
+  operation: string;
+  source?: string | null;
+  frame?: number;
+  direction?: number;
+  step?: number;
+  configuration_index?: number;
+  defer_integration?: boolean;
+  requested_products?: RequestedProducts;
+}
+
+export interface LiveStreamPollPayload {
+  defer_integration?: boolean;
+  requested_products?: RequestedProducts;
+}
+
 export interface BatchGlassureProfilesPayload {
   start_index?: number;
   count?: number;
@@ -152,6 +184,10 @@ export interface NativePayloadContracts {
   choose_hdf5_companion: Hdf5CompanionPayload;
   integration_glassure_patterns: IntegrationGlassurePatternsPayload;
   batch_glassure_profiles: BatchGlassureProfilesPayload;
+  live_stream_connect: LiveStreamConnectPayload;
+  live_stream_disconnect: LiveStreamDisconnectPayload;
+  live_stream_control: LiveStreamControlPayload;
+  live_stream_poll: LiveStreamPollPayload;
   configuration: (ConfigurationSelectPayload & { operation?: "select" }) | (EmptyPayload & { operation: "add" }) | (EmptyPayload & { operation: "duplicate" }) | (ConfigurationRenamePayload & { operation: "rename" }) | (ConfigurationRemovePayload & { operation: "remove" });
 }
 

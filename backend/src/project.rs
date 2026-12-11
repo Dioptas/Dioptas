@@ -38,7 +38,7 @@ pub(super) struct Configuration {
     pub(super) state: Checkpoint,
     document: Arc<Value>,
     source_index: Option<usize>,
-    label: String,
+    pub(super) label: String,
 }
 #[derive(Clone)]
 pub(super) struct Project {
@@ -245,6 +245,7 @@ impl Session {
             }
             "new_project" => {
                 check_keys(args, &["defer_integration"])?;
+                self.live_stream.disconnect(true);
                 let mut fresh = Session::new(self.root.clone());
                 fresh.revision = self.revision;
                 std::mem::swap(&mut self.project, &mut fresh.project);
@@ -421,6 +422,7 @@ impl Session {
                             if self.project.selected > index {
                                 self.project.selected -= 1;
                             }
+                            self.live_stream.on_configuration_removed(index);
                             #[cfg(feature = "dioptrin")]
                             {
                                 self.pending_distortion = None;
@@ -587,7 +589,8 @@ impl Session {
         if source_identity != crate::image::FileIdentity::read(&path)? {
             return Err("Project changed while its snapshot was being restored.".into());
         }
-        // No automatic saves or incoming-file watchers are armed by opening data.
+        // No automatic saves, incoming-file watchers, or prior live ZMQ streams remain armed.
+        self.live_stream.disconnect(true);
         std::mem::swap(&mut self.project, &mut candidate.project);
         self.restore_checkpoint(candidate.checkpoint());
         #[cfg(feature = "dioptrin")]

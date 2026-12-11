@@ -8,6 +8,8 @@ import type { State } from "./types";
 import type { IntegrationState } from "./integration";
 import { IntegrationFileNavigator } from "./IntegrationFileNavigator";
 import { IntegrationFrameNavigator } from "./IntegrationFrameNavigator";
+import { LiveStreamDialog } from "./LiveStreamDialog";
+import { isLiveStreamPath, liveStreamStatusLabel } from "./liveStreamState";
 import "./integrationFileControls.css";
 
 /** File → source → frame, with the processor's committed folder as the authority. */
@@ -43,8 +45,17 @@ export function IntegrationImageControls({
   const filename = state.imageName ?? "";
   const [fileDraft, setFileDraft] = useState(filename);
   const [infoOpen, setInfoOpen] = useState(false);
+  const [streamOpen, setStreamOpen] = useState(false);
   const [frameError, setFrameError] = useState<string | null>(null);
   const [sourceNotice, setSourceNotice] = useState<string | null>(null);
+  const isLiveImage = isLiveStreamPath(path);
+  const live = state.liveStream;
+  const liveActive = Boolean(live?.active || (live?.bufferCount ?? 0) > 0);
+  const liveBufferCount = live?.bufferCount ?? 0;
+  const liveBufferIndex = live?.bufferIndex ?? 0;
+  const effectiveFrame = isLiveImage ? liveBufferIndex : source.frame;
+  const effectiveFrames = isLiveImage ? liveBufferCount : source.frames;
+  const liveStatusLabel = liveStreamStatusLabel(live);
   const id = useId();
   const statusId = `${id}-status`;
   const previous = useRef({
@@ -95,13 +106,16 @@ export function IntegrationImageControls({
     if (fileDraft.trim())
       send("open_image", { path: fileDraft.trim(), directory });
   };
-  const showDirectory = source.autoProcess || !path || directory !== parent;
+  const showDirectory =
+    !isLiveImage && (source.autoProcess || !path || directory !== parent);
   const location = showDirectory ? directory : path;
-  const locationLabel = source.autoProcess
-    ? "Watching:"
-    : showDirectory
-      ? "Folder:"
-      : null;
+  const locationLabel = isLiveImage
+    ? "Stream:"
+    : source.autoProcess
+      ? "Watching:"
+      : showDirectory
+        ? "Folder:"
+        : null;
   const shape = state.shape;
   const message = frameError || source.autoProcessError || sourceNotice;
   return (
@@ -110,7 +124,7 @@ export function IntegrationImageControls({
         kind="image"
         step={fileStep}
         onStepChange={setFileStep}
-        canNavigate={state.hasImage}
+        canNavigate={state.hasImage && !isLiveImage}
         order={source.fileIteration}
         onOrderChange={(mode) => send("integration_navigation", { mode })}
         onLoad={() => {
@@ -157,19 +171,34 @@ export function IntegrationImageControls({
           </Button>
         }
       />
-      <IntegrationImageSourceControl
-        state={state}
-        onChange={(dataset) => send("select_image_source", { dataset })}
-      />
-      {state.hasImage && (
+      {(!isLiveImage || liveBufferCount > 0) && (
+        <IntegrationImageSourceControl
+          state={state}
+          onChange={(dataset) => send("select_image_source", { dataset })}
+        />
+      )}
+      {state.hasImage && effectiveFrames > 1 && (
         <IntegrationFrameNavigator
-          frame={source.frame}
-          frames={source.frames}
+          frame={effectiveFrame}
+          frames={effectiveFrames}
           step={frameStep}
           onStepChange={setFrameStep}
-          onSelect={(frame) => send("integration_navigation", { frame })}
+          onSelect={(frame) =>
+            isLiveImage
+              ? send("live_stream_control", {
+                  operation: "select_frame",
+                  frame,
+                })
+              : send("integration_navigation", { frame })
+          }
           onNavigate={(direction) =>
-            send("integration_navigation", { direction, step: frameStep })
+            isLiveImage
+              ? send("live_stream_control", {
+                  operation: "step_frame",
+                  direction,
+                  step: frameStep,
+                })
+              : send("integration_navigation", { direction, step: frameStep })
           }
           onValidationChange={setFrameError}
           validationId={statusId}
@@ -194,7 +223,7 @@ export function IntegrationImageControls({
         {shape && (
           <span className="integration-image-dimensions">
             {shape[1]} × {shape[0]} px
-            {source.frames === 1 ? " · Single image" : ""}
+            {effectiveFrames === 1 ? " · Single image" : ""}
           </span>
         )}
         {message && (
@@ -210,6 +239,95 @@ export function IntegrationImageControls({
           </span>
         )}
       </div>
+      {liveActive && live && (
+        <div
+          className="live-stream-strip"
+          aria-label="Live ZeroMQ stream status"
+        >
+          <div className="live-stream-strip-top">
+            <span className="live-stream-badge">
+              <span
+                className={`live-stream-dot live-stream-dot-${live.paused ? "paused" : live.status}`}
+                aria-hidden="true"
+              />
+              {liveStatusLabel}
+            </span>
+            <span className="live-stream-metrics">
+              <span>
+                {live.trainId !== null
+                  ? `Train ${live.trainId}`
+                  : live.seq > 0
+                    ? `Seq #${live.seq}`
+                    : "Waiting…"}
+              </span>
+              {live.connected && <span>{live.rateHz.toFixed(1)} Hz</span>}
+              <span>
+                {live.bufferCount}/{live.maxFrames} · {live.bufferMb.toFixed(1)}{" "}
+                MB
+              </span>
+            </span>
+          </div>
+          <div className="live-stream-strip-actions">
+            <span className="live-stream-strip-endpoint" title={live.endpoint}>
+              {live.endpoint}
+            </span>
+            {live.connected && (
+              <Button
+                type="button"
+                aria-pressed={live.paused}
+                title={
+                  live.paused
+                    ? "Resume showing incoming trains live"
+                    : "Freeze displayed train while still buffering"
+                }
+                onClick={() =>
+                  send("live_stream_control", {
+                    operation: live.paused ? "resume" : "pause",
+                  })
+                }
+              >
+                Pause
+              </Button>
+            )}
+            <Button
+              type="button"
+              disabled={live.bufferCount === 0}
+              title="Clear buffered live frames"
+              onClick={() =>
+                send("live_stream_control", { operation: "clear_buffer" })
+              }
+            >
+              Clear
+            </Button>
+            {live.connected ? (
+              <Button
+                type="button"
+                title="Disconnect socket (keep buffered frames)"
+                onClick={() =>
+                  send("live_stream_disconnect", { clear_buffer: false })
+                }
+              >
+                Stop
+              </Button>
+            ) : (
+              <Button
+                type="button"
+                title="Discard buffered live frames and close strip"
+                onClick={() =>
+                  send("live_stream_disconnect", { clear_buffer: true })
+                }
+              >
+                Close
+              </Button>
+            )}
+          </div>
+          {live.error && (
+            <span className="ui-field-error" role="alert">
+              {live.error}
+            </span>
+          )}
+        </div>
+      )}
       <div className="integration-file-options integration-image-options">
         <div className="integration-file-actions">
           <Button
@@ -234,6 +352,25 @@ export function IntegrationImageControls({
             onClick={onOpenBatch}
           >
             Batch…
+          </Button>
+          <Button
+            type="button"
+            aria-label="Live ZeroMQ stream…"
+            aria-pressed={Boolean(live?.connected || streamOpen)}
+            title={
+              live?.connected
+                ? `Live stream (${liveStatusLabel}): ${live.endpoint}`
+                : "Connect to a live ZeroMQ detector stream"
+            }
+            onClick={() => setStreamOpen(true)}
+          >
+            {live?.connected && (
+              <span
+                className={`live-stream-dot live-stream-dot-${live.paused ? "paused" : live.status}`}
+                aria-hidden="true"
+              />
+            )}
+            Stream…
           </Button>
         </div>
         <label className="integration-image-batch-modes">
@@ -286,6 +423,12 @@ export function IntegrationImageControls({
         </dl>
         <pre>{source.fileInfo}</pre>
       </div>
+      <LiveStreamDialog
+        open={streamOpen}
+        onClose={() => setStreamOpen(false)}
+        state={state}
+        send={send}
+      />
     </div>
   );
 }

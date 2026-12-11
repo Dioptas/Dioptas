@@ -48,12 +48,54 @@ export function initialResponseSnapshot(): ResponseSnapshot {
   };
 }
 
+export function sameLiveStreamState(
+  a: State["liveStream"],
+  b: State["liveStream"],
+) {
+  if (a === b) return true;
+  if (!a || !b) return false;
+  return (
+    a.active === b.active &&
+    a.connected === b.connected &&
+    a.status === b.status &&
+    a.paused === b.paused &&
+    a.endpoint === b.endpoint &&
+    a.protocol === b.protocol &&
+    a.socketType === b.socketType &&
+    a.topic === b.topic &&
+    a.pulseMode === b.pulseMode &&
+    a.maxFrames === b.maxFrames &&
+    a.maxMemoryMb === b.maxMemoryMb &&
+    a.bufferCount === b.bufferCount &&
+    a.bufferIndex === b.bufferIndex &&
+    a.bufferMb === b.bufferMb &&
+    a.seq === b.seq &&
+    a.trainId === b.trainId &&
+    a.receivedMs === b.receivedMs &&
+    a.rateHz === b.rateHz &&
+    a.receivedCount === b.receivedCount &&
+    a.droppedCount === b.droppedCount &&
+    a.selectedSource === b.selectedSource &&
+    a.error === b.error &&
+    a.sources.length === b.sources.length &&
+    a.sources.every((s, idx) => s === b.sources[idx]) &&
+    JSON.stringify(a.configSources) === JSON.stringify(b.configSources)
+  );
+}
+
 export function responseState(
   previous: State | null,
   result: Response,
 ): State | null {
   const next = result.state;
-  if (!next) return previous;
+  if (!next) {
+    if (previous && result.liveStream) {
+      if (sameLiveStreamState(previous.liveStream, result.liveStream))
+        return previous;
+      return { ...previous, liveStream: result.liveStream };
+    }
+    return previous;
+  }
   if (!previous || !result.patternOnly) return next;
   // A pattern-only reply carries current undo state but must not replace
   // detector inputs/drafts or reconstruct the existing plot geometry.

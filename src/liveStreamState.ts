@@ -1,0 +1,56 @@
+import type { LiveStreamState } from "./types";
+
+export function isLiveStreamPath(path: string): boolean {
+  return path.startsWith("zmq://");
+}
+
+export function liveStreamStatusLabel(
+  live: LiveStreamState | undefined,
+): string {
+  if (!live) return "Disconnected";
+  if (live.paused) return "Paused";
+  switch (live.status) {
+    case "live":
+      return "Live";
+    case "reconnecting":
+      return "Reconnecting";
+    case "connecting":
+      return "Connecting";
+    case "buffered":
+      return "Buffered";
+    default:
+      return "Disconnected";
+  }
+}
+
+export function validateLiveStreamEndpoint(endpoint: string): string | null {
+  const trimmed = endpoint.trim();
+  if (!trimmed.startsWith("tcp://"))
+    return "Endpoint must start with tcp:// (for example tcp://host:4545).";
+  const rest = trimmed.slice("tcp://".length);
+  if (!rest || rest.includes("/"))
+    return "Invalid TCP endpoint; expected tcp://host:port.";
+  let host = "";
+  let portStr = "";
+  if (rest.startsWith("[")) {
+    const split = rest.indexOf("]:");
+    if (split <= 1)
+      return "Invalid IPv6 TCP endpoint; expected tcp://[host]:port.";
+    host = rest.slice(1, split).trim();
+    portStr = rest.slice(split + 2);
+  } else {
+    const colon = rest.lastIndexOf(":");
+    if (colon <= 0)
+      return "TCP endpoint must include a port (for example tcp://host:4545).";
+    host = rest.slice(0, colon).trim();
+    portStr = rest.slice(colon + 1);
+  }
+  if (!host || /\s/.test(host))
+    return "TCP endpoint host cannot be empty or contain spaces.";
+  if (!/^\d+$/.test(portStr))
+    return "TCP port must be an integer between 1 and 65535.";
+  const port = Number(portStr);
+  if (!Number.isInteger(port) || port < 1 || port > 65535)
+    return "TCP port must be an integer between 1 and 65535.";
+  return null;
+}
