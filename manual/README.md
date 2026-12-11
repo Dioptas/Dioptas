@@ -36,9 +36,12 @@ cargo build --locked --manifest-path backend/Cargo.toml --bin dioptas-processor
 npm run capture:manual
 ```
 
-- `--section start,calibration,mask,integration,batch,map,scxrd,configurations,settings` captures a subset.
+- `--section start,calibration,distortion,mask,integration,batch,map,scxrd,configurations,settings` captures a subset.
 - `--out <folder>` writes somewhere else, for a trial run.
 - `DIOPTAS_NATIVE_PROCESSOR` selects another processor executable.
+- The Distortion correction section needs the synthetic Eiger2 9M exposures. Generate them once with
+  `cargo run --release --locked --manifest-path backend/Cargo.toml --example distortion_eiger9m_fixture -- artifacts/distortion-eiger9m-fixture`.
+  Without them the section is skipped with a message.
 - The Single Crystal XRD section needs the synthetic rotation scan. Generate it once with
   `cargo run --locked --manifest-path backend/Cargo.toml --example scxrd_fixture -- artifacts/scxrd-fixture`.
   Without it the section is skipped with a message.
