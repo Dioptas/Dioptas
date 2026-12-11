@@ -18,10 +18,16 @@ const idleBase = {
 
 test("idle state shows no plot loading indicators", () => {
   const result = resolvePlotLoading(idleBase);
-  assert.deepEqual(result, { detector: null, cake: null, pattern: null });
+  assert.deepEqual(result, {
+    workspace: null,
+    detector: null,
+    cake: null,
+    pattern: null,
+    patternUpdating: false,
+  });
 });
 
-test("opening a project shows an immediate bar indicator when data is visible and empty spinner when blank", () => {
+test("opening a project shows the unified workspace bar when data is visible and empty spinner when blank", () => {
   const result = resolvePlotLoading({
     ...idleBase,
     activeCommand: "open_project",
@@ -33,19 +39,21 @@ test("opening a project shows an immediate bar indicator when data is visible an
       label: "Restoring project configurations",
     },
   });
-  assert.equal(result.detector?.kind, "project");
-  assert.equal(result.detector?.variant, "bar");
-  assert.equal(result.detector?.immediate, true);
-  assert.equal(result.detector?.label, "Opening project");
+  assert.equal(result.workspace?.kind, "project");
+  assert.equal(result.workspace?.variant, "bar");
+  assert.equal(result.workspace?.immediate, true);
+  assert.equal(result.workspace?.label, "Opening project");
   assert.equal(
-    result.detector?.detail,
+    result.workspace?.detail,
     "Restoring project configurations 2 / 4",
   );
+  assert.equal(result.detector, null);
   assert.equal(result.cake?.variant, "empty");
   assert.equal(result.pattern, null);
+  assert.equal(result.patternUpdating, true);
 });
 
-test("startup project preloading triggers the immediate empty-plot spinner", () => {
+test("startup project preloading triggers the immediate empty-plot spinner with no top bar", () => {
   const result = resolvePlotLoading({
     ...idleBase,
     activeCommand: "state",
@@ -54,13 +62,14 @@ test("startup project preloading triggers the immediate empty-plot spinner", () 
     hasImage: false,
     calibrated: false,
   });
+  assert.equal(result.workspace, null);
   assert.equal(result.detector?.kind, "project");
   assert.equal(result.pattern?.kind, "project");
   assert.equal(result.detector?.variant, "empty");
   assert.equal(result.detector?.label, "Loading startup.dio");
 });
 
-test("active integrate command shows delayed bar on visible pattern (and empty spinner on blank cake)", () => {
+test("active integrate command shows delayed workspace bar (and empty spinner on blank cake)", () => {
   const withoutCake = resolvePlotLoading({
     ...idleBase,
     activeCommand: "integrate",
@@ -68,10 +77,12 @@ test("active integrate command shows delayed bar on visible pattern (and empty s
   });
   assert.equal(withoutCake.detector, null);
   assert.equal(withoutCake.cake, null);
-  assert.equal(withoutCake.pattern?.kind, "integrating");
-  assert.equal(withoutCake.pattern?.variant, "bar");
-  assert.equal(withoutCake.pattern?.immediate, false);
-  assert.equal(withoutCake.pattern?.label, "Integrating image and cake");
+  assert.equal(withoutCake.pattern, null);
+  assert.equal(withoutCake.workspace?.kind, "integrating");
+  assert.equal(withoutCake.workspace?.variant, "bar");
+  assert.equal(withoutCake.workspace?.immediate, false);
+  assert.equal(withoutCake.workspace?.label, "Integrating image and cake");
+  assert.equal(withoutCake.patternUpdating, true);
 
   const withCake = resolvePlotLoading({
     ...idleBase,
@@ -81,18 +92,20 @@ test("active integrate command shows delayed bar on visible pattern (and empty s
   });
   assert.equal(withCake.cake?.kind, "cake");
   assert.equal(withCake.cake?.variant, "empty");
-  assert.equal(withCake.pattern?.kind, "integrating");
+  assert.equal(withCake.workspace?.kind, "integrating");
 });
 
-test("integrationDirty with calibrated image shows pattern integrating bar even before busy starts", () => {
+test("integrationDirty with calibrated image shows workspace integrating bar even before busy starts", () => {
   const pending = resolvePlotLoading({
     ...idleBase,
     integrationDirty: true,
   });
   assert.equal(pending.detector, null);
-  assert.equal(pending.pattern?.kind, "integrating");
-  assert.equal(pending.pattern?.variant, "bar");
-  assert.equal(pending.pattern?.label, "Integrating");
+  assert.equal(pending.pattern, null);
+  assert.equal(pending.workspace?.kind, "integrating");
+  assert.equal(pending.workspace?.variant, "bar");
+  assert.equal(pending.workspace?.label, "Integrating");
+  assert.equal(pending.patternUpdating, true);
 });
 
 test("integrationDirty in mask mode or error state yields to Pattern out of date instead of spinning", () => {
@@ -101,6 +114,7 @@ test("integrationDirty in mask mode or error state yields to Pattern out of date
     integrationDirty: true,
     mode: "mask",
   });
+  assert.equal(inMask.workspace, null);
   assert.equal(inMask.pattern, null);
 
   const errored = resolvePlotLoading({
@@ -108,19 +122,22 @@ test("integrationDirty in mask mode or error state yields to Pattern out of date
     integrationDirty: true,
     hasError: true,
   });
+  assert.equal(errored.workspace, null);
   assert.equal(errored.pattern, null);
 });
 
-test("opening an image shows a single bar on detector (not duplicated on visible pattern) and empty spinner when blank", () => {
+test("opening an image shows the single workspace bar when visible and empty spinner when blank", () => {
   const res = resolvePlotLoading({
     ...idleBase,
     activeCommand: "open_image",
     busy: "Opening detector image…",
   });
-  assert.equal(res.detector?.kind, "image");
-  assert.equal(res.detector?.variant, "bar");
-  assert.equal(res.detector?.label, "Opening detector image");
+  assert.equal(res.workspace?.kind, "image");
+  assert.equal(res.workspace?.variant, "bar");
+  assert.equal(res.workspace?.label, "Opening detector image");
+  assert.equal(res.detector, null);
   assert.equal(res.pattern, null);
+  assert.equal(res.patternUpdating, false);
 
   const blank = resolvePlotLoading({
     ...idleBase,
@@ -129,11 +146,12 @@ test("opening an image shows a single bar on detector (not duplicated on visible
     activeCommand: "open_image",
     busy: "Opening detector image…",
   });
+  assert.equal(blank.workspace, null);
   assert.equal(blank.detector?.variant, "empty");
   assert.equal(blank.detector?.immediate, true);
 });
 
-test("switching configurations and EuXFEL run/frame loads show a single bar on detector with clean labels without ellipsis", () => {
+test("switching configurations and EuXFEL run/frame loads use the single workspace bar with clean labels without ellipsis", () => {
   const cfg = resolvePlotLoading({
     ...idleBase,
     activeCommand: "configuration",
@@ -141,12 +159,13 @@ test("switching configurations and EuXFEL run/frame loads show a single bar on d
     requestedCake: true,
     hasCake: true,
   });
-  assert.equal(cfg.detector?.kind, "image");
-  assert.equal(cfg.detector?.variant, "bar");
-  assert.equal(cfg.detector?.label, "Switching configuration");
-  assert.equal(cfg.cake?.kind, "cake");
-  assert.equal(cfg.cake?.variant, "bar");
+  assert.equal(cfg.workspace?.kind, "image");
+  assert.equal(cfg.workspace?.variant, "bar");
+  assert.equal(cfg.workspace?.label, "Switching configuration");
+  assert.equal(cfg.detector, null);
+  assert.equal(cfg.cake, null);
   assert.equal(cfg.pattern, null);
+  assert.equal(cfg.patternUpdating, false);
 
   const euxfel = resolvePlotLoading({
     ...idleBase,
@@ -156,12 +175,14 @@ test("switching configurations and EuXFEL run/frame loads show a single bar on d
     requestedCake: true,
     hasCake: true,
   });
-  assert.equal(euxfel.detector?.kind, "image");
-  assert.equal(euxfel.detector?.variant, "bar");
-  assert.equal(euxfel.detector?.label, "Loading EuXFEL run");
-  assert.equal(euxfel.detector?.detail, "Processing 1 / 2");
-  assert.equal(euxfel.cake?.kind, "cake");
+  assert.equal(euxfel.workspace?.kind, "image");
+  assert.equal(euxfel.workspace?.variant, "bar");
+  assert.equal(euxfel.workspace?.label, "Loading EuXFEL run");
+  assert.equal(euxfel.workspace?.detail, "Processing 1 / 2");
+  assert.equal(euxfel.detector, null);
+  assert.equal(euxfel.cake, null);
   assert.equal(euxfel.pattern, null);
+  assert.equal(euxfel.patternUpdating, false);
 
   const transferring = resolvePlotLoading({
     ...idleBase,
@@ -171,8 +192,10 @@ test("switching configurations and EuXFEL run/frame loads show a single bar on d
     requestedCake: true,
     hasCake: true,
   });
-  assert.equal(transferring.detector?.label, "Transferring image");
-  assert.equal(transferring.detector?.detail, "3 / 8 chunks");
-  assert.equal(transferring.detector?.immediate, true);
+  assert.equal(transferring.workspace?.label, "Transferring image");
+  assert.equal(transferring.workspace?.detail, "3 / 8 chunks");
+  assert.equal(transferring.workspace?.immediate, true);
+  assert.equal(transferring.detector, null);
   assert.equal(transferring.pattern, null);
+  assert.equal(transferring.patternUpdating, false);
 });
