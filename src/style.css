@@ -2257,13 +2257,20 @@ input[type="checkbox"] {
   width: 100%;
   height: 2px;
   overflow: hidden;
-  background: rgba(234, 136, 42, 0.16);
+  background: transparent;
 }
 .plot-loading-bar-fill {
   position: absolute;
   inset: 0 auto 0 0;
-  width: 38%;
-  background: linear-gradient(90deg, transparent, #ea882a 35%, #f5a654 65%, transparent);
+  width: 36%;
+  background: linear-gradient(
+    90deg,
+    transparent 0%,
+    rgba(234, 136, 42, 0.45) 28%,
+    #ea882a 50%,
+    rgba(234, 136, 42, 0.45) 72%,
+    transparent 100%
+  );
   animation: plot-bar-sweep 1.25s ease-in-out infinite;
 }
 .plot-loading-empty {
