@@ -71,9 +71,15 @@ export function commandPolicy({
     Object.keys(args).length === 1;
   const liveStepOrToggle =
     action === "live_stream_control" &&
-    ["pause", "resume", "clear_buffer", "select_frame", "step_frame"].includes(
-      String(args.operation ?? ""),
-    );
+    [
+      "pause",
+      "resume",
+      "clear_buffer",
+      "select_frame",
+      "step_frame",
+      "select_source",
+      "set_config_source",
+    ].includes(String(args.operation ?? ""));
   const quiet =
     displayOnly ||
     overlay ||

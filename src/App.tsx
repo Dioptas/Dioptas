@@ -1366,13 +1366,13 @@ export default function App() {
   const liveConnected = Boolean(state?.liveStream?.connected);
   const livePaused = Boolean(state?.liveStream?.paused);
   useEffect(() => {
-    if (!liveConnected) return;
+    if (mode !== "integration" || !liveConnected) return;
     const intervalMs = livePaused ? 500 : 200;
     const timer = setInterval(() => {
       if (!settingsOpen) void run("live_stream_poll", {}, "");
     }, intervalMs);
     return () => clearInterval(timer);
-  }, [liveConnected, livePaused, settingsOpen, run]);
+  }, [mode, liveConnected, livePaused, settingsOpen, run]);
   useEffect(() => {
     if (
       state?.integrationDirty &&

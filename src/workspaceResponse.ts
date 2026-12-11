@@ -2,6 +2,7 @@ import type { Response, Raster, Cake, State, RingOverlay } from "./types";
 import {
   clickContext,
   reduceResponseSnapshot,
+  sameLiveStreamState,
   sameRasterSource,
 } from "./responseSnapshot.ts";
 import type { ResponseSnapshot } from "./responseSnapshot.ts";
@@ -94,7 +95,14 @@ export function applyWorkspaceResponse(
     ports.session.canDefer.current = "integrationDirty" in result.state;
     if (result.patternOnly && !result.phaseOnly)
       ports.session.phaseGuideRevision.current = result.state.revision;
-  } else if (result.liveStream && ports.session.current.current) {
+  } else if (
+    result.liveStream &&
+    ports.session.current.current &&
+    !sameLiveStreamState(
+      ports.session.current.current.liveStream,
+      result.liveStream,
+    )
+  ) {
     ports.session.current.current = {
       ...ports.session.current.current,
       liveStream: result.liveStream,

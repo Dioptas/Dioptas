@@ -4,10 +4,17 @@ import {
   CommandCoordinator,
   commandPolicy,
 } from "../src/commandCoordinator.ts";
+import { handleCommandResponse } from "../src/commandResponse.ts";
+import {
+  isLiveStreamPath,
+  liveStreamStatusLabel,
+  validateLiveStreamEndpoint,
+} from "../src/liveStreamState.ts";
 import {
   initialResponseSnapshot,
   reduceResponseSnapshot,
 } from "../src/responseSnapshot.ts";
+import { submitWorkspaceCommand } from "../src/workspaceCommands.ts";
 
 const gate = () => {
   let release;
@@ -17,7 +24,35 @@ const gate = () => {
   return { promise, release };
 };
 
-test("reduceResponseSnapshot applies lightweight liveStream poll metadata without resetting image or pattern", () => {
+const sampleLiveState = (overrides = {}) => ({
+  active: true,
+  connected: true,
+  status: "live",
+  paused: false,
+  endpoint: "tcp://localhost:4545",
+  protocol: "karabo_bridge",
+  socketType: "REQ",
+  topic: "",
+  pulseMode: "first",
+  maxFrames: 50,
+  maxMemoryMb: 512,
+  bufferCount: 1,
+  bufferIndex: 1,
+  bufferMb: 0.1,
+  seq: 1,
+  trainId: 1001,
+  receivedMs: 1,
+  rateHz: 1.0,
+  receivedCount: 1,
+  droppedCount: 0,
+  sources: ["DET/CAL::image"],
+  selectedSource: "DET/CAL::image",
+  configSources: {},
+  error: null,
+  ...overrides,
+});
+
+test("reduceResponseSnapshot deduplicates unchanged liveStream polls and preserves rasters when updated", () => {
   const image = {
     data: new ArrayBuffer(16),
     width: 2,
@@ -25,32 +60,7 @@ test("reduceResponseSnapshot applies lightweight liveStream poll metadata withou
     limits: [0, 10],
   };
   const pattern = { x: [1, 2], y: [3, 4], unit: "2th_deg" };
-  const initialLive = {
-    active: true,
-    connected: true,
-    status: "live",
-    paused: false,
-    endpoint: "tcp://localhost:4545",
-    protocol: "karabo_bridge",
-    socketType: "REQ",
-    topic: "",
-    pulseMode: "first",
-    maxFrames: 50,
-    maxMemoryMb: 512,
-    bufferCount: 1,
-    bufferIndex: 1,
-    bufferMb: 0.1,
-    seq: 1,
-    trainId: 1001,
-    receivedMs: 1,
-    rateHz: 1.0,
-    receivedCount: 1,
-    droppedCount: 0,
-    sources: ["DET/CAL::image"],
-    selectedSource: "DET/CAL::image",
-    configSources: {},
-    error: null,
-  };
+  const initialLive = sampleLiveState();
   const previous = {
     ...initialResponseSnapshot(),
     state: {
@@ -65,12 +75,22 @@ test("reduceResponseSnapshot applies lightweight liveStream poll metadata withou
     pattern,
   };
 
-  const updatedLive = {
-    ...initialLive,
+  const identical = reduceResponseSnapshot(previous, {
+    ok: true,
+    unchanged: true,
+    liveStream: { ...initialLive, sources: [...initialLive.sources] },
+  });
+  assert.equal(
+    identical,
+    previous,
+    "unchanged poll with identical liveStream metadata avoids re-renders",
+  );
+
+  const updatedLive = sampleLiveState({
     paused: true,
     bufferCount: 3,
     rateHz: 5.5,
-  };
+  });
   const next = reduceResponseSnapshot(previous, {
     ok: true,
     unchanged: true,
@@ -83,7 +103,7 @@ test("reduceResponseSnapshot applies lightweight liveStream poll metadata withou
   assert.deepEqual(next.state.liveStream, updatedLive);
 });
 
-test("CommandCoordinator keeps live_stream_poll quiet, skips while pending, and queues frame steps", async () => {
+test("CommandCoordinator keeps live_stream_poll quiet, skips while pending, and queues frame/source edits", async () => {
   const queue = new CommandCoordinator();
   const pollPolicy = commandPolicy({
     action: "live_stream_poll",
@@ -93,14 +113,24 @@ test("CommandCoordinator keeps live_stream_poll quiet, skips while pending, and 
   });
   assert.equal(pollPolicy.quiet, true);
 
-  const stepPolicy = commandPolicy({
-    action: "live_stream_control",
-    args: { operation: "step_frame", direction: -1 },
-    message: "Stepping…",
-    mode: "integration",
-  });
-  assert.equal(stepPolicy.quiet, true);
-  assert.equal(stepPolicy.mayQueue, true);
+  for (const op of [
+    { operation: "pause" },
+    { operation: "resume" },
+    { operation: "clear_buffer" },
+    { operation: "select_frame", frame: 2 },
+    { operation: "step_frame", direction: -1 },
+    { operation: "select_source", source: "DET/2" },
+    { operation: "set_config_source", configuration_index: 1, source: "DET/2" },
+  ]) {
+    const p = commandPolicy({
+      action: "live_stream_control",
+      args: op,
+      message: "",
+      mode: "integration",
+    });
+    assert.equal(p.quiet, true, `${op.operation} should be quiet`);
+    assert.equal(p.mayQueue, true, `${op.operation} should be queueable`);
+  }
 
   const pollGate = gate();
   const pollPromise = queue.execute(pollPolicy, async () => {
@@ -109,10 +139,18 @@ test("CommandCoordinator keeps live_stream_poll quiet, skips while pending, and 
   });
 
   const stepCalls = [];
-  const stepPromise = queue.execute(stepPolicy, async () => {
-    stepCalls.push("step");
-    return { status: "applied", value: null };
-  });
+  const stepPromise = queue.execute(
+    commandPolicy({
+      action: "live_stream_control",
+      args: { operation: "step_frame", direction: -1 },
+      message: "Stepping…",
+      mode: "integration",
+    }),
+    async () => {
+      stepCalls.push("step");
+      return { status: "applied", value: null };
+    },
+  );
 
   assert.deepEqual(
     await queue.execute(pollPolicy, async () => {
@@ -126,4 +164,176 @@ test("CommandCoordinator keeps live_stream_poll quiet, skips while pending, and 
   pollGate.release();
   await Promise.all([pollPromise, stepPromise]);
   assert.deepEqual(stepCalls, ["step"]);
+});
+
+test("handleCommandResponse preserves pan/zoom for same-size live updates (even in raw mode) and resets on first image or source switch", async () => {
+  const auto = { mode: "percentile", percentile: 3, filter_gaps: true };
+  const raster = (w, h) => ({
+    data: new ArrayBuffer(w * h * 4),
+    width: w,
+    height: h,
+    limits: [0, 10],
+  });
+  const runCase = async ({ command, args, prevRaw, prevProc, replyImage }) => {
+    const resets = [];
+    await handleCommandResponse(
+      {
+        command,
+        args,
+        invoke: async () => ({ ok: true }),
+        submit: async () => ({
+          ok: true,
+          image: replyImage,
+          state: {
+            hasImage: true,
+            shape: [replyImage.height, replyImage.width],
+          },
+        }),
+        retryStoredMap: async () => {
+          throw Error("Unexpected retry");
+        },
+        selectedPosition: undefined,
+        pendingDrafts: () => false,
+        detector: {
+          autoActive: () => false,
+          raw: () => true,
+          previous: (isRaw) => (isRaw ? prevRaw : prevProc),
+          autoLevels: () => auto,
+        },
+      },
+      {
+        defer: () => {},
+        apply: (_res, resetImageView) => resets.push(resetImageView),
+        trace: () => {},
+        drafts: { integration: () => {}, geometry: () => {}, fit: () => {} },
+        workflow: {
+          notice: () => {},
+          error: () => {},
+          clearPicks: () => {},
+          calibrationStep: () => {},
+        },
+      },
+    );
+    return resets[0];
+  };
+
+  assert.equal(
+    await runCase({
+      command: "live_stream_poll",
+      args: {},
+      prevRaw: null,
+      prevProc: null,
+      replyImage: raster(8, 8),
+    }),
+    true,
+  );
+  assert.equal(
+    await runCase({
+      command: "live_stream_poll",
+      args: {},
+      prevRaw: null,
+      prevProc: raster(8, 8),
+      replyImage: raster(8, 8),
+    }),
+    false,
+  );
+  assert.equal(
+    await runCase({
+      command: "live_stream_control",
+      args: { operation: "step_frame", direction: -1 },
+      prevRaw: raster(8, 8),
+      prevProc: raster(8, 8),
+      replyImage: raster(8, 8),
+    }),
+    false,
+  );
+  assert.equal(
+    await runCase({
+      command: "live_stream_poll",
+      args: {},
+      prevRaw: null,
+      prevProc: raster(8, 8),
+      replyImage: raster(16, 16),
+    }),
+    true,
+  );
+  assert.equal(
+    await runCase({
+      command: "live_stream_control",
+      args: { operation: "select_source", source: "DET/B" },
+      prevRaw: raster(8, 8),
+      prevProc: raster(8, 8),
+      replyImage: raster(8, 8),
+    }),
+    true,
+  );
+});
+
+test("submitWorkspaceCommand defers live stream integration in Mask mode only", async () => {
+  const seen = [];
+  const invoke = async (command, payload) => {
+    seen.push({ command, payload });
+    return { ok: true };
+  };
+  await submitWorkspaceCommand(
+    invoke,
+    ["live_stream_poll", {}, ""],
+    "mask",
+    true,
+  );
+  await submitWorkspaceCommand(
+    invoke,
+    ["live_stream_control", { operation: "step_frame", direction: -1 }, ""],
+    "mask",
+    true,
+  );
+  await submitWorkspaceCommand(
+    invoke,
+    ["live_stream_poll", {}, ""],
+    "integration",
+    true,
+  );
+  assert.equal(seen[0].payload.defer_integration, true);
+  assert.equal(seen[1].payload.defer_integration, true);
+  assert.equal(seen[2].payload.defer_integration, undefined);
+});
+
+test("liveStreamState helpers validate endpoints cleanly and map status labels", () => {
+  assert.equal(validateLiveStreamEndpoint("tcp://localhost:4545"), null);
+  assert.equal(validateLiveStreamEndpoint("tcp://[::1]:5555"), null);
+  assert.ok(validateLiveStreamEndpoint("http://localhost:4545"));
+  assert.ok(validateLiveStreamEndpoint("tcp://localhost:4545/extra"));
+  assert.ok(validateLiveStreamEndpoint("tcp://   :4545"));
+  assert.ok(validateLiveStreamEndpoint("tcp://host: 4545"));
+  assert.ok(validateLiveStreamEndpoint("tcp://host:0"));
+  assert.ok(validateLiveStreamEndpoint("tcp://host:70000"));
+
+  assert.equal(isLiveStreamPath("zmq://127.0.0.1:4545/train_12"), true);
+  assert.equal(isLiveStreamPath("/data/run_12.tif"), false);
+
+  assert.equal(liveStreamStatusLabel(undefined), "Disconnected");
+  assert.equal(
+    liveStreamStatusLabel(sampleLiveState({ status: "live" })),
+    "Live",
+  );
+  assert.equal(
+    liveStreamStatusLabel(sampleLiveState({ status: "live", paused: true })),
+    "Paused",
+  );
+  assert.equal(
+    liveStreamStatusLabel(sampleLiveState({ status: "reconnecting" })),
+    "Reconnecting",
+  );
+  assert.equal(
+    liveStreamStatusLabel(sampleLiveState({ status: "connecting" })),
+    "Connecting",
+  );
+  assert.equal(
+    liveStreamStatusLabel(sampleLiveState({ status: "buffered" })),
+    "Buffered",
+  );
+  assert.equal(
+    liveStreamStatusLabel(sampleLiveState({ status: "disconnected" })),
+    "Disconnected",
+  );
 });

@@ -9,6 +9,7 @@ import type { IntegrationState } from "./integration";
 import { IntegrationFileNavigator } from "./IntegrationFileNavigator";
 import { IntegrationFrameNavigator } from "./IntegrationFrameNavigator";
 import { LiveStreamDialog } from "./LiveStreamDialog";
+import { isLiveStreamPath, liveStreamStatusLabel } from "./liveStreamState";
 import "./integrationFileControls.css";
 
 /** File → source → frame, with the processor's committed folder as the authority. */
@@ -47,19 +48,14 @@ export function IntegrationImageControls({
   const [streamOpen, setStreamOpen] = useState(false);
   const [frameError, setFrameError] = useState<string | null>(null);
   const [sourceNotice, setSourceNotice] = useState<string | null>(null);
+  const isLiveImage = isLiveStreamPath(path);
   const live = state.liveStream;
   const liveActive = Boolean(live?.active || (live?.bufferCount ?? 0) > 0);
-  const liveStatusLabel = live?.paused
-    ? "Paused"
-    : live?.status === "live"
-      ? "Live"
-      : live?.status === "reconnecting"
-        ? "Reconnecting"
-        : live?.status === "connecting"
-          ? "Connecting"
-          : live?.status === "buffered"
-            ? "Buffered"
-            : "Disconnected";
+  const liveBufferCount = live?.bufferCount ?? 0;
+  const liveBufferIndex = live?.bufferIndex ?? 0;
+  const effectiveFrame = isLiveImage ? liveBufferIndex : source.frame;
+  const effectiveFrames = isLiveImage ? liveBufferCount : source.frames;
+  const liveStatusLabel = liveStreamStatusLabel(live);
   const id = useId();
   const statusId = `${id}-status`;
   const previous = useRef({
@@ -110,13 +106,16 @@ export function IntegrationImageControls({
     if (fileDraft.trim())
       send("open_image", { path: fileDraft.trim(), directory });
   };
-  const showDirectory = source.autoProcess || !path || directory !== parent;
+  const showDirectory =
+    !isLiveImage && (source.autoProcess || !path || directory !== parent);
   const location = showDirectory ? directory : path;
-  const locationLabel = source.autoProcess
-    ? "Watching:"
-    : showDirectory
-      ? "Folder:"
-      : null;
+  const locationLabel = isLiveImage
+    ? "Stream:"
+    : source.autoProcess
+      ? "Watching:"
+      : showDirectory
+        ? "Folder:"
+        : null;
   const shape = state.shape;
   const message = frameError || source.autoProcessError || sourceNotice;
   return (
@@ -125,7 +124,7 @@ export function IntegrationImageControls({
         kind="image"
         step={fileStep}
         onStepChange={setFileStep}
-        canNavigate={state.hasImage}
+        canNavigate={state.hasImage && !isLiveImage}
         order={source.fileIteration}
         onOrderChange={(mode) => send("integration_navigation", { mode })}
         onLoad={() => {
@@ -172,19 +171,34 @@ export function IntegrationImageControls({
           </Button>
         }
       />
-      <IntegrationImageSourceControl
-        state={state}
-        onChange={(dataset) => send("select_image_source", { dataset })}
-      />
-      {state.hasImage && (
+      {(!isLiveImage || liveBufferCount > 0) && (
+        <IntegrationImageSourceControl
+          state={state}
+          onChange={(dataset) => send("select_image_source", { dataset })}
+        />
+      )}
+      {state.hasImage && effectiveFrames > 1 && (
         <IntegrationFrameNavigator
-          frame={source.frame}
-          frames={source.frames}
+          frame={effectiveFrame}
+          frames={effectiveFrames}
           step={frameStep}
           onStepChange={setFrameStep}
-          onSelect={(frame) => send("integration_navigation", { frame })}
+          onSelect={(frame) =>
+            isLiveImage
+              ? send("live_stream_control", {
+                  operation: "select_frame",
+                  frame,
+                })
+              : send("integration_navigation", { frame })
+          }
           onNavigate={(direction) =>
-            send("integration_navigation", { direction, step: frameStep })
+            isLiveImage
+              ? send("live_stream_control", {
+                  operation: "step_frame",
+                  direction,
+                  step: frameStep,
+                })
+              : send("integration_navigation", { direction, step: frameStep })
           }
           onValidationChange={setFrameError}
           validationId={statusId}
@@ -209,7 +223,7 @@ export function IntegrationImageControls({
         {shape && (
           <span className="integration-image-dimensions">
             {shape[1]} × {shape[0]} px
-            {source.frames === 1 ? " · Single image" : ""}
+            {effectiveFrames === 1 ? " · Single image" : ""}
           </span>
         )}
         {message && (
@@ -272,7 +286,7 @@ export function IntegrationImageControls({
                   })
                 }
               >
-                {live.paused ? "Live" : "Pause"}
+                Pause
               </Button>
             )}
             <Button

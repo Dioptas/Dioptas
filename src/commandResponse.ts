@@ -256,12 +256,19 @@ export async function handleCommandResponse(
       }
       throw new Error(result.error || "The operation could not be completed.");
     }
-    const hasPreviousImage = !!context.detector.previous(raw);
+    const previous =
+      context.detector.previous(raw) ?? context.detector.previous(false);
+    const sameDimensions =
+      !result.image ||
+      (!!previous &&
+        result.image.width === previous.width &&
+        result.image.height === previous.height);
     const preserveView =
       (["settings", "integration_settings"].includes(command) &&
         Object.keys(args).length === 1 &&
         "unit" in args) ||
-      (hasPreviousImage &&
+      (!!previous &&
+        sameDimensions &&
         !result.imageStateReset &&
         (command === "live_stream_poll" ||
           (command === "live_stream_control" &&

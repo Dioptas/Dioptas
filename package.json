@@ -62,6 +62,7 @@
     "test:native-lacosmic-transport": "node --test scripts/native_lacosmic_transport.test.mjs",
     "backend:prepare": "node scripts/check_glib_backport.mjs && node scripts/prepare_native_backend.mjs",
     "test:backend-commands": "node scripts/backend_command_audit.mjs",
+    "test:live-stream": "node scripts/live_stream_smoke.mjs",
     "tauri:bundle": "node scripts/bundle_standalone.mjs",
     "release:macos": "node scripts/release_macos.mjs",
     "release:windows": "node scripts/release_windows.mjs",

@@ -229,7 +229,12 @@ pub struct LiveStreamControlPayloadFields<'a> {
     pub direction: Option<f64>,
     pub step: Option<f64>,
     pub configuration_index: Option<f64>,
-    pub pulse_mode: Option<&'a str>,
+    pub requested_products: Option<RequestedProducts>,
+}
+
+#[derive(Debug, Deserialize)]
+#[allow(dead_code)]
+pub struct LiveStreamPollPayloadFields {
     pub requested_products: Option<RequestedProducts>,
 }
 
@@ -271,7 +276,7 @@ pub fn validate_fields(action: &str, payload: &Value) -> Result<PayloadCoverage,
         "live_stream_connect" => fields::<LiveStreamConnectPayloadFields<'_>>(payload)?,
         "live_stream_disconnect" => fields::<LiveStreamDisconnectPayloadFields>(payload)?,
         "live_stream_control" => fields::<LiveStreamControlPayloadFields<'_>>(payload)?,
-        "live_stream_poll" => fields::<EmptyPayloadFields>(payload)?,
+        "live_stream_poll" => fields::<LiveStreamPollPayloadFields>(payload)?,
         "configuration" => {
             match payload["operation"].as_str().unwrap_or("select") {
                 "select" => fields::<ConfigurationSelectPayloadFields>(payload)?,

@@ -1,0 +1,379 @@
+// Full-app Rust + Vite + Playwright E2E regression test for live ZeroMQ streaming.
+import assert from "node:assert/strict";
+import net from "node:net";
+import { createServer } from "vite";
+import { chromium, webkit } from "playwright";
+import { nativeClient, root } from "./native_backend_client.mjs";
+import { withWebkit } from "./ui_browsers.mjs";
+
+function encodeMsgpackStr(s) {
+  const utf8 = Buffer.from(s, "utf8");
+  if (utf8.length <= 31)
+    return Buffer.concat([Buffer.from([0xa0 | utf8.length]), utf8]);
+  if (utf8.length <= 255)
+    return Buffer.concat([Buffer.from([0xd9, utf8.length]), utf8]);
+  const hdr = Buffer.alloc(3);
+  hdr[0] = 0xda;
+  hdr.writeUInt16BE(utf8.length, 1);
+  return Buffer.concat([hdr, utf8]);
+}
+
+function encodeMsgpackUint(n) {
+  if (n < 128) return Buffer.from([n]);
+  if (n <= 0xff) return Buffer.from([0xcc, n]);
+  if (n <= 0xffff) {
+    const b = Buffer.alloc(3);
+    b[0] = 0xcd;
+    b.writeUInt16BE(n, 1);
+    return b;
+  }
+  const b = Buffer.alloc(5);
+  b[0] = 0xce;
+  b.writeUInt32BE(n, 1);
+  return b;
+}
+
+function encodeMsgpackArray(arr) {
+  const hdr = Buffer.from([0x90 | arr.length]);
+  return Buffer.concat([hdr, ...arr.map(encodeMsgpackValue)]);
+}
+
+function encodeMsgpackMap(obj) {
+  const entries = Object.entries(obj);
+  const hdr = Buffer.from([0x80 | entries.length]);
+  const parts = [hdr];
+  for (const [k, v] of entries) {
+    parts.push(encodeMsgpackStr(k), encodeMsgpackValue(v));
+  }
+  return Buffer.concat(parts);
+}
+
+function encodeMsgpackValue(v) {
+  if (typeof v === "string") return encodeMsgpackStr(v);
+  if (typeof v === "number") return encodeMsgpackUint(v);
+  if (Array.isArray(v)) return encodeMsgpackArray(v);
+  if (v && typeof v === "object") return encodeMsgpackMap(v);
+  throw new Error(`Unsupported msgpack test value: ${typeof v}`);
+}
+
+function zmtpFrame(flags, body) {
+  if (body.length <= 255) {
+    return Buffer.concat([Buffer.from([flags & ~0x02, body.length]), body]);
+  }
+  const hdr = Buffer.alloc(9);
+  hdr[0] = flags | 0x02;
+  hdr.writeBigUInt64BE(BigInt(body.length), 1);
+  return Buffer.concat([hdr, body]);
+}
+
+function encodeZmtpReady(socketType) {
+  const props = Buffer.concat([
+    Buffer.from([5]),
+    Buffer.from("READY"),
+    Buffer.from([11]),
+    Buffer.from("Socket-Type"),
+    Buffer.from([0, 0, 0, socketType.length]),
+    Buffer.from(socketType),
+  ]);
+  return zmtpFrame(0x04, props);
+}
+
+function makeFloat32Plane(val) {
+  const buf = Buffer.alloc(8 * 8 * 4);
+  for (let i = 0; i < 64; i++) buf.writeFloatLE(val + (i % 5), i * 4);
+  return buf;
+}
+
+function encodeKbTrain(trainId, baseVal) {
+  const h1 = encodeMsgpackMap({
+    source: "DET/A:xtdf",
+    content: "array",
+    path: "image.data",
+    dtype: "float32",
+    shape: [8, 8],
+    metadata: { "timestamp.tid": trainId },
+  });
+  const p1 = makeFloat32Plane(baseVal);
+  const h2 = encodeMsgpackMap({
+    source: "DET/B:xtdf",
+    content: "array",
+    path: "image.data",
+    dtype: "float32",
+    shape: [8, 8],
+    metadata: { "timestamp.tid": trainId },
+  });
+  const p2 = makeFloat32Plane(baseVal + 100);
+  return Buffer.concat([
+    zmtpFrame(0x01, Buffer.alloc(0)),
+    zmtpFrame(0x01, h1),
+    zmtpFrame(0x01, p1),
+    zmtpFrame(0x01, h2),
+    zmtpFrame(0x00, p2),
+  ]);
+}
+
+async function startMockZmtpRepServer() {
+  const sockets = new Set();
+  let seq = 0;
+  const server = net.createServer((socket) => {
+    sockets.add(socket);
+    socket.on("close", () => sockets.delete(socket));
+    let buf = Buffer.alloc(0);
+    let state = "greeting";
+    let pendingTimer = null;
+
+    const greeting = Buffer.alloc(64);
+    greeting[0] = 0xff;
+    greeting[9] = 0x7f;
+    greeting[10] = 3;
+    greeting[11] = 0;
+    Buffer.from("NULL").copy(greeting, 12);
+    socket.write(greeting);
+
+    const tryConsumeFrame = () => {
+      if (buf.length < 2) return null;
+      const flags = buf[0];
+      let len = buf[1];
+      let hdrLen = 2;
+      if ((flags & 0x02) !== 0) {
+        if (buf.length < 9) return null;
+        len = Number(buf.readBigUInt64BE(1));
+        hdrLen = 9;
+      }
+      if (buf.length < hdrLen + len) return null;
+      const body = buf.subarray(hdrLen, hdrLen + len);
+      buf = buf.subarray(hdrLen + len);
+      return { flags, body };
+    };
+
+    const reqParts = [];
+    socket.on("data", (chunk) => {
+      buf = Buffer.concat([buf, chunk]);
+      if (state === "greeting") {
+        if (buf.length < 64) return;
+        buf = buf.subarray(64);
+        state = "ready";
+      }
+      if (state === "ready") {
+        const frame = tryConsumeFrame();
+        if (!frame) return;
+        socket.write(encodeZmtpReady("REP"));
+        state = "serving";
+      }
+      while (state === "serving") {
+        const frame = tryConsumeFrame();
+        if (!frame) break;
+        if ((frame.flags & 0x04) !== 0) continue;
+        reqParts.push(frame.body);
+        if ((frame.flags & 0x01) === 0) {
+          reqParts.length = 0;
+          const mySeq = ++seq;
+          const delayMs = mySeq <= 2 ? 0 : 120;
+          pendingTimer = setTimeout(() => {
+            if (!socket.destroyed) {
+              socket.write(encodeKbTrain(9000 + mySeq, mySeq * 10));
+            }
+          }, delayMs);
+        }
+      }
+    });
+    socket.on("close", () => {
+      if (pendingTimer) clearTimeout(pendingTimer);
+    });
+  });
+
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const address = server.address();
+  return {
+    endpoint: `tcp://127.0.0.1:${address.port}`,
+    close: async () => {
+      for (const s of sockets) s.destroy();
+      await new Promise((resolve) => server.close(resolve));
+    },
+  };
+}
+
+const server = await createServer({
+  root,
+  server: { host: "127.0.0.1", port: 0 },
+});
+await server.listen();
+
+try {
+  for (const [name, engine] of [
+    ["chromium", chromium],
+    ...withWebkit(webkit),
+  ]) {
+    const zmqMock = await startMockZmtpRepServer();
+    const native = nativeClient();
+    const browser = await engine.launch({ headless: true });
+    try {
+      const errors = [];
+      let pollCount = 0;
+      const page = await browser.newPage({
+        viewport: { width: 1440, height: 1000 },
+      });
+      page.on("pageerror", (e) => errors.push(e.message));
+      await page.exposeFunction("__liveInvoke", async (action, payload) => {
+        if (action === "live_stream_poll") pollCount++;
+        return native.browserResult(await native.invoke(action, payload));
+      });
+      await page.addInitScript(() => {
+        window.pywebview = {
+          api: { invoke: (a, p) => window.__liveInvoke(a, p) },
+        };
+      });
+      await page.goto(server.resolvedUrls.local[0]);
+
+      const button = (label) =>
+        page.getByRole("button", { name: label, exact: true });
+      const tab = (label) =>
+        page.getByRole("tab", { name: label, exact: true });
+
+      await button("Integration").click();
+      await tab("Image").waitFor();
+      await tab("Image").click();
+
+      // Open Stream… dialog
+      const streamTrigger = button("Live ZeroMQ stream…");
+      await streamTrigger.click();
+      const dialog = page.getByRole("dialog", { name: "Live ZeroMQ Stream" });
+      await dialog.waitFor({ state: "visible" });
+
+      // Portal isolation & invalid endpoint alert (custom styled error, not browser HTML5 tooltip)
+      const endpointInput = dialog.getByLabel("ZeroMQ endpoint");
+      await endpointInput.fill("http://bad-scheme");
+      await dialog.getByRole("button", { name: "Connect" }).click();
+      const errorAlert = dialog.getByRole("alert");
+      await errorAlert.waitFor({ state: "visible" });
+      assert.match(await errorAlert.textContent(), /tcp:\/\//);
+
+      // Metro option disables submit button until documentation/wire spec is ready
+      const protocolSelect = dialog.getByLabel("Stream protocol");
+      await protocolSelect.selectOption("metro");
+      assert.equal(
+        await dialog.getByRole("button", { name: "Connect" }).isDisabled(),
+        true,
+      );
+      await protocolSelect.selectOption("karabo_bridge");
+
+      // Connect to mock pure-Node ZMTP Karabo Bridge REP server
+      await endpointInput.fill(zmqMock.endpoint);
+      await dialog.getByRole("button", { name: "Connect" }).click();
+      await dialog.waitFor({ state: "hidden" });
+
+      const strip = page.getByLabel("Live ZeroMQ stream status");
+      await strip.waitFor({ state: "visible" });
+
+      // Wait for Live badge and Train 900x + Stream location
+      await page.waitForFunction(() => {
+        const s = document.querySelector(
+          '[aria-label="Live ZeroMQ stream status"]',
+        );
+        return (
+          s &&
+          s.textContent?.includes("Live") &&
+          /Train 90\d\d/.test(s.textContent || "")
+        );
+      });
+      assert.ok(
+        await strip.locator(".live-stream-dot-live").isVisible(),
+        `${name}: live green status dot should be rendered`,
+      );
+      const locationText = await page
+        .getByLabel("Image location")
+        .textContent();
+      assert.match(locationText ?? "", /Stream:/);
+      assert.match(locationText ?? "", /zmq:\/\/127\.0\.0\.1:/);
+      assert.equal(
+        await page.getByLabel("Integration previous image").isDisabled(),
+        true,
+        "local file arrows must be disabled during live stream",
+      );
+
+      // Regression check: reopening Stream… dialog during active 5 Hz polling
+      // must NOT wipe in-progress endpoint edits.
+      await streamTrigger.click();
+      await dialog.waitFor({ state: "visible" });
+      await endpointInput.fill("tcp://edited-draft:7777");
+      await page.waitForTimeout(700);
+      assert.equal(
+        await endpointInput.inputValue(),
+        "tcp://edited-draft:7777",
+        `${name}: polling must not overwrite open dialog draft`,
+      );
+      await dialog.getByRole("button", { name: "Close" }).click();
+      await dialog.waitFor({ state: "hidden" });
+
+      // Pause stream, wait for more buffered frames while paused, then step backward
+      const pauseBtn = strip.getByRole("button", { name: "Pause" });
+      await pauseBtn.click();
+      await page.waitForFunction(
+        () =>
+          document
+            .querySelector('[aria-label="Live ZeroMQ stream status"]')
+            ?.textContent?.includes("Paused") ?? false,
+      );
+      assert.equal(await pauseBtn.getAttribute("aria-pressed"), "true");
+
+      // Wait until bufferCount grows to at least 3 while paused
+      await page.waitForFunction(() => {
+        const text =
+          document.querySelector('[aria-label="Live ZeroMQ stream status"]')
+            ?.textContent ?? "";
+        const m = text.match(/(\d+)\/50/);
+        return m && Number(m[1]) >= 3;
+      });
+
+      const trainBeforeStep = await strip.textContent();
+      const prevFrameBtn = page.getByLabel("Integration previous frame");
+      await prevFrameBtn.click();
+      await page.waitForFunction((prevText) => {
+        const cur =
+          document.querySelector('[aria-label="Live ZeroMQ stream status"]')
+            ?.textContent ?? "";
+        const mPrev = prevText.match(/Train (\d+)/);
+        const mCur = cur.match(/Train (\d+)/);
+        return mPrev && mCur && Number(mCur[1]) < Number(mPrev[1]);
+      }, trainBeforeStep);
+
+      // Regression check: live_stream_poll must pause automatically in Mask mode
+      await button("Mask").click();
+      await page.waitForTimeout(150);
+      const countAtMaskEnter = pollCount;
+      await page.waitForTimeout(700);
+      assert.equal(
+        pollCount,
+        countAtMaskEnter,
+        `${name}: live_stream_poll must not run outside Integration mode`,
+      );
+      await button("Integration").click();
+      await tab("Image").click();
+
+      // Clear buffer, Stop, and Close
+      await strip.getByRole("button", { name: "Clear" }).click();
+      await page.waitForFunction(() => {
+        const btn = document.querySelector(
+          '[aria-label="Live ZeroMQ stream status"] button[title="Clear buffered live frames"]',
+        );
+        return btn && btn.hasAttribute("disabled");
+      });
+      await assert.rejects(
+        page.getByLabel("Integration previous frame").waitFor({ timeout: 250 }),
+      );
+
+      await strip.getByRole("button", { name: "Stop" }).click();
+      await strip.getByRole("button", { name: "Close" }).click();
+      await strip.waitFor({ state: "hidden" });
+
+      assert.deepEqual(errors, [], `${name}: uncaught page errors: ${errors}`);
+      console.log(`${name}: live_stream_smoke passed`);
+    } finally {
+      await browser.close();
+      await native.close();
+      await zmqMock.close();
+    }
+  }
+} finally {
+  await server.close();
+}

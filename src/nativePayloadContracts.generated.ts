@@ -151,7 +151,11 @@ export interface LiveStreamControlPayload {
   direction?: number;
   step?: number;
   configuration_index?: number;
-  pulse_mode?: string;
+  defer_integration?: boolean;
+  requested_products?: RequestedProducts;
+}
+
+export interface LiveStreamPollPayload {
   defer_integration?: boolean;
   requested_products?: RequestedProducts;
 }
@@ -183,7 +187,7 @@ export interface NativePayloadContracts {
   live_stream_connect: LiveStreamConnectPayload;
   live_stream_disconnect: LiveStreamDisconnectPayload;
   live_stream_control: LiveStreamControlPayload;
-  live_stream_poll: EmptyPayload;
+  live_stream_poll: LiveStreamPollPayload;
   configuration: (ConfigurationSelectPayload & { operation?: "select" }) | (EmptyPayload & { operation: "add" }) | (EmptyPayload & { operation: "duplicate" }) | (ConfigurationRenamePayload & { operation: "rename" }) | (ConfigurationRemovePayload & { operation: "remove" });
 }
 

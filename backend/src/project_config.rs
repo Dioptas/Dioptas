@@ -1002,13 +1002,29 @@ pub(super) fn save(
         p["working_directories"][key] = json!(value);
     }
     let image = s.image.as_ref();
+    let is_live = image.is_some_and(|i| i.options.get("live_stream") == Some(&json!(true)));
+    let serialized_options = image.map(|i| {
+        if !is_live {
+            return i.options.clone();
+        }
+        let mut opts = i.options.clone();
+        if let Some(obj) = opts.as_object_mut() {
+            obj.remove("live_stream");
+            obj.remove("dataset");
+        }
+        opts
+    });
     merge(
         &mut doc["img"],
-        &json!({"filename":image.map(|i|&i.path).unwrap_or(&PathBuf::new()),"series_pos":image.map_or(1,|i|i.frame+1),
+        &json!({"filename":image.map(|i|&i.path).unwrap_or(&PathBuf::new()),"series_pos":if is_live { 1 } else { image.map_or(1,|i|i.frame+1) },
         "autoprocess":s.files.auto_process,"file_iteration_mode":s.files.image_mode,"factor":s.processing.factor,"transformations":settings.transformations,
         "background_scaling":s.processing.scale,"background_offset":s.processing.offset}),
     );
-    doc["series_max"] = json!(image.map_or(1, |i| i.frames));
+    doc["series_max"] = json!(if is_live {
+        1
+    } else {
+        image.map_or(1, |i| i.frames)
+    });
     doc["image_data"] = if let Some(image) = image {
         put(cache, &image.source_shape, &image.source_values)?
     } else {
@@ -1096,7 +1112,7 @@ pub(super) fn save(
     }
     merge(
         &mut native,
-        &json!({"version":1,"sparse_layout":if settings.auto_layout {"auto"}else if settings.csc {"csc"}else{"csr"},"compute_backend":settings.compute_backend.as_str(),"gpu_precision":settings.gpu_precision.as_str(),"integration_method":if settings.pyfai_splitting {"pyfai_full"} else if settings.supersampling>1 {"subpixel"} else {"polygon"},"original_pixel_sizes":settings.original_pixels,"pattern_name":s.patterns.name,"correction_drafts":processing["corrections"],"label":c.label,"reader_options":image.map(|i|&i.options),"image_sources":image.map(|i|&i.sources).cloned().unwrap_or_default(),"automatic_image_source":image.is_some_and(|i|i.automatic_source),"image_source_error":image.and_then(|i|i.source_discovery_error.as_ref()),"mask_filename":s.mask_filename,"image_batch_mode":s.image_batch_mode,
+        &json!({"version":1,"sparse_layout":if settings.auto_layout {"auto"}else if settings.csc {"csc"}else{"csr"},"compute_backend":settings.compute_backend.as_str(),"gpu_precision":settings.gpu_precision.as_str(),"integration_method":if settings.pyfai_splitting {"pyfai_full"} else if settings.supersampling>1 {"subpixel"} else {"polygon"},"original_pixel_sizes":settings.original_pixels,"pattern_name":s.patterns.name,"correction_drafts":processing["corrections"],"label":c.label,"reader_options":serialized_options,"image_sources":if is_live { Vec::new() } else { image.map(|i|&i.sources).cloned().unwrap_or_default() },"automatic_image_source":!is_live && image.is_some_and(|i|i.automatic_source),"image_source_error":if is_live { None } else { image.and_then(|i|i.source_discovery_error.as_ref()) },"mask_filename":s.mask_filename,"image_batch_mode":s.image_batch_mode,
         "calibration":{"version":1,"calibrant":s.calibration.reference.name,"fit_dirty":s.calibration.dirty,"rms_degrees":s.calibration.rms,
         "custom_calibrant":s.calibration.custom.as_ref().map(|r|json!({"name":r.name,"content":r.content})),"setup_confirmed":s.calibration.confirmed,"calibrant_chosen":s.calibration.reference_chosen,
         "workflow":s.workflow,"geometry_source":s.calibration.source}}),

@@ -422,10 +422,19 @@
           "type": "number",
           "optional": true
         },
-        "pulse_mode": {
-          "type": "string",
-          "optional": true
+        "defer_integration": {
+          "type": "boolean",
+          "optional": true,
+          "validate": false
         },
+        "requested_products": {
+          "type": "RequestedProducts",
+          "optional": true
+        }
+      }
+    },
+    "LiveStreamPollPayload": {
+      "fields": {
         "defer_integration": {
           "type": "boolean",
           "optional": true,
@@ -517,7 +526,7 @@
       "record": "LiveStreamControlPayload"
     },
     "live_stream_poll": {
-      "record": "EmptyPayload"
+      "record": "LiveStreamPollPayload"
     },
     "configuration": {
       "selector": "operation",
