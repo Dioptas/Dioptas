@@ -33,6 +33,29 @@ export async function startManualSession({
     root,
     logLevel: "warn",
     server: { host: "127.0.0.1", port: 0 },
+    plugins: [
+      {
+        name: "manual-buffer",
+        configureServer(devServer) {
+          // Serve large binary raster/mask/curve buffers before Vite's SPA
+          // fallback instead of base64-encoding tens of megabytes through exposeFunction.
+          devServer.middlewares.use("/__manual_buffer/", (req, res, next) => {
+            const raw = (req.url ?? "").split("?")[0].replace(/^\/+/, "");
+            if (!raw) return next();
+            const id = decodeURIComponent(raw);
+            const buf = native.buffers.get(id);
+            if (!buf) {
+              res.statusCode = 404;
+              res.end("Missing buffer");
+              return;
+            }
+            res.setHeader("Content-Type", "application/octet-stream");
+            res.setHeader("Content-Length", String(buf.byteLength));
+            res.end(buf);
+          });
+        },
+      },
+    ],
   });
   await server.listen();
   const browser = await chromium.launch({ headless: true });
@@ -60,17 +83,51 @@ export async function startManualSession({
     }
     const result = await native.invoke(action, payload);
     log.push({ action, ok: result.ok !== false, error: result.error });
-    return native.browserResult(result);
+    return result;
   };
   await context.exposeFunction("__manualInvoke", bridge);
   await context.addInitScript(() => {
     window.__manualPending = 0;
+    const bufferCache = new Map();
+    async function fetchBuffer(id) {
+      if (bufferCache.has(id)) {
+        const cached = bufferCache.get(id);
+        bufferCache.delete(id);
+        bufferCache.set(id, cached);
+        return cached;
+      }
+      const res = await fetch(`/__manual_buffer/${encodeURIComponent(id)}`);
+      const ct = res.headers.get("content-type") ?? "";
+      if (!res.ok || !ct.includes("application/octet-stream"))
+        throw new Error(`Missing manual buffer ${id} (${res.status} ${ct})`);
+      const buf = await res.arrayBuffer();
+      bufferCache.set(id, buf);
+      while (bufferCache.size > 32) {
+        const oldest = bufferCache.keys().next().value;
+        bufferCache.delete(oldest);
+      }
+      return buf;
+    }
+    async function hydrate(value) {
+      if (Array.isArray(value)) {
+        await Promise.all(value.map(hydrate));
+        return value;
+      }
+      if (value && typeof value === "object") {
+        await Promise.all(Object.values(value).map(hydrate));
+        if (typeof value.bufferId === "string" && value.data === undefined) {
+          value.data = await fetchBuffer(value.bufferId);
+        }
+      }
+      return value;
+    }
     window.pywebview = {
       api: {
         invoke: async (action, payload) => {
           window.__manualPending++;
           try {
-            return await window.__manualInvoke(action, payload);
+            const result = await window.__manualInvoke(action, payload);
+            return await hydrate(result);
           } finally {
             window.__manualPending--;
           }

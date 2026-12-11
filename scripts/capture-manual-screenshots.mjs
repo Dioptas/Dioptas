@@ -25,6 +25,7 @@ const option = (key, fallback) =>
 const allSections = [
   "start",
   "calibration",
+  "distortion",
   "mask",
   "integration",
   "batch",
@@ -277,6 +278,331 @@ const tasks = {
       await s.capture(
         "calibration-validate",
         "Calibration, Validate tab: fit residual, geometry in pyFAI convention, ring overlay.",
+      );
+    });
+  },
+  async distortion() {
+    const folder = path.join(root, "artifacts/distortion-eiger9m-fixture");
+    const filenames = [
+      "eiger9m_ceo2_center.tif",
+      "eiger9m_ceo2_top_left.tif",
+      "eiger9m_ceo2_bottom_right.tif",
+      "eiger9m_ceo2_top_right.tif",
+    ];
+    try {
+      const existing = await readdir(folder);
+      for (const name of filenames) {
+        if (!existing.includes(name)) throw new Error(`Missing ${name}`);
+      }
+    } catch {
+      console.warn(
+        "Skipping distortion: generate the synthetic Eiger2 9M exposures first with\n  cargo run --release --manifest-path backend/Cargo.toml --example distortion_eiger9m_fixture -- artifacts/distortion-eiger9m-fixture",
+      );
+      return;
+    }
+    const eigerData = path.join(work, "eiger9m");
+    await mkdir(eigerData, { recursive: true });
+    for (const name of filenames) {
+      await cp(path.join(folder, name), path.join(eigerData, name));
+    }
+    await session(async (s) => {
+      const { page } = s;
+      await s.open();
+      await s.button("Settings").click();
+      await s.tab("Configurations").click();
+      await page.getByLabel("Enable configurations", { exact: true }).check();
+      await s.settle();
+      await s.mode("Calibration");
+
+      const renameActive = async (newName) => {
+        await s.button("Rename").click();
+        const input = page.getByLabel("Configuration name", { exact: true });
+        await input.fill(newName);
+        await s.button("Apply").click();
+        await s.settle();
+      };
+
+      const calibrateExposure = async (file, distMm, label, isFirst) => {
+        if (!isFirst) {
+          await s.button("Add").click();
+          await s.settle();
+          await s.tab("Calibrate").click();
+          await s.settle();
+        }
+        s.choose("open_image", path.join(eigerData, file));
+        await s.button("Open image").click();
+        await s.settle();
+        if (isFirst) {
+          await page
+            .getByLabel("Detector", { exact: true })
+            .selectOption({ label: "Eiger2 CdTe 9M" });
+          await s.settle();
+          await page
+            .getByLabel("Setup calibrant", { exact: true })
+            .selectOption({ label: "CeO2" });
+          await s.settle();
+          await s.field("Wavelength in angstroms", 0.4133);
+          await s.field("Polarization factor", 0.95);
+        }
+        await s.field("Starting distance in millimetres", distMm);
+        await s.button("Auto-calibrate").click();
+        await s.settle(page, 800);
+        await renameActive(label);
+      };
+
+      await calibrateExposure("eiger9m_ceo2_center.tif", 180, "Center", true);
+      await calibrateExposure(
+        "eiger9m_ceo2_top_left.tif",
+        180,
+        "Top-left",
+        false,
+      );
+      await calibrateExposure(
+        "eiger9m_ceo2_bottom_right.tif",
+        180,
+        "Bottom-right",
+        false,
+      );
+      await calibrateExposure(
+        "eiger9m_ceo2_top_right.tif",
+        180,
+        "Top-right",
+        false,
+      );
+
+      const configBar = page.getByRole("group", {
+        name: "Project configurations",
+      });
+      const selectCombo = configBar.getByLabel("Active configuration", {
+        exact: true,
+      });
+      const selectConfig = async (label) => {
+        const tabBtn = configBar.getByRole("button", {
+          name: label,
+          exact: true,
+        });
+        if (await tabBtn.count()) {
+          await tabBtn.click();
+        } else {
+          await selectCombo.selectOption({ label });
+        }
+        await s.settle(page, 400);
+      };
+
+      const detectorClip = async () => {
+        const canvas = page.getByTestId("detector-canvas");
+        const box = await canvas.boundingBox();
+        const plot = await canvas.evaluate((el) => ({
+          left: +el.dataset.plotLeft,
+          top: +el.dataset.plotTop,
+          width: +el.dataset.plotWidth,
+          height: +el.dataset.plotHeight,
+        }));
+        const vp = page.viewportSize() ?? { width: 1440, height: 900 };
+        const pad = 6;
+        const x = Math.max(0, Math.floor(box.x + plot.left - pad));
+        const y = Math.max(0, Math.floor(box.y + plot.top - pad));
+        const right = Math.min(
+          vp.width,
+          Math.ceil(box.x + plot.left + plot.width + pad),
+        );
+        const bottom = Math.min(
+          vp.height,
+          Math.ceil(box.y + plot.top + plot.height + pad),
+        );
+        return {
+          x,
+          y,
+          width: Math.max(1, right - x),
+          height: Math.max(1, bottom - y),
+        };
+      };
+
+      await s.tab("Validate").click();
+      await s.settle(page, 400);
+
+      for (const [label, shotName, desc] of [
+        [
+          "Center",
+          "distortion-eiger9m-beam-center",
+          "Synthetic Eiger2 CdTe 9M CeO2 exposure with centered direct beam at 180 mm (Calibration Validate image view with fitted ring overlays).",
+        ],
+        [
+          "Top-left",
+          "distortion-eiger9m-beam-top-left",
+          "Synthetic Eiger2 CdTe 9M CeO2 exposure with beam center shifted to top-left at 180 mm (Calibration Validate image view with fitted ring overlays).",
+        ],
+        [
+          "Bottom-right",
+          "distortion-eiger9m-beam-bottom-right",
+          "Synthetic Eiger2 CdTe 9M CeO2 exposure with beam center shifted to bottom-right at 180 mm (Calibration Validate image view with fitted ring overlays).",
+        ],
+        [
+          "Top-right",
+          "distortion-eiger9m-beam-top-right",
+          "Synthetic Eiger2 CdTe 9M CeO2 exposure with beam center shifted to top-right at 180 mm (Calibration Validate image view with fitted ring overlays).",
+        ],
+      ]) {
+        await selectConfig(label);
+        await s.settle(page, 600);
+        await s.capture(shotName, desc, { clip: await detectorClip() });
+      }
+
+      await selectConfig("Center");
+      await s.tab("Validate").click();
+      await s.settle(page, 600);
+      await s.capture(
+        "distortion-eiger9m-configs",
+        "Calibration, Validate tab with four calibrated synthetic Eiger2 CdTe 9M CeO2 exposures at shifted beam-center positions (Center, Top-left, Bottom-right, Top-right at 180 mm) before per-module distortion correction.",
+      );
+
+      const zoomPatternToRange = async (xLow, xHigh) => {
+        await page
+          .getByRole("button", { name: "Pattern X-range zoom", exact: true })
+          .click();
+        await s.settle();
+        const canvas = page.getByTestId("pattern-canvas");
+        const box = await canvas.boundingBox();
+        const coords = await canvas.evaluate(
+          (el, [lo, hi]) => {
+            const left = +el.dataset.plotLeft;
+            const width = +el.dataset.plotWidth;
+            const top = +el.dataset.plotTop;
+            const height = +el.dataset.plotHeight;
+            const xmin = +el.dataset.viewXMin;
+            const xmax = +el.dataset.viewXMax;
+            const toX = (v) =>
+              left + ((v - xmin) / Math.max(1e-9, xmax - xmin)) * width;
+            return {
+              x1: toX(lo),
+              x2: toX(hi),
+              y: top + height * 0.5,
+            };
+          },
+          [xLow, xHigh],
+        );
+        await page.mouse.move(box.x + coords.x1, box.y + coords.y);
+        await page.mouse.down();
+        await page.mouse.move(box.x + coords.x2, box.y + coords.y, {
+          steps: 10,
+        });
+        await page.mouse.up();
+        await s.settle(page, 500);
+      };
+
+      const zoomCakeToRange = async (xLow, xHigh) => {
+        await page
+          .getByRole("button", { name: "Cake X-range zoom", exact: true })
+          .click();
+        await s.settle();
+        const canvas = page.getByTestId("cake-canvas");
+        const box = await canvas.boundingBox();
+        const coords = await canvas.evaluate(
+          (el, [lo, hi]) => {
+            const left = +el.dataset.plotLeft;
+            const width = +el.dataset.plotWidth;
+            const top = +el.dataset.plotTop;
+            const height = +el.dataset.plotHeight;
+            const xmin = +el.dataset.viewXMin;
+            const xmax = +el.dataset.viewXMax;
+            const fullW = +el.dataset.fullWidth;
+            const [rMin, rMax] = (el.dataset.radialAxisBounds || "0,1")
+              .split(",")
+              .map(Number);
+            const toCol = (deg) =>
+              ((deg - rMin) / Math.max(1e-9, rMax - rMin)) * fullW;
+            const toX = (deg) =>
+              left +
+              ((toCol(deg) - xmin) / Math.max(1e-9, xmax - xmin)) * width;
+            return {
+              x1: toX(lo),
+              x2: toX(hi),
+              y: top + height * 0.5,
+            };
+          },
+          [xLow, xHigh],
+        );
+        await page.mouse.move(box.x + coords.x1, box.y + coords.y);
+        await page.mouse.down();
+        await page.mouse.move(box.x + coords.x2, box.y + coords.y, {
+          steps: 10,
+        });
+        await page.mouse.up();
+        await s.settle(page, 500);
+      };
+
+      await s.mode("Integration");
+      await s.button("Cake").click();
+      await s.settle(page, 600);
+      await zoomCakeToRange(17.0, 23.6);
+      await zoomPatternToRange(17.0, 23.6);
+      await s.capture(
+        "distortion-eiger9m-before-cake",
+        "Integration Cake and 1D pattern (17.0-23.6 deg 2theta) on the synthetic Eiger2 CdTe 9M Center exposure before distortion correction: panel boundary steps, intra-panel ring tilts, and split/broadened peaks are visible.",
+      );
+
+      await s.mode("Calibration");
+      await s.tab("Validate").click();
+      await s.settle();
+      await s.button("Distortion correction…").click();
+      await s.settle();
+      const dialog = page.getByRole("dialog");
+      for (const label of ["Center", "Top-left", "Bottom-right", "Top-right"]) {
+        const cb = dialog
+          .locator(".distortion-config-row", { hasText: label })
+          .locator('input[type="checkbox"]');
+        if (!(await cb.isChecked())) await cb.check();
+      }
+      await dialog.locator("#distortion-model").selectOption("per_module");
+      await s.settle();
+      await s.button("Auto-detect modules from image", dialog).click();
+      await s.settle();
+      const fitRotCb = dialog.getByLabel("Fit in-plane rotation per module", {
+        exact: true,
+      });
+      if (!(await fitRotCb.isChecked())) await fitRotCb.check();
+      await dialog
+        .getByLabel("Fit out-of-plane Δz per module", { exact: true })
+        .check();
+      await s.settle();
+      await s.button("Estimate distortion", dialog).click();
+      await dialog.locator(".distortion-badge").waitFor({ timeout: 180000 });
+      await s.settle(page, 600);
+      await s.capture(
+        "distortion-eiger9m-dialog",
+        "Detector distortion correction dialog after multi-configuration Per-module rigid offsets (.h5) estimation (with in-plane rotation and Δz) across four shifted-beam-center synthetic Eiger2 CdTe 9M exposures.",
+      );
+
+      await s.button("Apply to 4 configs", dialog).click();
+      await s.settle(page, 800);
+      await dialog.getByRole("button", { name: "Close", exact: true }).click();
+      await s.settle();
+
+      await s.mode("Integration");
+      await s.settle(page, 600);
+      const afterBounds = await page.evaluate(() => {
+        const p = document.querySelector('[data-testid="pattern-canvas"]');
+        const c = document.querySelector('[data-testid="cake-canvas"]');
+        return {
+          pMin: +(p?.dataset.viewXMin ?? 0),
+          pMax: +(p?.dataset.viewXMax ?? 100),
+          cMin: +(c?.dataset.viewXMin ?? 0),
+          cMax: +(c?.dataset.viewXMax ?? 4740),
+          cFull: +(c?.dataset.fullWidth ?? 4740),
+        };
+      });
+      if (
+        afterBounds.cMin < 100 ||
+        afterBounds.cMax > afterBounds.cFull - 100
+      ) {
+        await zoomCakeToRange(17.0, 23.6);
+      }
+      if (afterBounds.pMin < 16.5 || afterBounds.pMax > 24.5) {
+        await zoomPatternToRange(17.0, 23.6);
+      }
+      await s.capture(
+        "distortion-eiger9m-after-cake",
+        "Integration Cake and 1D pattern (17.0-23.6 deg 2theta) after applying the multi-configuration per-module distortion correction: vertical cake lines align across module gaps and 1D peaks sharpen.",
       );
     });
   },

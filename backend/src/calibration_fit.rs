@@ -1403,6 +1403,7 @@ impl Session {
                 "module_width",
                 "gap_height",
                 "gap_width",
+                "fit_rotation",
                 "fit_z",
                 "regularization",
                 "n_passes",
@@ -1509,6 +1510,11 @@ impl Session {
                     .and_then(Value::as_u64)
                     .map(|v| v as usize)
                     .unwrap_or(7);
+                let fit_rotation = args
+                    .get("fit_rotation")
+                    .map(|v| boolean(v, "Fit per-module rotation"))
+                    .transpose()?
+                    .unwrap_or(false);
                 let fit_z = args
                     .get("fit_z")
                     .map(|v| boolean(v, "Fit per-module Z"))
@@ -1518,16 +1524,32 @@ impl Session {
                     Some(v) => finite(v, "Regularization", 1e-8, 1e4)?,
                     None => 1e-2,
                 };
+                let mut opts = Vec::new();
+                if fit_rotation {
+                    opts.push("rot");
+                }
+                if fit_z {
+                    opts.push("Δz");
+                }
+                let label = if opts.is_empty() {
+                    format!("Per-module ({module_height}×{module_width})")
+                } else {
+                    format!(
+                        "Per-module ({module_height}×{module_width}, {})",
+                        opts.join("+")
+                    )
+                };
                 (
                     DistortionModel::PerModule {
                         module_height,
                         module_width,
                         gap_height,
                         gap_width,
+                        fit_rotation,
                         fit_z,
                         regularization,
                     },
-                    format!("Per-module ({module_height}×{module_width})"),
+                    label,
                 )
             }
             other => return Err(format!("Unknown distortion model: {other}")),

@@ -267,6 +267,7 @@ export interface CommandContracts {
       module_width?: number;
       gap_height?: number;
       gap_width?: number;
+      fit_rotation?: boolean;
       fit_z?: boolean;
       regularization?: number;
       n_passes?: number;
