@@ -848,7 +848,7 @@ impl Session {
                 }
             }
             "integration_save_spottiness" => {
-                if self.combination.patterns {
+                if self.combination_patterns_active() {
                     return Err("Azimuthal std is unavailable for combined patterns; disable Combine patterns first.".into());
                 }
                 let mut file = path(args)?.to_path_buf();
@@ -920,7 +920,7 @@ impl Session {
                         .clone()
                         .filter(|_| self.patterns.background.enabled)
                         .ok_or("Enable pattern background first.")?
-                } else if self.combination.patterns {
+                } else if self.combination_patterns_active() {
                     Arc::new(Curve::from_json(
                         self.combination.pattern.as_deref().ok_or(
                             "Integrate the combined detectors before saving their pattern.",
@@ -956,7 +956,8 @@ impl Session {
                 export_curve(
                     &file,
                     &curve,
-                    if self.combination.patterns && action != "integration_save_background" {
+                    if self.combination_patterns_active() && action != "integration_save_background"
+                    {
                         &self.settings.unit
                     } else {
                         &self.patterns.unit

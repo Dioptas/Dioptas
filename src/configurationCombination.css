@@ -30,8 +30,10 @@
 }
 .configuration-factor,
 .configuration-edge-trim,
+.configuration-group,
 .configuration-controls .configuration-factor,
-.configuration-controls .configuration-edge-trim {
+.configuration-controls .configuration-edge-trim,
+.configuration-controls .configuration-group {
   display: inline-flex;
   align-items: center;
   gap: 4px;
@@ -44,14 +46,40 @@
   transition: border-color 0.12s ease;
 }
 .configuration-factor:focus-within,
-.configuration-edge-trim:focus-within {
+.configuration-edge-trim:focus-within,
+.configuration-group:focus-within {
   border-color: var(--ui-focus);
   outline: 1px solid var(--ui-focus);
   outline-offset: -1px;
 }
 .configuration-factor:has(input:disabled),
-.configuration-edge-trim:has(input:disabled) {
+.configuration-edge-trim:has(input:disabled),
+.configuration-group:has(select:disabled) {
   opacity: 0.55;
+}
+.configuration-group select,
+.configuration-controls .configuration-group select,
+.configuration-controls .configuration-group select.ui-select:disabled {
+  width: 62px;
+  min-width: 56px;
+  height: 22px;
+  min-height: 22px;
+  padding: 0 18px 0 4px;
+  background-color: transparent;
+  border-color: transparent;
+  box-shadow: none;
+  color: var(--bar-text-strong);
+  font-weight: 500;
+  opacity: 1;
+}
+.configuration-combination .configuration-group select.ui-select:focus-visible {
+  border-color: transparent;
+  outline: none;
+}
+.configuration-combination
+  .configuration-group
+  select.ui-select:enabled:not(:focus-visible):hover {
+  border-color: transparent;
 }
 .configuration-field-tag {
   color: var(--ui-muted);
@@ -78,18 +106,40 @@
   text-align: right;
 }
 /* Override ui.css (0,5,1) disabled field rule so inner inputs never flash gray boxes */
-.app .configuration-combination .configuration-factor input.ui-input:disabled:not([type="checkbox"]),
-.app .configuration-combination .configuration-edge-trim input.ui-input:disabled:not([type="checkbox"]),
-.configuration-combination .configuration-factor input.ui-input:disabled:not([type="checkbox"]),
-.configuration-combination .configuration-edge-trim input.ui-input:disabled:not([type="checkbox"]) {
+.app
+  .configuration-combination
+  .configuration-factor
+  input.ui-input:disabled:not([type="checkbox"]),
+.app
+  .configuration-combination
+  .configuration-edge-trim
+  input.ui-input:disabled:not([type="checkbox"]),
+.configuration-combination
+  .configuration-factor
+  input.ui-input:disabled:not([type="checkbox"]),
+.configuration-combination
+  .configuration-edge-trim
+  input.ui-input:disabled:not([type="checkbox"]) {
   background: transparent;
   border-color: transparent;
   border-style: solid;
 }
-.configuration-combination .configuration-factor input:enabled:not([readonly]):not(:focus-visible):not([aria-invalid="true"]):hover,
-.configuration-combination .configuration-edge-trim input:enabled:not([readonly]):not(:focus-visible):not([aria-invalid="true"]):hover,
-.configuration-combination .configuration-factor input:not([type="checkbox"]):not([type="radio"]):focus-visible,
-.configuration-combination .configuration-edge-trim input:not([type="checkbox"]):not([type="radio"]):focus-visible {
+.configuration-combination
+  .configuration-factor
+  input:enabled:not([readonly]):not(:focus-visible):not(
+    [aria-invalid="true"]
+  ):hover,
+.configuration-combination
+  .configuration-edge-trim
+  input:enabled:not([readonly]):not(:focus-visible):not(
+    [aria-invalid="true"]
+  ):hover,
+.configuration-combination
+  .configuration-factor
+  input:not([type="checkbox"]):not([type="radio"]):focus-visible,
+.configuration-combination
+  .configuration-edge-trim
+  input:not([type="checkbox"]):not([type="radio"]):focus-visible {
   border-color: transparent;
   outline: none;
 }
@@ -152,7 +202,9 @@
   overflow: hidden;
   box-sizing: border-box;
 }
-.configuration-pattern-group:has(> .configuration-combine-btn[aria-pressed="true"]),
+.configuration-pattern-group:has(
+  > .configuration-combine-btn[aria-pressed="true"]
+),
 .configuration-match-group.is-auto-active {
   border-color: var(--bar-teal-border);
 }
@@ -175,7 +227,11 @@
 .configuration-match-group > button + button {
   border-left: 1px solid var(--bar-well-divider);
 }
-.configuration-pattern-group:has(> .configuration-combine-btn[aria-pressed="true"]) > button + button,
+.configuration-pattern-group:has(
+    > .configuration-combine-btn[aria-pressed="true"]
+  )
+  > button
+  + button,
 .configuration-match-group.is-auto-active > button + button {
   border-left-color: rgb(121 180 170 / 28%);
 }
@@ -248,15 +304,20 @@
   --button-fill: var(--bar-teal-tint);
   color: var(--bar-teal-text);
 }
-.configuration-match-group.is-auto-active .configuration-match-chevron:not(:disabled):hover {
+.configuration-match-group.is-auto-active
+  .configuration-match-chevron:not(:disabled):hover {
   --button-fill: var(--bar-teal-tint-hover);
 }
-.configuration-match-group.has-match-warning .configuration-match-btn[aria-pressed="true"],
-.configuration-match-group.has-match-warning.is-auto-active .configuration-match-chevron {
+.configuration-match-group.has-match-warning
+  .configuration-match-btn[aria-pressed="true"],
+.configuration-match-group.has-match-warning.is-auto-active
+  .configuration-match-chevron {
   --button-fill: var(--bar-warning-tint);
   color: var(--bar-warning-text);
 }
-.configuration-match-group.has-match-warning .configuration-match-btn[aria-pressed="true"] svg {
+.configuration-match-group.has-match-warning
+  .configuration-match-btn[aria-pressed="true"]
+  svg {
   color: var(--ui-warning);
 }
 .configuration-match-dot {
@@ -273,7 +334,9 @@
   background: var(--teal);
   box-shadow: 0 0 6px rgb(121 180 170 / 65%);
 }
-.configuration-match-group.has-match-warning .configuration-match-btn[aria-pressed="true"] .configuration-match-dot {
+.configuration-match-group.has-match-warning
+  .configuration-match-btn[aria-pressed="true"]
+  .configuration-match-dot {
   background: var(--ui-warning);
   box-shadow: 0 0 6px rgb(255 184 77 / 65%);
 }

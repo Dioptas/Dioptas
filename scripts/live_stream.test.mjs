@@ -9,6 +9,8 @@ import {
   isLiveStreamPath,
   liveStreamStatusLabel,
   validateLiveStreamEndpoint,
+  parseLiveStreamEndpoints,
+  validateLiveStreamEndpoints,
 } from "../src/liveStreamState.ts";
 import {
   initialResponseSnapshot,
@@ -101,6 +103,44 @@ test("reduceResponseSnapshot deduplicates unchanged liveStream polls and preserv
   assert.equal(next.pattern, pattern);
   assert.equal(next.state.revision, 1);
   assert.deepEqual(next.state.liveStream, updatedLive);
+
+  const darkChanged = reduceResponseSnapshot(previous, {
+    ok: true,
+    unchanged: true,
+    liveStream: sampleLiveState({
+      configDarks: {
+        0: {
+          enabled: true,
+          label: "r0042",
+          run: 42,
+          proposal: 11658,
+          usedFrames: 5,
+          basis: "dark",
+          source: "DET/CAL::image",
+          shape: [2, 2],
+        },
+      },
+    }),
+  });
+  assert.notEqual(darkChanged, previous);
+
+  const endpointChanged = reduceResponseSnapshot(previous, {
+    ok: true,
+    unchanged: true,
+    liveStream: sampleLiveState({
+      endpoints: ["tcp://localhost:4545", "tcp://localhost:4546"],
+    }),
+  });
+  assert.notEqual(endpointChanged, previous);
+
+  const primaryChanged = reduceResponseSnapshot(previous, {
+    ok: true,
+    unchanged: true,
+    liveStream: sampleLiveState({
+      primaryConfig: 1,
+    }),
+  });
+  assert.notEqual(primaryChanged, previous);
 });
 
 test("CommandCoordinator keeps live_stream_poll quiet, skips while pending, and queues frame/source edits", async () => {
@@ -121,6 +161,8 @@ test("CommandCoordinator keeps live_stream_poll quiet, skips while pending, and 
     { operation: "step_frame", direction: -1 },
     { operation: "select_source", source: "DET/2" },
     { operation: "set_config_source", configuration_index: 1, source: "DET/2" },
+    { operation: "set_live_dark", configuration_index: 0, enabled: false },
+    { operation: "capture_live_dark", configuration_index: 0, frames: 5 },
   ]) {
     const p = commandPolicy({
       action: "live_stream_control",
@@ -307,6 +349,19 @@ test("liveStreamState helpers validate endpoints cleanly and map status labels",
   assert.ok(validateLiveStreamEndpoint("tcp://host: 4545"));
   assert.ok(validateLiveStreamEndpoint("tcp://host:0"));
   assert.ok(validateLiveStreamEndpoint("tcp://host:70000"));
+
+  assert.deepEqual(
+    parseLiveStreamEndpoints(
+      "tcp://host:4545, tcp://host:4546;\ntcp://host:4545",
+    ),
+    ["tcp://host:4545", "tcp://host:4546"],
+  );
+  assert.equal(
+    validateLiveStreamEndpoints(["tcp://host:4545", "tcp://host:4546"]),
+    null,
+  );
+  assert.ok(validateLiveStreamEndpoints([]));
+  assert.ok(validateLiveStreamEndpoints(["tcp://host:4545", "http://bad:1"]));
 
   assert.equal(isLiveStreamPath("zmq://127.0.0.1:4545/train_12"), true);
   assert.equal(isLiveStreamPath("/data/run_12.tif"), false);

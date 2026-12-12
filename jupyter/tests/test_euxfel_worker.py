@@ -3250,6 +3250,373 @@ class TestEuxfelWorker(unittest.TestCase):
                 else:
                     os.environ["DIOPTAS_EUXFEL_DISK_CACHE"] = orig_env
 
+    def test_get_latest_dark_matches_varex_and_preserves_session_state(self) -> None:
+        sources = [
+            {
+                "dataset": "__lazy_proc__::varex",
+                "source": "HED_EXP_VAREX1/DET/1:daqOutput",
+                "detector": "varex",
+                "label": "Varex 1",
+                "lazyProc": True,
+            },
+            {
+                "dataset": "HED_DET_JF500K1/DET/0:daqOutput::data.image.gain",
+                "source": "HED_DET_JF500K1/DET/0:daqOutput",
+                "detector": "jungfrau",
+                "label": "Jungfrau JF500K1",
+            },
+            {
+                "dataset": "HED_EXP_VAREX1/DET/1:daqOutput::data.image.pixels",
+                "source": "HED_EXP_VAREX1/DET/1:daqOutput",
+                "detector": "varex",
+                "label": "Varex 1",
+            },
+        ]
+        matched = ew.EuxfelSession._match_dark_source(
+            sources, "HED_EXP_VAREX/CAM/1:daqOutput::data.image.pixels"
+        )
+        self.assertIsNotNone(matched)
+        assert matched is not None
+        self.assertEqual(matched["dataset"], "HED_EXP_VAREX1/DET/1:daqOutput::data.image.pixels")
+        self.assertFalse(matched.get("lazyProc"))
+
+        orig_find = ew._find_proposal_dir
+        orig_list = ew._list_proposal_runs
+        orig_ready = ew._run_dir_ready
+        orig_extra = ew.extra_data
+        with tempfile.TemporaryDirectory() as tmp:
+            prop_dir = Path(tmp) / "p011658"
+            (prop_dir / "raw" / "r0105").mkdir(parents=True)
+            ew.extra_data = object()
+            ew._find_proposal_dir = lambda p: prop_dir if int(p) == 11658 else None
+            ew._list_proposal_runs = lambda *_a, **_kw: [
+                {"run": 104, "path": str(prop_dir / "raw" / "r0104"), "archived": False},
+                {"run": 105, "path": str(prop_dir / "raw" / "r0105"), "archived": False},
+            ]
+            ew._run_dir_ready = lambda *_a, **_kw: True
+
+            session = ew.EuxfelSession()
+            session.proposal = 11658
+            session.run_number = 100
+            session.selected_source = "EXISTING/JF::data"
+            session.auto_dark = {"enabled": False, "frames": 5}
+            session._browse_run_cursor[0] = (11658, "all")
+            opened_runs: list[int] = []
+
+            def fake_open_run(req: dict[str, object]) -> dict[str, object]:
+                opened_runs.append(int(req["run"]))  # type: ignore[arg-type]
+                session.sources = list(sources)
+                session.run_number = int(req["run"])  # type: ignore[arg-type]
+                return {"ok": True}
+
+            dark_img = ew.np.full((4, 4), 17.5, dtype=ew.np.float32)
+            session.open_run = fake_open_run  # type: ignore[method-assign]
+            session._get_dark_frame = lambda _src: (dark_img, 8, "pre-shot")  # type: ignore[method-assign]
+            try:
+                res = session.handle(
+                    {
+                        "op": "get_latest_dark",
+                        "activeConfig": 1,
+                        "proposal": 11658,
+                        "source": "HED_EXP_VAREX/CAM/1:daqOutput::data.image.pixels",
+                        "frames": 10,
+                    }
+                )
+                self.assertEqual(res["ok"], True)
+                self.assertEqual(opened_runs, [105])
+                self.assertEqual(res["run"], 105)
+                self.assertEqual(res["label"], "r0105")
+                self.assertEqual(res["usedFrames"], 8)
+                self.assertEqual(res["basis"], "pre-shot")
+                loaded = ew.np.load(res["dataPath"])
+                self.assertEqual(loaded.shape, (4, 4))
+                self.assertAlmostEqual(float(loaded[0, 0]), 17.5)
+                # Active worker state must remain untouched
+                self.assertEqual(session.run_number, 100)
+                self.assertEqual(session.selected_source, "EXISTING/JF::data")
+                self.assertEqual(session.auto_dark, {"enabled": False, "frames": 5})
+            finally:
+                session.cleanup()
+                ew._find_proposal_dir = orig_find
+                ew._list_proposal_runs = orig_list
+                ew._run_dir_ready = orig_ready
+                ew.extra_data = orig_extra
+
+    def test_open_run_explicit_source_overrides_stale_detector_pref(self) -> None:
+        orig_find = ew._find_proposal_dir
+        orig_extra = ew.extra_data
+        with tempfile.TemporaryDirectory() as tmp:
+            prop_dir = Path(tmp) / "p011658"
+            for sub, count in (("raw", 1), ("proc", 10)):
+                rdir = prop_dir / sub / "r0050"
+                rdir.mkdir(parents=True)
+                for idx in range(count):
+                    (rdir / f"{sub.upper()}-R0050-DET-S{idx:05d}.h5").write_bytes(b"h5")
+
+            tids = [5000, 5001, 5002]
+            varex_kd = _FakeKeyData(
+                tids, ew.np.full((3, 16, 16), 11.0, dtype=ew.np.float32), (16, 16)
+            )
+            jf_kd = _FakeKeyData(
+                tids, ew.np.full((3, 16, 24), 22.0, dtype=ew.np.float32), (16, 24)
+            )
+            open_calls: list[str] = []
+
+            def fake_open_run(proposal=None, run=None, data="all"):
+                open_calls.append(str(data))
+                if data == "raw":
+                    return _FakeRun(
+                        instrument={
+                            "HED_EXP_VAREX/CAM/1:daqOutput": {"data.image.pixels": varex_kd},
+                        },
+                        control={},
+                    )
+                return _FakeRun(
+                    instrument={
+                        "HED_EXP_VAREX/CAM/1:daqOutput": {"data.image.pixels": varex_kd},
+                        "HED_IA1_JF500K2/DET/JNGFR02:daqOutput": {"data.adc": jf_kd},
+                    },
+                    control={},
+                )
+
+            ew._find_proposal_dir = lambda p: prop_dir if int(p) == 11658 else None
+            ew.extra_data = types.SimpleNamespace(
+                __version__="test",
+                open_run=fake_open_run,
+                by_id=type("_ById", (), {"__getitem__": staticmethod(lambda ids: ids)})(),
+            )
+            session = ew.EuxfelSession()
+            try:
+                res = session.handle(
+                    {
+                        "op": "open_run",
+                        "proposal": 11658,
+                        "run": 50,
+                        "data": "all",
+                        "source": "HED_IA1_JF500K2/DET/JNGFR02:daqOutput::data.adc",
+                        "detector": "varex",
+                    }
+                )
+                self.assertTrue(res["ok"])
+                self.assertEqual(
+                    res["euxfel"]["selectedSource"],
+                    "HED_IA1_JF500K2/DET/JNGFR02:daqOutput::data.adc",
+                )
+                # Explicit Jungfrau source must also avoid prefer_raw_fast skipping proc/
+                self.assertEqual(open_calls, ["all"])
+            finally:
+                session.cleanup()
+                ew._find_proposal_dir = orig_find
+                ew.extra_data = orig_extra
+
+    def test_match_dark_source_never_mixes_varex_units_and_exact_run_fails_cleanly(self) -> None:
+        varex1_only = [
+            {
+                "dataset": "HED_EXP_VAREX/CAM/1:daqOutput::data.image.pixels",
+                "source": "HED_EXP_VAREX/CAM/1:daqOutput",
+                "detector": "varex",
+                "label": "Varex 1",
+            }
+        ]
+        self.assertIsNone(
+            ew.EuxfelSession._match_dark_source(
+                varex1_only, "HED_EXP_VAREX/CAM/2:output::image.pixels"
+            )
+        )
+
+        orig_find = ew._find_proposal_dir
+        orig_list = ew._list_proposal_runs
+        orig_ready = ew._run_dir_ready
+        orig_extra = ew.extra_data
+        with tempfile.TemporaryDirectory() as tmp:
+            prop_dir = Path(tmp) / "p011658"
+            (prop_dir / "raw" / "r0104").mkdir(parents=True)
+            (prop_dir / "raw" / "r0105").mkdir(parents=True)
+            ew.extra_data = types.SimpleNamespace(__version__="test")
+            ew._find_proposal_dir = lambda p: prop_dir if int(p) == 11658 else None
+            ew._list_proposal_runs = lambda _pd, _dt, **_kw: [
+                {"run": 104, "path": str(prop_dir / "raw" / "r0104"), "archived": False},
+                {"run": 105, "path": str(prop_dir / "raw" / "r0105"), "archived": False},
+            ]
+            ew._run_dir_ready = lambda *_a, **_kw: True
+
+            session = ew.EuxfelSession()
+            session.proposal = 11658
+            opened: list[int] = []
+
+            def fake_open(req: dict[str, object]) -> dict[str, object]:
+                r = int(req["run"])  # type: ignore[arg-type]
+                opened.append(r)
+                if r == 105:
+                    session.sources = list(varex1_only)
+                else:
+                    session.sources = [
+                        {
+                            "dataset": "HED_EXP_VAREX/CAM/2:daqOutput::data.image.pixels",
+                            "source": "HED_EXP_VAREX/CAM/2:daqOutput",
+                            "detector": "varex",
+                            "label": "Varex 2",
+                        }
+                    ]
+                session.run_number = r
+                return {"ok": True}
+
+            session.open_run = fake_open  # type: ignore[method-assign]
+            session._get_dark_frame = lambda _src: (  # type: ignore[method-assign]
+                ew.np.full((4, 4), 19.0, dtype=ew.np.float32),
+                6,
+                "pre-shot",
+            )
+            try:
+                res = session.handle(
+                    {
+                        "op": "get_latest_dark",
+                        "proposal": 11658,
+                        "source": "HED_EXP_VAREX/CAM/2:output::image.pixels",
+                    }
+                )
+                self.assertTrue(res["ok"])
+                self.assertEqual(res["run"], 104)
+                self.assertEqual(
+                    res["source"], "HED_EXP_VAREX/CAM/2:daqOutput::data.image.pixels"
+                )
+                self.assertIn(105, opened)
+                self.assertIn(104, opened)
+
+                # latest=False with exact run must NOT fall through to r0104
+                exact_fail = session.handle(
+                    {
+                        "op": "get_latest_dark",
+                        "proposal": 11658,
+                        "run": 105,
+                        "latest": False,
+                        "source": "HED_EXP_VAREX/CAM/2:daqOutput::data.image.pixels",
+                    }
+                )
+                self.assertFalse(exact_fail["ok"])
+            finally:
+                session.cleanup()
+                ew._find_proposal_dir = orig_find
+                ew._list_proposal_runs = orig_list
+                ew._run_dir_ready = orig_ready
+                ew.extra_data = orig_extra
+
+    def test_open_run_uses_source_hint_to_select_varex_unit(self) -> None:
+        orig_find = ew._find_proposal_dir
+        orig_extra = ew.extra_data
+        with tempfile.TemporaryDirectory() as tmp:
+            prop_dir = Path(tmp) / "p011658"
+            (prop_dir / "raw" / "r0060").mkdir(parents=True)
+            tids = [6000, 6001]
+            v1 = _FakeKeyData(
+                tids, ew.np.full((2, 16, 16), 1.0, dtype=ew.np.float32), (16, 16)
+            )
+            v2 = _FakeKeyData(
+                tids, ew.np.full((2, 16, 16), 2.0, dtype=ew.np.float32), (16, 16)
+            )
+            fake_run = _FakeRun(
+                instrument={
+                    "HED_EXP_VAREX/CAM/1:daqOutput": {"data.image.pixels": v1},
+                    "HED_EXP_VAREX/CAM/2:daqOutput": {"data.image.pixels": v2},
+                },
+                control={},
+            )
+            ew._find_proposal_dir = lambda p: prop_dir if int(p) == 11658 else None
+            ew.extra_data = types.SimpleNamespace(
+                __version__="test",
+                open_run=lambda proposal=None, run=None, data="all": fake_run,
+                by_id=type("_ById", (), {"__getitem__": staticmethod(lambda ids: ids)})(),
+            )
+            session = ew.EuxfelSession()
+            try:
+                res = session.handle(
+                    {
+                        "op": "open_run",
+                        "proposal": 11658,
+                        "run": 60,
+                        "data": "all",
+                        "detector": "varex",
+                        "sourceHint": "HED_EXP_VAREX/CAM/2:output::image.pixels",
+                    }
+                )
+                self.assertTrue(res["ok"])
+                self.assertEqual(
+                    res["euxfel"]["selectedSource"],
+                    "HED_EXP_VAREX/CAM/2:daqOutput::data.image.pixels",
+                )
+            finally:
+                session.cleanup()
+                ew._find_proposal_dir = orig_find
+                ew.extra_data = orig_extra
+
+    def test_suspended_companion_skipped_for_proc_and_sync(self) -> None:
+        orig_find = ew._find_proposal_dir
+        orig_extra = ew.extra_data
+        with tempfile.TemporaryDirectory() as tmp:
+            prop_dir = Path(tmp) / "p011658"
+            (prop_dir / "raw" / "r0070").mkdir(parents=True)
+            tids = [7000, 7001]
+            v1 = _FakeKeyData(
+                tids, ew.np.full((2, 16, 16), 3.0, dtype=ew.np.float32), (16, 16)
+            )
+            fake_run = _FakeRun(
+                instrument={
+                    "HED_EXP_VAREX/CAM/1:daqOutput": {"data.image.pixels": v1},
+                    "HED_IA1_JF1/DET/JNGFR01:daqOutput": {"data.adc": v1},
+                },
+                control={},
+            )
+            ew._find_proposal_dir = lambda p: prop_dir if int(p) == 11658 else None
+            ew.extra_data = types.SimpleNamespace(
+                __version__="test",
+                open_run=lambda proposal=None, run=None, data="all": fake_run,
+                by_id=type("_ById", (), {"__getitem__": staticmethod(lambda ids: ids)})(),
+            )
+            session = ew.EuxfelSession()
+            try:
+                r0 = session.handle(
+                    {
+                        "op": "open_run",
+                        "proposal": 11658,
+                        "run": 70,
+                        "data": "all",
+                        "source": "HED_EXP_VAREX/CAM/1:daqOutput::data.image.pixels",
+                        "activeConfig": 0,
+                    }
+                )
+                self.assertTrue(r0["ok"])
+                session.handle(
+                    {"op": "sync_config", "action": "add", "fromIndex": 0, "newIndex": 1}
+                )
+                r1 = session.handle(
+                    {
+                        "op": "open_run",
+                        "proposal": 11658,
+                        "run": 70,
+                        "data": "all",
+                        "source": "HED_IA1_JF1/DET/JNGFR01:daqOutput::data.adc",
+                        "activeConfig": 1,
+                    }
+                )
+                self.assertTrue(r1["ok"])
+                session.handle({"op": "sync_config", "action": "select", "index": 0})
+                session._suspended_configs = {1}
+                self.assertFalse(session._any_companion_needs_proc())
+                step = session.handle(
+                    {
+                        "op": "get_frame",
+                        "frame": 1,
+                        "activeConfig": 0,
+                        "suspendedConfigs": [1],
+                    }
+                )
+                self.assertTrue(step["ok"])
+                self.assertEqual(step.get("companionFrames", []), [])
+            finally:
+                session.cleanup()
+                ew._find_proposal_dir = orig_find
+                ew.extra_data = orig_extra
+
 
 if __name__ == "__main__":
     unittest.main()

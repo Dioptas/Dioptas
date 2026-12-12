@@ -78,6 +78,8 @@ export interface CombinationPayload {
   match_method?: string;
   match_reference?: number;
   auto_match?: boolean;
+  combine_group?: number | null;
+  combine_group_index?: number;
 }
 
 export interface ConfigurationSelectPayload {
@@ -150,7 +152,15 @@ export interface LiveStreamControlPayload {
   frame?: number;
   direction?: number;
   step?: number;
+  frames?: number;
   configuration_index?: number;
+  data_path?: string | null;
+  enabled?: boolean;
+  label?: string | null;
+  run?: number | null;
+  proposal?: number | null;
+  used_frames?: number | null;
+  basis?: string | null;
   defer_integration?: boolean;
   requested_products?: RequestedProducts;
 }

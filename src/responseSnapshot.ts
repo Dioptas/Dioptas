@@ -60,6 +60,7 @@ export function sameLiveStreamState(
     a.status === b.status &&
     a.paused === b.paused &&
     a.endpoint === b.endpoint &&
+    JSON.stringify(a.endpoints ?? []) === JSON.stringify(b.endpoints ?? []) &&
     a.protocol === b.protocol &&
     a.socketType === b.socketType &&
     a.topic === b.topic &&
@@ -76,10 +77,12 @@ export function sameLiveStreamState(
     a.receivedCount === b.receivedCount &&
     a.droppedCount === b.droppedCount &&
     a.selectedSource === b.selectedSource &&
+    a.primaryConfig === b.primaryConfig &&
     a.error === b.error &&
     a.sources.length === b.sources.length &&
     a.sources.every((s, idx) => s === b.sources[idx]) &&
-    JSON.stringify(a.configSources) === JSON.stringify(b.configSources)
+    JSON.stringify(a.configSources) === JSON.stringify(b.configSources) &&
+    JSON.stringify(a.configDarks ?? {}) === JSON.stringify(b.configDarks ?? {})
   );
 }
 

@@ -41,6 +41,16 @@ export function ConfigurationControls({
   const label =
     labels[state.configurationIndex] ??
     `Configuration ${state.configurationIndex + 1}`;
+  const comboConfigs = state.combination?.configurations ?? [];
+  const groupSig = comboConfigs
+    .map((c) => (c.combineGroup === undefined ? "1" : String(c.combineGroup)))
+    .join(",");
+  const hasMixedGroups =
+    new Set(
+      comboConfigs.map((c) =>
+        c.combineGroup === undefined ? 1 : c.combineGroup,
+      ),
+    ).size > 1;
   useEffect(() => {
     setEditing(false);
     setConfirmRemove(false);
@@ -52,8 +62,12 @@ export function ConfigurationControls({
     const measure = measureRef.current;
     if (!bar) return;
     const update = () => {
-      const combo = bar.querySelector<HTMLElement>(".configuration-combination");
-      const selector = bar.querySelector<HTMLElement>(".configuration-selector");
+      const combo = bar.querySelector<HTMLElement>(
+        ".configuration-combination",
+      );
+      const selector = bar.querySelector<HTMLElement>(
+        ".configuration-selector",
+      );
       setWrapped(
         Boolean(combo && selector && combo.offsetTop > selector.offsetTop + 8),
       );
@@ -85,7 +99,8 @@ export function ConfigurationControls({
         if (
           child === measure ||
           child.classList.contains("configuration-selector") ||
-          (!includeCombo && child.classList.contains("configuration-combination"))
+          (!includeCombo &&
+            child.classList.contains("configuration-combination"))
         ) {
           continue;
         }
@@ -103,12 +118,15 @@ export function ConfigurationControls({
     if (typeof ResizeObserver === "undefined") return;
     const observer = new ResizeObserver(update);
     observer.observe(bar);
-    const comboEl = bar.querySelector<HTMLElement>(".configuration-combination");
+    const comboEl = bar.querySelector<HTMLElement>(
+      ".configuration-combination",
+    );
     if (comboEl) observer.observe(comboEl);
     return () => observer.disconnect();
   }, [
     labels.length,
     labels.join("\0"),
+    groupSig,
     state.configurationCount,
     Boolean(state.combination),
     Boolean(onToggleContributions),
@@ -142,75 +160,126 @@ export function ConfigurationControls({
         className="configuration-toggle-group configuration-toggle-measure"
         aria-hidden="true"
       >
-        {labels.map((item, index) => (
-          <span key={index} className="configuration-toggle-sample">
-            <span
-              className="configuration-dot"
-              data-slot={index % 6}
-              aria-hidden="true"
-            />
-            {compactConfigLabel(item)}
-          </span>
-        ))}
+        {labels.map((item, index) => {
+          const grp = comboConfigs[index]?.combineGroup;
+          const badgeText =
+            hasMixedGroups && grp !== undefined
+              ? grp === null
+                ? "Off"
+                : `G${grp}`
+              : null;
+          return (
+            <span key={index} className="configuration-toggle-sample">
+              <span
+                className="configuration-dot"
+                data-slot={index % 6}
+                aria-hidden="true"
+              />
+              {compactConfigLabel(item)}
+              {badgeText && (
+                <span
+                  className={`configuration-group-badge${grp === null ? " is-off" : ""}`}
+                >
+                  {badgeText}
+                </span>
+              )}
+            </span>
+          );
+        })}
       </div>
 
       <div className="configuration-selector">
         <span className="configuration-selector-label">Configuration</span>
-        {useCombobox ? (
-          <Select
-            aria-label="Active configuration"
-            disabled={selectorDisabled}
-            value={state.configurationIndex}
-            onChange={(e) =>
-              action("select", { index: Number(e.target.value) })
-            }
-          >
-            {labels.map((item, index) => (
-              <option key={index} value={index} title={item}>
-                {item}
-              </option>
-            ))}
-          </Select>
-        ) : (
-          <div
-            className="configuration-toggle-group"
-            role="group"
-            aria-label="Active configuration"
-          >
-            {labels.map((item, index) => {
-              const active = index === state.configurationIndex;
-              return (
-                <Button
-                  key={index}
-                  type="button"
-                  className="configuration-toggle-button"
-                  aria-label={item}
-                  aria-pressed={active}
-                  title={item}
-                  disabled={selectorDisabled}
-                  onClick={() => {
-                    if (!active) void action("select", { index });
-                  }}
-                  onDoubleClick={() => {
-                    if (active && !selectorDisabled) {
-                      setName(item);
-                      setEditing(true);
-                    }
-                  }}
-                >
-                  <span
-                    className="configuration-dot"
-                    data-slot={index % 6}
-                    aria-hidden="true"
-                  />
-                  <span className="configuration-toggle-text">
-                    {compactConfigLabel(item)}
-                  </span>
-                </Button>
-              );
-            })}
-          </div>
-        )}
+        {(() => {
+          if (useCombobox) {
+            return (
+              <Select
+                aria-label="Active configuration"
+                disabled={selectorDisabled}
+                value={state.configurationIndex}
+                onChange={(e) =>
+                  action("select", { index: Number(e.target.value) })
+                }
+              >
+                {labels.map((item, index) => {
+                  const grp = comboConfigs[index]?.combineGroup;
+                  const optSuffix =
+                    hasMixedGroups && grp !== undefined
+                      ? grp === null
+                        ? " [Off]"
+                        : ` [G${grp}]`
+                      : "";
+                  return (
+                    <option key={index} value={index} title={item}>
+                      {`${item}${optSuffix}`}
+                    </option>
+                  );
+                })}
+              </Select>
+            );
+          }
+          return (
+            <div
+              className="configuration-toggle-group"
+              role="group"
+              aria-label="Active configuration"
+            >
+              {labels.map((item, index) => {
+                const active = index === state.configurationIndex;
+                const grp = comboConfigs[index]?.combineGroup;
+                const grpText =
+                  grp === undefined
+                    ? ""
+                    : grp === null
+                      ? " · Standalone (Off)"
+                      : ` · Group ${grp}`;
+                const badgeText =
+                  hasMixedGroups && grp !== undefined
+                    ? grp === null
+                      ? "Off"
+                      : `G${grp}`
+                    : null;
+                const title = hasMixedGroups ? `${item}${grpText}` : item;
+                return (
+                  <Button
+                    key={index}
+                    type="button"
+                    className="configuration-toggle-button"
+                    aria-label={item}
+                    aria-pressed={active}
+                    title={title}
+                    disabled={selectorDisabled}
+                    onClick={() => {
+                      if (!active) void action("select", { index });
+                    }}
+                    onDoubleClick={() => {
+                      if (active && !selectorDisabled) {
+                        setName(item);
+                        setEditing(true);
+                      }
+                    }}
+                  >
+                    <span
+                      className="configuration-dot"
+                      data-slot={index % 6}
+                      aria-hidden="true"
+                    />
+                    <span className="configuration-toggle-text">
+                      {compactConfigLabel(item)}
+                    </span>
+                    {badgeText && (
+                      <span
+                        className={`configuration-group-badge${grp === null ? " is-off" : ""}`}
+                      >
+                        {badgeText}
+                      </span>
+                    )}
+                  </Button>
+                );
+              })}
+            </div>
+          );
+        })()}
       </div>
 
       <div

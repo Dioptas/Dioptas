@@ -234,8 +234,31 @@ try {
       await tab("Image").waitFor();
       await tab("Image").click();
 
-      // Open Stream… dialog
+      // Stream… is hidden by default until enabled in Settings -> General
       const streamTrigger = button("Live ZeroMQ stream…");
+      assert.equal(await streamTrigger.count(), 0);
+      await button("Settings").click();
+      const streamToggle = page.getByRole("switch", {
+        name: "Show live stream control",
+      });
+      await streamToggle.waitFor({ state: "visible" });
+      await streamToggle.click();
+      await button("Close settings").click();
+
+      // Stream… sits beside Folder… at the top image row rather than beside File Info
+      await streamTrigger.waitFor({ state: "visible" });
+      const folderBox = await button("Choose image folder").boundingBox();
+      const streamBox = await streamTrigger.boundingBox();
+      assert.ok(
+        folderBox &&
+          streamBox &&
+          Math.abs(
+            folderBox.y +
+              folderBox.height / 2 -
+              (streamBox.y + streamBox.height / 2),
+          ) <= 2,
+        `${name}: Stream… should align beside Folder… on the top file row`,
+      );
       await streamTrigger.click();
       const dialog = page.getByRole("dialog", { name: "Live ZeroMQ Stream" });
       await dialog.waitFor({ state: "visible" });
@@ -248,12 +271,12 @@ try {
       await errorAlert.waitFor({ state: "visible" });
       assert.match(await errorAlert.textContent(), /tcp:\/\//);
 
-      // Metro option disables submit button until documentation/wire spec is ready
+      // Metro option is supported (SUB + metropc wire protocol) and keeps Connect enabled
       const protocolSelect = dialog.getByLabel("Stream protocol");
       await protocolSelect.selectOption("metro");
       assert.equal(
         await dialog.getByRole("button", { name: "Connect" }).isDisabled(),
-        true,
+        false,
       );
       await protocolSelect.selectOption("karabo_bridge");
 
@@ -291,10 +314,28 @@ try {
         "local file arrows must be disabled during live stream",
       );
 
+      // Switch live source in IntegrationImageSourceControl
+      const sourceSelect = page.getByRole("combobox", { name: "Image source" });
+      await sourceSelect.selectOption("DET/B:xtdf::image.data");
+      await page.waitForFunction(() => {
+        const el = document.querySelector('select[aria-label="Image source"]');
+        return (
+          el instanceof HTMLSelectElement &&
+          el.value === "DET/B:xtdf::image.data"
+        );
+      });
+
       // Regression check: reopening Stream… dialog during active 5 Hz polling
-      // must NOT wipe in-progress endpoint edits.
+      // must NOT wipe in-progress endpoint edits, and Active stream source shows & switches cleanly.
       await streamTrigger.click();
       await dialog.waitFor({ state: "visible" });
+      const activeSourceSelect = dialog.getByLabel("Active stream source");
+      assert.equal(
+        await activeSourceSelect.inputValue(),
+        "DET/B:xtdf::image.data",
+        `${name}: Stream dialog must reflect current Active stream source`,
+      );
+      await activeSourceSelect.selectOption("DET/A:xtdf::image.data");
       await endpointInput.fill("tcp://edited-draft:7777");
       await page.waitForTimeout(700);
       assert.equal(
@@ -304,8 +345,41 @@ try {
       );
       await dialog.getByRole("button", { name: "Close" }).click();
       await dialog.waitFor({ state: "hidden" });
+      await page.waitForFunction(() => {
+        const el = document.querySelector('select[aria-label="Image source"]');
+        return (
+          el instanceof HTMLSelectElement &&
+          el.value === "DET/A:xtdf::image.data"
+        );
+      });
 
-      // Pause stream, wait for more buffered frames while paused, then step backward
+      // Wait until live ring buffer reaches at least 3 trains, then Pause
+      const readBufferCount = async () => {
+        const text =
+          (await strip
+            .locator(".live-stream-metrics span")
+            .last()
+            .textContent()) ?? "";
+        const m = text.match(/^(\d+)\/50/);
+        return m ? Number(m[1]) : 0;
+      };
+      const readTrainId = async () => {
+        const text =
+          (await strip
+            .locator(".live-stream-metrics span")
+            .first()
+            .textContent()) ?? "";
+        const m = text.match(/Train (\d+)/);
+        return m ? Number(m[1]) : 0;
+      };
+      await page.waitForFunction(() => {
+        const text =
+          document.querySelector(
+            '[aria-label="Live ZeroMQ stream status"] .live-stream-metrics span:last-child',
+          )?.textContent ?? "";
+        const m = text.match(/^(\d+)\/50/);
+        return Boolean(m && Number(m[1]) >= 3);
+      });
       const pauseBtn = strip.getByRole("button", { name: "Pause" });
       await pauseBtn.click();
       await page.waitForFunction(
@@ -316,26 +390,68 @@ try {
       );
       assert.equal(await pauseBtn.getAttribute("aria-pressed"), "true");
 
-      // Wait until bufferCount grows to at least 3 while paused
-      await page.waitForFunction(() => {
-        const text =
-          document.querySelector('[aria-label="Live ZeroMQ stream status"]')
-            ?.textContent ?? "";
-        const m = text.match(/(\d+)\/50/);
-        return m && Number(m[1]) >= 3;
-      });
+      // Wait briefly for any in-flight REQ reply, then assert Pause freezes buffer growth
+      await page.waitForTimeout(250);
+      const pausedCount = await readBufferCount();
+      const pausedTrainId = await readTrainId();
+      assert.ok(
+        pausedCount >= 3 && pausedCount <= 50,
+        `${name}: unexpected pausedCount=${pausedCount}`,
+      );
+      await page.waitForTimeout(700);
+      assert.equal(
+        await readBufferCount(),
+        pausedCount,
+        `${name}: paused stream must freeze collection and keep ring buffer unchanged`,
+      );
 
-      const trainBeforeStep = await strip.textContent();
       const prevFrameBtn = page.getByLabel("Integration previous frame");
       await prevFrameBtn.click();
-      await page.waitForFunction((prevText) => {
+      await page.waitForFunction((prevTid) => {
         const cur =
-          document.querySelector('[aria-label="Live ZeroMQ stream status"]')
-            ?.textContent ?? "";
-        const mPrev = prevText.match(/Train (\d+)/);
+          document.querySelector(
+            '[aria-label="Live ZeroMQ stream status"] .live-stream-metrics span:first-child',
+          )?.textContent ?? "";
         const mCur = cur.match(/Train (\d+)/);
-        return mPrev && mCur && Number(mCur[1]) < Number(mPrev[1]);
-      }, trainBeforeStep);
+        return Boolean(mCur && Number(mCur[1]) < prevTid);
+      }, pausedTrainId);
+
+      // Resume live collection and confirm new trains arrive again
+      await pauseBtn.click();
+      await page.waitForFunction(
+        () =>
+          document
+            .querySelector('[aria-label="Live ZeroMQ stream status"]')
+            ?.textContent?.includes("Live") ?? false,
+      );
+      try {
+        await page.waitForFunction(
+          ([minCount, minTid]) => {
+            const countText =
+              document.querySelector(
+                '[aria-label="Live ZeroMQ stream status"] .live-stream-metrics span:last-child',
+              )?.textContent ?? "";
+            const trainText =
+              document.querySelector(
+                '[aria-label="Live ZeroMQ stream status"] .live-stream-metrics span:first-child',
+              )?.textContent ?? "";
+            const mc = countText.match(/^(\d+)\/50/);
+            const mt = trainText.match(/Train (\d+)/);
+            return Boolean(
+              (mc && Number(mc[1]) > minCount) ||
+              (mt && Number(mt[1]) > minTid),
+            );
+          },
+          [pausedCount, pausedTrainId],
+          { timeout: 5000 },
+        );
+      } catch (err) {
+        const curStrip = await strip.textContent();
+        throw new Error(
+          `${name}: resume did not advance beyond pausedCount=${pausedCount}, pausedTrainId=${pausedTrainId} (strip="${curStrip}")`,
+          { cause: err },
+        );
+      }
 
       // Regression check: live_stream_poll must pause automatically in Mask mode
       await button("Mask").click();
@@ -350,21 +466,35 @@ try {
       await button("Integration").click();
       await tab("Image").click();
 
-      // Clear buffer, Stop, and Close
-      await strip.getByRole("button", { name: "Clear" }).click();
+      // Stop stream (leaving buffered frames), verify Stream dialog source switching still works in buffered mode
+      await strip.getByRole("button", { name: "Stop" }).click();
+      await page.waitForFunction(
+        () =>
+          document
+            .querySelector('[aria-label="Live ZeroMQ stream status"]')
+            ?.textContent?.includes("Buffered") ?? false,
+      );
+      await streamTrigger.click();
+      await dialog.waitFor({ state: "visible" });
+      await dialog
+        .getByLabel("Active stream source")
+        .selectOption("DET/B:xtdf::image.data");
+      await dialog.getByRole("button", { name: "Close" }).click();
+      await dialog.waitFor({ state: "hidden" });
       await page.waitForFunction(() => {
-        const btn = document.querySelector(
-          '[aria-label="Live ZeroMQ stream status"] button[title="Clear buffered live frames"]',
+        const el = document.querySelector('select[aria-label="Image source"]');
+        return (
+          el instanceof HTMLSelectElement &&
+          el.value === "DET/B:xtdf::image.data"
         );
-        return btn && btn.hasAttribute("disabled");
       });
+
+      // Clear buffer in disconnected/buffered state discards buffered frames and hides strip
+      await strip.getByRole("button", { name: "Clear" }).click();
+      await strip.waitFor({ state: "hidden" });
       await assert.rejects(
         page.getByLabel("Integration previous frame").waitFor({ timeout: 250 }),
       );
-
-      await strip.getByRole("button", { name: "Stop" }).click();
-      await strip.getByRole("button", { name: "Close" }).click();
-      await strip.waitFor({ state: "hidden" });
 
       assert.deepEqual(errors, [], `${name}: uncaught page errors: ${errors}`);
       console.log(`${name}: live_stream_smoke passed`);

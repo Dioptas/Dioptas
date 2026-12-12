@@ -261,7 +261,8 @@
   color: var(--bar-warning-text);
 }
 
-.euxfel-run-bar .euxfel-auto-pill.is-pending[aria-pressed="true"]:not(:disabled):hover {
+.euxfel-run-bar
+  .euxfel-auto-pill.is-pending[aria-pressed="true"]:not(:disabled):hover {
   --button-fill: var(--bar-warning-tint-hover);
   --button-edge: var(--bar-warning-border);
 }
@@ -386,7 +387,9 @@
 }
 
 .euxfel-run-bar .euxfel-frame-input,
-.euxfel-run-bar .euxfel-shot-stepper input.euxfel-frame-input.ui-input:disabled:not([type="checkbox"]) {
+.euxfel-run-bar
+  .euxfel-shot-stepper
+  input.euxfel-frame-input.ui-input:disabled:not([type="checkbox"]) {
   min-width: 24px;
   height: 20px;
   min-height: 20px;
@@ -403,7 +406,9 @@
   font-variant-numeric: tabular-nums;
 }
 
-.euxfel-run-bar .euxfel-shot-stepper input.euxfel-frame-input.ui-input:disabled:not([type="checkbox"]) {
+.euxfel-run-bar
+  .euxfel-shot-stepper
+  input.euxfel-frame-input.ui-input:disabled:not([type="checkbox"]) {
   background: transparent;
   border-color: transparent;
   color: var(--ui-muted);
@@ -411,7 +416,11 @@
   cursor: default;
 }
 
-.euxfel-run-bar .euxfel-shot-stepper input.euxfel-frame-input:not([type="checkbox"]):not([type="radio"]):focus-visible {
+.euxfel-run-bar
+  .euxfel-shot-stepper
+  input.euxfel-frame-input:not([type="checkbox"]):not(
+    [type="radio"]
+  ):focus-visible {
   background: rgb(255 255 255 / 8%);
   border-color: var(--ui-focus);
   outline: 1px solid var(--ui-focus);
@@ -438,7 +447,9 @@
   align-items: center;
   flex-wrap: wrap;
   gap: 5px;
+  min-width: 0;
   max-width: 100%;
+  flex-shrink: 1;
   padding-left: 2px;
 }
 
@@ -473,12 +484,7 @@
 
 .euxfel-telemetry-val {
   font-family:
-    ui-monospace,
-    "SFMono-Regular",
-    Menlo,
-    Monaco,
-    Consolas,
-    monospace;
+    ui-monospace, "SFMono-Regular", Menlo, Monaco, Consolas, monospace;
   color: var(--bar-text-strong);
 }
 
@@ -515,6 +521,15 @@
   color: var(--ui-warning);
   background: var(--bar-warning-tint);
   border: 1px solid var(--bar-warning-border);
+}
+
+.euxfel-status-chip.is-error {
+  color: #f38b82;
+  background: rgb(229 72 77 / 14%);
+  border: 1px solid rgb(229 72 77 / 36%);
+  max-width: 240px;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 @media (max-width: 1180px) {
@@ -681,4 +696,83 @@
   --button-fill: var(--bar-pill-hover);
   --button-edge: var(--bar-pill-active-edge);
   color: var(--bar-text-strong);
+}
+
+/* Runs | Live source mode switcher when a live ZMQ stream is configured */
+.euxfel-seg-group .euxfel-mode-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 0 9px;
+  font-weight: 500;
+}
+
+.euxfel-seg-group .euxfel-mode-btn[aria-pressed="true"] {
+  --button-fill: var(--bar-teal-tint);
+  color: var(--bar-teal-text);
+}
+
+.euxfel-seg-group .euxfel-mode-btn[aria-pressed="true"]:not(:disabled):hover {
+  --button-fill: var(--bar-teal-tint-hover);
+  color: var(--bar-teal-text);
+}
+
+.euxfel-status-dot.is-live {
+  background: #4cc38a;
+  box-shadow: 0 0 5px rgb(76 195 138 / 55%);
+}
+
+.euxfel-status-dot.is-paused {
+  background: var(--accent);
+}
+
+.euxfel-status-dot.is-connecting {
+  background: #e5a93b;
+}
+
+.euxfel-status-dot.is-error {
+  background: #e5484d;
+  box-shadow: 0 0 5px rgb(229 72 77 / 55%);
+}
+
+.euxfel-live-stepper {
+  height: 24px;
+}
+
+.euxfel-shot-stepper.euxfel-live-stepper .euxfel-run-icon-btn {
+  width: 20px;
+  min-width: 20px;
+  height: 22px;
+  min-height: 22px;
+}
+
+.euxfel-live-stepper-count {
+  padding: 0 6px;
+  color: var(--ui-text);
+  font-size: var(--text-meta);
+  white-space: nowrap;
+}
+
+.euxfel-live-summary {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+  color: var(--ui-muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.euxfel-live-summary-status {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--bar-text-strong);
+  font-weight: 500;
+}
+
+.euxfel-live-summary-endpoint {
+  max-width: 240px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }

@@ -209,10 +209,12 @@ pub struct ActiveEuxfel {
 struct ConfigEuxfel {
     active: ActiveEuxfel,
     meta: Value,
+    suspended: bool,
 }
 
 struct BridgeState {
     generation: u64,
+    topology_generation: u64,
     selected_config: usize,
     config_count: usize,
     configs: HashMap<usize, ConfigEuxfel>,
@@ -249,6 +251,7 @@ impl EuxfelSessionBridge {
             prefetch_gen: AtomicU64::new(1),
             state: Mutex::new(BridgeState {
                 generation: 1,
+                topology_generation: 1,
                 selected_config: 0,
                 config_count: 1,
                 configs: HashMap::new(),
@@ -286,7 +289,7 @@ impl EuxfelSessionBridge {
     /// warm the shared disk cache for upcoming runs without locking `self.worker`.
     pub fn prefetch_run_context(&self, active_cfg: usize) -> Option<Value> {
         let guard = self.state.lock().unwrap();
-        let active = guard.configs.get(&active_cfg)?;
+        let active = guard.configs.get(&active_cfg).filter(|c| !c.suspended)?;
         let extract = |cfg: &ConfigEuxfel| -> Value {
             json!({
                 "source": cfg.active.selected_source,
@@ -309,7 +312,7 @@ impl EuxfelSessionBridge {
             .collect();
         indices.sort_unstable();
         for idx in indices {
-            if let Some(cfg) = guard.configs.get(&idx) {
+            if let Some(cfg) = guard.configs.get(&idx).filter(|c| !c.suspended) {
                 let mut entry = extract(cfg);
                 if let Some(obj) = entry.as_object_mut() {
                     obj.insert("configIndex".into(), json!(idx));
@@ -495,6 +498,7 @@ impl EuxfelSessionBridge {
             .min(config_count - 1);
         let mut guard = self.state.lock().unwrap();
         guard.generation = guard.generation.wrapping_add(1);
+        guard.topology_generation = guard.topology_generation.wrapping_add(1);
         guard.selected_config = selected_config;
         guard.config_count = config_count;
         guard.configs = parsed;
@@ -560,6 +564,7 @@ impl EuxfelSessionBridge {
             return None;
         }
         guard.generation = guard.generation.wrapping_add(1);
+        guard.topology_generation = guard.topology_generation.wrapping_add(1);
         guard.selected_config = clamped_active;
         guard.config_count = clamped_count;
         guard.configs = verified;
@@ -617,6 +622,7 @@ impl EuxfelSessionBridge {
         };
         let mut guard = self.state.lock().unwrap();
         guard.generation = guard.generation.wrapping_add(1);
+        guard.topology_generation = guard.topology_generation.wrapping_add(1);
         guard.selected_config = cfg_idx;
         guard.config_count = cfg_count.max(cfg_idx.saturating_add(1));
         guard.configs.clear();
@@ -627,6 +633,10 @@ impl EuxfelSessionBridge {
 
     pub fn generation(&self) -> u64 {
         self.state.lock().unwrap().generation
+    }
+
+    pub fn topology_generation(&self) -> u64 {
+        self.state.lock().unwrap().topology_generation
     }
 
     /// Advance the session generation so any in-flight or queued EuXFEL navigation
@@ -648,6 +658,9 @@ impl EuxfelSessionBridge {
     pub fn sync_configuration_state(&self, selected_config: usize, config_count: usize) {
         let clamped_count = config_count.clamp(1, MAX_CONFIG_INDEX);
         let mut guard = self.state.lock().unwrap();
+        if guard.config_count != clamped_count {
+            guard.topology_generation = guard.topology_generation.wrapping_add(1);
+        }
         guard.config_count = clamped_count;
         guard.selected_config = selected_config.min(clamped_count - 1);
         guard.configs.retain(|&idx, _| idx < clamped_count);
@@ -661,6 +674,7 @@ impl EuxfelSessionBridge {
         guard
             .configs
             .get(&guard.selected_config)
+            .filter(|c| !c.suspended)
             .map(|c| c.active.clone())
     }
 
@@ -678,6 +692,7 @@ impl EuxfelSessionBridge {
         guard
             .configs
             .get(&guard.selected_config)
+            .filter(|c| !c.suspended)
             .map(|c| Self::meta_with_latest_cache(&guard, c.meta.clone()))
     }
 
@@ -686,6 +701,7 @@ impl EuxfelSessionBridge {
         guard
             .configs
             .get(&config_index)
+            .filter(|c| !c.suspended)
             .map(|c| Self::meta_with_latest_cache(&guard, c.meta.clone()))
     }
 
@@ -708,6 +724,7 @@ impl EuxfelSessionBridge {
         guard
             .configs
             .get(&guard.selected_config)
+            .filter(|c| !c.suspended)
             .map(|c| Self::meta_with_latest_cache(&guard, c.meta.clone()))
     }
 
@@ -741,9 +758,14 @@ impl EuxfelSessionBridge {
         {
             obj.insert("cache".into(), cache.clone());
         }
-        guard
-            .configs
-            .insert(config_index, ConfigEuxfel { active, meta });
+        guard.configs.insert(
+            config_index,
+            ConfigEuxfel {
+                active,
+                meta,
+                suspended: false,
+            },
+        );
         true
     }
 
@@ -757,6 +779,7 @@ impl EuxfelSessionBridge {
         guard
             .configs
             .get(&new_index)
+            .filter(|c| !c.suspended)
             .map(|c| Self::meta_with_latest_cache(&guard, c.meta.clone()))
     }
 
@@ -768,8 +791,13 @@ impl EuxfelSessionBridge {
     ) -> Option<Value> {
         let mut guard = self.state.lock().unwrap();
         guard.generation = guard.generation.wrapping_add(1);
+        guard.topology_generation = guard.topology_generation.wrapping_add(1);
         if new_count > guard.config_count
-            && let Some(cloned) = guard.configs.get(&from_index).cloned()
+            && let Some(cloned) = guard
+                .configs
+                .get(&from_index)
+                .filter(|c| !c.suspended)
+                .cloned()
         {
             guard.configs.insert(new_index, cloned);
         }
@@ -778,6 +806,7 @@ impl EuxfelSessionBridge {
         guard
             .configs
             .get(&new_index)
+            .filter(|c| !c.suspended)
             .map(|c| Self::meta_with_latest_cache(&guard, c.meta.clone()))
     }
 
@@ -791,6 +820,7 @@ impl EuxfelSessionBridge {
         guard.generation = guard.generation.wrapping_add(1);
         let actually_removed = new_count < guard.config_count;
         if actually_removed {
+            guard.topology_generation = guard.topology_generation.wrapping_add(1);
             guard.configs.remove(&removed_index);
             let old = std::mem::take(&mut guard.configs);
             for (k, v) in old {
@@ -807,9 +837,79 @@ impl EuxfelSessionBridge {
             guard
                 .configs
                 .get(&new_index)
+                .filter(|c| !c.suspended)
                 .map(|c| Self::meta_with_latest_cache(&guard, c.meta.clone())),
             actually_removed,
         )
+    }
+
+    pub fn suspend_config(&self, idx: usize) -> bool {
+        let mut guard = self.state.lock().unwrap();
+        if let Some(cfg) = guard.configs.get_mut(&idx)
+            && !cfg.suspended
+        {
+            cfg.suspended = true;
+            guard.generation = guard.generation.wrapping_add(1);
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn remembered_summary(&self) -> Value {
+        let guard = self.state.lock().unwrap();
+        let mut map = serde_json::Map::new();
+        for (&idx, cfg) in &guard.configs {
+            let meta = &cfg.meta;
+            let run = meta.get("run").and_then(Value::as_u64);
+            let label = meta
+                .get("label")
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+                .unwrap_or_else(|| {
+                    run.map_or_else(|| cfg.active.display_path.clone(), |r| format!("r{r:04}"))
+                });
+            map.insert(
+                idx.to_string(),
+                json!({
+                    "proposal": meta.get("proposal").and_then(Value::as_u64),
+                    "run": run,
+                    "data": meta.get("data").and_then(Value::as_str).unwrap_or("all"),
+                    "label": label,
+                    "selectedSource": if cfg.active.selected_source.is_empty() {
+                        Value::Null
+                    } else {
+                        json!(cfg.active.selected_source)
+                    },
+                    "autoDark": meta.get("autoDark").cloned().unwrap_or(Value::Null),
+                }),
+            );
+        }
+        Value::Object(map)
+    }
+
+    pub fn has_config(&self, idx: usize) -> bool {
+        self.state.lock().unwrap().configs.contains_key(&idx)
+    }
+
+    pub fn is_config_suspended(&self, idx: usize) -> bool {
+        self.state
+            .lock()
+            .unwrap()
+            .configs
+            .get(&idx)
+            .is_some_and(|c| c.suspended)
+    }
+
+    pub fn suspended_configs(&self) -> Vec<usize> {
+        let guard = self.state.lock().unwrap();
+        let mut out: Vec<usize> = guard
+            .configs
+            .iter()
+            .filter_map(|(&idx, cfg)| cfg.suspended.then_some(idx))
+            .collect();
+        out.sort_unstable();
+        out
     }
 
     pub fn clear_active_config(&self) {
@@ -825,6 +925,7 @@ impl EuxfelSessionBridge {
     pub fn clear_active(&self) {
         let mut guard = self.state.lock().unwrap();
         guard.generation = guard.generation.wrapping_add(1);
+        guard.topology_generation = guard.topology_generation.wrapping_add(1);
         guard.selected_config = 0;
         guard.config_count = 1;
         guard.configs.clear();
@@ -931,10 +1032,14 @@ impl EuxfelSessionBridge {
     }
 
     pub fn call(&self, mut request: Value) -> Result<Value, String> {
-        if let Some(root) = &self.root
-            && let Some(obj) = request.as_object_mut()
-        {
-            obj.insert("root".into(), json!(root.to_string_lossy()));
+        let suspended = self.suspended_configs();
+        if let Some(obj) = request.as_object_mut() {
+            if let Some(root) = &self.root {
+                obj.insert("root".into(), json!(root.to_string_lossy()));
+            }
+            if !obj.contains_key("suspendedConfigs") {
+                obj.insert("suspendedConfigs".into(), json!(suspended));
+            }
         }
         let op = request
             .get("op")
@@ -953,8 +1058,11 @@ impl EuxfelSessionBridge {
         }
         let mut pending_open_run_gen: Option<u64> = None;
         if !skip_hydrate
-            && let Some((restore_gen, active_has_entry, restore_req)) =
-                self.build_worker_restore_request(op != "open_run")
+            && let Some((restore_gen, active_has_entry, restore_req)) = self
+                .build_worker_restore_request(!matches!(
+                    op.as_str(),
+                    "open_run" | "get_latest_dark"
+                ))
         {
             match guard.as_mut().unwrap().call(&restore_req) {
                 Ok(restore_reply) => {
@@ -1063,6 +1171,7 @@ fn parse_snapshot_configs(snapshot: &Value, max_configs: usize) -> HashMap<usize
                     frames,
                 },
                 meta,
+                suspended: false,
             },
         );
     }
@@ -1178,6 +1287,7 @@ fn parse_processor_state_config(
                 frames,
             },
             meta,
+            suspended: false,
         },
     ))
 }
@@ -1290,9 +1400,7 @@ pub(crate) fn parse_euxfel_display_path(path: &str) -> Option<(u64, u64, String,
     Some((proposal, run, data, is_avg))
 }
 
-/// Inject `result["euxfel"] = euxfel_meta` into a `dioptas-processor` binary packet
-/// without touching the trailing raw pixel buffers.
-pub fn inject_euxfel_metadata(packet: &[u8], euxfel_meta: Value) -> Result<Vec<u8>, String> {
+fn inject_result_field(packet: &[u8], key: &str, value: Value) -> Result<Vec<u8>, String> {
     if packet.len() < 4 {
         return Err("Truncated processor packet".into());
     }
@@ -1303,7 +1411,7 @@ pub fn inject_euxfel_metadata(packet: &[u8], euxfel_meta: Value) -> Result<Vec<u
     let mut header: Value =
         serde_json::from_slice(&packet[4..4 + header_len]).map_err(|e| e.to_string())?;
     if let Some(result) = header.get_mut("result").and_then(Value::as_object_mut) {
-        result.insert("euxfel".into(), euxfel_meta);
+        result.insert(key.into(), value);
     }
     let new_header = serde_json::to_vec(&header).map_err(|e| e.to_string())?;
     let trailing = &packet[4 + header_len..];
@@ -1312,6 +1420,18 @@ pub fn inject_euxfel_metadata(packet: &[u8], euxfel_meta: Value) -> Result<Vec<u
     out.extend_from_slice(&new_header);
     out.extend_from_slice(trailing);
     Ok(out)
+}
+
+/// Inject `result["euxfel"] = euxfel_meta` into a `dioptas-processor` binary packet
+/// without touching the trailing raw pixel buffers.
+pub fn inject_euxfel_metadata(packet: &[u8], euxfel_meta: Value) -> Result<Vec<u8>, String> {
+    inject_result_field(packet, "euxfel", euxfel_meta)
+}
+
+/// Inject `result["euxfelRemembered"]` into a `dioptas-processor` binary packet
+/// without touching the trailing raw pixel buffers.
+pub fn inject_remembered_metadata(packet: &[u8], remembered: Value) -> Result<Vec<u8>, String> {
+    inject_result_field(packet, "euxfelRemembered", remembered)
 }
 
 fn is_safe_absolute_path(path: &Path) -> bool {
@@ -1597,6 +1717,26 @@ pub fn packet_committed_replacement(packet: &[u8]) -> bool {
     true
 }
 
+pub fn packet_live_stream_updated_configs(packet: &[u8]) -> Option<Vec<usize>> {
+    if packet.len() < 4 {
+        return None;
+    }
+    let header_len = u32::from_le_bytes(packet[..4].try_into().unwrap()) as usize;
+    if 4 + header_len > packet.len() {
+        return None;
+    }
+    let header = serde_json::from_slice::<Value>(&packet[4..4 + header_len]).ok()?;
+    let arr = header
+        .get("result")?
+        .get("liveStreamUpdatedConfigs")?
+        .as_array()?;
+    let list: Vec<usize> = arr
+        .iter()
+        .filter_map(|v| v.as_u64().and_then(|n| usize::try_from(n).ok()))
+        .collect();
+    (!list.is_empty()).then_some(list)
+}
+
 /// Extract `(configurationIndex, configurationCount)` from a successful `dioptas-processor` reply packet.
 pub fn packet_configuration_state(packet: &[u8]) -> Option<(usize, usize)> {
     if packet.len() < 4 {
@@ -1851,6 +1991,57 @@ mod tests {
         let parsed: Value = serde_json::from_slice(&out[4..4 + hlen]).unwrap();
         assert_eq!(parsed["result"]["euxfel"]["run"], json!(42));
         assert_eq!(&out[4 + hlen..], &[1, 2, 3, 4]);
+    }
+
+    #[test]
+    fn suspend_config_preserves_recovery_and_remembered_summary_while_hiding_active_bar() {
+        let bridge = EuxfelSessionBridge::new(
+            EuxfelConfig {
+                python: None,
+                worker_script: None,
+                enabled: false,
+            },
+            None,
+        );
+        bridge.sync_configuration_state(0, 2);
+        let gen0 = bridge.generation();
+        assert!(bridge.set_config_if_generation(
+            gen0,
+            1,
+            ActiveEuxfel {
+                display_path: "/gpfs/exfel/exp/HED/202601/p011658/proc/r1352".into(),
+                selected_source: "HED_IA1_JF500K2/DET/JNGFR02:daqOutput::data.adc".into(),
+                frame: 0,
+                frames: 10,
+            },
+            json!({ "proposal": 11658, "run": 1352, "data": "all", "label": "r1352" }),
+        ));
+        assert!(bridge.meta_for(1).is_some());
+
+        // Suspending config 1 while streaming hides its active bar without losing recovery/remembered info
+        assert!(bridge.suspend_config(1));
+        assert!(!bridge.suspend_config(1));
+        assert!(bridge.meta_for(1).is_none());
+        let remembered = bridge.remembered_summary();
+        assert_eq!(remembered["1"]["run"], json!(1352));
+        assert_eq!(
+            remembered["1"]["selectedSource"],
+            json!("HED_IA1_JF500K2/DET/JNGFR02:daqOutput::data.adc")
+        );
+
+        let snap = bridge
+            .recovery_snapshot()
+            .expect("suspended config must persist");
+        let restored = EuxfelSessionBridge::new(
+            EuxfelConfig {
+                python: None,
+                worker_script: None,
+                enabled: false,
+            },
+            None,
+        );
+        assert!(restored.restore_recovery_snapshot(&snap));
+        assert!(restored.meta_for(1).is_some());
     }
 
     #[test]

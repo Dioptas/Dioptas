@@ -24,6 +24,7 @@ export function IntegrationImageControls({
   frameStep,
   setFrameStep,
   action,
+  showLiveStreamControls = false,
 }: {
   onOpenBatch: () => void;
   batchOpen: boolean;
@@ -35,6 +36,7 @@ export function IntegrationImageControls({
   frameStep: number;
   setFrameStep: (value: number) => void;
   action: import("./commandContracts").CommandAction;
+  showLiveStreamControls?: boolean;
 }) {
   const path = state.imagePath ?? "";
   const parent = path.slice(
@@ -51,6 +53,14 @@ export function IntegrationImageControls({
   const isLiveImage = isLiveStreamPath(path);
   const live = state.liveStream;
   const liveActive = Boolean(live?.active || (live?.bufferCount ?? 0) > 0);
+  const configOwnsStream = Boolean(
+    liveActive &&
+    (live?.configSources?.[String(state.configurationIndex)] ||
+      (Object.keys(live?.configSources ?? {}).length === 0 &&
+        (live?.primaryConfig === undefined ||
+          live?.primaryConfig === null ||
+          live?.primaryConfig === state.configurationIndex))),
+  );
   const liveBufferCount = live?.bufferCount ?? 0;
   const liveBufferIndex = live?.bufferIndex ?? 0;
   const effectiveFrame = isLiveImage ? liveBufferIndex : source.frame;
@@ -162,19 +172,49 @@ export function IntegrationImageControls({
           />
         }
         folderControl={
-          <Button
-            aria-label="Choose image folder"
-            title={`Image folder: ${directory || "Choose a folder"}`}
-            onClick={() => send("integration_image_directory")}
-          >
-            Folder…
-          </Button>
+          <div className="integration-file-row-actions">
+            <Button
+              aria-label="Choose image folder"
+              title={`Image folder: ${directory || "Choose a folder"}`}
+              onClick={() => send("integration_image_directory")}
+            >
+              Folder…
+            </Button>
+            {(showLiveStreamControls || liveActive) && (
+              <Button
+                type="button"
+                aria-label="Live ZeroMQ stream…"
+                aria-pressed={Boolean(live?.connected || streamOpen)}
+                title={
+                  live?.connected
+                    ? `Live stream (${liveStatusLabel}): ${live.endpoint}`
+                    : "Connect to a live ZeroMQ detector stream"
+                }
+                onClick={() => setStreamOpen(true)}
+              >
+                {live?.connected && (
+                  <span
+                    className={`live-stream-dot live-stream-dot-${live.paused ? "paused" : live.status}`}
+                    aria-hidden="true"
+                  />
+                )}
+                Stream…
+              </Button>
+            )}
+          </div>
         }
       />
       {(!isLiveImage || liveBufferCount > 0) && (
         <IntegrationImageSourceControl
           state={state}
-          onChange={(dataset) => send("select_image_source", { dataset })}
+          onChange={(dataset) =>
+            isLiveImage
+              ? send("live_stream_control", {
+                  operation: "select_source",
+                  source: dataset || null,
+                })
+              : send("select_image_source", { dataset })
+          }
         />
       )}
       {state.hasImage && effectiveFrames > 1 && (
@@ -260,7 +300,9 @@ export function IntegrationImageControls({
                     ? `Seq #${live.seq}`
                     : "Waiting…"}
               </span>
-              {live.connected && <span>{live.rateHz.toFixed(1)} Hz</span>}
+              {live.connected && !live.paused && (
+                <span>{live.rateHz.toFixed(1)} Hz</span>
+              )}
               <span>
                 {live.bufferCount}/{live.maxFrames} · {live.bufferMb.toFixed(1)}{" "}
                 MB
@@ -269,16 +311,60 @@ export function IntegrationImageControls({
           </div>
           <div className="live-stream-strip-actions">
             <span className="live-stream-strip-endpoint" title={live.endpoint}>
-              {live.endpoint}
+              {(live.endpoints?.length ?? 0) > 1
+                ? `${live.endpoints![0]} +${live.endpoints!.length - 1}`
+                : live.endpoint}
             </span>
+            {(() => {
+              const activeDark =
+                live.configDarks?.[String(state.configurationIndex)] ?? null;
+              return activeDark ? (
+                <Button
+                  type="button"
+                  aria-pressed={activeDark.enabled}
+                  title={
+                    activeDark.enabled
+                      ? `Subtracting live dark (${activeDark.label}) — click to disable`
+                      : `Enable loaded live dark (${activeDark.label})`
+                  }
+                  onClick={() =>
+                    send("live_stream_control", {
+                      operation: "set_live_dark",
+                      configuration_index: state.configurationIndex,
+                      enabled: !activeDark.enabled,
+                    })
+                  }
+                >
+                  {activeDark.label ? `Dark ${activeDark.label}` : "Dark"}
+                </Button>
+              ) : null;
+            })()}
+            <Button
+              type="button"
+              disabled={!configOwnsStream || live.bufferCount === 0}
+              title={
+                configOwnsStream
+                  ? "Average up to 10 buffered live trains as a live-only dark image"
+                  : "Current configuration is not receiving a live stream source"
+              }
+              onClick={() =>
+                send("live_stream_control", {
+                  operation: "capture_live_dark",
+                  configuration_index: state.configurationIndex,
+                  frames: 10,
+                })
+              }
+            >
+              Capture dark
+            </Button>
             {live.connected && (
               <Button
                 type="button"
                 aria-pressed={live.paused}
                 title={
                   live.paused
-                    ? "Resume showing incoming trains live"
-                    : "Freeze displayed train while still buffering"
+                    ? "Resume collecting incoming trains"
+                    : "Pause collecting incoming trains and keep current buffer"
                 }
                 onClick={() =>
                   send("live_stream_control", {
@@ -352,25 +438,6 @@ export function IntegrationImageControls({
             onClick={onOpenBatch}
           >
             Batch…
-          </Button>
-          <Button
-            type="button"
-            aria-label="Live ZeroMQ stream…"
-            aria-pressed={Boolean(live?.connected || streamOpen)}
-            title={
-              live?.connected
-                ? `Live stream (${liveStatusLabel}): ${live.endpoint}`
-                : "Connect to a live ZeroMQ detector stream"
-            }
-            onClick={() => setStreamOpen(true)}
-          >
-            {live?.connected && (
-              <span
-                className={`live-stream-dot live-stream-dot-${live.paused ? "paused" : live.status}`}
-                aria-hidden="true"
-              />
-            )}
-            Stream…
           </Button>
         </div>
         <label className="integration-image-batch-modes">

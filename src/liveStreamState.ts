@@ -54,3 +54,31 @@ export function validateLiveStreamEndpoint(endpoint: string): string | null {
     return "TCP port must be an integer between 1 and 65535.";
   return null;
 }
+
+export function parseLiveStreamEndpoints(raw: string): string[] {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const part of raw.split(/[,;\n\r]+/)) {
+    const trimmed = part.trim();
+    if (!trimmed || seen.has(trimmed)) continue;
+    seen.add(trimmed);
+    out.push(trimmed);
+  }
+  return out;
+}
+
+export function validateLiveStreamEndpoints(
+  endpoints: string[],
+): string | null {
+  if (endpoints.length === 0) {
+    return "Enter at least one ZeroMQ endpoint (for example tcp://host:4545).";
+  }
+  if (endpoints.length > 8) {
+    return "At most 8 concurrent ZeroMQ endpoints are supported.";
+  }
+  for (const ep of endpoints) {
+    const err = validateLiveStreamEndpoint(ep);
+    if (err) return err;
+  }
+  return null;
+}

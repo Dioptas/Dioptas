@@ -15,27 +15,31 @@ const MATCH_METHODS: readonly {
   {
     id: "median_ratio",
     label: "Median ratio",
-    description: "Coverage-weighted median of I₁/I₂ (robust to outliers & peaks)",
+    description:
+      "Coverage-weighted median of I₁/I₂ (robust to outliers & peaks)",
   },
   {
     id: "integral",
     label: "Integrated area",
-    description: "Matches total integrated overlap flux (shift-invariant on Bragg peaks)",
+    description:
+      "Matches total integrated overlap flux (shift-invariant on Bragg peaks)",
   },
   {
     id: "huber",
     label: "Robust Huber",
-    description: "Huber-IRLS in log-intensity (high precision for diffuse / liquid PDF)",
+    description:
+      "Huber-IRLS in log-intensity (high precision for diffuse / liquid PDF)",
   },
   {
     id: "weighted_lsq",
     label: "Weighted LSQ",
-    description: "Coverage-weighted linear least squares (handles near-zero tails)",
+    description:
+      "Coverage-weighted linear least squares (handles near-zero tails)",
   },
 ];
 
 function formatTrimPercent(fraction: number | undefined): string {
-  const pct = Math.round(((fraction ?? 0.05) * 100) * 10) / 10;
+  const pct = Math.round((fraction ?? 0.05) * 100 * 10) / 10;
   return String(pct);
 }
 
@@ -76,9 +80,10 @@ export function ConfigurationCombinationControls({
   );
   const [matchMenuOpen, setMatchMenuOpen] = useState(false);
   const [matchReference, setMatchReference] = useState(0);
-  const [popoverPos, setPopoverPos] = useState<{ top: number; left: number } | null>(
-    null,
-  );
+  const [popoverPos, setPopoverPos] = useState<{
+    top: number;
+    left: number;
+  } | null>(null);
   const matchMenuId = useId();
   const matchGroupRef = useRef<HTMLDivElement>(null);
   const chevronBtnRef = useRef<HTMLButtonElement>(null);
@@ -102,11 +107,22 @@ export function ConfigurationCombinationControls({
     }
   }, [combination?.lastMatch?.referenceIndex]);
   useEffect(() => {
+    const activeIndices = combination?.activeIndices;
+    if (activeIndices && activeIndices.length > 0) {
+      if (!activeIndices.includes(matchReference)) {
+        setMatchReference(activeIndices[0]);
+      }
+      return;
+    }
     const count = combination?.configurations.length ?? 0;
     if (count > 0 && matchReference >= count) {
       setMatchReference(0);
     }
-  }, [combination?.configurations.length, matchReference]);
+  }, [
+    combination?.configurations.length,
+    combination?.activeIndices,
+    matchReference,
+  ]);
   useEffect(() => {
     if (!ready || !combination?.ready) {
       setMatchMenuOpen(false);
@@ -226,10 +242,8 @@ export function ConfigurationCombinationControls({
       const fraction = roundedPct / 100;
       setEdgeTrimPct(String(roundedPct));
       if (Math.abs(fraction - currentFraction) > 1e-9) {
-        update(
-          { outer_edge_trim: fraction },
-          "Updating outer edge trim…",
-          () => setEdgeTrimPct(formatTrimPercent(currentFraction)),
+        update({ outer_edge_trim: fraction }, "Updating outer edge trim…", () =>
+          setEdgeTrimPct(formatTrimPercent(currentFraction)),
         );
       }
     } else {
@@ -237,7 +251,10 @@ export function ConfigurationCombinationControls({
     }
   };
 
-  const runMatch = (method: FactorMatchMethod = activeMethod, ref = matchReference) => {
+  const runMatch = (
+    method: FactorMatchMethod = activeMethod,
+    ref = matchReference,
+  ) => {
     setMatchMenuOpen(false);
     update(
       {
@@ -302,6 +319,52 @@ export function ConfigurationCombinationControls({
         </label>
       )}
       <>
+        {(combination.configurations.length >= 3 ||
+          combination.configurations.some(
+            (c) => c.combineGroup !== undefined && c.combineGroup !== 1,
+          )) && (
+          <label
+            className="configuration-group"
+            title="Choose which Combine group this configuration belongs to (Off = keep standalone)"
+          >
+            <span className="configuration-field-tag">Group</span>
+            <Select
+              aria-label="Combine group"
+              value={
+                combination.activeGroup == null
+                  ? ""
+                  : String(combination.activeGroup)
+              }
+              disabled={!ready}
+              onChange={(e) => {
+                const raw = e.target.value;
+                update(
+                  { combine_group: raw === "" ? null : Number(raw) },
+                  "Updating combine group…",
+                );
+              }}
+            >
+              <option value="">Off</option>
+              {Array.from(
+                new Set([
+                  1,
+                  2,
+                  ...(combination.configurations.length >= 6 ? [3] : []),
+                  ...(combination.configurations.length >= 8 ? [4] : []),
+                  ...combination.configurations
+                    .map((c) => c.combineGroup)
+                    .filter((g): g is number => typeof g === "number" && g > 0),
+                ]),
+              )
+                .sort((a, b) => a - b)
+                .map((g) => (
+                  <option key={g} value={String(g)}>
+                    {g}
+                  </option>
+                ))}
+            </Select>
+          </label>
+        )}
         <label
           className="configuration-factor"
           title={`Multiplicative scale factor applied to this detector configuration before combining (exact: ${combination.factor})`}
@@ -317,8 +380,9 @@ export function ConfigurationCombinationControls({
                 1.9,
                 Math.min(
                   6.8,
-                  (factor.includes(".") ? factor.length - 0.55 : factor.length) +
-                    0.45,
+                  (factor.includes(".")
+                    ? factor.length - 0.55
+                    : factor.length) + 0.45,
                 ),
               )}ch`,
             }}
@@ -439,12 +503,21 @@ export function ConfigurationCombinationControls({
                       );
                     }}
                   >
-                    {combination.configurations.map((c) => (
-                      <option key={c.index} value={c.index}>
-                        {configLabel(c.index)}
-                        {c.imageName ? ` · ${c.imageName}` : ""}
-                      </option>
-                    ))}
+                    {(() => {
+                      const groupConfigs = combination.configurations.filter(
+                        (c) => c.inActiveGroup !== false,
+                      );
+                      const opts =
+                        groupConfigs.length > 0
+                          ? groupConfigs
+                          : combination.configurations;
+                      return opts.map((c) => (
+                        <option key={c.index} value={c.index}>
+                          {configLabel(c.index)}
+                          {c.imageName ? ` · ${c.imageName}` : ""}
+                        </option>
+                      ));
+                    })()}
                   </Select>
                 </label>
                 <div className="configuration-match-status">
@@ -454,8 +527,8 @@ export function ConfigurationCombinationControls({
                 </div>
                 {lastMatch && (
                   <div className="configuration-match-summary">
-                    Last ({lastMatch.methodLabel}): {lastMatch.overlapBins} overlap
-                    bins
+                    Last ({lastMatch.methodLabel}): {lastMatch.overlapBins}{" "}
+                    overlap bins
                     {lastMatch.residualPct != null
                       ? ` · ${lastMatch.residualPct.toFixed(1)}% residual`
                       : ""}
@@ -496,70 +569,96 @@ export function ConfigurationCombinationControls({
           />
           <span className="configuration-edge-unit">%</span>
         </label>
-        <div className="configuration-pattern-group">
-          <Button
-            className="configuration-combine-btn"
-            aria-pressed={combination.patterns}
-            disabled={!ready || (!combination.ready && !combination.patterns)}
-            title={
-              combination.reason ??
-              `Combine integrated patterns from all detector configurations${combination.backends.pattern ? ` · ${combination.backends.pattern}` : ""}`
-            }
-            onClick={() => update({ patterns: !combination.patterns })}
-          >
-            Combine patterns
-          </Button>
-          {onToggleContributions && (
-            <Button
-              className="configuration-save configuration-contrib-btn"
-              aria-label="Show detector contributions"
-              aria-pressed={contributionsActive}
-              disabled={!ready || !combination.ready || !combination.patterns}
-              title={
-                contributionsActive
-                  ? "Hide individual detector contributions on the combined plot"
-                  : "Show each detector's scaled contribution on the combined pattern scale"
-              }
-              onClick={onToggleContributions}
-            >
-              <Eye size={14} aria-hidden="true" />
-            </Button>
-          )}
-          <Button
-            aria-label="Save combined pattern"
-            title="Save combined pattern"
-            className="configuration-save configuration-save-btn"
-            disabled={
-              !ready ||
-              !combination.ready ||
-              !combination.patterns ||
-              state.integrationDirty
-            }
-            onClick={() =>
-              void run(
-                "save_combined_pattern",
-                {
-                  suggested_name: `${state.imageName?.replace(/\.[^.]+$/, "") || "pattern"}_combined.xy`,
-                },
-                "Saving combined pattern…",
-              )
-            }
-          >
-            <Save size={14} />
-          </Button>
-        </div>
-        <Button
-          className="configuration-cake-btn"
-          aria-pressed={combination.cakes}
-          disabled={!ready || (!combination.ready && !combination.cakes)}
-          title={
-            combination.reason ??
-            `Merge calibrated 2D cakes from all detector configurations${combination.backends.cake ? ` · ${combination.backends.cake}` : ""}`
-          }
-          onClick={() => update({ cakes: !combination.cakes })}
-        >
-          Combined cake
-        </Button>
+        {(() => {
+          const activeConfigLabel =
+            state.configurationLabels?.[state.configurationIndex] ??
+            `Configuration ${state.configurationIndex + 1}`;
+          const hasMixedGroups =
+            new Set(
+              combination.configurations.map((c) =>
+                c.combineGroup === undefined ? 1 : c.combineGroup,
+              ),
+            ).size > 1;
+          const groupScope = hasMixedGroups
+            ? "the active combine group"
+            : "all detector configurations";
+          return (
+            <>
+              <div className="configuration-pattern-group">
+                <Button
+                  className="configuration-combine-btn"
+                  aria-pressed={combination.patterns}
+                  disabled={
+                    !ready || (!combination.ready && !combination.patterns)
+                  }
+                  title={
+                    combination.excluded && combination.patterns
+                      ? `Combine patterns remains active for grouped detectors; ${activeConfigLabel} is displayed standalone (Group: Off). Click to disable Combine patterns.`
+                      : (combination.reason ??
+                        `Combine integrated patterns from ${groupScope}${combination.backends.pattern ? ` · ${combination.backends.pattern}` : ""}`)
+                  }
+                  onClick={() => update({ patterns: !combination.patterns })}
+                >
+                  Combine patterns
+                </Button>
+                {onToggleContributions && (
+                  <Button
+                    className="configuration-save configuration-contrib-btn"
+                    aria-label="Show detector contributions"
+                    aria-pressed={contributionsActive}
+                    disabled={
+                      !ready || !combination.ready || !combination.patterns
+                    }
+                    title={
+                      contributionsActive
+                        ? "Hide individual detector contributions on the combined plot"
+                        : "Show each detector's scaled contribution on the combined pattern scale"
+                    }
+                    onClick={onToggleContributions}
+                  >
+                    <Eye size={14} aria-hidden="true" />
+                  </Button>
+                )}
+                <Button
+                  aria-label="Save combined pattern"
+                  title="Save combined pattern"
+                  className="configuration-save configuration-save-btn"
+                  disabled={
+                    !ready ||
+                    !combination.ready ||
+                    !combination.patterns ||
+                    state.integrationDirty
+                  }
+                  onClick={() =>
+                    void run(
+                      "save_combined_pattern",
+                      {
+                        suggested_name: `${state.imageName?.replace(/\.[^.]+$/, "") || "pattern"}_combined.xy`,
+                      },
+                      "Saving combined pattern…",
+                    )
+                  }
+                >
+                  <Save size={14} />
+                </Button>
+              </div>
+              <Button
+                className="configuration-cake-btn"
+                aria-pressed={combination.cakes}
+                disabled={!ready || (!combination.ready && !combination.cakes)}
+                title={
+                  combination.excluded && combination.cakes
+                    ? `Combined cake remains active for grouped detectors; ${activeConfigLabel} is displayed standalone (Group: Off). Click to disable Combined cake.`
+                    : (combination.reason ??
+                      `Merge calibrated 2D cakes from ${groupScope}${combination.backends.cake ? ` · ${combination.backends.cake}` : ""}`)
+                }
+                onClick={() => update({ cakes: !combination.cakes })}
+              >
+                Combined cake
+              </Button>
+            </>
+          );
+        })()}
         {combination.reason && (
           <span className="configuration-reason" title={combination.reason}>
             {combination.reason}

@@ -5,7 +5,7 @@ use half::f16;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
-    collections::{BTreeMap, VecDeque},
+    collections::{BTreeMap, HashSet, VecDeque},
     io::{ErrorKind, Read, Write},
     net::{Shutdown, TcpStream, ToSocketAddrs},
     sync::{
@@ -157,18 +157,43 @@ pub struct LiveStreamConnectOptions {
     pub max_memory_mb: usize,
     pub selected_source: Option<String>,
     pub config_sources: BTreeMap<usize, String>,
+    pub primary_config: Option<usize>,
 }
 
 impl LiveStreamConnectOptions {
     pub fn normalize(mut self) -> Result<Self, String> {
-        parse_tcp_endpoint(&self.endpoint)?;
-        self.endpoint = self.endpoint.trim().to_owned();
+        let endpoints = parse_endpoints(&self.endpoint)?;
+        self.endpoint = endpoints.join(", ");
+        if self.protocol == StreamProtocol::Metro {
+            self.socket_type = SocketKind::Sub;
+        }
         self.max_frames = self.max_frames.clamp(MIN_MAX_FRAMES, MAX_MAX_FRAMES);
         self.max_memory_mb = self
             .max_memory_mb
             .clamp(MIN_MAX_MEMORY_MB, MAX_MAX_MEMORY_MB);
         Ok(self)
     }
+}
+
+pub fn parse_endpoints(raw: &str) -> Result<Vec<String>, String> {
+    let mut out = Vec::new();
+    for part in raw.split([',', ';', '\n', '\r']) {
+        let trimmed = part.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        parse_tcp_endpoint(trimmed)?;
+        if !out.iter().any(|existing: &String| existing == trimmed) {
+            out.push(trimmed.to_owned());
+        }
+    }
+    if out.is_empty() {
+        return Err("Enter at least one ZeroMQ endpoint (for example tcp://host:4545).".into());
+    }
+    if out.len() > 8 {
+        return Err("At most 8 concurrent ZeroMQ endpoints are supported.".into());
+    }
+    Ok(out)
 }
 
 pub fn parse_tcp_endpoint(endpoint: &str) -> Result<String, String> {
@@ -957,6 +982,25 @@ fn decode_slice_f32(kind: SampleKind, big_endian: bool, slice: &[u8], out: &mut 
     }
 }
 
+pub fn live_dark_matches_source(plane_source: &str, dark_source: Option<&str>) -> bool {
+    let Some(dark) = dark_source.map(str::trim).filter(|s| !s.is_empty()) else {
+        return true;
+    };
+    let normalize = |raw: &str| -> String {
+        let dev = raw.trim().split("::").next().unwrap_or("").trim();
+        let lower = dev.to_ascii_lowercase();
+        for suffix in [":daqoutput", ":output"] {
+            if let Some(prefix) = lower.strip_suffix(suffix) {
+                return prefix.to_owned();
+            }
+        }
+        lower
+    };
+    let norm_plane = normalize(plane_source);
+    let norm_dark = normalize(dark);
+    norm_plane.is_empty() || norm_dark.is_empty() || norm_plane == norm_dark
+}
+
 fn reduce_plane(
     shape: &[usize],
     dtype: &str,
@@ -972,8 +1016,23 @@ fn reduce_plane(
     if eff_shape.len() < 2 {
         return Ok(None);
     }
-    let h = eff_shape[eff_shape.len() - 2];
-    let w = eff_shape[eff_shape.len() - 1];
+    let color_channels = if eff_shape.len() == 3
+        && eff_shape[0] >= 16
+        && eff_shape[1] >= 16
+        && matches!(eff_shape[2], 3 | 4)
+    {
+        Some(eff_shape[2])
+    } else {
+        None
+    };
+    let (h, w) = if color_channels.is_some() {
+        (eff_shape[0], eff_shape[1])
+    } else {
+        (
+            eff_shape[eff_shape.len() - 2],
+            eff_shape[eff_shape.len() - 1],
+        )
+    };
     if h < 2 || w < 2 {
         return Ok(None);
     }
@@ -984,16 +1043,19 @@ fn reduce_plane(
         return Err("Incoming Karabo Bridge plane exceeds 64M pixels.".into());
     }
     let mut pulses = 1usize;
-    for &dim in &eff_shape[..eff_shape.len() - 2] {
-        pulses = pulses
-            .checked_mul(dim)
-            .ok_or("Karabo Bridge pulse dimension overflowed.")?;
+    if color_channels.is_none() {
+        for &dim in &eff_shape[..eff_shape.len() - 2] {
+            pulses = pulses
+                .checked_mul(dim)
+                .ok_or("Karabo Bridge pulse dimension overflowed.")?;
+        }
     }
     if pulses == 0 {
         return Ok(None);
     }
     let (kind, big_endian, dtype_label, elem_size) = parse_dtype_spec(dtype)?;
-    let total_elems = pulses
+    let sample_factor = color_channels.unwrap_or(pulses);
+    let total_elems = sample_factor
         .checked_mul(plane_elems)
         .ok_or("Karabo Bridge tensor element count overflowed.")?;
     let expected_bytes = total_elems
@@ -1004,6 +1066,20 @@ fn reduce_plane(
             "{dtype_label} payload size mismatch: {} vs {expected_bytes}",
             payload.len()
         ));
+    }
+    if let Some(channels) = color_channels {
+        let mut scratch = Vec::with_capacity(total_elems);
+        decode_slice_f32(kind, big_endian, payload, &mut scratch);
+        let plane = scratch
+            .chunks_exact(channels)
+            .map(|px| 0.299 * px[0] + 0.587 * px[1] + 0.114 * px[2])
+            .collect();
+        return Ok(Some(BufferedPlane {
+            shape: [h, w],
+            dtype: dtype_label.into(),
+            data: Arc::new(plane),
+            pulses: 1,
+        }));
     }
     let plane_bytes = plane_elems
         .checked_mul(elem_size)
@@ -1229,8 +1305,266 @@ pub fn decode_karabo_bridge_multipart(
 }
 
 // ---------------------------------------------------------------------------
+// Metro (metropc 1.4/1.5) Wire Protocol Decoder
+// ---------------------------------------------------------------------------
+
+enum MetroMessage {
+    Index(Vec<String>),
+    View {
+        view_name: String,
+        train_id: Option<u64>,
+        plane: BufferedPlane,
+    },
+    Ignored,
+}
+
+enum MetroVal<'a> {
+    Bytes(&'a [u8]),
+    Int(i64),
+    Plane(Option<BufferedPlane>),
+    Other,
+}
+
+fn consume_metro_ndarray(
+    frames: &[Vec<u8>],
+    idx: &mut usize,
+    decode_plane: bool,
+    pulse_mode: PulseReduction,
+) -> Result<Option<BufferedPlane>, String> {
+    let hdr_frame = frames
+        .get(*idx)
+        .ok_or("Truncated Metro ndarray header frame.")?;
+    *idx += 1;
+    let hdr: MsgVal = rmp_serde::from_slice(hdr_frame)
+        .map_err(|e| format!("Invalid Metro ndarray header msgpack: {e}"))?;
+    let items = hdr
+        .as_array()
+        .filter(|arr| arr.len() >= 2)
+        .ok_or("Malformed Metro ndarray header tuple.")?;
+    match &items[1] {
+        MsgVal::Str(dtype_str) => {
+            let data_frame = frames
+                .get(*idx)
+                .ok_or("Truncated Metro ndarray data frame.")?;
+            *idx += 1;
+            if !decode_plane {
+                return Ok(None);
+            }
+            let shape_arr = items[0]
+                .as_array()
+                .ok_or("Malformed Metro ndarray shape tuple.")?;
+            let mut shape = Vec::with_capacity(shape_arr.len().min(16));
+            for dim in shape_arr {
+                shape.push(dim.as_u64().ok_or("Invalid Metro shape dimension.")? as usize);
+            }
+            reduce_plane(&shape, dtype_str, data_frame, pulse_mode)
+        }
+        MsgVal::Null => {
+            // metropc >= 1.4.2 structured dtype: cached enc_dtype frame + data frame
+            if *idx + 2 > frames.len() {
+                return Err("Truncated Metro structured ndarray frames.".into());
+            }
+            *idx += 2;
+            Ok(None)
+        }
+        _ => {
+            // Pre-1.4.2 structured dtype: inline field descriptors + data frame
+            if *idx + 1 > frames.len() {
+                return Err("Truncated Metro structured ndarray data frame.".into());
+            }
+            *idx += 1;
+            Ok(None)
+        }
+    }
+}
+
+fn consume_metro_value<'a>(
+    type_id: u8,
+    frames: &'a [Vec<u8>],
+    idx: &mut usize,
+    want_plane: bool,
+    pulse_mode: PulseReduction,
+) -> Result<MetroVal<'a>, String> {
+    match type_id {
+        b'b' => {
+            let f = frames.get(*idx).ok_or("Truncated Metro bytes frame.")?;
+            *idx += 1;
+            Ok(MetroVal::Bytes(f.as_slice()))
+        }
+        b'?' | b'f' | b'o' => {
+            if *idx >= frames.len() {
+                return Err("Truncated Metro scalar/object frame.".into());
+            }
+            *idx += 1;
+            Ok(MetroVal::Other)
+        }
+        b'i' => {
+            let f = frames.get(*idx).ok_or("Truncated Metro int32 frame.")?;
+            *idx += 1;
+            let bytes: [u8; 4] = f
+                .as_slice()
+                .try_into()
+                .map_err(|_| "Invalid Metro int32 payload length.")?;
+            Ok(MetroVal::Int(i64::from(i32::from_le_bytes(bytes))))
+        }
+        b'q' => {
+            let f = frames.get(*idx).ok_or("Truncated Metro int64 frame.")?;
+            *idx += 1;
+            let bytes: [u8; 8] = f
+                .as_slice()
+                .try_into()
+                .map_err(|_| "Invalid Metro int64 payload length.")?;
+            Ok(MetroVal::Int(i64::from_le_bytes(bytes)))
+        }
+        b'n' => {
+            let plane = consume_metro_ndarray(frames, idx, want_plane, pulse_mode)?;
+            Ok(MetroVal::Plane(plane))
+        }
+        b'x' => {
+            // xarray.DataArray: msgpack [name, dims, coord_names], pickled attrs, value ndarray, coords...
+            let meta_frame = frames
+                .get(*idx)
+                .ok_or("Truncated Metro DataArray header frame.")?;
+            *idx += 1;
+            let meta: MsgVal = rmp_serde::from_slice(meta_frame)
+                .map_err(|e| format!("Invalid Metro DataArray header msgpack: {e}"))?;
+            let meta_items = meta
+                .as_array()
+                .filter(|arr| arr.len() >= 3)
+                .ok_or("Malformed Metro DataArray header tuple.")?;
+            let coord_count = meta_items[2]
+                .as_array()
+                .map(|arr| arr.len())
+                .ok_or("Invalid Metro DataArray coords list.")?;
+            // Skip pickled attrs frame without executing Python pickle opcodes.
+            if *idx >= frames.len() {
+                return Err("Truncated Metro DataArray attrs frame.".into());
+            }
+            *idx += 1;
+            let plane = consume_metro_ndarray(frames, idx, want_plane, pulse_mode)?;
+            for _ in 0..coord_count {
+                let _ = consume_metro_ndarray(frames, idx, false, pulse_mode)?;
+            }
+            Ok(MetroVal::Plane(plane))
+        }
+        b'0' => Ok(MetroVal::Other),
+        other => Err(format!("Unsupported Metro type ID byte 0x{other:02x}.")),
+    }
+}
+
+fn decode_metro_message(
+    frames: &[Vec<u8>],
+    pulse_mode: PulseReduction,
+) -> Result<MetroMessage, String> {
+    if frames.len() < 2 {
+        return Err("Metro message must contain at least opcode and type_ids frames.".into());
+    }
+    let opcode = std::str::from_utf8(&frames[0]).unwrap_or("");
+    let is_index = opcode == "index";
+    let view_name = opcode.strip_prefix("view#");
+    if !is_index && view_name.is_none() {
+        return Ok(MetroMessage::Ignored);
+    }
+
+    let type_ids = &frames[1];
+    let mut tpos = 0usize;
+    let mut fpos = 2usize;
+
+    let mut image_views = Vec::new();
+    let mut train_id: Option<u64> = None;
+    let mut view_plane: Option<BufferedPlane> = None;
+
+    while tpos < type_ids.len() {
+        let arity = type_ids[tpos] as usize;
+        tpos += 1;
+        if tpos + arity > type_ids.len() {
+            return Err("Malformed Metro type_ids header.".into());
+        }
+        let key_bytes = frames.get(fpos).ok_or("Truncated Metro key frame.")?;
+        fpos += 1;
+        let key = std::str::from_utf8(key_bytes).unwrap_or("");
+
+        if arity == 0 {
+            continue;
+        }
+        if arity == 1 {
+            let tid_byte = type_ids[tpos];
+            tpos += 1;
+            let want_plane = view_name.is_some() && key == "data";
+            match consume_metro_value(tid_byte, frames, &mut fpos, want_plane, pulse_mode)? {
+                MetroVal::Bytes(raw) if is_index && key.starts_with("view#") => {
+                    // IndexViewEntry layout: <qfbb -> output enum byte at index 12 (3 == MATRIX / IMAGE)
+                    if raw.len() >= 14
+                        && raw[12] == 3
+                        && let Some(name) = key.strip_prefix("view#")
+                        && !name.is_empty()
+                    {
+                        image_views.push(name.to_owned());
+                    }
+                }
+                MetroVal::Int(v)
+                    if view_name.is_some() && matches!(key, "train_id" | "event_id") =>
+                {
+                    if v >= 0 {
+                        train_id = Some(v as u64);
+                    }
+                }
+                MetroVal::Plane(Some(plane)) if want_plane => {
+                    view_plane = Some(plane);
+                }
+                _ => {}
+            }
+        } else {
+            for _ in 0..arity {
+                let tid_byte = type_ids[tpos];
+                tpos += 1;
+                let _ = consume_metro_value(tid_byte, frames, &mut fpos, false, pulse_mode)?;
+            }
+        }
+    }
+
+    if is_index {
+        Ok(MetroMessage::Index(image_views))
+    } else if let (Some(name), Some(plane)) = (view_name, view_plane) {
+        Ok(MetroMessage::View {
+            view_name: name.to_owned(),
+            train_id,
+            plane,
+        })
+    } else {
+        Ok(MetroMessage::Ignored)
+    }
+}
+
+fn parse_metro_topic_filters(topic: &str) -> Vec<String> {
+    topic
+        .split([',', ';'])
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.strip_prefix("view#").unwrap_or(s).to_owned())
+        .collect()
+}
+
+fn metro_view_matches_filters(view_name: &str, filters: &[String]) -> bool {
+    filters.is_empty() || filters.iter().any(|f| view_name.starts_with(f))
+}
+
+// ---------------------------------------------------------------------------
 // Ring Buffer & Live Stream Manager
 // ---------------------------------------------------------------------------
+
+#[derive(Clone)]
+pub struct LiveDarkPlane {
+    pub enabled: bool,
+    pub shape: [usize; 2],
+    pub data: Arc<Vec<f32>>,
+    pub label: String,
+    pub run: Option<u64>,
+    pub proposal: Option<u64>,
+    pub used_frames: usize,
+    pub basis: String,
+    pub source: Option<String>,
+}
 
 #[derive(Default)]
 struct LiveStreamShared {
@@ -1239,6 +1573,9 @@ struct LiveStreamShared {
     status: String,
     paused: bool,
     endpoint: String,
+    endpoints: Vec<String>,
+    endpoint_statuses: BTreeMap<String, String>,
+    endpoint_errors: BTreeMap<String, String>,
     protocol: StreamProtocol,
     socket_type: SocketKind,
     topic: String,
@@ -1247,6 +1584,8 @@ struct LiveStreamShared {
     max_memory_mb: usize,
     selected_source: Option<String>,
     config_sources: BTreeMap<usize, String>,
+    config_darks: BTreeMap<usize, LiveDarkPlane>,
+    primary_config: Option<usize>,
     frames: VecDeque<BufferedTrain>,
     total_bytes: usize,
     next_seq: u64,
@@ -1257,6 +1596,9 @@ struct LiveStreamShared {
     dropped_count: u64,
     arrival_times: VecDeque<Instant>,
     known_sources: Vec<String>,
+    pending_late_planes: BTreeMap<String, BufferedPlane>,
+    pending_late_train_id: Option<u64>,
+    pending_late_seq: u64,
     error: Option<String>,
 }
 
@@ -1266,6 +1608,7 @@ pub struct LiveStreamViewRollback {
     pinned_seq: Option<u64>,
     viewed_seq: Option<u64>,
     selected_source: Option<String>,
+    pub(crate) primary_config: Option<usize>,
 }
 
 impl LiveStreamShared {
@@ -1305,20 +1648,42 @@ impl LiveStreamShared {
         self.frames.len() - 1
     }
 
-    fn push_train(&mut self, decoded: DecodedTrain) {
-        self.reset_defaults_if_needed();
-        if decoded.planes.is_empty() {
-            return;
+    fn update_endpoint_state(&mut self, endpoint: &str, status: &str, err: Option<String>) {
+        self.endpoint_statuses
+            .insert(endpoint.to_owned(), status.to_owned());
+        if !self.paused {
+            if let Some(e) = err {
+                self.endpoint_errors.insert(endpoint.to_owned(), e);
+            } else {
+                self.endpoint_errors.remove(endpoint);
+            }
+            if self.endpoint_errors.is_empty() {
+                self.error = None;
+            } else if self.endpoint_errors.len() == 1 {
+                self.error = self.endpoint_errors.values().next().cloned();
+            } else {
+                self.error = Some(
+                    self.endpoint_errors
+                        .iter()
+                        .map(|(ep, msg)| format!("{ep}: {msg}"))
+                        .collect::<Vec<_>>()
+                        .join(" · "),
+                );
+            }
         }
-        self.next_seq += 1;
-        let seq = self.next_seq;
-        let received_ms = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_millis() as u64)
-            .unwrap_or(0);
-        for key in decoded.planes.keys() {
-            if !self.known_sources.contains(key) {
-                self.known_sources.push(key.clone());
+        if self.endpoint_statuses.values().any(|s| s == "live") {
+            self.status = "live".into();
+        } else if self.endpoint_statuses.values().any(|s| s == "connecting") {
+            self.status = "connecting".into();
+        } else if !self.endpoint_statuses.is_empty() {
+            self.status = "reconnecting".into();
+        }
+    }
+
+    fn record_known_sources(&mut self, sources: impl IntoIterator<Item = String>) {
+        for key in sources {
+            if !self.known_sources.contains(&key) {
+                self.known_sources.push(key);
             }
         }
         if self
@@ -1329,6 +1694,83 @@ impl LiveStreamShared {
         {
             self.selected_source = Some(first.clone());
         }
+    }
+
+    fn push_train(&mut self, decoded: DecodedTrain) {
+        self.reset_defaults_if_needed();
+        if decoded.planes.is_empty() {
+            return;
+        }
+        self.record_known_sources(decoded.planes.keys().cloned());
+
+        // Coalesce matching train_id arrivals from concurrent endpoints or asynchronous Metro views
+        // into the same BufferedTrain so multi-detector frames stay aligned by train ID.
+        if let Some(tid) = decoded.train_id {
+            let search_start = self.frames.len().saturating_sub(8);
+            if let Some(rel) = self
+                .frames
+                .range(search_start..)
+                .rposition(|t| t.train_id == Some(tid))
+            {
+                let pos = search_start + rel;
+                let newest = pos + 1 == self.frames.len();
+                let mut late_keys: Vec<String> = Vec::new();
+                if !newest {
+                    for key in decoded.planes.keys() {
+                        if !self
+                            .frames
+                            .range(pos + 1..)
+                            .any(|f| f.planes.contains_key(key))
+                        {
+                            late_keys.push(key.clone());
+                        }
+                    }
+                }
+                let target = &mut self.frames[pos];
+                for (key, plane) in decoded.planes {
+                    if newest {
+                        self.pending_late_planes.remove(&key);
+                    }
+                    let added = plane.byte_len();
+                    if let Some(prev) = target.planes.insert(key, plane) {
+                        self.total_bytes = self.total_bytes.saturating_sub(prev.byte_len());
+                    }
+                    self.total_bytes += added;
+                }
+                if newest {
+                    self.next_seq += 1;
+                    target.seq = self.next_seq;
+                    if self.pending_late_planes.is_empty() {
+                        self.pending_late_train_id = None;
+                    }
+                } else if !late_keys.is_empty() {
+                    for key in late_keys {
+                        if let Some(p) = target.planes.get(&key) {
+                            self.pending_late_planes.insert(key, p.clone());
+                        }
+                    }
+                    self.next_seq += 1;
+                    self.pending_late_seq = self.next_seq;
+                    self.pending_late_train_id = target.train_id;
+                }
+                self.enforce_budget();
+                return;
+            }
+        }
+
+        for key in decoded.planes.keys() {
+            self.pending_late_planes.remove(key);
+        }
+        if self.pending_late_planes.is_empty() {
+            self.pending_late_train_id = None;
+        }
+
+        self.next_seq += 1;
+        let seq = self.next_seq;
+        let received_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
         let train = BufferedTrain {
             seq,
             train_id: decoded.train_id,
@@ -1402,7 +1844,11 @@ impl LiveStreamShared {
 
     fn snapshot_json(&mut self) -> Value {
         self.reset_defaults_if_needed();
-        let rate_hz = if self.connected { self.rate_hz() } else { 0.0 };
+        let rate_hz = if self.connected && !self.paused {
+            self.rate_hz()
+        } else {
+            0.0
+        };
         let buffer_count = self.frames.len();
         let view_idx = self.current_view_index();
         let current = self.frames.get(view_idx);
@@ -1411,12 +1857,36 @@ impl LiveStreamShared {
             .iter()
             .map(|(k, v)| (k.to_string(), v.clone()))
             .collect();
+        let dark_map: BTreeMap<String, Value> = self
+            .config_darks
+            .iter()
+            .map(|(k, d)| {
+                (
+                    k.to_string(),
+                    json!({
+                        "enabled": d.enabled,
+                        "label": d.label,
+                        "shape": d.shape,
+                        "run": d.run,
+                        "proposal": d.proposal,
+                        "usedFrames": d.used_frames,
+                        "basis": d.basis,
+                        "source": d.source,
+                    }),
+                )
+            })
+            .collect();
         json!({
             "active": self.active || buffer_count > 0,
             "connected": self.connected,
             "status": self.status,
             "paused": self.paused,
             "endpoint": self.endpoint,
+            "endpoints": if self.endpoints.is_empty() && !self.endpoint.is_empty() {
+                vec![self.endpoint.clone()]
+            } else {
+                self.endpoints.clone()
+            },
             "protocol": self.protocol.as_str(),
             "socketType": self.socket_type.as_str(),
             "topic": self.topic,
@@ -1435,6 +1905,8 @@ impl LiveStreamShared {
             "sources": self.known_sources,
             "selectedSource": self.selected_source,
             "configSources": cfg_map,
+            "configDarks": dark_map,
+            "primaryConfig": self.primary_config,
             "error": self.error,
         })
     }
@@ -1443,8 +1915,8 @@ impl LiveStreamShared {
 pub struct LiveStreamManager {
     shared: Arc<Mutex<LiveStreamShared>>,
     stop: Arc<AtomicBool>,
-    active_stream: Arc<Mutex<Option<TcpStream>>>,
-    worker: Option<JoinHandle<()>>,
+    active_streams: Vec<Arc<Mutex<Option<TcpStream>>>>,
+    workers: Vec<JoinHandle<()>>,
 }
 
 impl Default for LiveStreamManager {
@@ -1454,8 +1926,8 @@ impl Default for LiveStreamManager {
         Self {
             shared: Arc::new(Mutex::new(init)),
             stop: Arc::new(AtomicBool::new(false)),
-            active_stream: Arc::new(Mutex::new(None)),
-            worker: None,
+            active_streams: Vec::new(),
+            workers: Vec::new(),
         }
     }
 }
@@ -1469,41 +1941,50 @@ impl Drop for LiveStreamManager {
 impl LiveStreamManager {
     fn stop_worker(&mut self) {
         self.stop.store(true, Ordering::Release);
-        if let Some(sock) = self.active_stream.lock().unwrap().take() {
-            let _ = sock.shutdown(Shutdown::Both);
+        for slot in self.active_streams.drain(..) {
+            if let Some(sock) = slot.lock().unwrap().take() {
+                let _ = sock.shutdown(Shutdown::Both);
+            }
         }
-        if let Some(handle) = self.worker.take() {
+        for handle in self.workers.drain(..) {
             let _ = handle.join();
         }
     }
 
     pub fn connect(&mut self, opts: LiveStreamConnectOptions) -> Result<Value, String> {
         let opts = opts.normalize()?;
-        if opts.protocol == StreamProtocol::Metro {
-            return Err(
-                "Metro (ZMQ) wire decoding is reserved for a follow-up update once metropc.client.decode_protocol is wired; please select Karabo Bridge (ZMQ) for now."
-                    .into(),
-            );
-        }
+        let endpoints = parse_endpoints(&opts.endpoint)?;
         self.stop_worker();
 
         {
             let mut st = self.shared.lock().unwrap();
-            let same_stream = st.endpoint == opts.endpoint
+            let prev_endpoints = if st.endpoints.is_empty() && !st.endpoint.is_empty() {
+                parse_endpoints(&st.endpoint).unwrap_or_default()
+            } else {
+                st.endpoints.clone()
+            };
+            let same_stream = prev_endpoints == endpoints
                 && st.protocol == opts.protocol
                 && st.socket_type == opts.socket_type
                 && st.topic == opts.topic
                 && st.pulse_mode == opts.pulse_mode;
+            let prev_sources = st.config_sources.clone();
+            let prev_selected = st.selected_source.clone();
+            let prev_primary = st.primary_config;
             if !same_stream {
                 st.frames.clear();
                 st.total_bytes = 0;
                 st.known_sources.clear();
+                st.config_darks.clear();
                 st.last_applied_seq = 0;
                 st.pinned_seq = None;
                 st.viewed_seq = None;
                 st.received_count = 0;
                 st.dropped_count = 0;
                 st.arrival_times.clear();
+                st.pending_late_planes.clear();
+                st.pending_late_train_id = None;
+                st.pending_late_seq = 0;
             }
             st.active = true;
             st.connected = true;
@@ -1512,6 +1993,12 @@ impl LiveStreamManager {
             st.viewed_seq = None;
             st.status = "connecting".into();
             st.endpoint = opts.endpoint.clone();
+            st.endpoints = endpoints.clone();
+            st.endpoint_statuses.clear();
+            st.endpoint_errors.clear();
+            for ep in &endpoints {
+                st.endpoint_statuses.insert(ep.clone(), "connecting".into());
+            }
             st.protocol = opts.protocol;
             st.socket_type = opts.socket_type;
             st.topic = opts.topic.clone();
@@ -1531,20 +2018,75 @@ impl LiveStreamManager {
                 st.selected_source = None;
             }
             st.config_sources = opts.config_sources.clone();
+            st.primary_config = if opts.config_sources.is_empty() {
+                opts.primary_config
+            } else {
+                opts.primary_config
+                    .filter(|cfg| opts.config_sources.contains_key(cfg))
+            };
+            if same_stream {
+                let next_sources = st.config_sources.clone();
+                let next_selected = st.selected_source.clone();
+                let next_primary = st.primary_config;
+                let prev_eff = |cfg: usize| -> Option<&str> {
+                    if !prev_sources.is_empty() {
+                        prev_sources.get(&cfg).map(String::as_str)
+                    } else if prev_primary == Some(cfg) {
+                        prev_selected.as_deref()
+                    } else {
+                        None
+                    }
+                };
+                let next_eff = |cfg: usize| -> Option<&str> {
+                    if !next_sources.is_empty() {
+                        next_sources.get(&cfg).map(String::as_str)
+                    } else if next_primary == Some(cfg) {
+                        next_selected.as_deref()
+                    } else {
+                        None
+                    }
+                };
+                st.config_darks.retain(|&cfg, dark| {
+                    let Some(new_src) = next_eff(cfg) else {
+                        return false;
+                    };
+                    match dark.source.as_deref().filter(|s| !s.trim().is_empty()) {
+                        Some(ds) => live_dark_matches_source(new_src, Some(ds)),
+                        None => prev_eff(cfg) == Some(new_src),
+                    }
+                });
+            }
             st.error = None;
         }
 
         let stop = Arc::new(AtomicBool::new(false));
         self.stop = stop.clone();
-        let active_stream = Arc::new(Mutex::new(None));
-        self.active_stream = active_stream.clone();
-        let shared = self.shared.clone();
-        self.worker = Some(
-            thread::Builder::new()
-                .name("dioptas-zmq-stream".into())
-                .spawn(move || receiver_loop(shared, stop, active_stream, opts))
-                .map_err(|e| format!("Failed to start live ZMQ receiver thread: {e}"))?,
-        );
+        for (idx, ep) in endpoints.into_iter().enumerate() {
+            let active_stream = Arc::new(Mutex::new(None));
+            let shared = self.shared.clone();
+            let stop_ep = stop.clone();
+            let stream_slot = active_stream.clone();
+            let mut ep_opts = opts.clone();
+            ep_opts.endpoint = ep.clone();
+            let handle = thread::Builder::new()
+                .name(if idx == 0 {
+                    "dioptas-zmq-stream".into()
+                } else {
+                    format!("dioptas-zmq-stream-{idx}")
+                })
+                .spawn(move || receiver_loop(shared, stop_ep, stream_slot, ep_opts))
+                .map_err(|e| {
+                    self.stop_worker();
+                    let mut st = self.shared.lock().unwrap();
+                    st.connected = false;
+                    st.status = "disconnected".into();
+                    st.endpoint_statuses.clear();
+                    st.endpoint_errors.clear();
+                    format!("Failed to start live ZMQ receiver thread for '{ep}': {e}")
+                })?;
+            self.active_streams.push(active_stream);
+            self.workers.push(handle);
+        }
         Ok(self.snapshot_json())
     }
 
@@ -1554,6 +2096,8 @@ impl LiveStreamManager {
         st.connected = false;
         st.paused = false;
         st.arrival_times.clear();
+        st.endpoint_statuses.clear();
+        st.endpoint_errors.clear();
         if clear_buffer {
             st.active = false;
             st.frames.clear();
@@ -1561,6 +2105,11 @@ impl LiveStreamManager {
             st.pinned_seq = None;
             st.viewed_seq = None;
             st.last_applied_seq = 0;
+            st.primary_config = None;
+            st.config_darks.clear();
+            st.pending_late_planes.clear();
+            st.pending_late_train_id = None;
+            st.pending_late_seq = 0;
             st.status = "disconnected".into();
             st.error = None;
         } else {
@@ -1587,6 +2136,7 @@ impl LiveStreamManager {
         let mut st = self.shared.lock().unwrap();
         if st.connected && !st.paused {
             st.paused = true;
+            st.arrival_times.clear();
             if st.pinned_seq.is_none() && st.last_applied_seq > 0 {
                 st.pinned_seq = Some(st.last_applied_seq);
             }
@@ -1597,6 +2147,7 @@ impl LiveStreamManager {
         let mut st = self.shared.lock().unwrap();
         if st.connected {
             st.paused = true;
+            st.arrival_times.clear();
         }
         if st.pinned_seq.is_none() && st.last_applied_seq > 0 {
             st.pinned_seq = Some(st.last_applied_seq);
@@ -1608,10 +2159,106 @@ impl LiveStreamManager {
         let mut st = self.shared.lock().unwrap();
         if st.connected {
             st.paused = false;
+            st.arrival_times.clear();
             st.pinned_seq = None;
             st.viewed_seq = None;
+            st.endpoint_errors.clear();
             st.error = None;
         }
+    }
+
+    pub fn capture_dark_for_config(
+        &self,
+        cfg_idx: usize,
+        max_frames: usize,
+    ) -> Result<LiveDarkPlane, String> {
+        let st = self.shared.lock().unwrap();
+        if st.frames.is_empty() {
+            return Err(
+                "Live stream buffer is empty; wait for frames before capturing a dark.".into(),
+            );
+        }
+        let view_idx = st.current_view_index();
+        let src_key = if !st.config_sources.is_empty() {
+            st.config_sources.get(&cfg_idx).cloned()
+        } else if st.primary_config == Some(cfg_idx) {
+            st.selected_source
+                .clone()
+                .or_else(|| st.frames[view_idx].planes.keys().next().cloned())
+        } else {
+            None
+        }
+        .ok_or("This configuration is not receiving a live stream source.")?;
+
+        let limit = max_frames.clamp(1, 50);
+        let mut shape: Option<[usize; 2]> = None;
+        let mut acc: Vec<f64> = Vec::new();
+        let mut counts: Vec<u32> = Vec::new();
+        let mut used = 0usize;
+        let per_pulse_div = st.pulse_mode == PulseReduction::Sum;
+
+        for train in st.frames.range(..=view_idx).rev() {
+            let Some(plane) = train.planes.get(&src_key) else {
+                continue;
+            };
+            let target_shape = match shape {
+                Some(s) if s == plane.shape => s,
+                Some(_) => continue,
+                None => {
+                    shape = Some(plane.shape);
+                    acc.resize(plane.data.len(), 0.0);
+                    counts.resize(plane.data.len(), 0);
+                    plane.shape
+                }
+            };
+            if plane.data.len() != target_shape[0].saturating_mul(target_shape[1]) {
+                continue;
+            }
+            let scale = if per_pulse_div && plane.pulses > 1 {
+                1.0 / (plane.pulses as f64)
+            } else {
+                1.0
+            };
+            for (i, &val) in plane.data.iter().enumerate() {
+                if val.is_finite() {
+                    acc[i] += f64::from(val) * scale;
+                    counts[i] += 1;
+                }
+            }
+            used += 1;
+            if used >= limit {
+                break;
+            }
+        }
+
+        let Some(shape) = shape else {
+            return Err(format!(
+                "No buffered live frames found for source '{src_key}'."
+            ));
+        };
+        let mean: Vec<f32> = acc
+            .into_iter()
+            .zip(counts)
+            .map(|(sum, n)| {
+                if n > 0 {
+                    (sum / f64::from(n)) as f32
+                } else {
+                    0.0
+                }
+            })
+            .collect();
+
+        Ok(LiveDarkPlane {
+            enabled: true,
+            shape,
+            data: Arc::new(mean),
+            label: format!("live ({used}f)"),
+            run: None,
+            proposal: None,
+            used_frames: used,
+            basis: "live-buffer".into(),
+            source: Some(src_key),
+        })
     }
 
     pub fn clear_buffer(&self) {
@@ -1622,6 +2269,9 @@ impl LiveStreamManager {
         st.viewed_seq = None;
         st.last_applied_seq = 0;
         st.dropped_count = 0;
+        st.pending_late_planes.clear();
+        st.pending_late_train_id = None;
+        st.pending_late_seq = 0;
         if !st.connected {
             st.active = false;
             st.status = "disconnected".into();
@@ -1644,6 +2294,55 @@ impl LiveStreamManager {
             })
             .collect();
         st.config_sources = next;
+        let next_darks = st
+            .config_darks
+            .iter()
+            .filter_map(|(&idx, dark)| {
+                if idx == removed {
+                    None
+                } else if idx > removed {
+                    Some((idx - 1, dark.clone()))
+                } else {
+                    Some((idx, dark.clone()))
+                }
+            })
+            .collect();
+        st.config_darks = next_darks;
+        st.primary_config = match st.primary_config {
+            Some(idx) if idx == removed => None,
+            Some(idx) if idx > removed => Some(idx - 1),
+            other => other,
+        };
+    }
+
+    pub fn owns_config(&self, cfg_idx: usize) -> bool {
+        let st = self.shared.lock().unwrap();
+        if !st.config_sources.is_empty() {
+            st.config_sources.contains_key(&cfg_idx)
+        } else {
+            st.primary_config == Some(cfg_idx)
+        }
+    }
+
+    pub fn target_configs(&self, train: &BufferedTrain) -> Vec<(usize, String)> {
+        let st = self.shared.lock().unwrap();
+        if !st.config_sources.is_empty() {
+            st.config_sources
+                .iter()
+                .filter(|&(_, src_key)| train.planes.contains_key(src_key))
+                .map(|(&cfg_idx, src_key)| (cfg_idx, src_key.clone()))
+                .collect()
+        } else if let Some(target_cfg) = st.primary_config {
+            let key = st
+                .selected_source
+                .as_deref()
+                .filter(|k| train.planes.contains_key(*k))
+                .map(str::to_owned)
+                .or_else(|| train.planes.keys().next().cloned());
+            key.into_iter().map(|k| (target_cfg, k)).collect()
+        } else {
+            Vec::new()
+        }
     }
 
     pub fn save_view_state(&self) -> LiveStreamViewRollback {
@@ -1653,12 +2352,14 @@ impl LiveStreamManager {
             pinned_seq: st.pinned_seq,
             viewed_seq: st.viewed_seq,
             selected_source: st.selected_source.clone(),
+            primary_config: st.primary_config,
         }
     }
 
     pub fn restore_view_state(&self, saved: LiveStreamViewRollback, restore_pause_and_pin: bool) {
         let mut st = self.shared.lock().unwrap();
         st.selected_source = saved.selected_source;
+        st.primary_config = saved.primary_config;
         if restore_pause_and_pin {
             st.paused = saved.paused;
             st.pinned_seq = saved.pinned_seq;
@@ -1698,7 +2399,42 @@ impl LiveStreamManager {
             st.config_sources.insert(cfg_idx, s);
         } else {
             st.config_sources.remove(&cfg_idx);
+            if st.config_sources.is_empty() {
+                st.primary_config = None;
+            }
         }
+    }
+
+    pub fn set_primary_config(&self, cfg_idx: Option<usize>) {
+        self.shared.lock().unwrap().primary_config = cfg_idx;
+    }
+
+    pub fn set_config_dark(&self, cfg_idx: usize, dark: Option<LiveDarkPlane>) {
+        let mut st = self.shared.lock().unwrap();
+        if let Some(d) = dark {
+            st.config_darks.insert(cfg_idx, d);
+        } else {
+            st.config_darks.remove(&cfg_idx);
+        }
+    }
+
+    pub fn set_config_dark_enabled(&self, cfg_idx: usize, enabled: bool) -> Result<(), String> {
+        let mut st = self.shared.lock().unwrap();
+        let entry = st
+            .config_darks
+            .get_mut(&cfg_idx)
+            .ok_or("No live-stream dark image loaded for this configuration.")?;
+        entry.enabled = enabled;
+        Ok(())
+    }
+
+    pub fn config_dark_for(&self, cfg_idx: usize) -> Option<LiveDarkPlane> {
+        self.shared
+            .lock()
+            .unwrap()
+            .config_darks
+            .get(&cfg_idx)
+            .cloned()
     }
 
     pub fn select_buffer_frame(
@@ -1714,6 +2450,7 @@ impl LiveStreamManager {
         let train = st.frames[idx].clone();
         if st.connected {
             st.paused = true;
+            st.arrival_times.clear();
         }
         st.pinned_seq = Some(train.seq);
         st.viewed_seq = Some(train.seq);
@@ -1736,6 +2473,7 @@ impl LiveStreamManager {
         let train = st.frames[next_idx].clone();
         if st.connected {
             st.paused = true;
+            st.arrival_times.clear();
         }
         st.pinned_seq = Some(train.seq);
         st.viewed_seq = Some(train.seq);
@@ -1751,11 +2489,29 @@ impl LiveStreamManager {
         }
         let count = st.frames.len();
         let idx = count - 1;
-        let latest = st.frames[idx].clone();
-        if !force && latest.seq <= st.last_applied_seq {
-            return None;
+        let mut latest = st.frames[idx].clone();
+        if force || latest.seq > st.last_applied_seq {
+            if !st.pending_late_planes.is_empty() && st.pending_late_seq > st.last_applied_seq {
+                for (k, p) in &st.pending_late_planes {
+                    latest.planes.entry(k.clone()).or_insert_with(|| p.clone());
+                }
+                latest.seq = latest.seq.max(st.pending_late_seq);
+            }
+            return Some((latest, idx, count));
         }
-        Some((latest, idx, count))
+        if !st.pending_late_planes.is_empty() && st.pending_late_seq > st.last_applied_seq {
+            return Some((
+                BufferedTrain {
+                    seq: st.pending_late_seq,
+                    train_id: st.pending_late_train_id.or(latest.train_id),
+                    received_ms: latest.received_ms,
+                    planes: st.pending_late_planes.clone(),
+                },
+                idx,
+                count,
+            ));
+        }
+        None
     }
 
     pub fn mark_applied(&self, seq: u64) {
@@ -1763,7 +2519,15 @@ impl LiveStreamManager {
         if seq > st.last_applied_seq {
             st.last_applied_seq = seq;
         }
-        st.viewed_seq = Some(seq);
+        if seq >= st.pending_late_seq {
+            st.pending_late_planes.clear();
+            st.pending_late_train_id = None;
+        }
+        st.viewed_seq = if st.frames.iter().any(|t| t.seq == seq) {
+            Some(seq)
+        } else {
+            st.frames.back().map(|t| t.seq)
+        };
     }
 
     pub fn metadata_snapshot(&self) -> (String, Option<String>, BTreeMap<usize, String>) {
@@ -1773,6 +2537,10 @@ impl LiveStreamManager {
             st.selected_source.clone(),
             st.config_sources.clone(),
         )
+    }
+
+    pub fn pulse_mode(&self) -> PulseReduction {
+        self.shared.lock().unwrap().pulse_mode
     }
 
     pub fn snapshot_json(&self) -> Value {
@@ -1789,6 +2557,9 @@ impl LiveStreamManager {
         st.active = true;
         st.connected = true;
         st.status = "live".into();
+        if st.primary_config.is_none() && st.config_sources.is_empty() {
+            st.primary_config = Some(0);
+        }
         st.push_train(DecodedTrain { train_id, planes });
     }
 }
@@ -1800,29 +2571,65 @@ fn receiver_loop(
     opts: LiveStreamConnectOptions,
 ) {
     let mut backoff = Duration::from_millis(400);
+    let metro_filters = if opts.protocol == StreamProtocol::Metro {
+        parse_metro_topic_filters(&opts.topic)
+    } else {
+        Vec::new()
+    };
     while !stop.load(Ordering::Acquire) {
         {
             let mut st = shared.lock().unwrap();
-            if st.status != "connecting" {
-                st.status = "reconnecting".into();
+            let cur_ep_status = st.endpoint_statuses.get(&opts.endpoint).map(String::as_str);
+            if cur_ep_status != Some("connecting") {
+                st.update_endpoint_state(&opts.endpoint, "reconnecting", None);
             }
         }
+        let connect_topic = if opts.protocol == StreamProtocol::Metro {
+            "index"
+        } else {
+            opts.topic.as_str()
+        };
         let mut client = match ZmtpClient::connect(
             &opts.endpoint,
             opts.socket_type,
-            &opts.topic,
+            connect_topic,
             CONNECT_TIMEOUT,
             stop.clone(),
             Some(&active_stream),
         ) {
-            Ok(c) => {
+            Ok(mut c) => {
                 backoff = Duration::from_millis(400);
-                let mut st = shared.lock().unwrap();
-                st.status = "live".into();
-                if !st.paused {
-                    st.error = None;
+                let mut err_sub: Option<String> = None;
+                let mut metro_subscribed = HashSet::new();
+                if opts.protocol == StreamProtocol::Metro {
+                    for seed in opts
+                        .selected_source
+                        .iter()
+                        .chain(opts.config_sources.values())
+                    {
+                        let view = seed.trim();
+                        if !view.is_empty() && metro_subscribed.insert(view.to_owned()) {
+                            let sub = format!("view#{view}");
+                            if let Err(e) = c.send_subscribe(sub.as_bytes()) {
+                                err_sub = Some(e);
+                                break;
+                            }
+                        }
+                    }
                 }
-                c
+                if let Some(e) = err_sub {
+                    let mut st = shared.lock().unwrap();
+                    st.update_endpoint_state(&opts.endpoint, "reconnecting", Some(e));
+                    *active_stream.lock().unwrap() = None;
+                    sleep_interruptible(&stop, backoff);
+                    backoff = (backoff * 2).min(Duration::from_secs(3));
+                    continue;
+                }
+                {
+                    let mut st = shared.lock().unwrap();
+                    st.update_endpoint_state(&opts.endpoint, "live", None);
+                }
+                (c, metro_subscribed)
             }
             Err(err) => {
                 *active_stream.lock().unwrap() = None;
@@ -1831,10 +2638,7 @@ fn receiver_loop(
                 }
                 {
                     let mut st = shared.lock().unwrap();
-                    st.status = "reconnecting".into();
-                    if !st.paused {
-                        st.error = Some(err);
-                    }
+                    st.update_endpoint_state(&opts.endpoint, "reconnecting", Some(err));
                 }
                 sleep_interruptible(&stop, backoff);
                 backoff = (backoff * 2).min(Duration::from_secs(3));
@@ -1842,24 +2646,29 @@ fn receiver_loop(
             }
         };
 
+        let (ref mut zmq_client, ref mut metro_subscribed) = client;
         let mut awaiting_reply = false;
         let mut req_sent_at = Instant::now();
         while !stop.load(Ordering::Acquire) {
-            if opts.socket_type == SocketKind::Req && !awaiting_reply {
-                if let Err(err) = client.send_req_next() {
-                    if !stop.load(Ordering::Acquire) {
-                        let mut st = shared.lock().unwrap();
-                        st.status = "reconnecting".into();
-                        if !st.paused {
-                            st.error = Some(err);
-                        }
-                    }
-                    break;
+            let is_paused = shared.lock().unwrap().paused;
+            if opts.socket_type == SocketKind::Req {
+                if is_paused && !awaiting_reply {
+                    sleep_interruptible(&stop, Duration::from_millis(50));
+                    continue;
                 }
-                awaiting_reply = true;
-                req_sent_at = Instant::now();
+                if !is_paused && !awaiting_reply {
+                    if let Err(err) = zmq_client.send_req_next() {
+                        if !stop.load(Ordering::Acquire) {
+                            let mut st = shared.lock().unwrap();
+                            st.update_endpoint_state(&opts.endpoint, "reconnecting", Some(err));
+                        }
+                        break;
+                    }
+                    awaiting_reply = true;
+                    req_sent_at = Instant::now();
+                }
             }
-            match client.read_multipart() {
+            match zmq_client.read_multipart() {
                 Ok(None) => {
                     if stop.load(Ordering::Acquire) {
                         break;
@@ -1869,18 +2678,77 @@ fn receiver_loop(
                         && req_sent_at.elapsed() >= REQ_IDLE_TIMEOUT
                     {
                         let mut st = shared.lock().unwrap();
-                        st.status = "reconnecting".into();
-                        if !st.paused {
-                            st.error = Some(format!(
+                        st.update_endpoint_state(
+                            &opts.endpoint,
+                            "reconnecting",
+                            Some(format!(
                                 "No data received from {} within {}s; reconnecting.",
                                 opts.endpoint,
                                 REQ_IDLE_TIMEOUT.as_secs()
-                            ));
-                        }
+                            )),
+                        );
                         break;
                     }
                 }
                 Ok(Some(mut frames)) => {
+                    if opts.protocol == StreamProtocol::Metro {
+                        match decode_metro_message(&frames, opts.pulse_mode) {
+                            Ok(MetroMessage::Index(views)) => {
+                                let matching: Vec<String> = views
+                                    .into_iter()
+                                    .filter(|v| metro_view_matches_filters(v, &metro_filters))
+                                    .collect();
+                                let mut sub_err: Option<String> = None;
+                                for view in &matching {
+                                    if metro_subscribed.insert(view.clone()) {
+                                        let sub = format!("view#{view}");
+                                        if let Err(err) = zmq_client.send_subscribe(sub.as_bytes())
+                                        {
+                                            sub_err = Some(err);
+                                            break;
+                                        }
+                                    }
+                                }
+                                if let Some(err) = sub_err {
+                                    let mut st = shared.lock().unwrap();
+                                    st.update_endpoint_state(
+                                        &opts.endpoint,
+                                        "reconnecting",
+                                        Some(err),
+                                    );
+                                    break;
+                                }
+                                let mut st = shared.lock().unwrap();
+                                st.update_endpoint_state(&opts.endpoint, "live", None);
+                                st.record_known_sources(matching);
+                            }
+                            Ok(MetroMessage::View {
+                                view_name,
+                                train_id,
+                                plane,
+                            }) => {
+                                if shared.lock().unwrap().paused {
+                                    continue;
+                                }
+                                let mut planes = BTreeMap::new();
+                                planes.insert(view_name, plane);
+                                let mut st = shared.lock().unwrap();
+                                st.update_endpoint_state(&opts.endpoint, "live", None);
+                                if !st.paused {
+                                    st.push_train(DecodedTrain { train_id, planes });
+                                }
+                            }
+                            Ok(MetroMessage::Ignored) => {}
+                            Err(err) => {
+                                let mut st = shared.lock().unwrap();
+                                if !st.paused {
+                                    st.update_endpoint_state(&opts.endpoint, "live", Some(err));
+                                }
+                            }
+                        }
+                        continue;
+                    }
+
                     if opts.socket_type == SocketKind::Req {
                         awaiting_reply = false;
                         if frames.first().is_some_and(|f| f.is_empty()) {
@@ -1894,19 +2762,21 @@ fn receiver_loop(
                     {
                         frames.remove(0);
                     }
+                    if shared.lock().unwrap().paused {
+                        continue;
+                    }
                     match decode_karabo_bridge_multipart(&frames, opts.pulse_mode) {
                         Ok(decoded) => {
                             let mut st = shared.lock().unwrap();
-                            st.status = "live".into();
+                            st.update_endpoint_state(&opts.endpoint, "live", None);
                             if !st.paused {
-                                st.error = None;
+                                st.push_train(decoded);
                             }
-                            st.push_train(decoded);
                         }
                         Err(err) => {
                             let mut st = shared.lock().unwrap();
                             if !st.paused {
-                                st.error = Some(err);
+                                st.update_endpoint_state(&opts.endpoint, "live", Some(err));
                             }
                         }
                     }
@@ -1916,10 +2786,7 @@ fn receiver_loop(
                         break;
                     }
                     let mut st = shared.lock().unwrap();
-                    st.status = "reconnecting".into();
-                    if !st.paused {
-                        st.error = Some(err);
-                    }
+                    st.update_endpoint_state(&opts.endpoint, "reconnecting", Some(err));
                     break;
                 }
             }
@@ -2329,6 +3196,7 @@ mod tests {
             max_memory_mb: 64,
             selected_source: None,
             config_sources: BTreeMap::new(),
+            primary_config: None,
         })
         .unwrap();
 
@@ -2444,6 +3312,7 @@ mod tests {
             max_memory_mb: 64,
             selected_source: None,
             config_sources: BTreeMap::new(),
+            primary_config: None,
         })
         .unwrap();
 
@@ -2630,6 +3499,7 @@ mod tests {
             max_memory_mb: 64,
             selected_source: None,
             config_sources: BTreeMap::new(),
+            primary_config: None,
         })
         .unwrap();
         assert_eq!(mgr.buffer_count(), 2);
@@ -2645,9 +3515,751 @@ mod tests {
             max_memory_mb: 64,
             selected_source: None,
             config_sources: BTreeMap::new(),
+            primary_config: None,
         })
         .unwrap();
         assert_eq!(mgr.buffer_count(), 0);
         let _ = mgr.disconnect(true);
+    }
+
+    #[test]
+    fn pause_freezes_collection_and_ring_buffer_until_resumed_req_and_sub() {
+        use std::sync::atomic::AtomicUsize;
+
+        let build_train_frames = |tid: u64| {
+            let hdr = pack_map(&[
+                ("source", MsgVal::Str("PAUSE/DET".into())),
+                ("content", MsgVal::Str("array".into())),
+                ("path", MsgVal::Str("image".into())),
+                ("dtype", MsgVal::Str("float32".into())),
+                (
+                    "metadata",
+                    MsgVal::Map(vec![(MsgVal::Str("tid".into()), MsgVal::Uint(tid))]),
+                ),
+                (
+                    "shape",
+                    MsgVal::Array(vec![MsgVal::Uint(2), MsgVal::Uint(2)]),
+                ),
+            ]);
+            let mut bytes = Vec::new();
+            for v in [tid as f32, 1.0, 2.0, 3.0] {
+                bytes.extend_from_slice(&v.to_le_bytes());
+            }
+            (hdr, bytes)
+        };
+
+        // 1) REQ/REP: pausing stops sending "next" requests and freezes bufferCount / receivedCount
+        {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let req_count = Arc::new(AtomicUsize::new(0));
+            let req_count_srv = req_count.clone();
+            let stop_srv = Arc::new(AtomicBool::new(false));
+            let stop_srv_thread = stop_srv.clone();
+            let server = thread::spawn(move || {
+                let (mut sock, _) = listener.accept().unwrap();
+                sock.set_read_timeout(Some(Duration::from_millis(50)))
+                    .unwrap();
+                let mut peer_greet = [0u8; 64];
+                sock.read_exact(&mut peer_greet).unwrap();
+                let mut my_greet = [0u8; 64];
+                my_greet[0] = 0xFF;
+                my_greet[9] = 0x7F;
+                my_greet[10] = 3;
+                my_greet[12..16].copy_from_slice(b"NULL");
+                sock.write_all(&my_greet).unwrap();
+
+                let mut hdr = [0u8; 2];
+                sock.read_exact(&mut hdr).unwrap();
+                let mut ready_body = vec![0u8; hdr[1] as usize];
+                sock.read_exact(&mut ready_body).unwrap();
+                let rep_ready = encode_zmtp_ready("REP");
+                sock.write_all(&[0x04, rep_ready.len() as u8]).unwrap();
+                sock.write_all(&rep_ready).unwrap();
+                sock.flush().unwrap();
+
+                let mut tid = 100u64;
+                while !stop_srv_thread.load(Ordering::Acquire) {
+                    match sock.read_exact(&mut hdr) {
+                        Ok(()) => {
+                            let mut delim = vec![0u8; hdr[1] as usize];
+                            if sock.read_exact(&mut delim).is_err() {
+                                break;
+                            }
+                            if sock.read_exact(&mut hdr).is_err() {
+                                break;
+                            }
+                            let mut req = vec![0u8; hdr[1] as usize];
+                            if sock.read_exact(&mut req).is_err() {
+                                break;
+                            }
+                            req_count_srv.fetch_add(1, Ordering::AcqRel);
+                            tid += 1;
+                            let (arr_hdr, arr_bytes) = build_train_frames(tid);
+                            if sock.write_all(&[0x01, 0x00]).is_err()
+                                || sock.write_all(&[0x01, arr_hdr.len() as u8]).is_err()
+                                || sock.write_all(&arr_hdr).is_err()
+                                || sock.write_all(&[0x00, arr_bytes.len() as u8]).is_err()
+                                || sock.write_all(&arr_bytes).is_err()
+                                || sock.flush().is_err()
+                            {
+                                break;
+                            }
+                            thread::sleep(Duration::from_millis(20));
+                        }
+                        Err(e)
+                            if matches!(
+                                e.kind(),
+                                std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                            ) =>
+                        {
+                            continue;
+                        }
+                        Err(_) => break,
+                    }
+                }
+            });
+
+            let mut mgr = LiveStreamManager::default();
+            mgr.connect(LiveStreamConnectOptions {
+                endpoint: format!("tcp://127.0.0.1:{port}"),
+                protocol: StreamProtocol::KaraboBridge,
+                socket_type: SocketKind::Req,
+                topic: String::new(),
+                pulse_mode: PulseReduction::First,
+                max_frames: 50,
+                max_memory_mb: 64,
+                selected_source: None,
+                config_sources: BTreeMap::new(),
+                primary_config: None,
+            })
+            .unwrap();
+
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while Instant::now() < deadline && mgr.buffer_count() < 2 {
+                thread::sleep(Duration::from_millis(15));
+            }
+            assert!(mgr.buffer_count() >= 2);
+
+            mgr.pause();
+            thread::sleep(Duration::from_millis(100));
+            let paused_buf = mgr.buffer_count();
+            let paused_reqs = req_count.load(Ordering::Acquire);
+            let paused_snap = mgr.snapshot_json();
+            let paused_recv = paused_snap["receivedCount"].as_u64().unwrap();
+            assert_eq!(paused_snap["paused"], true);
+            assert_eq!(paused_snap["rateHz"], 0.0);
+
+            thread::sleep(Duration::from_millis(320));
+            assert_eq!(mgr.buffer_count(), paused_buf);
+            assert_eq!(req_count.load(Ordering::Acquire), paused_reqs);
+            assert_eq!(
+                mgr.snapshot_json()["receivedCount"].as_u64().unwrap(),
+                paused_recv
+            );
+
+            mgr.resume();
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while Instant::now() < deadline && mgr.buffer_count() <= paused_buf {
+                thread::sleep(Duration::from_millis(15));
+            }
+            assert!(mgr.buffer_count() > paused_buf);
+            assert!(mgr.snapshot_json()["receivedCount"].as_u64().unwrap() > paused_recv);
+
+            stop_srv.store(true, Ordering::Release);
+            let _ = mgr.disconnect(true);
+            let _ = server.join();
+        }
+
+        // 2) PUB/SUB: pausing ignores incoming published frames without filling ring buffer
+        {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let stop_srv = Arc::new(AtomicBool::new(false));
+            let stop_srv_thread = stop_srv.clone();
+            let server = thread::spawn(move || {
+                let (mut sock, _) = listener.accept().unwrap();
+                let mut peer_greet = [0u8; 64];
+                sock.read_exact(&mut peer_greet).unwrap();
+                let mut my_greet = [0u8; 64];
+                my_greet[0] = 0xFF;
+                my_greet[9] = 0x7F;
+                my_greet[10] = 3;
+                my_greet[12..16].copy_from_slice(b"NULL");
+                sock.write_all(&my_greet).unwrap();
+
+                let mut hdr = [0u8; 2];
+                sock.read_exact(&mut hdr).unwrap();
+                let mut ready_body = vec![0u8; hdr[1] as usize];
+                sock.read_exact(&mut ready_body).unwrap();
+                let pub_ready = encode_zmtp_ready("PUB");
+                sock.write_all(&[0x04, pub_ready.len() as u8]).unwrap();
+                sock.write_all(&pub_ready).unwrap();
+                sock.flush().unwrap();
+
+                sock.read_exact(&mut hdr).unwrap();
+                let mut sub_body = vec![0u8; hdr[1] as usize];
+                sock.read_exact(&mut sub_body).unwrap();
+
+                let mut tid = 500u64;
+                while !stop_srv_thread.load(Ordering::Acquire) {
+                    tid += 1;
+                    let (arr_hdr, arr_bytes) = build_train_frames(tid);
+                    if sock.write_all(&[0x01, arr_hdr.len() as u8]).is_err()
+                        || sock.write_all(&arr_hdr).is_err()
+                        || sock.write_all(&[0x00, arr_bytes.len() as u8]).is_err()
+                        || sock.write_all(&arr_bytes).is_err()
+                        || sock.flush().is_err()
+                    {
+                        break;
+                    }
+                    thread::sleep(Duration::from_millis(25));
+                }
+            });
+
+            let mut mgr = LiveStreamManager::default();
+            mgr.connect(LiveStreamConnectOptions {
+                endpoint: format!("tcp://127.0.0.1:{port}"),
+                protocol: StreamProtocol::KaraboBridge,
+                socket_type: SocketKind::Sub,
+                topic: String::new(),
+                pulse_mode: PulseReduction::First,
+                max_frames: 50,
+                max_memory_mb: 64,
+                selected_source: None,
+                config_sources: BTreeMap::new(),
+                primary_config: None,
+            })
+            .unwrap();
+
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while Instant::now() < deadline && mgr.buffer_count() < 2 {
+                thread::sleep(Duration::from_millis(15));
+            }
+            assert!(mgr.buffer_count() >= 2);
+
+            mgr.pause();
+            thread::sleep(Duration::from_millis(100));
+            let paused_buf = mgr.buffer_count();
+            let paused_snap = mgr.snapshot_json();
+            let paused_recv = paused_snap["receivedCount"].as_u64().unwrap();
+            assert_eq!(paused_snap["paused"], true);
+            assert_eq!(paused_snap["rateHz"], 0.0);
+
+            thread::sleep(Duration::from_millis(320));
+            assert_eq!(mgr.buffer_count(), paused_buf);
+            assert_eq!(
+                mgr.snapshot_json()["receivedCount"].as_u64().unwrap(),
+                paused_recv
+            );
+
+            mgr.resume();
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while Instant::now() < deadline && mgr.buffer_count() <= paused_buf {
+                thread::sleep(Duration::from_millis(15));
+            }
+            assert!(mgr.buffer_count() > paused_buf);
+
+            stop_srv.store(true, Ordering::Release);
+            let _ = mgr.disconnect(true);
+            let _ = server.join();
+        }
+    }
+
+    #[test]
+    fn rgb_frame_collapses_channels_and_same_stream_reconnect_clears_changed_darks() {
+        let h = 16usize;
+        let w = 16usize;
+        let mut rgb = Vec::with_capacity(h * w * 3 * 4);
+        for _ in 0..(h * w) {
+            rgb.extend_from_slice(&100.0f32.to_le_bytes());
+            rgb.extend_from_slice(&200.0f32.to_le_bytes());
+            rgb.extend_from_slice(&50.0f32.to_le_bytes());
+        }
+        let plane = reduce_plane(&[h, w, 3], "float32", &rgb, PulseReduction::Mean)
+            .unwrap()
+            .expect("RGB plane decoded");
+        assert_eq!(plane.shape, [h, w]);
+        assert_eq!(plane.pulses, 1);
+        let expected_lum = 0.299 * 100.0 + 0.587 * 200.0 + 0.114 * 50.0;
+        assert!((plane.data[0] - expected_lum).abs() < 1e-4);
+
+        assert!(live_dark_matches_source(
+            "HED_EXP_VAREX/CAM/2:output::image.pixels",
+            Some("HED_EXP_VAREX/CAM/2:daqOutput::data.image.pixels")
+        ));
+        assert!(!live_dark_matches_source(
+            "HED_EXP_VAREX/CAM/2:daqOutput::data.image.pixels",
+            Some("HED_EXP_VAREX/CAM/1:daqOutput::data.image.pixels")
+        ));
+
+        let mut mgr = LiveStreamManager::default();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let endpoint = format!("tcp://127.0.0.1:{port}");
+        mgr.connect(LiveStreamConnectOptions {
+            endpoint: endpoint.clone(),
+            protocol: StreamProtocol::KaraboBridge,
+            socket_type: SocketKind::Req,
+            topic: String::new(),
+            pulse_mode: PulseReduction::First,
+            max_frames: 50,
+            max_memory_mb: 64,
+            selected_source: None,
+            config_sources: BTreeMap::from([
+                (0, "HED_EXP_VAREX/CAM/1:daqOutput::data.image.pixels".into()),
+                (1, "HED_EXP_VAREX/CAM/2:daqOutput::data.image.pixels".into()),
+            ]),
+            primary_config: Some(0),
+        })
+        .unwrap();
+        let make_dark = |src: &str| LiveDarkPlane {
+            data: Arc::new(vec![1.0; 16]),
+            shape: [4, 4],
+            enabled: true,
+            label: "r0100".into(),
+            run: Some(100),
+            proposal: Some(11658),
+            used_frames: 5,
+            basis: "pre-shot".into(),
+            source: Some(src.into()),
+        };
+        mgr.set_config_dark(
+            0,
+            Some(make_dark(
+                "HED_EXP_VAREX/CAM/1:daqOutput::data.image.pixels",
+            )),
+        );
+        mgr.set_config_dark(
+            1,
+            Some(make_dark(
+                "HED_EXP_VAREX/CAM/2:daqOutput::data.image.pixels",
+            )),
+        );
+
+        // Same-stream reconnect swaps Config 1 to CAM/1 while keeping Config 0 on CAM/1
+        mgr.connect(LiveStreamConnectOptions {
+            endpoint,
+            protocol: StreamProtocol::KaraboBridge,
+            socket_type: SocketKind::Req,
+            topic: String::new(),
+            pulse_mode: PulseReduction::First,
+            max_frames: 50,
+            max_memory_mb: 64,
+            selected_source: None,
+            config_sources: BTreeMap::from([
+                (0, "HED_EXP_VAREX/CAM/1:daqOutput::data.image.pixels".into()),
+                (1, "HED_EXP_VAREX/CAM/1:daqOutput::data.image.pixels".into()),
+            ]),
+            primary_config: Some(0),
+        })
+        .unwrap();
+        assert!(mgr.config_dark_for(0).is_some());
+        assert!(mgr.config_dark_for(1).is_none());
+
+        mgr.set_config_source(0, None);
+        mgr.set_config_source(1, None);
+        assert!(!mgr.owns_config(0));
+        assert!(!mgr.owns_config(1));
+        let _ = mgr.disconnect(true);
+    }
+
+    fn write_zmtp_multipart(
+        sock: &mut std::net::TcpStream,
+        parts: &[&[u8]],
+    ) -> std::io::Result<()> {
+        for (i, part) in parts.iter().enumerate() {
+            let more = if i + 1 < parts.len() { 0x01u8 } else { 0x00u8 };
+            if part.len() < 256 {
+                sock.write_all(&[more, part.len() as u8])?;
+            } else {
+                sock.write_all(&[more | 0x02u8])?;
+                sock.write_all(&(part.len() as u64).to_be_bytes())?;
+            }
+            sock.write_all(part)?;
+        }
+        sock.flush()
+    }
+
+    fn read_zmtp_frame(sock: &mut std::net::TcpStream) -> std::io::Result<Vec<u8>> {
+        let mut hdr = [0u8; 2];
+        sock.read_exact(&mut hdr)?;
+        let len = if (hdr[0] & 0x02) != 0 {
+            let mut ext = [0u8; 8];
+            ext[0] = hdr[1];
+            sock.read_exact(&mut ext[1..])?;
+            u64::from_be_bytes(ext) as usize
+        } else {
+            hdr[1] as usize
+        };
+        let mut body = vec![0u8; len];
+        sock.read_exact(&mut body)?;
+        Ok(body)
+    }
+
+    #[test]
+    fn metro_protocol_auto_discovers_index_subscribes_and_decodes_ndarray_and_xarray() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let stop_srv = Arc::new(AtomicBool::new(false));
+        let stop_srv_thread = stop_srv.clone();
+        let seen_subs = Arc::new(Mutex::new(Vec::<String>::new()));
+        let seen_subs_srv = seen_subs.clone();
+
+        let server = thread::spawn(move || {
+            let (mut sock, _) = listener.accept().unwrap();
+            let _ = sock.set_read_timeout(Some(Duration::from_secs(3)));
+            let mut peer_greet = [0u8; 64];
+            sock.read_exact(&mut peer_greet).unwrap();
+            let mut my_greet = [0u8; 64];
+            my_greet[0] = 0xFF;
+            my_greet[9] = 0x7F;
+            my_greet[10] = 3;
+            my_greet[12..16].copy_from_slice(b"NULL");
+            sock.write_all(&my_greet).unwrap();
+
+            let _ready = read_zmtp_frame(&mut sock).unwrap();
+            let pub_ready = encode_zmtp_ready("XPUB");
+            sock.write_all(&[0x04, pub_ready.len() as u8]).unwrap();
+            sock.write_all(&pub_ready).unwrap();
+            sock.flush().unwrap();
+
+            // Read initial "index" subscription
+            let sub0 = read_zmtp_frame(&mut sock).unwrap();
+            assert_eq!(sub0[0], 0x01);
+            assert_eq!(&sub0[1..], b"index");
+            seen_subs_srv
+                .lock()
+                .unwrap()
+                .push(String::from_utf8_lossy(&sub0[1..]).into_owned());
+
+            // Send Metro index containing 2 IMAGE views (output=3) and 1 VECTOR view (output=2)
+            let mut img_entry = [0u8; 14];
+            img_entry[0..8].copy_from_slice(&5i64.to_le_bytes());
+            img_entry[8..12].copy_from_slice(&2.0f32.to_le_bytes());
+            img_entry[12] = 3; // ViewOutput::IMAGE
+            img_entry[13] = 2; // ViewStage::REDUCE
+            let mut vec_entry = img_entry;
+            vec_entry[12] = 2; // ViewOutput::VECTOR (should NOT be subscribed)
+            write_zmtp_multipart(
+                &mut sock,
+                &[
+                    b"index",
+                    b"\x01b\x01b\x01b",
+                    b"view#VAREX/shot/varex1",
+                    &img_entry,
+                    b"view#VAREX/shot/intensity",
+                    &vec_entry,
+                    b"view#VAREX/shot/varex2",
+                    &img_entry,
+                ],
+            )
+            .unwrap();
+
+            // Wait for two dynamic view# subscriptions
+            for _ in 0..2 {
+                let s = read_zmtp_frame(&mut sock).unwrap();
+                assert_eq!(s[0], 0x01);
+                seen_subs_srv
+                    .lock()
+                    .unwrap()
+                    .push(String::from_utf8_lossy(&s[1..]).into_owned());
+            }
+
+            // Publish VAREX/shot/varex1 as xarray.DataArray ('x') with 2 coords
+            let da_meta = rmp_serde::to_vec(&MsgVal::Array(vec![
+                MsgVal::Str("VAREX1".into()),
+                MsgVal::Array(vec![
+                    MsgVal::Str("Row".into()),
+                    MsgVal::Str("Column".into()),
+                ]),
+                MsgVal::Array(vec![
+                    MsgVal::Str("Row".into()),
+                    MsgVal::Str("Column".into()),
+                ]),
+            ]))
+            .unwrap();
+            let da_attrs = b"\x80\x04}\x94."; // dummy pickled {}
+            let nd_val_hdr = rmp_serde::to_vec(&MsgVal::Array(vec![
+                MsgVal::Array(vec![MsgVal::Uint(4), MsgVal::Uint(4)]),
+                MsgVal::Str("<f4".into()),
+            ]))
+            .unwrap();
+            let mut nd_val_bytes = Vec::with_capacity(64);
+            for i in 0..16 {
+                nd_val_bytes.extend_from_slice(&(100.0f32 + i as f32).to_le_bytes());
+            }
+            let coord_hdr = rmp_serde::to_vec(&MsgVal::Array(vec![
+                MsgVal::Array(vec![MsgVal::Uint(4)]),
+                MsgVal::Str("<i8".into()),
+            ]))
+            .unwrap();
+            let mut coord_bytes = Vec::with_capacity(32);
+            for i in 0..4i64 {
+                coord_bytes.extend_from_slice(&i.to_le_bytes());
+            }
+            let tid_bytes = 7777i64.to_le_bytes();
+            write_zmtp_multipart(
+                &mut sock,
+                &[
+                    b"view#VAREX/shot/varex1",
+                    b"\x01q\x01x",
+                    b"train_id",
+                    &tid_bytes,
+                    b"data",
+                    &da_meta,
+                    da_attrs,
+                    &nd_val_hdr,
+                    &nd_val_bytes,
+                    &coord_hdr,
+                    &coord_bytes,
+                    &coord_hdr,
+                    &coord_bytes,
+                ],
+            )
+            .unwrap();
+
+            // Publish VAREX/shot/varex2 as numpy ndarray ('n') for same train_id 7777
+            let v2_hdr = rmp_serde::to_vec(&MsgVal::Array(vec![
+                MsgVal::Array(vec![MsgVal::Uint(4), MsgVal::Uint(4)]),
+                MsgVal::Str("<u2".into()),
+            ]))
+            .unwrap();
+            let mut v2_bytes = Vec::with_capacity(32);
+            for _ in 0..16 {
+                v2_bytes.extend_from_slice(&250u16.to_le_bytes());
+            }
+            write_zmtp_multipart(
+                &mut sock,
+                &[
+                    b"view#VAREX/shot/varex2",
+                    b"\x01q\x01n",
+                    b"train_id",
+                    &tid_bytes,
+                    b"data",
+                    &v2_hdr,
+                    &v2_bytes,
+                ],
+            )
+            .unwrap();
+
+            while !stop_srv_thread.load(Ordering::Acquire) {
+                thread::sleep(Duration::from_millis(20));
+            }
+        });
+
+        let mut mgr = LiveStreamManager::default();
+        mgr.connect(LiveStreamConnectOptions {
+            endpoint: format!("tcp://127.0.0.1:{port}"),
+            protocol: StreamProtocol::Metro,
+            socket_type: SocketKind::Req, // normalized to SUB for Metro
+            topic: String::new(),
+            pulse_mode: PulseReduction::First,
+            max_frames: 50,
+            max_memory_mb: 64,
+            selected_source: None,
+            config_sources: BTreeMap::new(),
+            primary_config: Some(0),
+        })
+        .unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(4);
+        let ready = loop {
+            if let Some((train, _, _)) = mgr.take_latest_for_poll(true)
+                && train.planes.len() == 2
+            {
+                break Some(train);
+            }
+            if Instant::now() >= deadline {
+                break None;
+            }
+            thread::sleep(Duration::from_millis(20));
+        };
+        let train = ready.expect("expected coalesced Metro train with both varex1 and varex2");
+        assert_eq!(train.train_id, Some(7777));
+        assert_eq!(mgr.buffer_count(), 1);
+        assert_eq!(train.planes["VAREX/shot/varex1"].data[0], 100.0);
+        assert_eq!(train.planes["VAREX/shot/varex1"].data[15], 115.0);
+        assert_eq!(train.planes["VAREX/shot/varex2"].data[0], 250.0);
+
+        let subs = seen_subs.lock().unwrap().clone();
+        assert!(subs.contains(&"view#VAREX/shot/varex1".to_owned()));
+        assert!(subs.contains(&"view#VAREX/shot/varex2".to_owned()));
+        assert!(!subs.contains(&"view#VAREX/shot/intensity".to_owned()));
+
+        stop_srv.store(true, Ordering::Release);
+        let _ = mgr.disconnect(true);
+        let _ = server.join();
+    }
+
+    #[test]
+    fn multi_endpoint_coalesces_matching_train_ids_and_captures_live_dark() {
+        let spawn_pub = |src: &'static str, base_val: f32| {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let stop = Arc::new(AtomicBool::new(false));
+            let stop_srv = stop.clone();
+            let handle = thread::spawn(move || {
+                let (mut sock, _) = listener.accept().unwrap();
+                let _ = sock.set_read_timeout(Some(Duration::from_secs(3)));
+                let mut peer_greet = [0u8; 64];
+                sock.read_exact(&mut peer_greet).unwrap();
+                let mut my_greet = [0u8; 64];
+                my_greet[0] = 0xFF;
+                my_greet[9] = 0x7F;
+                my_greet[10] = 3;
+                my_greet[12..16].copy_from_slice(b"NULL");
+                sock.write_all(&my_greet).unwrap();
+                let _ready = read_zmtp_frame(&mut sock).unwrap();
+                let rep_ready = encode_zmtp_ready("REP");
+                sock.write_all(&[0x04, rep_ready.len() as u8]).unwrap();
+                sock.write_all(&rep_ready).unwrap();
+                sock.flush().unwrap();
+
+                for idx in 0..2u64 {
+                    if stop_srv.load(Ordering::Acquire) {
+                        break;
+                    }
+                    let _delim = read_zmtp_frame(&mut sock).unwrap();
+                    let _next = read_zmtp_frame(&mut sock).unwrap();
+                    let tid = 900 + idx;
+                    let val = base_val + (idx as f32) * 10.0;
+                    let meta = pack_map(&[
+                        ("source", MsgVal::Str(src.into())),
+                        ("content", MsgVal::Str("msgpack".into())),
+                        (
+                            "metadata",
+                            MsgVal::Map(vec![(
+                                MsgVal::Str("timestamp.tid".into()),
+                                MsgVal::Uint(tid),
+                            )]),
+                        ),
+                    ]);
+                    let hdr = pack_map(&[
+                        ("source", MsgVal::Str(src.into())),
+                        ("content", MsgVal::Str("array".into())),
+                        ("path", MsgVal::Str("pixels".into())),
+                        ("dtype", MsgVal::Str("float32".into())),
+                        (
+                            "shape",
+                            MsgVal::Array(vec![MsgVal::Uint(4), MsgVal::Uint(4)]),
+                        ),
+                    ]);
+                    let mut bytes = Vec::with_capacity(64);
+                    for _ in 0..16 {
+                        bytes.extend_from_slice(&val.to_le_bytes());
+                    }
+                    write_zmtp_multipart(&mut sock, &[b"", &meta, &hdr, &hdr, &bytes]).unwrap();
+                }
+                while !stop_srv.load(Ordering::Acquire) {
+                    thread::sleep(Duration::from_millis(20));
+                }
+            });
+            (port, stop, handle)
+        };
+
+        let (p1, s1, h1) = spawn_pub("CAM/1", 10.0);
+        let (p2, s2, h2) = spawn_pub("CAM/2", 30.0);
+
+        let mut mgr = LiveStreamManager::default();
+        let snap = mgr
+            .connect(LiveStreamConnectOptions {
+                endpoint: format!("tcp://127.0.0.1:{p1}, tcp://127.0.0.1:{p2}"),
+                protocol: StreamProtocol::KaraboBridge,
+                socket_type: SocketKind::Req,
+                topic: String::new(),
+                pulse_mode: PulseReduction::First,
+                max_frames: 50,
+                max_memory_mb: 64,
+                selected_source: None,
+                config_sources: BTreeMap::from([
+                    (0, "CAM/1::pixels".into()),
+                    (1, "CAM/2::pixels".into()),
+                ]),
+                primary_config: Some(0),
+            })
+            .unwrap();
+        assert_eq!(snap["endpoints"].as_array().unwrap().len(), 2);
+
+        let deadline = Instant::now() + Duration::from_secs(4);
+        let ready = loop {
+            if mgr.buffer_count() >= 2
+                && let Some((train, _, _)) = mgr.take_latest_for_poll(true)
+                && train.planes.len() == 2
+            {
+                break true;
+            }
+            if Instant::now() >= deadline {
+                break false;
+            }
+            thread::sleep(Duration::from_millis(20));
+        };
+        assert!(ready, "expected 2 coalesced trains from dual endpoints");
+        let dark0 = mgr.capture_dark_for_config(0, 5).unwrap();
+        assert_eq!(dark0.used_frames, 2);
+        assert_eq!(dark0.basis, "live-buffer");
+        assert_eq!(dark0.data[0], 15.0);
+
+        let dark1 = mgr.capture_dark_for_config(1, 5).unwrap();
+        assert_eq!(dark1.used_frames, 2);
+        assert_eq!(dark1.data[0], 35.0);
+
+        s1.store(true, Ordering::Release);
+        s2.store(true, Ordering::Release);
+        let _ = mgr.disconnect(true);
+        let _ = h1.join();
+        let _ = h2.join();
+    }
+
+    #[test]
+    fn lagging_coalesced_train_still_delivers_second_detector_plane() {
+        let mgr = LiveStreamManager::default();
+        {
+            let mut st = mgr.shared.lock().unwrap();
+            st.active = true;
+            st.connected = true;
+            let mk_plane = |v: f32| BufferedPlane {
+                shape: [2, 2],
+                dtype: "float32".into(),
+                data: Arc::new(vec![v; 4]),
+                pulses: 1,
+            };
+            st.push_train(DecodedTrain {
+                train_id: Some(100),
+                planes: BTreeMap::from([("CAM/1::pixels".into(), mk_plane(1.0))]),
+            });
+            st.push_train(DecodedTrain {
+                train_id: Some(101),
+                planes: BTreeMap::from([("CAM/1::pixels".into(), mk_plane(2.0))]),
+            });
+        }
+        let (first, _, _) = mgr.take_latest_for_poll(false).unwrap();
+        assert_eq!(first.train_id, Some(101));
+        mgr.mark_applied(first.seq);
+        assert!(mgr.take_latest_for_poll(false).is_none());
+
+        // Now lagging CAM/2 arrives for already-older train 100 while 101 is already at head
+        {
+            let mut st = mgr.shared.lock().unwrap();
+            st.push_train(DecodedTrain {
+                train_id: Some(100),
+                planes: BTreeMap::from([(
+                    "CAM/2::pixels".into(),
+                    BufferedPlane {
+                        shape: [2, 2],
+                        dtype: "float32".into(),
+                        data: Arc::new(vec![9.0; 4]),
+                        pulses: 1,
+                    },
+                )]),
+            });
+        }
+        let (late, _, _) = mgr
+            .take_latest_for_poll(false)
+            .expect("lagging CAM/2 plane must surface on next poll");
+        assert_eq!(late.planes["CAM/2::pixels"].data[0], 9.0);
+        assert!(!late.planes.contains_key("CAM/1::pixels"));
+        mgr.mark_applied(late.seq);
+        assert!(mgr.take_latest_for_poll(false).is_none());
     }
 }

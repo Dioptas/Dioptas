@@ -224,6 +224,15 @@
         "auto_match": {
           "type": "boolean",
           "optional": true
+        },
+        "combine_group": {
+          "type": "number",
+          "nullable": true,
+          "optional": true
+        },
+        "combine_group_index": {
+          "type": "number",
+          "optional": true
         }
       }
     },
@@ -418,9 +427,47 @@
           "type": "number",
           "optional": true
         },
+        "frames": {
+          "type": "number",
+          "optional": true
+        },
         "configuration_index": {
           "type": "number",
           "optional": true
+        },
+        "data_path": {
+          "type": "string",
+          "optional": true,
+          "nullable": true
+        },
+        "enabled": {
+          "type": "boolean",
+          "optional": true
+        },
+        "label": {
+          "type": "string",
+          "optional": true,
+          "nullable": true
+        },
+        "run": {
+          "type": "number",
+          "optional": true,
+          "nullable": true
+        },
+        "proposal": {
+          "type": "number",
+          "optional": true,
+          "nullable": true
+        },
+        "used_frames": {
+          "type": "number",
+          "optional": true,
+          "nullable": true
+        },
+        "basis": {
+          "type": "string",
+          "optional": true,
+          "nullable": true
         },
         "defer_integration": {
           "type": "boolean",
