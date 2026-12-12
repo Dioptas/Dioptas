@@ -585,100 +585,11 @@ struct WsRequest {
     progressive: Option<bool>,
 }
 
-fn json_references_buffer_id(value: &Value, target_id: &str) -> bool {
-    match value {
-        Value::Object(map) => {
-            if map.get("bufferId").and_then(Value::as_str) == Some(target_id) {
-                return true;
-            }
-            map.values()
-                .any(|v| json_references_buffer_id(v, target_id))
-        }
-        Value::Array(items) => items
-            .iter()
-            .any(|v| json_references_buffer_id(v, target_id)),
-        _ => false,
-    }
-}
-
 /// Strip the redundant `rawImage` field and its trailing binary buffer when the
 /// client is displaying the processed `image` and both have distinct buffer IDs.
+#[cfg(test)]
 fn strip_unused_raw_image(packet: Vec<u8>) -> Vec<u8> {
-    if packet.len() < 4 {
-        return packet;
-    }
-    let header_len = u32::from_le_bytes(packet[..4].try_into().unwrap()) as usize;
-    let Some(header_end) = 4usize.checked_add(header_len) else {
-        return packet;
-    };
-    if header_end > packet.len() {
-        return packet;
-    }
-    let Ok(mut header) = serde_json::from_slice::<Value>(&packet[4..header_end]) else {
-        return packet;
-    };
-    let Some(raw_id) = header["result"]["rawImage"]["bufferId"]
-        .as_str()
-        .map(str::to_owned)
-    else {
-        return packet;
-    };
-    let Some(img_id) = header["result"]["image"]["bufferId"].as_str() else {
-        return packet;
-    };
-    if raw_id == img_id {
-        return packet;
-    }
-    if let Some(res_obj) = header.get_mut("result").and_then(Value::as_object_mut) {
-        res_obj.remove("rawImage");
-    } else {
-        return packet;
-    }
-    let still_referenced = json_references_buffer_id(&header["result"], &raw_id);
-    let Some(buf_entries) = header["buffers"].as_array().cloned() else {
-        return packet;
-    };
-    let mut kept_entries = Vec::with_capacity(buf_entries.len());
-    let mut kept_slices: Vec<(usize, usize)> = Vec::with_capacity(buf_entries.len());
-    let mut offset = header_end;
-    let mut stripped_bytes = 0usize;
-    for entry in buf_entries {
-        let Some(len) = entry["length"].as_u64().map(|v| v as usize) else {
-            return packet;
-        };
-        let Some(end) = offset.checked_add(len) else {
-            return packet;
-        };
-        if end > packet.len() {
-            return packet;
-        }
-        let is_unused_raw = !still_referenced && entry["id"].as_str() == Some(raw_id.as_str());
-        if is_unused_raw {
-            stripped_bytes += len;
-        } else {
-            kept_entries.push(entry);
-            kept_slices.push((offset, end));
-        }
-        offset = end;
-    }
-    if offset != packet.len() {
-        return packet;
-    }
-    header["buffers"] = Value::Array(kept_entries);
-    let Ok(mut header_bytes) = serde_json::to_vec(&header) else {
-        return packet;
-    };
-    header_bytes.resize(header_bytes.len().next_multiple_of(4), b' ');
-    let Ok(new_header_len) = u32::try_from(header_bytes.len()) else {
-        return packet;
-    };
-    let mut out = Vec::with_capacity(packet.len().saturating_sub(stripped_bytes) + 16);
-    out.extend_from_slice(&new_header_len.to_le_bytes());
-    out.extend_from_slice(&header_bytes);
-    for (start, end) in kept_slices {
-        out.extend_from_slice(&packet[start..end]);
-    }
-    out
+    euxfel::rewrite_packet(packet, None, None, true)
 }
 
 const FLAG_RAW: u8 = 0;
@@ -1869,6 +1780,7 @@ async fn run_euxfel_step(
     requested_products: Option<Value>,
     cached_buffers: Vec<String>,
     cached_products: Option<Value>,
+    skip_raw_image: bool,
 ) -> (Vec<u8>, Option<u64>) {
     // Hold per-session lock across (worker temp write -> processor open_external_frame)
     // so rapid clicks compute from the latest frame and never unlink an unread temp file.
@@ -2118,9 +2030,9 @@ async fn run_euxfel_step(
             }
         }
         merge_companion_warnings(&mut active_meta, &warnings);
-        let out = euxfel::inject_euxfel_metadata(&packet, active_meta).unwrap_or(packet);
         let remembered = euxfel_bridge.remembered_summary();
-        let out = euxfel::inject_remembered_metadata(&out, remembered).unwrap_or(out);
+        let out =
+            euxfel::rewrite_packet(packet, Some(active_meta), Some(remembered), skip_raw_image);
         return (out, Some(my_gen));
     }
 
@@ -2197,9 +2109,8 @@ async fn run_euxfel_step(
     {
         obj.insert("cache".into(), latest_cache);
     }
-    let out = euxfel::inject_euxfel_metadata(&packet, final_euxfel).unwrap_or(packet);
     let remembered = euxfel_bridge.remembered_summary();
-    let out = euxfel::inject_remembered_metadata(&out, remembered).unwrap_or(out);
+    let out = euxfel::rewrite_packet(packet, Some(final_euxfel), Some(remembered), skip_raw_image);
     (out, Some(my_gen))
 }
 
@@ -2747,7 +2658,7 @@ async fn handle_socket(
                                             prev_cfg,
                                         )
                                     } else {
-                                        let mut packet = match session
+                                        let packet = match session
                                             .call(
                                                 "live_stream_control",
                                                 ctrl,
@@ -2763,6 +2674,8 @@ async fn handle_socket(
                                         };
                                         let updated_cfgs =
                                             euxfel::packet_live_stream_updated_configs(&packet);
+                                        let mut inject_euxfel = None;
+                                        let mut inject_remembered = None;
                                         if let Some(ref cfgs) = updated_cfgs {
                                             let mut suspended_any = false;
                                             let mut suspended_active = false;
@@ -2776,20 +2689,19 @@ async fn handle_socket(
                                             }
                                             if suspended_any {
                                                 let _ = euxfel_bridge.bump_prefetch_gen();
-                                                let remembered = euxfel_bridge.remembered_summary();
-                                                packet = euxfel::inject_remembered_metadata(
-                                                    &packet, remembered,
-                                                )
-                                                .unwrap_or(packet);
+                                                inject_remembered =
+                                                    Some(euxfel_bridge.remembered_summary());
                                             }
                                             if suspended_active {
-                                                packet = euxfel::inject_euxfel_metadata(
-                                                    &packet,
-                                                    Value::Null,
-                                                )
-                                                .unwrap_or(packet);
+                                                inject_euxfel = Some(Value::Null);
                                             }
                                         }
+                                        let packet = euxfel::rewrite_packet(
+                                            packet,
+                                            inject_euxfel,
+                                            inject_remembered,
+                                            skip_raw_image,
+                                        );
                                         drop(_step_guard);
                                         (packet, updated_cfgs, prev_cfg)
                                     }
@@ -2810,11 +2722,6 @@ async fn handle_socket(
                                     + 1
                             } else {
                                 progressive_gen.load(std::sync::atomic::Ordering::Acquire)
-                            };
-                            let packet = if skip_raw_image {
-                                strip_unused_raw_image(packet)
-                            } else {
-                                packet
                             };
                             send_encoded_reply(
                                 req_id,
@@ -2993,6 +2900,7 @@ async fn handle_socket(
                             requested_products,
                             req.cached_buffers,
                             req.cached_products,
+                            req.skip_raw_image,
                         )
                         .await;
                         let proc_ms = t_start.elapsed().as_secs_f64() * 1000.0;
@@ -3005,11 +2913,6 @@ async fn handle_socket(
                         let use_progressive = allow_bf16
                             && req.progressive.unwrap_or(allow_progressive)
                             && pass_gen.is_some();
-                        let packet = if req.skip_raw_image {
-                            strip_unused_raw_image(packet)
-                        } else {
-                            packet
-                        };
                         send_encoded_reply(
                             req.id,
                             &action_name,
@@ -3156,6 +3059,11 @@ async fn handle_socket(
                         } else {
                             obj.remove("include_euxfel");
                         }
+                    } else if req.action == "live_stream_poll"
+                        && req.skip_raw_image
+                        && let Some(obj) = payload.as_object_mut()
+                    {
+                        obj.insert("skip_raw_image".into(), json!(true));
                     }
                     let mut packet = match session
                         .call(
@@ -3186,6 +3094,8 @@ async fn handle_socket(
                             .recovery_protected
                             .store(false, Ordering::Release);
                     }
+                    let mut inject_euxfel: Option<Value> = None;
+                    let mut inject_remembered: Option<Value> = None;
                     if replaces_project && euxfel::packet_committed_replacement(&packet) {
                         let (project_euxfel, cleaned_packet) = euxfel::take_project_euxfel(&packet);
                         packet = cleaned_packet;
@@ -3225,12 +3135,9 @@ async fn handle_socket(
                             } else {
                                 Value::Null
                             };
-                        packet = euxfel::inject_euxfel_metadata(&packet, restored_meta)
-                            .unwrap_or(packet);
+                        inject_euxfel = Some(restored_meta);
                         if euxfel_bridge_for_task.enabled() {
-                            let remembered = euxfel_bridge_for_task.remembered_summary();
-                            packet = euxfel::inject_remembered_metadata(&packet, remembered)
-                                .unwrap_or(packet);
+                            inject_remembered = Some(euxfel_bridge_for_task.remembered_summary());
                         }
                     } else if matches!(
                         req.action.as_str(),
@@ -3256,13 +3163,11 @@ async fn handle_socket(
                             }
                             if suspended_any {
                                 let _ = euxfel_bridge_for_task.bump_prefetch_gen();
-                                let remembered = euxfel_bridge_for_task.remembered_summary();
-                                packet = euxfel::inject_remembered_metadata(&packet, remembered)
-                                    .unwrap_or(packet);
+                                inject_remembered =
+                                    Some(euxfel_bridge_for_task.remembered_summary());
                             }
                             if suspended_active {
-                                packet = euxfel::inject_euxfel_metadata(&packet, Value::Null)
-                                    .unwrap_or(packet);
+                                inject_euxfel = Some(Value::Null);
                             }
                         }
                     } else if replaces_image && euxfel::packet_committed_replacement(&packet) {
@@ -3279,12 +3184,10 @@ async fn handle_socket(
                                 })
                                 .await;
                             }
-                            packet = euxfel::inject_euxfel_metadata(&packet, Value::Null)
-                                .unwrap_or(packet);
+                            inject_euxfel = Some(Value::Null);
                             if euxfel_bridge_for_task.enabled() {
-                                let remembered = euxfel_bridge_for_task.remembered_summary();
-                                packet = euxfel::inject_remembered_metadata(&packet, remembered)
-                                    .unwrap_or(packet);
+                                inject_remembered =
+                                    Some(euxfel_bridge_for_task.remembered_summary());
                             }
                         }
                     } else if let Some(op) = config_op
@@ -3343,13 +3246,9 @@ async fn handle_socket(
                             let b = euxfel_bridge_for_task.clone();
                             let _ = tokio::task::spawn_blocking(move || b.call(sync_payload)).await;
                         }
-                        packet =
-                            euxfel::inject_euxfel_metadata(&packet, meta.unwrap_or(Value::Null))
-                                .unwrap_or(packet);
+                        inject_euxfel = Some(meta.unwrap_or(Value::Null));
                         if euxfel_bridge_for_task.enabled() {
-                            let remembered = euxfel_bridge_for_task.remembered_summary();
-                            packet = euxfel::inject_remembered_metadata(&packet, remembered)
-                                .unwrap_or(packet);
+                            inject_remembered = Some(euxfel_bridge_for_task.remembered_summary());
                         }
                     } else if req.action == "state" {
                         let parsed_cfg = euxfel::packet_configuration_state(&packet);
@@ -3360,25 +3259,22 @@ async fn handle_socket(
                             euxfel_bridge_for_task.selected_config()
                         };
                         if let Some(meta) = euxfel_bridge_for_task.meta_for(cfg_idx) {
-                            packet =
-                                euxfel::inject_euxfel_metadata(&packet, meta).unwrap_or(packet);
+                            inject_euxfel = Some(meta);
                         } else if euxfel_bridge_for_task.enabled() && parsed_cfg.is_some() {
-                            packet = euxfel::inject_euxfel_metadata(&packet, Value::Null)
-                                .unwrap_or(packet);
+                            inject_euxfel = Some(Value::Null);
                         }
                         if euxfel_bridge_for_task.enabled() {
-                            let remembered = euxfel_bridge_for_task.remembered_summary();
-                            packet = euxfel::inject_remembered_metadata(&packet, remembered)
-                                .unwrap_or(packet);
+                            inject_remembered = Some(euxfel_bridge_for_task.remembered_summary());
                         }
                     }
                     drop(_config_read_guard);
                     drop(_step_guard);
-                    let packet = if req.skip_raw_image {
-                        strip_unused_raw_image(packet)
-                    } else {
-                        packet
-                    };
+                    let packet = euxfel::rewrite_packet(
+                        packet,
+                        inject_euxfel,
+                        inject_remembered,
+                        req.skip_raw_image,
+                    );
                     send_encoded_reply(
                         req.id,
                         &req.action,
@@ -4639,6 +4535,72 @@ mod tests {
         shared_pkt.extend_from_slice(&raw_bytes);
         let kept = strip_unused_raw_image(shared_pkt.clone());
         assert_eq!(kept, shared_pkt);
+    }
+
+    #[test]
+    fn rewrite_packet_injects_metadata_and_strips_raw_image_in_one_pass() {
+        let raw_bytes = vec![1u8; 32];
+        let proc_bytes = vec![2u8; 32];
+        let hdr = serde_json::to_vec(&json!({
+            "id": 9,
+            "result": {
+                "ok": true,
+                "rawImage": { "bufferId": "raw-id", "dtype": "f32le", "width": 2, "height": 4 },
+                "image": { "bufferId": "proc-id", "dtype": "f32le", "width": 2, "height": 4 }
+            },
+            "buffers": [
+                { "id": "raw-id", "length": raw_bytes.len() },
+                { "id": "proc-id", "length": proc_bytes.len() }
+            ]
+        }))
+        .unwrap();
+        let mut pkt = (hdr.len() as u32).to_le_bytes().to_vec();
+        pkt.extend_from_slice(&hdr);
+        pkt.extend_from_slice(&raw_bytes);
+        pkt.extend_from_slice(&proc_bytes);
+
+        let rewritten = euxfel::rewrite_packet(
+            pkt,
+            Some(json!({ "run": 100 })),
+            Some(json!([{ "configIndex": 0 }])),
+            true,
+        );
+        let hlen = u32::from_le_bytes(rewritten[..4].try_into().unwrap()) as usize;
+        assert_eq!(hlen % 4, 0);
+        let parsed: Value = serde_json::from_slice(&rewritten[4..4 + hlen]).unwrap();
+        assert!(parsed["result"].get("rawImage").is_none());
+        assert_eq!(parsed["result"]["euxfel"]["run"], json!(100));
+        assert_eq!(
+            parsed["result"]["euxfelRemembered"],
+            json!([{ "configIndex": 0 }])
+        );
+        assert_eq!(parsed["buffers"].as_array().unwrap().len(), 1);
+        assert_eq!(parsed["buffers"][0]["id"], "proc-id");
+        assert_eq!(&rewritten[4 + hlen..], proc_bytes.as_slice());
+
+        // Shared buffer retains rawImage and its buffer alongside injected metadata.
+        let shared_hdr = serde_json::to_vec(&json!({
+            "id": 10,
+            "result": {
+                "ok": true,
+                "rawImage": { "bufferId": "same-id", "dtype": "f32le", "width": 2, "height": 4 },
+                "image": { "bufferId": "same-id", "dtype": "f32le", "width": 2, "height": 4 }
+            },
+            "buffers": [{ "id": "same-id", "length": raw_bytes.len() }]
+        }))
+        .unwrap();
+        let mut shared_pkt = (shared_hdr.len() as u32).to_le_bytes().to_vec();
+        shared_pkt.extend_from_slice(&shared_hdr);
+        shared_pkt.extend_from_slice(&raw_bytes);
+        let shared_rewritten =
+            euxfel::rewrite_packet(shared_pkt, Some(Value::Null), Some(json!([])), true);
+        let shlen = u32::from_le_bytes(shared_rewritten[..4].try_into().unwrap()) as usize;
+        let sp: Value = serde_json::from_slice(&shared_rewritten[4..4 + shlen]).unwrap();
+        assert_eq!(sp["result"]["rawImage"]["bufferId"], "same-id");
+        assert_eq!(sp["result"]["euxfel"], Value::Null);
+        assert_eq!(sp["result"]["euxfelRemembered"], json!([]));
+        assert_eq!(sp["buffers"].as_array().unwrap().len(), 1);
+        assert_eq!(&shared_rewritten[4 + shlen..], raw_bytes.as_slice());
     }
 
     #[test]

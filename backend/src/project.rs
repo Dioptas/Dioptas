@@ -156,9 +156,7 @@ impl Session {
         let global_patterns = self.patterns.clone();
         let revision = self.revision;
         let shared_overlays_changed = target.state.patterns.overlays != global_patterns.overlays;
-        let combination = self.combination.clone();
         self.restore_checkpoint(target.state.clone());
-        self.combination = combination;
         self.phases = phases;
         self.patterns.restore_global(&global_patterns);
         self.project.selected = index;
@@ -168,6 +166,33 @@ impl Session {
         self.project.active_label = target.label.clone();
         self.project.configurations[index] = None;
         self.revision = revision;
+        // Materialize rasters/integration deferred by background live updates or auto-match.
+        if let Some(image) = &self.image
+            && self.image_raster.is_none()
+        {
+            self.image_raster = Some(crate::display::Raster::image(&image.values, image.shape));
+        }
+        let refreshed_processing = if self.image.is_some()
+            && (self.processed_values.is_none()
+                || (self.processing.active() && self.processed_raster.is_none()))
+        {
+            self.prepare_processing()?;
+            true
+        } else {
+            false
+        };
+        if self.image.is_some()
+            && (refreshed_processing || (self.settings.use_mask && self.mask_raster.is_none()))
+        {
+            self.refresh_masks(&self.control.clone())?;
+        }
+        if self.image.is_some()
+            && self.settings.calibrated
+            && self.patterns.raw.is_none()
+            && !self.combination_patterns_active()
+        {
+            self.calculate(false)?;
+        }
         // Inspection belongs to the restored configuration, including its
         // geometry and image generation; keep valid clicks when switching.
         if let Some(image) = &self.image {
@@ -249,17 +274,18 @@ impl Session {
                 let mut fresh = Session::new(self.root.clone());
                 fresh.revision = self.revision;
                 std::mem::swap(&mut self.project, &mut fresh.project);
+                self.combination = fresh.combination.clone();
                 self.restore_checkpoint(fresh.checkpoint());
                 self.scxrd = Default::default();
                 self.scxrd_undo.clear();
                 self.scxrd_redo.clear();
-                *self.detector_mask.borrow_mut() = None;
+                self.detector_mask.borrow_mut().clear();
                 #[cfg(feature = "dioptrin")]
                 {
                     self.combination_plans.clear();
                     *self.ring_cache.borrow_mut() = None;
                     *self.massif_cache.borrow_mut() = None;
-                    *self.native_geometry_cache.borrow_mut() = None;
+                    self.native_geometry_cache.borrow_mut().clear();
                     *self.inspection_contour.borrow_mut() = None;
                     *self.inspection_field.borrow_mut() = None;
                     *self.phase_guide_field.borrow_mut() = None;
@@ -611,6 +637,7 @@ impl Session {
         // No automatic saves, incoming-file watchers, or prior live ZMQ streams remain armed.
         self.live_stream.disconnect(true);
         std::mem::swap(&mut self.project, &mut candidate.project);
+        std::mem::swap(&mut self.combination, &mut candidate.combination);
         self.restore_checkpoint(candidate.checkpoint());
         #[cfg(feature = "dioptrin")]
         {

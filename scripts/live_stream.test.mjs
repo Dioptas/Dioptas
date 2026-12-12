@@ -153,6 +153,15 @@ test("CommandCoordinator keeps live_stream_poll quiet, skips while pending, and 
   });
   assert.equal(pollPolicy.quiet, true);
 
+  const inspectPolicy = commandPolicy({
+    action: "validation_position",
+    args: { source: "pattern", x: 12.5 },
+    message: "",
+    mode: "integration",
+  });
+  assert.equal(inspectPolicy.quiet, true);
+  assert.equal(inspectPolicy.mayQueue, true);
+
   for (const op of [
     { operation: "pause" },
     { operation: "resume" },
@@ -218,6 +227,7 @@ test("handleCommandResponse preserves pan/zoom for same-size live updates (even 
   });
   const runCase = async ({ command, args, prevRaw, prevProc, replyImage }) => {
     const resets = [];
+    const retains = [];
     await handleCommandResponse(
       {
         command,
@@ -245,7 +255,10 @@ test("handleCommandResponse preserves pan/zoom for same-size live updates (even 
       },
       {
         defer: () => {},
-        apply: (_res, resetImageView) => resets.push(resetImageView),
+        apply: (_res, resetImageView, retainClick) => {
+          resets.push(resetImageView);
+          retains.push(retainClick);
+        },
         trace: () => {},
         drafts: { integration: () => {}, geometry: () => {}, fit: () => {} },
         workflow: {
@@ -256,10 +269,10 @@ test("handleCommandResponse preserves pan/zoom for same-size live updates (even 
         },
       },
     );
-    return resets[0];
+    return { reset: resets[0], retain: retains[0] };
   };
 
-  assert.equal(
+  assert.deepEqual(
     await runCase({
       command: "live_stream_poll",
       args: {},
@@ -267,9 +280,9 @@ test("handleCommandResponse preserves pan/zoom for same-size live updates (even 
       prevProc: null,
       replyImage: raster(8, 8),
     }),
-    true,
+    { reset: true, retain: false },
   );
-  assert.equal(
+  assert.deepEqual(
     await runCase({
       command: "live_stream_poll",
       args: {},
@@ -277,9 +290,9 @@ test("handleCommandResponse preserves pan/zoom for same-size live updates (even 
       prevProc: raster(8, 8),
       replyImage: raster(8, 8),
     }),
-    false,
+    { reset: false, retain: true },
   );
-  assert.equal(
+  assert.deepEqual(
     await runCase({
       command: "live_stream_control",
       args: { operation: "step_frame", direction: -1 },
@@ -287,9 +300,9 @@ test("handleCommandResponse preserves pan/zoom for same-size live updates (even 
       prevProc: raster(8, 8),
       replyImage: raster(8, 8),
     }),
-    false,
+    { reset: false, retain: true },
   );
-  assert.equal(
+  assert.deepEqual(
     await runCase({
       command: "live_stream_poll",
       args: {},
@@ -297,9 +310,9 @@ test("handleCommandResponse preserves pan/zoom for same-size live updates (even 
       prevProc: raster(8, 8),
       replyImage: raster(16, 16),
     }),
-    true,
+    { reset: true, retain: false },
   );
-  assert.equal(
+  assert.deepEqual(
     await runCase({
       command: "live_stream_control",
       args: { operation: "select_source", source: "DET/B" },
@@ -307,7 +320,7 @@ test("handleCommandResponse preserves pan/zoom for same-size live updates (even 
       prevProc: raster(8, 8),
       replyImage: raster(8, 8),
     }),
-    true,
+    { reset: true, retain: false },
   );
 });
 
