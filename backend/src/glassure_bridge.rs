@@ -649,7 +649,7 @@ impl Session {
             .transpose()?
             .unwrap_or(true);
 
-        if self.combination.patterns {
+        if self.combination_patterns_active() {
             #[cfg(not(feature = "dioptrin"))]
             return Err("Detector combination requires the native Dioptrin engine.".into());
             #[cfg(feature = "dioptrin")]

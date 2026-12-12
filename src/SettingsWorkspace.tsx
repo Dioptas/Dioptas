@@ -9,6 +9,7 @@ import {
   Keyboard,
   Layers,
   Gem,
+  Radio,
   Scan,
   SlidersHorizontal,
   Type,
@@ -82,6 +83,8 @@ export function SettingsWorkspace({
   onPatternZoom,
   showConfigurationControls,
   onShowConfigurationControls,
+  showLiveStreamControls,
+  onShowLiveStreamControls,
   onClose,
   returnLabel,
   customCommands,
@@ -102,6 +105,8 @@ export function SettingsWorkspace({
   onPatternZoom: (mode: ZoomMode) => void;
   showConfigurationControls: boolean;
   onShowConfigurationControls: (show: boolean) => void;
+  showLiveStreamControls: boolean;
+  onShowLiveStreamControls: (show: boolean) => void;
   onClose: () => void;
   returnLabel: string;
   customCommands: CustomCommandController;
@@ -257,6 +262,35 @@ export function SettingsWorkspace({
               </label>
             </section>
             <ProcessingWorkerSettings state={state} ready={ready} run={run} />
+            <section className="settings-card">
+              <div className="settings-card-heading">
+                <Radio size={18} />
+                <h3>Live ZeroMQ streaming</h3>
+              </div>
+              <div className="settings-preference-row settings-switch-row">
+                <Input
+                  id="settings-live-stream-controls"
+                  type="checkbox"
+                  role="switch"
+                  className="ui-switch"
+                  checked={showLiveStreamControls}
+                  onChange={(event) =>
+                    onShowLiveStreamControls(event.target.checked)
+                  }
+                  aria-describedby="settings-live-stream-description"
+                />
+                <div>
+                  <label htmlFor="settings-live-stream-controls">
+                    Show live stream control
+                  </label>
+                  <p id="settings-live-stream-description">
+                    Show the Stream… trigger in Integration for beamline Karabo
+                    Bridge and Metro ZeroMQ streams. Active streams always
+                    remain visible.
+                  </p>
+                </div>
+              </div>
+            </section>
             {!isTauri() && <GlassureSettings controller={glassure} />}
             <AppUpdateSettings controller={appUpdate} />
             <p className="settings-save-note">

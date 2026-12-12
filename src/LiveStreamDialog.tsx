@@ -1,6 +1,10 @@
+import { Plus, X } from "lucide-react";
 import { useEffect, useId, useRef, useState } from "react";
 import type { CommandAction } from "./commandContracts";
-import { validateLiveStreamEndpoint } from "./liveStreamState";
+import {
+  parseLiveStreamEndpoints,
+  validateLiveStreamEndpoints,
+} from "./liveStreamState";
 import type { State } from "./types";
 import { Button, Dialog, DialogHeader, Input, Portal, Select } from "./ui";
 import "./liveStream.css";
@@ -55,6 +59,7 @@ export function LiveStreamDialog({
   );
   const [protocol, setProtocol] = useState("karabo_bridge");
   const [endpoint, setEndpoint] = useState("tcp://localhost:4545");
+  const [extraEndpoints, setExtraEndpoints] = useState<string[]>([]);
   const [socketType, setSocketType] = useState("REQ");
   const [topic, setTopic] = useState("");
   const [pulseMode, setPulseMode] = useState("first");
@@ -75,8 +80,14 @@ export function LiveStreamDialog({
     const recents = loadRecentEndpoints();
     setRecentEndpoints(recents);
     setProtocol(current?.protocol || "karabo_bridge");
-    setEndpoint(current?.endpoint || recents[0] || "tcp://localhost:4545");
-    setSocketType(current?.socketType || "REQ");
+    const parsedEps = current?.endpoints?.length
+      ? current.endpoints
+      : parseLiveStreamEndpoints(current?.endpoint || recents[0] || "");
+    setEndpoint(parsedEps[0] || "tcp://localhost:4545");
+    setExtraEndpoints(parsedEps.slice(1, 8));
+    setSocketType(
+      current?.protocol === "metro" ? "SUB" : current?.socketType || "REQ",
+    );
     setTopic(current?.topic || "");
     setPulseMode(current?.pulseMode || "first");
     setMaxFrames(String(current?.maxFrames || 50));
@@ -87,6 +98,19 @@ export function LiveStreamDialog({
     );
   }, [open]);
 
+  const configSourcesKey = JSON.stringify(live?.configSources ?? {});
+
+  useEffect(() => {
+    if (!open) return;
+    setSelectedSource(liveRef.current?.selectedSource || "");
+  }, [open, live?.selectedSource]);
+
+  useEffect(() => {
+    if (!open) return;
+    const next = liveRef.current?.configSources;
+    setConfigSources(next ? { ...next } : {});
+  }, [open, configSourcesKey]);
+
   const configurations =
     state.configurationSummaries ??
     (state.configurationLabels ?? []).map((label, index) => ({ index, label }));
@@ -94,13 +118,10 @@ export function LiveStreamDialog({
   const errorText = validationError || live?.error || null;
 
   const submitConnect = () => {
-    if (protocol === "metro") {
-      setValidationError(
-        "Metro (ZMQ) wire decoding is reserved for a follow-up update once the metropc wire spec is available.",
-      );
-      return;
-    }
-    const endpointError = validateLiveStreamEndpoint(endpoint);
+    const combinedEndpoints = parseLiveStreamEndpoints(
+      [endpoint, ...extraEndpoints].join("\n"),
+    );
+    const endpointError = validateLiveStreamEndpoints(combinedEndpoints);
     if (endpointError) {
       setValidationError(endpointError);
       return;
@@ -119,26 +140,41 @@ export function LiveStreamDialog({
       setValidationError("Memory cap must be between 32 and 4096 MB.");
       return;
     }
-    const cleanEndpoint = endpoint.trim();
-    const sameEndpoint = cleanEndpoint === live?.endpoint;
+    const cleanEndpoint = combinedEndpoints.join(", ");
+    const prevEndpoints = live?.endpoints?.length
+      ? live.endpoints
+      : parseLiveStreamEndpoints(live?.endpoint || "");
+    const sameEndpoint =
+      combinedEndpoints.length === prevEndpoints.length &&
+      combinedEndpoints.every((ep, idx) => ep === prevEndpoints[idx]);
+    const isActiveOrBuffered = Boolean(
+      live?.connected || (live?.bufferCount ?? 0) > 0,
+    );
+    const activeSelected = isActiveOrBuffered
+      ? (live?.selectedSource ?? "")
+      : selectedSource;
+    const activeConfigMap = isActiveOrBuffered
+      ? (live?.configSources ?? {})
+      : configSources;
     setRecentEndpoints(saveRecentEndpoint(cleanEndpoint));
     const filteredConfigs: Record<string, string> = {};
     if (sameEndpoint || !live?.endpoint) {
-      for (const [key, val] of Object.entries(configSources)) {
+      for (const [key, val] of Object.entries(activeConfigMap)) {
         if (val) filteredConfigs[key] = val;
       }
     }
+    const effectiveSocketType = protocol === "metro" ? "SUB" : socketType;
     setValidationError(null);
     send("live_stream_connect", {
       endpoint: cleanEndpoint,
       protocol,
-      socket_type: socketType,
-      topic: socketType === "SUB" ? topic : "",
+      socket_type: effectiveSocketType,
+      topic: effectiveSocketType === "SUB" ? topic : "",
       pulse_mode: pulseMode,
       max_frames: parsedFrames,
       max_memory_mb: parsedMem,
-      ...(sameEndpoint && selectedSource
-        ? { selected_source: selectedSource }
+      ...((sameEndpoint || !live?.endpoint) && activeSelected
+        ? { selected_source: activeSelected }
         : {}),
       ...(Object.keys(filteredConfigs).length
         ? { config_sources: filteredConfigs }
@@ -174,17 +210,18 @@ export function LiveStreamDialog({
               aria-label="Stream protocol"
               value={protocol}
               onChange={(event) => {
-                setProtocol(event.target.value);
+                const next = event.target.value;
+                setProtocol(next);
                 setValidationError(null);
               }}
             >
               <option value="karabo_bridge">Karabo Bridge (ZMQ)</option>
-              <option value="metro">Metro (ZMQ — coming soon)</option>
+              <option value="metro">Metro (metropc ZMQ)</option>
             </Select>
           </label>
 
           <div className="live-stream-field">
-            <span>Endpoint</span>
+            <span>{extraEndpoints.length > 0 ? "Endpoints" : "Endpoint"}</span>
             <div className="live-stream-endpoint-row">
               <Input
                 aria-label="ZeroMQ endpoint"
@@ -203,7 +240,11 @@ export function LiveStreamDialog({
                   value=""
                   onChange={(event) => {
                     if (event.target.value) {
-                      setEndpoint(event.target.value);
+                      const chosen = parseLiveStreamEndpoints(
+                        event.target.value,
+                      );
+                      setEndpoint(chosen[0] || event.target.value);
+                      setExtraEndpoints(chosen.slice(1, 8));
                       setValidationError(null);
                     }
                   }}
@@ -218,6 +259,51 @@ export function LiveStreamDialog({
                 </Select>
               )}
             </div>
+            {extraEndpoints.map((extra, idx) => (
+              <div key={idx} className="live-stream-endpoint-row">
+                <Input
+                  aria-label={`Additional ZeroMQ endpoint ${idx + 2}`}
+                  value={extra}
+                  onChange={(event) => {
+                    const nextVal = event.target.value;
+                    setExtraEndpoints((prev) =>
+                      prev.map((item, i) => (i === idx ? nextVal : item)),
+                    );
+                    setValidationError(null);
+                  }}
+                  placeholder={`tcp://host:${4546 + idx}`}
+                  spellCheck={false}
+                />
+                <Button
+                  type="button"
+                  aria-label={`Remove endpoint ${idx + 2}`}
+                  title="Remove endpoint"
+                  onClick={() => {
+                    setExtraEndpoints((prev) =>
+                      prev.filter((_, i) => i !== idx),
+                    );
+                    setValidationError(null);
+                  }}
+                >
+                  <X size={14} aria-hidden="true" />
+                </Button>
+              </div>
+            ))}
+            {1 + extraEndpoints.length < 8 && (
+              <div>
+                <Button
+                  type="button"
+                  className="live-stream-add-endpoint"
+                  onClick={() => {
+                    setExtraEndpoints((prev) => [...prev, ""]);
+                    setValidationError(null);
+                  }}
+                >
+                  <Plus size={13} aria-hidden="true" />
+                  Add endpoint
+                </Button>
+              </div>
+            )}
           </div>
 
           <div className="live-stream-grid-2">
@@ -225,11 +311,16 @@ export function LiveStreamDialog({
               <span>Socket type</span>
               <Select
                 aria-label="ZeroMQ socket type"
-                value={socketType}
+                value={protocol === "metro" ? "SUB" : socketType}
+                disabled={protocol === "metro"}
                 onChange={(event) => setSocketType(event.target.value)}
               >
                 <option value="REQ">REQ (Karabo Bridge default)</option>
-                <option value="SUB">SUB (PUB/SUB)</option>
+                <option value="SUB">
+                  {protocol === "metro"
+                    ? "SUB (Metro XPUB/SUB)"
+                    : "SUB (PUB/SUB)"}
+                </option>
                 <option value="PULL">PULL (PUSH/PULL)</option>
               </Select>
             </label>
@@ -248,14 +339,22 @@ export function LiveStreamDialog({
             </label>
           </div>
 
-          {socketType === "SUB" && (
+          {(socketType === "SUB" || protocol === "metro") && (
             <label className="live-stream-field">
-              <span>Subscription topic prefix</span>
+              <span>
+                {protocol === "metro"
+                  ? "View prefix filter (optional)"
+                  : "Subscription topic prefix"}
+              </span>
               <Input
                 aria-label="Subscription topic prefix"
                 value={topic}
                 onChange={(event) => setTopic(event.target.value)}
-                placeholder="Leave empty for all topics"
+                placeholder={
+                  protocol === "metro"
+                    ? "e.g. VAREX/shot/ (blank = all 2D image views)"
+                    : "Leave empty for all topics"
+                }
                 spellCheck={false}
               />
             </label>
@@ -293,62 +392,32 @@ export function LiveStreamDialog({
             </label>
           </div>
 
-          {sources.length > 0 && (
-            <label className="live-stream-field">
-              <span>Active stream source</span>
-              <Select
-                aria-label="Active stream source"
-                value={selectedSource}
-                onChange={(event) => {
-                  const next = event.target.value;
-                  setSelectedSource(next);
-                  if (live?.connected) {
-                    send("live_stream_control", {
-                      operation: "select_source",
-                      source: next || null,
-                    });
-                  }
-                }}
-              >
-                <option value="">Auto (first available)</option>
-                {sources.map((src) => (
-                  <option key={src} value={src}>
-                    {src}
-                  </option>
-                ))}
-              </Select>
-            </label>
-          )}
-
-          {configurations.length > 1 && sources.length > 0 && (
-            <div className="live-stream-config-map">
-              <span className="live-stream-config-map-title">
-                Configuration source mapping
-              </span>
-              {configurations.map((cfg) => (
-                <label key={cfg.index} className="live-stream-config-row">
-                  <span className="live-stream-config-label" title={cfg.label}>
-                    {cfg.label}
-                  </span>
+          {sources.length > 0 &&
+            (() => {
+              const isActiveOrBuffered = Boolean(
+                live?.connected || (live?.bufferCount ?? 0) > 0,
+              );
+              const displayedSelectedSource = isActiveOrBuffered
+                ? (live?.selectedSource ?? "")
+                : selectedSource;
+              return (
+                <label className="live-stream-field">
+                  <span>Active stream source</span>
                   <Select
-                    aria-label={`Stream source for ${cfg.label}`}
-                    value={configSources[String(cfg.index)] ?? ""}
+                    aria-label="Active stream source"
+                    value={displayedSelectedSource}
                     onChange={(event) => {
-                      const value = event.target.value;
-                      setConfigSources((prev) => ({
-                        ...prev,
-                        [String(cfg.index)]: value,
-                      }));
-                      if (live?.connected) {
+                      const next = event.target.value;
+                      setSelectedSource(next);
+                      if (isActiveOrBuffered) {
                         send("live_stream_control", {
-                          operation: "set_config_source",
-                          configuration_index: cfg.index,
-                          source: value || null,
+                          operation: "select_source",
+                          source: next || null,
                         });
                       }
                     }}
                   >
-                    <option value="">Use active source</option>
+                    <option value="">Auto (first available)</option>
                     {sources.map((src) => (
                       <option key={src} value={src}>
                         {src}
@@ -356,15 +425,99 @@ export function LiveStreamDialog({
                     ))}
                   </Select>
                 </label>
-              ))}
-            </div>
-          )}
+              );
+            })()}
+
+          {configurations.length > 1 &&
+            sources.length > 0 &&
+            (() => {
+              const isActiveOrBuffered = Boolean(
+                live?.connected || (live?.bufferCount ?? 0) > 0,
+              );
+              const effectiveConfigSources = isActiveOrBuffered
+                ? (live?.configSources ?? {})
+                : configSources;
+              const hasExplicitMapping = Object.values(
+                effectiveConfigSources,
+              ).some(Boolean);
+              const primaryCfg =
+                live && "primaryConfig" in live
+                  ? live.primaryConfig
+                  : state.configurationIndex;
+              return (
+                <div className="live-stream-config-map">
+                  <span className="live-stream-config-map-title">
+                    Configuration source mapping
+                  </span>
+                  {configurations.map((cfg) => (
+                    <label key={cfg.index} className="live-stream-config-row">
+                      <span
+                        className="live-stream-config-label"
+                        title={cfg.label}
+                      >
+                        {cfg.label}
+                      </span>
+                      <Select
+                        aria-label={`Stream source for ${cfg.label}`}
+                        value={effectiveConfigSources[String(cfg.index)] ?? ""}
+                        onChange={(event) => {
+                          const value = event.target.value;
+                          const pinPrimary =
+                            !hasExplicitMapping &&
+                            Boolean(value) &&
+                            primaryCfg != null &&
+                            cfg.index !== primaryCfg;
+                          const primaryFallback =
+                            live?.selectedSource || sources[0] || "";
+                          setConfigSources((prev) => ({
+                            ...prev,
+                            ...(pinPrimary && primaryFallback
+                              ? { [String(primaryCfg)]: primaryFallback }
+                              : {}),
+                            [String(cfg.index)]: value,
+                          }));
+                          if (isActiveOrBuffered) {
+                            if (pinPrimary && primaryFallback) {
+                              send("live_stream_control", {
+                                operation: "set_config_source",
+                                configuration_index: primaryCfg,
+                                source: primaryFallback,
+                              });
+                            }
+                            send("live_stream_control", {
+                              operation: "set_config_source",
+                              configuration_index: cfg.index,
+                              source: value || null,
+                            });
+                          }
+                        }}
+                      >
+                        <option value="">
+                          {!hasExplicitMapping && cfg.index === primaryCfg
+                            ? "Active stream source"
+                            : "None (keep file / EuXFEL)"}
+                        </option>
+                        {sources.map((src) => (
+                          <option key={src} value={src}>
+                            {src}
+                          </option>
+                        ))}
+                      </Select>
+                    </label>
+                  ))}
+                  <p className="live-stream-note">
+                    Mapped configurations receive live ZMQ updates; unmapped
+                    configurations keep their file or EuXFEL run.
+                  </p>
+                </div>
+              );
+            })()}
 
           {protocol === "metro" && (
             <p className="live-stream-note">
-              Metro (ZMQ) support is reserved for a follow-up update once the{" "}
-              <code>metropc.client.decode_protocol</code> wire specification is
-              available.
+              Metro subscribes to <code>index</code> over XPUB/SUB, discovers 2D
+              image views automatically, and coalesces multi-detector views
+              sharing a <code>train_id</code>.
             </p>
           )}
 
@@ -401,11 +554,7 @@ export function LiveStreamDialog({
                 Cancel
               </Button>
             )}
-            <Button
-              type="submit"
-              variant="primary"
-              disabled={protocol === "metro"}
-            >
+            <Button type="submit" variant="primary">
               {live?.connected ? "Reconnect" : "Connect"}
             </Button>
           </div>

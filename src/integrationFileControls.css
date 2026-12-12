@@ -164,6 +164,12 @@
   align-items: center;
   gap: 6px;
 }
+.integration-file-row-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex: 0 0 auto;
+}
 .integration-image-batch-modes {
   display: flex;
   align-items: center;
@@ -180,7 +186,8 @@
   min-height: var(--ui-control-height);
   padding-block: 3px;
 }
-.integration-file-actions button[aria-pressed="true"] {
+.integration-file-actions button[aria-pressed="true"],
+.integration-file-row-actions button[aria-pressed="true"] {
   color: var(--accent);
   border-color: #ff950066;
 }

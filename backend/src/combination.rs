@@ -78,6 +78,8 @@ pub(super) struct State {
     pub auto_match: bool,
     pub match_method: FactorMatchMethod,
     pub match_reference: usize,
+    pub groups: std::collections::BTreeMap<usize, Option<u8>>,
+    pub active_indices: Vec<usize>,
     pub last_match: Option<MatchSummary>,
     pub last_match_error: Option<String>,
     pub pattern: Option<Arc<Value>>,
@@ -99,6 +101,8 @@ impl Default for State {
             auto_match: false,
             match_method: FactorMatchMethod::default(),
             match_reference: 0,
+            groups: std::collections::BTreeMap::new(),
+            active_indices: Vec::new(),
             last_match: None,
             last_match_error: None,
             pattern: None,
@@ -1382,21 +1386,90 @@ impl Plans {
 }
 
 impl Session {
+    pub(super) fn combination_ready(&self) -> bool {
+        let active_indices = self.active_combination_indices();
+        if self.project.configurations.len() < 2 || active_indices.len() < 2 {
+            return false;
+        }
+        active_indices.iter().all(|&idx| {
+            if idx == self.project.selected {
+                self.image.is_some() && self.settings.calibrated
+            } else {
+                self.project.configurations[idx]
+                    .as_ref()
+                    .is_some_and(|c| c.state.image.is_some() && c.state.settings.calibrated)
+            }
+        })
+    }
+
+    pub(super) fn combination_patterns_active(&self) -> bool {
+        self.combination.patterns && self.combination_ready()
+    }
+
+    pub(super) fn combination_cakes_active(&self) -> bool {
+        self.combination.cakes && self.combination_ready()
+    }
+
     pub(super) fn displayed_cake(&self) -> Option<&Raster> {
-        if self.combination.cakes {
+        if self.combination_cakes_active() {
             self.combination.cake.as_ref()
         } else {
             self.cake.as_ref()
         }
     }
     pub(super) fn displayed_cake_values(&self) -> Option<&Arc<Vec<f64>>> {
-        if self.combination.cakes {
+        if self.combination_cakes_active() {
             self.combination.cake_values.as_ref()
         } else {
             self.cake_values.as_ref()
         }
     }
-    pub(super) fn combination_configurations(&self) -> Vec<checkpoint::Checkpoint> {
+    pub(super) fn combine_group_of(&self, index: usize) -> Option<u8> {
+        self.combination
+            .groups
+            .get(&index)
+            .copied()
+            .unwrap_or(Some(1))
+    }
+
+    pub(super) fn active_combination_indices(&self) -> Vec<usize> {
+        let Some(group) = self.combine_group_of(self.project.selected) else {
+            return Vec::new();
+        };
+        (0..self.project.configurations.len())
+            .filter(|&i| self.combine_group_of(i) == Some(group))
+            .collect()
+    }
+
+    pub(super) fn on_combination_config_added(&mut self, index: usize, group: Option<u8>) {
+        self.combination.groups.insert(index, group);
+        self.combination.active_indices.clear();
+    }
+
+    pub(super) fn on_combination_config_removed(&mut self, removed: usize) {
+        self.combination.groups = self
+            .combination
+            .groups
+            .iter()
+            .filter_map(|(&idx, &group)| {
+                if idx == removed {
+                    None
+                } else if idx > removed {
+                    Some((idx - 1, group))
+                } else {
+                    Some((idx, group))
+                }
+            })
+            .collect();
+        if removed < self.combination.match_reference {
+            self.combination.match_reference -= 1;
+        } else if removed == self.combination.match_reference {
+            self.combination.match_reference = 0;
+        }
+        self.combination.active_indices.clear();
+    }
+
+    pub(super) fn all_configurations(&self) -> Vec<checkpoint::Checkpoint> {
         self.project
             .configurations
             .iter()
@@ -1414,16 +1487,44 @@ impl Session {
             .collect()
     }
 
+    pub(super) fn combination_configurations(&self) -> Vec<checkpoint::Checkpoint> {
+        self.active_combination_indices()
+            .into_iter()
+            .map(|index| {
+                if index == self.project.selected {
+                    self.checkpoint()
+                } else {
+                    self.project.configurations[index]
+                        .as_ref()
+                        .expect("owned inactive configuration")
+                        .state
+                        .clone()
+                }
+            })
+            .collect()
+    }
+
     pub(super) fn combination_state(&self) -> Value {
-        let configurations = self.combination_configurations();
-        let missing: Vec<_> = configurations
+        let all = self.all_configurations();
+        let active_group = self.combine_group_of(self.project.selected);
+        let active_indices = self.active_combination_indices();
+        let missing: Vec<_> = active_indices
             .iter()
-            .enumerate()
-            .filter(|(_, c)| c.image.is_none() || !c.settings.calibrated)
-            .map(|(i, _)| (i + 1).to_string())
+            .filter(|&&idx| all[idx].image.is_none() || !all[idx].settings.calibrated)
+            .map(|&idx| (idx + 1).to_string())
             .collect();
-        let reason = if configurations.len() < 2 {
+        let reason = if all.len() < 2 {
             Some("Add another detector configuration to combine results.".to_string())
+        } else if active_group.is_none() {
+            Some(format!(
+                "Configuration {} is excluded from Combine (Group: Off).",
+                self.project.selected + 1
+            ))
+        } else if active_indices.len() < 2 {
+            Some(format!(
+                "Assign at least two configurations to Combine group {}.",
+                active_group.unwrap()
+            ))
         } else if !missing.is_empty() {
             Some(format!(
                 "Load an image and calibration for configuration {}.",
@@ -1432,23 +1533,34 @@ impl Session {
         } else {
             None
         };
-        let any_image_background = configurations.iter().any(|c| {
+        let any_image_background = active_indices.iter().any(|&idx| {
+            let c = &all[idx];
             c.image
                 .as_ref()
                 .is_some_and(|im| c.processing.has_background(im.source_shape))
         });
+        let effective_match_ref = if active_indices.contains(&self.combination.match_reference) {
+            self.combination.match_reference
+        } else {
+            active_indices.first().copied().unwrap_or(0)
+        };
         json!({"patterns":self.combination.patterns,"cakes":self.combination.cakes,
             "outerEdgeTrim":self.combination.outer_edge_trim,
             "autoMatch":self.combination.auto_match,
             "matchMethod":self.combination.match_method.as_str(),
-            "matchReference":self.combination.match_reference.min(configurations.len().saturating_sub(1)),
+            "matchReference":effective_match_ref,
+            "activeGroup":active_group,
+            "activeIndices":active_indices,
+            "excluded":active_group.is_none(),
             "lastMatch":self.combination.last_match.as_ref().map(MatchSummary::to_json),
             "lastMatchError":self.combination.last_match_error,
             "ready":reason.is_none(),"reason":reason,"factor":self.processing.factor,
             "anyImageBackground":any_image_background,
-            "configurations":configurations.iter().enumerate().map(|(i,c)| json!({
+            "configurations":all.iter().enumerate().map(|(i,c)| json!({
                 "index":i,"imageName":c.image.as_ref().and_then(|im|im.path.file_name()).map(|n|n.to_string_lossy()),
-                "calibrated":c.settings.calibrated,"factor":c.processing.factor})).collect::<Vec<_>>(),
+                "calibrated":c.settings.calibrated,"factor":c.processing.factor,
+                "combineGroup":self.combine_group_of(i),
+                "inActiveGroup":active_indices.contains(&i)})).collect::<Vec<_>>(),
             "backends":{"pattern":"Dioptrin · native Rust","cake":"Dioptrin · native Rust"}})
     }
 
@@ -1464,6 +1576,16 @@ impl Session {
                 .unwrap_or("Detector setup is incomplete.")
                 .into());
         }
+        let active_indices = self.active_combination_indices();
+        let local_ref = active_indices
+            .iter()
+            .position(|&idx| idx == reference_index)
+            .ok_or_else(|| {
+                format!(
+                    "Reference configuration {} is not in the active combine group.",
+                    reference_index + 1
+                )
+            })?;
         let all_have_wavelength = self.combination_configurations().iter().all(|c| {
             c.settings.geometry.wavelength.is_finite() && c.settings.geometry.wavelength > 0.0
         });
@@ -1473,14 +1595,7 @@ impl Session {
             "2th_deg"
         };
         let (key, states) = self.collect_combination_inputs(unit_name, false)?;
-        if reference_index >= states.len() {
-            return Err(format!(
-                "Reference configuration {} is out of range (1..={}).",
-                reference_index + 1,
-                states.len()
-            ));
-        }
-        let reference_factor = states[reference_index].checkpoint.processing.factor;
+        let reference_factor = states[local_ref].checkpoint.processing.factor;
         if !(reference_factor.is_finite() && reference_factor > 0.0) {
             return Err(
                 "Reference detector factor must be positive to match other detectors.".into(),
@@ -1525,18 +1640,20 @@ impl Session {
         let (radial, _, per_det) =
             plans.integrate_pattern_per_detector(&unscaled_images, &masks, false)?;
 
-        let summary = match_factors_from_detectors(
+        let mut summary = match_factors_from_detectors(
             &radial,
             &per_det,
             method,
-            reference_index,
+            local_ref,
             reference_factor,
             self.combination.outer_edge_trim,
             unit_name,
         )?;
+        summary.reference_index = reference_index;
 
         let mut selected_changed = false;
-        for (idx, &new_factor) in summary.factors.iter().enumerate() {
+        for (cfg_idx, &new_factor) in active_indices.iter().zip(summary.factors.iter()) {
+            let idx = *cfg_idx;
             if idx == self.project.selected {
                 if (self.processing.factor - new_factor).abs() > 0.0 {
                     self.processing.factor = new_factor;
@@ -1571,12 +1688,11 @@ impl Session {
                 format!("{f:.3e}")
             }
         };
-        let factors_desc: Vec<String> = summary
-            .factors
+        let factors_desc: Vec<String> = active_indices
             .iter()
-            .enumerate()
-            .filter(|&(idx, _)| idx != reference_index)
-            .map(|(idx, &f)| format!("Config {} = {}", idx + 1, format_factor(f)))
+            .zip(summary.factors.iter())
+            .filter(|&(&idx, _)| idx != reference_index)
+            .map(|(&idx, &f)| format!("Config {} = {}", idx + 1, format_factor(f)))
             .collect();
         let range_desc = summary.overlap_range.map_or_else(String::new, |[lo, hi]| {
             let unit_label = if summary.unit == "q_A^-1" {
@@ -1630,6 +1746,8 @@ impl Session {
                         "match_method",
                         "match_reference",
                         "auto_match",
+                        "combine_group",
+                        "combine_group_index",
                     ],
                 )?;
                 let next_factor = match args.get("factor") {
@@ -1675,18 +1793,68 @@ impl Session {
                     }
                     None => None,
                 };
+                let next_combine_group: Option<Option<u8>> = match args.get("combine_group") {
+                    Some(Value::Null) => Some(None),
+                    Some(value) => {
+                        let g = finite(value, "Combine group", 1.0, 4.0)?;
+                        if g.fract() != 0.0 {
+                            return Err("Combine group must be 1–4 or null (Off).".into());
+                        }
+                        Some(Some(g as u8))
+                    }
+                    None => None,
+                };
                 let config_count = self.project.configurations.len();
+                let target_group_index = match args.get("combine_group_index") {
+                    Some(v) => {
+                        let idx = finite(v, "Configuration", 0.0, 1000.0)?;
+                        if idx.fract() != 0.0 || (idx as usize) >= config_count {
+                            return Err(format!(
+                                "Configuration index must be 0..={}.",
+                                config_count.saturating_sub(1)
+                            ));
+                        }
+                        idx as usize
+                    }
+                    None => self.project.selected,
+                };
+                let changing_group = next_combine_group
+                    .is_some_and(|group| self.combine_group_of(target_group_index) != group);
+                let prev_group = self.combination.groups.get(&target_group_index).copied();
+                if let Some(group) = next_combine_group
+                    && changing_group
+                {
+                    self.combination.groups.insert(target_group_index, group);
+                }
+                let active_indices = self.active_combination_indices();
                 let effective_ref = next_ref_index.unwrap_or_else(|| {
-                    self.combination
-                        .match_reference
-                        .min(config_count.saturating_sub(1))
+                    if active_indices.contains(&self.combination.match_reference) {
+                        self.combination.match_reference
+                    } else {
+                        active_indices.first().copied().unwrap_or_else(|| {
+                            self.combination
+                                .match_reference
+                                .min(config_count.saturating_sub(1))
+                        })
+                    }
                 });
                 let turning_auto_on = next_auto_match == Some(true) && !self.combination.auto_match;
+                let restore_group = |groups: &mut std::collections::BTreeMap<usize, Option<u8>>| {
+                    if changing_group {
+                        if let Some(old) = prev_group {
+                            groups.insert(target_group_index, old);
+                        } else {
+                            groups.remove(&target_group_index);
+                        }
+                    }
+                };
                 if (run_match || next_ref_index.is_some() || next_auto_match == Some(true))
-                    && effective_ref >= config_count
+                    && (effective_ref >= config_count
+                        || (!active_indices.is_empty() && !active_indices.contains(&effective_ref)))
                 {
+                    restore_group(&mut self.combination.groups);
                     return Err(format!(
-                        "Reference configuration {} is out of range (1..={config_count}).",
+                        "Reference configuration {} is not in the active combine group.",
                         effective_ref + 1,
                     ));
                 }
@@ -1698,10 +1866,26 @@ impl Session {
                     || turning_auto_on;
                 let ready = self.combination_state()["ready"] == true;
                 if enabling_or_matching && !ready {
-                    return Err(self.combination_state()["reason"]
+                    let reason = self.combination_state()["reason"]
                         .as_str()
                         .unwrap_or("Detector setup is incomplete.")
-                        .into());
+                        .to_owned();
+                    restore_group(&mut self.combination.groups);
+                    return Err(reason);
+                }
+                if changing_group {
+                    self.combination.pattern = None;
+                    self.combination.cake = None;
+                    self.combination.cake_values = None;
+                    self.combination.cake_source_unit = None;
+                    #[cfg(feature = "dioptrin")]
+                    {
+                        self.combination.pattern_inputs = None;
+                        self.combination.cake_inputs = None;
+                    }
+                    self.combination.last_match = None;
+                    self.combination.last_match_error = None;
+                    self.combination.active_indices.clear();
                 }
 
                 #[cfg_attr(not(feature = "dioptrin"), allow(unused_mut))]
@@ -1789,7 +1973,7 @@ impl Session {
                     .combination
                     .pattern
                     .as_ref()
-                    .filter(|_| self.combination.patterns)
+                    .filter(|_| self.combination_patterns_active())
                     .ok_or("Enable combined patterns before saving.")?;
                 let mut curve = crate::pattern::Curve::from_json(displayed)?;
                 curve.sigma = displayed["sigma"]
@@ -1834,6 +2018,21 @@ impl Session {
                 | "save_calibration"
                 | "save_distortion"
         ) || (action == "mask_file" && args["save"] == true);
+        let current_indices = self.active_combination_indices();
+        if !skip_combination_update && self.combination.active_indices != current_indices {
+            self.combination.pattern = None;
+            self.combination.cake = None;
+            self.combination.cake_values = None;
+            self.combination.cake_source_unit = None;
+            #[cfg(feature = "dioptrin")]
+            {
+                self.combination.pattern_inputs = None;
+                self.combination.cake_inputs = None;
+            }
+            self.combination.last_match = None;
+            self.combination.last_match_error = None;
+            self.combination.active_indices = current_indices.clone();
+        }
         if !skip_combination_update {
             let preserves_match = matches!(
                 action,
@@ -1859,10 +2058,11 @@ impl Session {
             {
                 #[cfg(feature = "dioptrin")]
                 {
-                    let ref_idx = self
-                        .combination
-                        .match_reference
-                        .min(self.project.configurations.len().saturating_sub(1));
+                    let ref_idx = if current_indices.contains(&self.combination.match_reference) {
+                        self.combination.match_reference
+                    } else {
+                        current_indices.first().copied().unwrap_or(0)
+                    };
                     let prev_selected_factor = self.processing.factor;
                     match self.match_detector_factors(self.combination.match_method, ref_idx) {
                         Ok(_) => {
@@ -1934,8 +2134,27 @@ impl Session {
                 self.combination.cake_inputs = None;
             }
         }
+        #[cfg(feature = "dioptrin")]
+        if !skip_combination_update
+            && !self.combination_cakes_active()
+            && self.control.cake_requested()
+            && self.cake.is_none()
+            && self.image.is_some()
+            && self.settings.calibrated
+            && args["defer_integration"] != true
+            && reply.result.get("cake").is_some_and(Value::is_null)
+        {
+            self.ensure_cake()?;
+            if let Some(raster) = &self.cake {
+                reply.result["cake"] = raster.metadata.clone();
+                reply.buffers.push(raster.buffer.clone());
+            }
+        }
         reply.result["state"]["combination"] = self.combination_state();
-        if self.combination.patterns && reply.result.get("pattern").is_some() {
+        if self.combination.patterns
+            && self.combination.pattern.is_some()
+            && reply.result.get("pattern").is_some()
+        {
             let pattern = self.combination.pattern.as_ref().map(|combined| {
                 let mut p = combined.as_ref().clone();
                 if let Some(current) = self.pattern.as_ref() {
@@ -1953,6 +2172,7 @@ impl Session {
         }
         if self.combination.cakes
             && self.control.cake_requested()
+            && self.combination.cake.is_some()
             && reply.result.get("cake").is_some()
         {
             reply.result["cake"] = self
@@ -2124,6 +2344,7 @@ impl Session {
             .into_iter()
             .map(|state| (state.sub_values, state.shape, state.variance))
             .collect();
+        let active_indices = self.active_combination_indices();
         let plans = self.combination_plans.get_or_build(key, &masks)?;
         plans.ensure_masks(&masks)?;
         if self.combination.patterns {
@@ -2188,6 +2409,7 @@ impl Session {
                         let last = det_slice.iter().rposition(Option::is_some)?;
                         let cx: Vec<f64> = trimmed_x[first..=last].to_vec();
                         let cy: Vec<Option<f64>> = det_slice[first..=last].to_vec();
+                        let config_idx = active_indices.get(idx).copied().unwrap_or(idx);
                         let (img_name, factor) = detector_meta
                             .get(idx)
                             .map(|(n, f)| (n.as_deref(), *f))
@@ -2204,13 +2426,13 @@ impl Session {
                         };
                         let name = match img_name {
                             Some(n) if !n.is_empty() => {
-                                format!("Config {} · {n}{factor_suffix}", idx + 1)
+                                format!("Config {} · {n}{factor_suffix}", config_idx + 1)
                             }
-                            _ => format!("Config {}{factor_suffix}", idx + 1),
+                            _ => format!("Config {}{factor_suffix}", config_idx + 1),
                         };
                         Some(json!({
                             "name": name,
-                            "color": palette[idx % palette.len()],
+                            "color": palette[config_idx % palette.len()],
                             "x": cx,
                             "y": cy,
                         }))
@@ -2634,5 +2856,34 @@ mod tests {
         .unwrap();
         assert!((narrow_res.factors[1] - 0.5).abs() < 1e-9);
         assert_eq!(narrow_res.overlap_bins, 6);
+    }
+
+    #[test]
+    fn removing_configuration_decrements_match_reference_once() {
+        let mut session = Session::new(std::env::temp_dir());
+        for i in 1..=2 {
+            session.invoke(&Request {
+                id: i,
+                action: "configuration".into(),
+                payload: json!({ "operation": "add" }),
+                cached_buffers: vec![],
+            });
+        }
+        session.combination.match_reference = 2;
+        let remove0 = session.invoke(&Request {
+            id: 3,
+            action: "configuration".into(),
+            payload: json!({ "operation": "select", "index": 0 }),
+            cached_buffers: vec![],
+        });
+        assert_eq!(remove0.result["ok"], true);
+        let removed = session.invoke(&Request {
+            id: 4,
+            action: "configuration".into(),
+            payload: json!({ "operation": "remove" }),
+            cached_buffers: vec![],
+        });
+        assert_eq!(removed.result["ok"], true);
+        assert_eq!(session.combination.match_reference, 1);
     }
 }

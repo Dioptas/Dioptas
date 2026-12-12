@@ -481,6 +481,24 @@
   text-overflow: ellipsis;
   white-space: nowrap;
 }
+.configuration-group-badge {
+  margin-left: 3px;
+  padding: 0 4px;
+  border-radius: 3px;
+  font-size: 10px;
+  line-height: 14px;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+  color: var(--teal);
+  background: var(--bar-teal-tint);
+  border: 1px solid var(--bar-teal-border);
+  flex-shrink: 0;
+}
+.configuration-group-badge.is-off {
+  color: var(--ui-muted);
+  background: rgb(255 255 255 / 5%);
+  border-color: var(--bar-well-border);
+}
 .configuration-controls select,
 .configuration-controls select.ui-select:disabled {
   width: auto;
@@ -550,7 +568,9 @@
   background: var(--bar-well);
   border-color: var(--bar-well-border);
 }
-.configuration-controls .configuration-inline-form input:not([type="checkbox"]):not([type="radio"]):focus-visible {
+.configuration-controls
+  .configuration-inline-form
+  input:not([type="checkbox"]):not([type="radio"]):focus-visible {
   border-color: var(--ui-focus);
   outline: 1px solid var(--ui-focus);
   outline-offset: -1px;

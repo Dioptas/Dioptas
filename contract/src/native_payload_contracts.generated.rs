@@ -138,6 +138,8 @@ pub struct CombinationPayloadFields<'a> {
     pub match_method: Option<&'a str>,
     pub match_reference: Option<f64>,
     pub auto_match: Option<bool>,
+    pub combine_group: Option<f64>,
+    pub combine_group_index: Option<f64>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -228,7 +230,15 @@ pub struct LiveStreamControlPayloadFields<'a> {
     pub frame: Option<f64>,
     pub direction: Option<f64>,
     pub step: Option<f64>,
+    pub frames: Option<f64>,
     pub configuration_index: Option<f64>,
+    pub data_path: Option<&'a str>,
+    pub enabled: Option<bool>,
+    pub label: Option<&'a str>,
+    pub run: Option<f64>,
+    pub proposal: Option<f64>,
+    pub used_frames: Option<f64>,
+    pub basis: Option<&'a str>,
     pub requested_products: Option<RequestedProducts>,
 }
 

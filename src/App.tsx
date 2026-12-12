@@ -352,6 +352,23 @@ export default function App() {
       showConfigurationControls,
     );
   }, [showConfigurationControls]);
+  const [showLiveStreamControls, setShowLiveStreamControls] = useState(() => {
+    try {
+      return localStorage.getItem("dioptas-live-stream-controls") === "true";
+    } catch {
+      return false;
+    }
+  });
+  useEffect(() => {
+    try {
+      localStorage.setItem(
+        "dioptas-live-stream-controls",
+        String(showLiveStreamControls),
+      );
+    } catch {
+      /* Preferences are optional when local storage is unavailable. */
+    }
+  }, [showLiveStreamControls]);
   const [showRings, setShowRings] = useState(true),
     [showNumbers, setShowNumbers] = useState(true);
   const currentLinked = useRef<Response["linked"]>(undefined);
@@ -1107,7 +1124,10 @@ export default function App() {
     registerEuxfelErrorReporter((message) => setError(message));
     let euxfelBusyCount = 0;
     let euxfelActionSeq = 0;
-    const euxfelBusyLabel = (action: string): string => {
+    const euxfelBusyLabel = (
+      action: string,
+      payload?: Record<string, unknown>,
+    ): string => {
       switch (action) {
         case "euxfel_open_run":
         case "euxfel_step_run":
@@ -1117,18 +1137,31 @@ export default function App() {
           return "Updating EuXFEL view";
         case "select_image_source":
           return "Switching detector";
+        case "live_stream_control":
+          return "Updating live stream";
+        case "euxfel_live_dark":
+          if (payload?.operation === "toggle") return "Updating live dark";
+          if (payload?.operation === "clear") return "Clearing live dark";
+          return "Loading latest run dark";
         default:
           return "Loading EuXFEL frame";
       }
     };
     registerEuxfelExecutor(async (action, payload) => {
+      const isSilentDark =
+        action === "euxfel_live_dark" && payload.silent === true;
       const invoke = bridge.current;
       if (!invoke) {
         const msg = "Web transport is not connected.";
-        if (action !== "euxfel_poll_latest") setError(msg);
+        if (action !== "euxfel_poll_latest" && !isSilentDark) setError(msg);
         return { ok: false, error: msg };
       }
-      const trackLoading = action !== "euxfel_poll_latest";
+      const trackLoading = action !== "euxfel_poll_latest" && !isSilentDark;
+      const cleanPayload = isSilentDark
+        ? Object.fromEntries(
+            Object.entries(payload).filter(([k]) => k !== "silent"),
+          )
+        : payload;
       const deferrableEuxfel =
         action === "euxfel_open_run" ||
         action === "euxfel_step_run" ||
@@ -1136,15 +1169,15 @@ export default function App() {
         action === "euxfel_open_latest" ||
         action === "select_image_source";
       const effectivePayload =
-        deferrableEuxfel && payload.defer_integration === undefined
-          ? { ...payload, defer_integration: true }
-          : payload;
+        deferrableEuxfel && cleanPayload.defer_integration === undefined
+          ? { ...cleanPayload, defer_integration: true }
+          : cleanPayload;
       const mySeq = trackLoading ? ++euxfelActionSeq : euxfelActionSeq;
       if (trackLoading) {
         setError(null);
         euxfelBusyCount += 1;
         setActiveCommand("euxfel_load");
-        setBusy(euxfelBusyLabel(action));
+        setBusy(euxfelBusyLabel(action, cleanPayload));
       }
       try {
         let raw: Record<string, unknown> | undefined;
@@ -1156,14 +1189,14 @@ export default function App() {
             ) => Promise<Record<string, unknown>>
           )(action, effectivePayload)) as Record<string, unknown> | undefined;
         } catch (err) {
-          if (mySeq !== euxfelActionSeq) {
+          if (!isSilentDark && mySeq !== euxfelActionSeq) {
             return { ok: true, unchanged: true };
           }
           const msg = err instanceof Error ? err.message : String(err);
           if (trackLoading) setError(msg);
           return { ok: false, error: msg };
         }
-        if (mySeq !== euxfelActionSeq) {
+        if (!isSilentDark && mySeq !== euxfelActionSeq) {
           return { ok: true, unchanged: true };
         }
         if (!raw || raw.ok === false) {
@@ -1217,14 +1250,14 @@ export default function App() {
             );
           } catch (err) {
             const msg = err instanceof Error ? err.message : String(err);
-            setError(msg);
+            if (trackLoading) setError(msg);
             return { ok: false, error: msg };
           }
         }
         // Re-check sequence, revision, and configuration after awaiting
         // prepareDetectorImage so a superseded load or concurrent configuration
         // switch is never overwritten by a stale EuXFEL reply.
-        if (mySeq !== euxfelActionSeq) {
+        if (!isSilentDark && mySeq !== euxfelActionSeq) {
           return { ok: true, unchanged: true };
         }
         const latestCurRev = currentState.current?.revision;
@@ -1280,7 +1313,11 @@ export default function App() {
             setBusy((cur) =>
               cur.startsWith("Loading EuXFEL") ||
               cur === "Updating EuXFEL view" ||
-              cur === "Switching detector"
+              cur === "Switching detector" ||
+              cur === "Updating live stream" ||
+              cur === "Loading latest run dark" ||
+              cur === "Updating live dark" ||
+              cur === "Clearing live dark"
                 ? ""
                 : cur,
             );
@@ -4328,6 +4365,7 @@ export default function App() {
                           onControlsCollapsedChange={
                             setIntegrationControlsCollapsed
                           }
+                          showLiveStreamControls={showLiveStreamControls}
                           overlayReveal={overlayReveal}
                           fileStep={imageFileStep}
                           setFileStep={setImageFileStep}
@@ -4663,6 +4701,8 @@ export default function App() {
               onPatternZoom={setPatternZoom}
               showConfigurationControls={showConfigurationControls}
               onShowConfigurationControls={changeConfigurationControls}
+              showLiveStreamControls={showLiveStreamControls}
+              onShowLiveStreamControls={setShowLiveStreamControls}
               onClose={closeSettings}
               returnLabel={
                 {

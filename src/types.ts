@@ -145,6 +145,17 @@ export interface DistortionPreview {
   grid: Array<[number, number, number, number, number]>;
 }
 
+export interface LiveStreamDarkInfo {
+  enabled: boolean;
+  label: string;
+  shape: [number, number];
+  run: number | null;
+  proposal: number | null;
+  usedFrames: number;
+  basis: string;
+  source: string | null;
+}
+
 export interface LiveStreamState {
   active: boolean;
   connected: boolean;
@@ -157,6 +168,7 @@ export interface LiveStreamState {
     | string;
   paused: boolean;
   endpoint: string;
+  endpoints?: string[];
   protocol: "karabo_bridge" | "metro" | string;
   socketType: "REQ" | "SUB" | "PULL" | string;
   topic: string;
@@ -175,6 +187,8 @@ export interface LiveStreamState {
   sources: string[];
   selectedSource: string | null;
   configSources: Record<string, string>;
+  configDarks?: Record<string, LiveStreamDarkInfo>;
+  primaryConfig?: number | null;
   error: string | null;
 }
 
@@ -234,6 +248,9 @@ export interface State {
     autoMatch?: boolean;
     matchMethod?: "median_ratio" | "huber" | "integral" | "weighted_lsq";
     matchReference?: number;
+    activeGroup?: number | null;
+    activeIndices?: number[];
+    excluded?: boolean;
     lastMatch?: {
       method: "median_ratio" | "huber" | "integral" | "weighted_lsq";
       methodLabel: string;
@@ -254,6 +271,8 @@ export interface State {
       imageName: string;
       calibrated: boolean;
       factor: number;
+      combineGroup?: number | null;
+      inActiveGroup?: boolean;
     }[];
     backends: Record<string, string>;
   };

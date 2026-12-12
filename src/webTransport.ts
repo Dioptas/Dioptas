@@ -3,6 +3,8 @@
  * (standalone browser or JupyterLab via `jupyter-server-proxy`).
  */
 
+import { sameLiveStreamState } from "./responseSnapshot.ts";
+
 export class ServerConnectionError extends Error {
   readonly reason: "unreachable" | "disconnected";
   constructor(reason: "unreachable" | "disconnected", message: string) {
@@ -157,9 +159,7 @@ export interface EuxfelOpenRequest {
 }
 
 export type WebChooserResult =
-  | string[]
-  | { euxfelRun: EuxfelOpenRequest }
-  | null;
+  string[] | { euxfelRun: EuxfelOpenRequest } | null;
 
 export interface WebFileFilter {
   label: string;
@@ -196,6 +196,77 @@ export function isWebHost(): boolean {
 
 export function isEuxfelEnabled(): boolean {
   return Boolean(webBootstrap()?.euxfel);
+}
+
+export interface RememberedEuxfelRun {
+  proposal: number | null;
+  run: number | null;
+  data: string;
+  label: string;
+  selectedSource: string | null;
+  autoDark?: {
+    enabled: boolean;
+    frames: number;
+  } | null;
+}
+
+export interface LiveViewContext {
+  configIndex: number;
+  configContext: number;
+  projectKey: string;
+  isLiveImage: boolean;
+  liveStream: import("./types").LiveStreamState | null;
+  rememberedRuns: Record<string, RememberedEuxfelRun>;
+}
+
+type LiveViewListener = (ctx: LiveViewContext) => void;
+const liveViewListeners = new Set<LiveViewListener>();
+let currentLiveViewContext: LiveViewContext = {
+  configIndex: 0,
+  configContext: 0,
+  projectKey: "",
+  isLiveImage: false,
+  liveStream: null,
+  rememberedRuns: {},
+};
+
+export function getLiveViewContext(): LiveViewContext {
+  return currentLiveViewContext;
+}
+
+export function subscribeLiveViewContext(
+  listener: LiveViewListener,
+): () => void {
+  liveViewListeners.add(listener);
+  listener(currentLiveViewContext);
+  return () => {
+    liveViewListeners.delete(listener);
+  };
+}
+
+function publishLiveViewContext(next: LiveViewContext) {
+  if (
+    next.configIndex === currentLiveViewContext.configIndex &&
+    next.configContext === currentLiveViewContext.configContext &&
+    next.projectKey === currentLiveViewContext.projectKey &&
+    next.isLiveImage === currentLiveViewContext.isLiveImage &&
+    sameLiveStreamState(
+      next.liveStream ?? undefined,
+      currentLiveViewContext.liveStream ?? undefined,
+    ) &&
+    JSON.stringify(next.rememberedRuns) ===
+      JSON.stringify(currentLiveViewContext.rememberedRuns)
+  ) {
+    return;
+  }
+  currentLiveViewContext = next;
+  for (const listener of liveViewListeners) {
+    try {
+      listener(next);
+    } catch {
+      /* ignore listener errors */
+    }
+  }
 }
 
 type EuxfelListener = (state: EuxfelRunState | null) => void;
@@ -236,10 +307,7 @@ function publishEuxfelState(next: EuxfelRunState | null) {
   ) {
     let preserved = currentEuxfelState.siblingRuns!;
     const activeRun = effective.run;
-    if (
-      activeRun != null &&
-      !preserved.some((r) => r.run === activeRun)
-    ) {
+    if (activeRun != null && !preserved.some((r) => r.run === activeRun)) {
       preserved = [
         ...preserved,
         {
@@ -262,7 +330,9 @@ export type EuxfelActionName =
   | "euxfel_poll_latest"
   | "euxfel_clear_cache"
   | "select_image_source"
-  | "open_image";
+  | "open_image"
+  | "live_stream_control"
+  | "euxfel_live_dark";
 
 export interface EuxfelActionResult {
   ok: boolean;
@@ -279,7 +349,9 @@ type EuxfelExecutor = (
 
 let skipRawImageProvider: () => boolean = () => false;
 
-export function setSkipRawImageProvider(provider: (() => boolean) | null): void {
+export function setSkipRawImageProvider(
+  provider: (() => boolean) | null,
+): void {
   skipRawImageProvider = provider ?? (() => false);
 }
 
@@ -639,7 +711,8 @@ function registerProgressiveBuffer(
   recordProgressiveVersion(id, version);
   while (
     progressiveBuffers.size > PROGRESSIVE_MAX_ENTRIES ||
-    (progressiveTotalBytes > PROGRESSIVE_MAX_BYTES && progressiveBuffers.size > 1)
+    (progressiveTotalBytes > PROGRESSIVE_MAX_BYTES &&
+      progressiveBuffers.size > 1)
   ) {
     const oldest = progressiveBuffers.keys().next().value;
     if (oldest === undefined) break;
@@ -786,8 +859,7 @@ export function upscaleBlockMeanPreview(
       if (Number.isFinite(v00 + v01 + v10 + v11)) {
         const wx = wxArr[c];
         const invWx = 1 - wx;
-        val =
-          (v00 * invWx + v01 * wx) * invWy + (v10 * invWx + v11 * wx) * wy;
+        val = (v00 * invWx + v01 * wx) * invWy + (v10 * invWx + v11 * wx) * wy;
       } else {
         val = previewF32[nearestPRow + Math.min(maxX, c >> 1)];
       }
@@ -844,12 +916,7 @@ function expandBf16Packet(packet: ArrayBuffer): ArrayBuffer {
 
   const newBuffers = buffers.map((b) => {
     if (b.wireEncoding === "bf16-p2m") {
-      const {
-        wireEncoding: _dropped,
-        width: _w,
-        height: _h,
-        ...rest
-      } = b;
+      const { wireEncoding: _dropped, width: _w, height: _h, ...rest } = b;
       return {
         ...rest,
         length: Number(b.width ?? 0) * Number(b.height ?? 0) * 4,
@@ -957,9 +1024,7 @@ async function decodeWireBody(
   return expandBf16Packet(decoded);
 }
 
-type ChooserHandler = (
-  request: WebChooserRequest,
-) => Promise<WebChooserResult>;
+type ChooserHandler = (request: WebChooserRequest) => Promise<WebChooserResult>;
 
 let chooserHandler: ChooserHandler | null = null;
 
@@ -1336,6 +1401,41 @@ export class WebSocketTransport {
         cachedProducts,
       );
       const result = inspectHeaderResult(packet);
+      if (result) {
+        const nextRemembered =
+          result.euxfelRemembered && typeof result.euxfelRemembered === "object"
+            ? (result.euxfelRemembered as Record<string, RememberedEuxfelRun>)
+            : currentLiveViewContext.rememberedRuns;
+        const nextState = result.state as Record<string, unknown> | undefined;
+        if (nextState && typeof nextState === "object") {
+          publishLiveViewContext({
+            configIndex: Number(nextState.configurationIndex ?? 0),
+            configContext: Number(nextState.configurationContext ?? 0),
+            projectKey: String(
+              nextState.projectPath ?? nextState.projectName ?? "",
+            ),
+            isLiveImage:
+              typeof nextState.imagePath === "string" &&
+              nextState.imagePath.startsWith("zmq://"),
+            liveStream:
+              (nextState.liveStream as
+                import("./types").LiveStreamState | undefined) ??
+              currentLiveViewContext.liveStream,
+            rememberedRuns: nextRemembered,
+          });
+        } else if (result.liveStream && typeof result.liveStream === "object") {
+          publishLiveViewContext({
+            ...currentLiveViewContext,
+            liveStream: result.liveStream as import("./types").LiveStreamState,
+            rememberedRuns: nextRemembered,
+          });
+        } else if ("euxfelRemembered" in result) {
+          publishLiveViewContext({
+            ...currentLiveViewContext,
+            rememberedRuns: nextRemembered,
+          });
+        }
+      }
       if (result && "euxfel" in result) {
         publishEuxfelState((result.euxfel as EuxfelRunState | null) ?? null);
       }

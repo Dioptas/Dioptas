@@ -2096,6 +2096,7 @@ class EuxfelSession:
         self._temp_files: list[Path] = []
         self.active_config: int = 0
         self.config_states: dict[int, dict[str, Any]] = {}
+        self._suspended_configs: set[int] = set()
 
         self.run_obj: Any = None
         self.run_dir: Path | None = None
@@ -2324,7 +2325,7 @@ class EuxfelSession:
 
     def _any_companion_needs_proc(self) -> bool:
         for idx, cfg in self.config_states.items():
-            if idx == self.active_config:
+            if idx == self.active_config or idx in self._suspended_configs:
                 continue
             if cfg.get("locked_calibrated"):
                 return True
@@ -2335,7 +2336,9 @@ class EuxfelSession:
 
     def _has_other_euxfel_configs(self) -> bool:
         return any(
-            idx != self.active_config and bool(cfg.get("selected_source"))
+            idx != self.active_config
+            and idx not in self._suspended_configs
+            and bool(cfg.get("selected_source"))
             for idx, cfg in self.config_states.items()
         )
 
@@ -2941,7 +2944,9 @@ class EuxfelSession:
     ) -> tuple[list[dict[str, Any]], list[str]]:
         self._save_active_config()
         other_indices = [
-            idx for idx in sorted(self.config_states.keys()) if idx != self.active_config
+            idx
+            for idx in sorted(self.config_states.keys())
+            if idx != self.active_config and idx not in self._suspended_configs
         ]
         if not other_indices or not self.run_obj:
             return [], []
@@ -3330,6 +3335,7 @@ class EuxfelSession:
             return {"ok": True, "activeConfig": self.active_config}
         if action == "clear_all":
             self.config_states.clear()
+            self._suspended_configs.clear()
             self._browse_run_cursor.clear()
             self.active_config = int(req.get("activeConfig", 0))
             self._clear_active_detector_fields()
@@ -5187,13 +5193,16 @@ class EuxfelSession:
             # detectors remain selectable via lazy upgrade placeholders.
             prefer_raw_fast = (
                 not disable_raw_fast
-                and not self._any_companion_needs_proc()
+                and (
+                    not req.get("_syncCompanions", True)
+                    or not self._any_companion_needs_proc()
+                )
                 and data_type == "all"
                 and effective_lock_early
                 and proc_run_dir is not None
                 and _count_h5_files_fast(proc_run_dir) > _PREFER_RAW_FAST_PROC_H5_THRESHOLD
                 and (
-                    requested_detector_early == "varex"
+                    (not requested_source_early and requested_detector_early == "varex")
                     or (
                         not requested_detector_early
                         and (
@@ -5775,30 +5784,30 @@ class EuxfelSession:
 
         chosen_source: str | None = None
         if requested_source and any(
-            s["dataset"] == requested_source
-            and (not requested_detector or s.get("detector") == requested_detector)
-            for s in real_active
+            s["dataset"] == requested_source for s in real_active
         ):
             chosen_source = str(requested_source)
         elif requested_detector:
             target_unit_hint = str(req.get("_targetUnit") or "").strip().upper()
+            source_hint = str(req.get("sourceHint") or "").strip()
             match = None
-            if target_unit_hint:
+            same_detector = [
+                s for s in real_active if s.get("detector") == requested_detector
+            ]
+            if source_hint and same_detector:
+                match = self._match_dark_source(same_detector, source_hint)
+            if match is None and target_unit_hint:
                 match = next(
                     (
                         s
-                        for s in real_active
-                        if s.get("detector") == requested_detector
-                        and target_unit_hint in s["source"].upper()
+                        for s in same_detector
+                        if target_unit_hint in s["source"].upper()
                         and s.get("calibrated")
                     ),
                     None,
                 )
-            if match is None:
-                match = next(
-                    (s for s in real_active if s.get("detector") == requested_detector),
-                    None,
-                )
+            if match is None and same_detector:
+                match = same_detector[0]
             if match is None:
                 self._close_if_uncached(run_obj)
                 avail = ", ".join(s["label"] for s in active[:4])
@@ -6228,7 +6237,17 @@ class EuxfelSession:
         root = req.get("root")
         if root:
             self._root = str(root)
-        if op not in ("sync_config", "restore_session") and "activeConfig" in req and req["activeConfig"] is not None:
+        if "suspendedConfigs" in req and isinstance(req.get("suspendedConfigs"), list):
+            self._suspended_configs = {
+                int(i)
+                for i in req["suspendedConfigs"]
+                if isinstance(i, int) and not isinstance(i, bool)
+            }
+        if (
+            op not in ("sync_config", "restore_session", "get_latest_dark")
+            and "activeConfig" in req
+            and req["activeConfig"] is not None
+        ):
             req_cfg = int(req["activeConfig"])
             if req_cfg != self.active_config:
                 self._handle_sync_config({"action": "select", "index": req_cfg})
@@ -6554,6 +6573,8 @@ class EuxfelSession:
             return self._handle_prefetch_frame(req)
         if op == "prefetch_run":
             return self._handle_prefetch_run(req)
+        if op == "get_latest_dark":
+            return self._handle_get_latest_dark(req)
         return {"ok": False, "error": f"Unknown op: {op}"}
 
     def _handle_prefetch_frame(self, req: dict[str, Any]) -> dict[str, Any]:
@@ -6714,6 +6735,8 @@ class EuxfelSession:
         except Exception:
             prefetched = False
         finally:
+            if self.run_obj is not None and self.run_obj is not old_run:
+                self._close_if_uncached(self.run_obj)
             self._restore_state(snap)
             self._browse_run_cursor = saved_browse_cursor
             self.latest_seen_run = saved_latest_seen
@@ -6870,6 +6893,277 @@ class EuxfelSession:
                     "pendingError": err_msg,
                 }
         return reply
+
+    @staticmethod
+    def _match_dark_source(
+        sources: list[dict[str, Any]], hint_source: str
+    ) -> dict[str, Any] | None:
+        real_sources = [s for s in sources if not s.get("lazyProc")]
+        if not real_sources:
+            return None
+        det_kind = lambda s: s.get("detector") or s.get("kind")
+        hint = str(hint_source or "").strip()
+        if not hint:
+            return next((s for s in real_sources if det_kind(s) == "varex"), real_sources[0])
+        hint_dev = hint.split("::", 1)[0]
+        for s in real_sources:
+            if s.get("dataset") == hint or s.get("source") == hint_dev:
+                return s
+        hint_kind, _, hint_label = _classify_detector_source(hint_dev, "")
+        if hint_kind != "other":
+            for s in real_sources:
+                if det_kind(s) == hint_kind and s.get("label") == hint_label:
+                    return s
+            stop_tokens = {"HED", "EXP", "CAM", "DET", "DAQOUTPUT", "DATA", "IMAGE", "PIXELS", "ADC"}
+            hint_tokens = {
+                tok
+                for tok in re.findall(r"[A-Z0-9]+", hint_dev.upper())
+                if tok not in stop_tokens
+            }
+            unit_tokens = {tok for tok in hint_tokens if any(ch.isdigit() for ch in tok)}
+            has_unit_hint = bool(unit_tokens) or any(ch.isdigit() for ch in hint_label)
+            same_kind = [s for s in real_sources if det_kind(s) == hint_kind]
+            if same_kind:
+                if unit_tokens:
+                    exact_unit = [
+                        s
+                        for s in same_kind
+                        if unit_tokens
+                        <= {
+                            tok
+                            for tok in re.findall(
+                                r"[A-Z0-9]+",
+                                str(s.get("source") or s.get("dataset") or "").upper(),
+                            )
+                            if tok not in stop_tokens
+                        }
+                    ]
+                    if exact_unit:
+                        return exact_unit[0]
+                if has_unit_hint:
+                    return None
+                if hint_tokens:
+                    same_kind.sort(
+                        key=lambda s: len(
+                            hint_tokens
+                            & {
+                                tok
+                                for tok in re.findall(
+                                    r"[A-Z0-9]+",
+                                    str(s.get("source") or s.get("dataset") or "").upper(),
+                                )
+                                if tok not in stop_tokens
+                            }
+                        ),
+                        reverse=True,
+                    )
+                return same_kind[0]
+        return None
+
+    def _handle_get_latest_dark(self, req: dict[str, Any]) -> dict[str, Any]:
+        if extra_data is None:
+            return {
+                "ok": False,
+                "error": "EXtra-data is not installed in this Python environment.",
+            }
+        try:
+            active_cfg = int(req.get("activeConfig", self.active_config))
+        except (TypeError, ValueError):
+            active_cfg = self.active_config
+        cfg = self.config_states.get(active_cfg)
+
+        prop_val = req.get("proposal")
+        if prop_val is None and cfg is not None:
+            prop_val = cfg.get("proposal")
+        if prop_val is None:
+            prop_val = self.proposal
+        if prop_val is None:
+            for c in self.config_states.values():
+                if isinstance(c, dict) and c.get("proposal") is not None:
+                    prop_val = c.get("proposal")
+                    break
+        if prop_val is None:
+            return {
+                "ok": False,
+                "error": "Open an EuXFEL run first so Dioptas knows which proposal to read the latest dark from.",
+            }
+        prop_int = int(prop_val)
+        root = req.get("root") or self._root
+        prop_dir = (
+            self.proposal_dir
+            if self.proposal == prop_int and self.proposal_dir is not None
+            else _find_proposal_dir(prop_int)
+        )
+        if prop_dir is None or (root and not _validate_within_root(prop_dir, root)):
+            return _forbidden_reply() if root else {
+                "ok": False,
+                "error": f"Cannot locate proposal p{prop_int:06d} on GPFS.",
+            }
+
+        req_data = _validate_data_type(req.get("data"), default="all")
+        data_type = "all" if req_data == "proc" else req_data
+        runs = _list_proposal_runs(
+            prop_dir, data_type, scan_budget_s=0.0, min_guaranteed=1
+        )
+        if not runs:
+            return {
+                "ok": False,
+                "error": f"No EuXFEL runs found in proposal p{prop_int:06d}.",
+            }
+
+        hint_source = str(
+            req.get("source")
+            or (cfg.get("selected_source") if isinstance(cfg, dict) else "")
+            or ""
+        ).strip()
+        cfg_frames = (
+            cfg.get("auto_dark", {}).get("frames", 10)
+            if isinstance(cfg, dict) and isinstance(cfg.get("auto_dark"), dict)
+            else self.auto_dark.get("frames", 10)
+        )
+        n_dark = _clamp_int(req.get("frames", cfg_frames), 1, _MAX_DARK_FRAMES, 10)
+
+        candidates: list[dict[str, Any]] = []
+        exact_only = req.get("run") is not None and req.get("latest") is False
+        if exact_only:
+            req_run_int = int(req["run"])
+            exact = next((r for r in runs if int(r["run"]) == req_run_int), None)
+            if exact is None:
+                return {
+                    "ok": False,
+                    "error": f"Run r{req_run_int:04d} was not found in proposal p{prop_int:06d}.",
+                }
+            candidates.append(exact)
+        else:
+            for r in reversed(runs):
+                if r in candidates:
+                    continue
+                r_int = int(r["run"])
+                r_path = Path(r["path"])
+                is_ready = (
+                    bool(r.get("archived"))
+                    or _is_archived_path(r_path)
+                    or (self.proposal == prop_int and self.run_number == r_int)
+                    or all(
+                        _run_dir_ready(d, settle_seconds=2.0)
+                        for d in (
+                            self._run_dirs_for_cache(prop_dir, r_int, data_type)
+                            or [r_path]
+                        )
+                    )
+                )
+                if is_ready or len(runs) == 1:
+                    candidates.append(r)
+                if len(candidates) >= 10:
+                    break
+            if not candidates:
+                candidates = list(reversed(runs[-3:]))
+
+        snap = self._snapshot_state()
+        saved_browse_cursor = dict(self._browse_run_cursor)
+        saved_latest_seen = self.latest_seen_run
+        saved_latest_scope = self._latest_scope
+        saved_pending = dict(self._pending_snapshots)
+        saved_failed = dict(self._failed_runs)
+        saved_last_hit = self._last_cache_hit
+        cfg_pp = (
+            dict(cfg["pp_config"])
+            if isinstance(cfg, dict) and isinstance(cfg.get("pp_config"), dict)
+            else dict(self.pp_config)
+        )
+        old_run = self.run_obj
+        self._pin_run_obj(old_run)
+        try:
+            for cand in candidates:
+                cand_run = int(cand["run"])
+                prefer_fast_raw = bool(
+                    hint_source and "VAREX" in hint_source.upper() and data_type == "all"
+                )
+                first_data = "raw" if prefer_fast_raw else data_type
+                reply = self.open_run(
+                    {
+                        "proposal": prop_int,
+                        "run": cand_run,
+                        "data": first_data,
+                        "root": root,
+                        "source": hint_source or None,
+                        "detectorLock": False,
+                        "pulsePicker": dict(cfg_pp),
+                        "autoDark": {"enabled": False, "frames": n_dark},
+                        "pulseMode": "step",
+                        "averageRun": False,
+                        "frame": 0,
+                        "_syncCompanions": False,
+                        "_noWriteNpy": True,
+                    }
+                )
+                src_meta = (
+                    self._match_dark_source(self.sources, hint_source)
+                    if reply.get("ok")
+                    else None
+                )
+                if (not reply.get("ok") or src_meta is None) and first_data != data_type:
+                    reply = self.open_run(
+                        {
+                            "proposal": prop_int,
+                            "run": cand_run,
+                            "data": data_type,
+                            "root": root,
+                            "source": hint_source or None,
+                            "detectorLock": False,
+                            "pulsePicker": dict(cfg_pp),
+                            "autoDark": {"enabled": False, "frames": n_dark},
+                            "pulseMode": "step",
+                            "averageRun": False,
+                            "frame": 0,
+                            "_syncCompanions": False,
+                            "_noWriteNpy": True,
+                            "_disableRawFast": True,
+                        }
+                    )
+                    src_meta = (
+                        self._match_dark_source(self.sources, hint_source)
+                        if reply.get("ok")
+                        else None
+                    )
+                if not reply.get("ok") or src_meta is None:
+                    continue
+                self.selected_source = src_meta["dataset"]
+                self.auto_dark = {"enabled": True, "frames": n_dark}
+                dark_res = self._get_dark_frame(src_meta)
+                if dark_res is None:
+                    continue
+                dark2d, used, basis = dark_res
+                data_path = self._write_frame_npy(dark2d)
+                return {
+                    "ok": True,
+                    "dataPath": data_path,
+                    "proposal": prop_int,
+                    "run": cand_run,
+                    "data": data_type,
+                    "source": src_meta["dataset"],
+                    "label": f"r{cand_run:04d}",
+                    "shape": [int(dark2d.shape[0]), int(dark2d.shape[1])],
+                    "usedFrames": int(used),
+                    "basis": str(basis),
+                }
+        finally:
+            if self.run_obj is not None and self.run_obj is not old_run:
+                self._close_if_uncached(self.run_obj)
+            self._restore_state(snap)
+            self._browse_run_cursor = saved_browse_cursor
+            self.latest_seen_run = saved_latest_seen
+            self._latest_scope = saved_latest_scope
+            self._pending_snapshots = saved_pending
+            self._failed_runs = saved_failed
+            self._last_cache_hit = saved_last_hit
+            self._unpin_run_obj(old_run)
+
+        target_desc = hint_source or "requested detector"
+        return {
+            "ok": False,
+            "error": f"No pre-shot dark frames found for {target_desc} in recent runs of p{prop_int:06d}.",
+        }
 
 
 def main() -> None:

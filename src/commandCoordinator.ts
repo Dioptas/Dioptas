@@ -79,6 +79,8 @@ export function commandPolicy({
       "step_frame",
       "select_source",
       "set_config_source",
+      "set_live_dark",
+      "capture_live_dark",
     ].includes(String(args.operation ?? ""));
   const quiet =
     displayOnly ||

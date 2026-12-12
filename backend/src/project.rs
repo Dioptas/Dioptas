@@ -402,12 +402,20 @@ impl Session {
                             target.source_index = None;
                             target.document = Arc::new(json!({}));
                         }
+                        let prev_group = self.combine_group_of(self.project.selected);
                         target.label =
                             format!("Configuration {}", self.project.configurations.len() + 1);
                         target.id = next_id();
+                        let new_idx = self.project.configurations.len();
                         self.project.configurations.push(Some(Rc::new(target)));
+                        let assigned_group = if args["operation"] == "duplicate" {
+                            prev_group
+                        } else {
+                            Some(1)
+                        };
+                        self.on_combination_config_added(new_idx, assigned_group);
                         self.combination.last_match = None;
-                        self.select_configuration(self.project.configurations.len() - 1)?;
+                        self.select_configuration(new_idx)?;
                     }
                     "remove" => {
                         if self.project.configurations.len() > 1 {
@@ -423,17 +431,13 @@ impl Session {
                                 self.project.selected -= 1;
                             }
                             self.live_stream.on_configuration_removed(index);
+                            self.on_combination_config_removed(index);
                             #[cfg(feature = "dioptrin")]
                             {
                                 self.pending_distortion = None;
                             }
                             self.combination.last_match = None;
                             self.combination.last_match_error = None;
-                            if self.combination.match_reference == index {
-                                self.combination.match_reference = 0;
-                            } else if self.combination.match_reference > index {
-                                self.combination.match_reference -= 1;
-                            }
                             self.combination.match_reference = self
                                 .combination
                                 .match_reference
@@ -561,6 +565,20 @@ impl Session {
         candidate.combination.patterns = desktop["combination"]["patterns"]
             .as_bool()
             .unwrap_or(false);
+        if let Some(arr) = desktop["combination"]["groups"].as_array() {
+            for (idx, val) in arr.iter().take(docs.len()).enumerate() {
+                let grp = match val {
+                    Value::Null => Some(None),
+                    v => v
+                        .as_u64()
+                        .filter(|&g| (1..=4).contains(&g))
+                        .map(|g| Some(g as u8)),
+                };
+                if let Some(grp) = grp {
+                    candidate.combination.groups.insert(idx, grp);
+                }
+            }
+        }
         if candidate.extend_phase_reflections_for_range() {
             candidate.rebuild_pattern()?;
         }
@@ -584,6 +602,7 @@ impl Session {
             .as_str()
             .filter(|unit| ["2th_deg", "q_A^-1"].contains(unit))
             .map(str::to_owned);
+        candidate.combination.active_indices = candidate.active_combination_indices();
         candidate.revision = self.revision;
         self.control.check()?;
         if source_identity != crate::image::FileIdentity::read(&path)? {

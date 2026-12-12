@@ -1,5 +1,7 @@
 .live-stream-dialog {
   width: min(520px, calc(100vw - 32px));
+  max-height: calc(100vh - 32px);
+  overflow-y: auto;
 }
 
 .live-stream-form {
@@ -23,6 +25,13 @@
   grid-template-columns: minmax(0, 1fr) auto;
   gap: 6px;
   align-items: center;
+}
+
+.live-stream-add-endpoint {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: var(--text-small);
 }
 
 .live-stream-grid-2 {
@@ -55,6 +64,18 @@
   grid-template-columns: minmax(0, 140px) minmax(0, 1fr);
   align-items: center;
   gap: 8px;
+}
+
+.live-stream-field select,
+.live-stream-field input,
+.live-stream-config-row select {
+  width: 100%;
+  min-width: 0;
+}
+
+.live-stream-endpoint-row select {
+  width: auto;
+  max-width: 120px;
 }
 
 .live-stream-config-label {

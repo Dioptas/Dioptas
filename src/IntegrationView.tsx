@@ -58,6 +58,7 @@ export function IntegrationView({
   onOriginalPatternColorChange,
   fileStep,
   setFileStep,
+  showLiveStreamControls = false,
 }: {
   state: State | null;
   correctionPreviewKind:
@@ -87,6 +88,7 @@ export function IntegrationView({
   onOriginalPatternColorChange: (color: string) => void;
   fileStep: number;
   setFileStep: (step: number) => void;
+  showLiveStreamControls?: boolean;
 }) {
   const source = state?.integration;
   const [tab, setTab] = useState(retainedTab);
@@ -243,6 +245,7 @@ export function IntegrationView({
                 action={action}
                 frameStep={frameStep}
                 setFrameStep={setFrameStep}
+                showLiveStreamControls={showLiveStreamControls}
               />
             )}
             {name === "Pattern" && (
