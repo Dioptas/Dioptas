@@ -487,6 +487,11 @@
           "optional": true,
           "validate": false
         },
+        "skip_raw_image": {
+          "type": "boolean",
+          "optional": true,
+          "validate": false
+        },
         "requested_products": {
           "type": "RequestedProducts",
           "optional": true

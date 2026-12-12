@@ -121,10 +121,10 @@ impl Session {
             *self.inspection_contour.borrow_mut() = None;
             *self.inspection_field.borrow_mut() = None;
         }
-        *self.detector_mask.borrow_mut() = None;
+        self.detector_mask.borrow_mut().clear();
         #[cfg(feature = "dioptrin")]
         {
-            *self.native_geometry_cache.borrow_mut() = None;
+            self.native_geometry_cache.borrow_mut().clear();
             *self.ring_cache.borrow_mut() = None;
             self.pending_distortion = None;
         }
@@ -187,14 +187,14 @@ impl Session {
             *self.inspection_contour.borrow_mut() = None;
             *self.inspection_field.borrow_mut() = None;
         }
-        *self.detector_mask.borrow_mut() = None;
+        self.detector_mask.borrow_mut().clear();
         self.files.stop_autoprocess();
         #[cfg(feature = "dioptrin")]
         {
             self.engine = Default::default();
             self.prepared = None;
             self.sigma = None;
-            *self.native_geometry_cache.borrow_mut() = None;
+            self.native_geometry_cache.borrow_mut().clear();
             *self.ring_cache.borrow_mut() = None;
         }
         Ok(())

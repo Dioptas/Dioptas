@@ -68,6 +68,7 @@ impl Session {
         // disarmed. Restoring a checkpoint must not replay old acquisitions.
         self.control.check()?;
         std::mem::swap(&mut self.project, &mut candidate.project);
+        std::mem::swap(&mut self.combination, &mut candidate.combination);
         self.restore_checkpoint(candidate.checkpoint());
         #[cfg(feature = "dioptrin")]
         {

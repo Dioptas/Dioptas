@@ -1068,13 +1068,13 @@ impl Session {
                 .into());
         }
 
-        let (key, states) = self.collect_combination_inputs("q_A^-1", false)?;
+        let (key, states) = self.collect_combination_inputs("q_A^-1", false, true)?;
         let masks: Vec<&[u8]> = states.iter().map(|s| s.mask.as_slice()).collect();
         let mut wavelengths = Vec::with_capacity(states.len());
         for state in &states {
             let w = validate_wavelength(
-                state.checkpoint.settings.geometry.wavelength,
-                state.checkpoint.settings.calibrated,
+                state.settings.geometry.wavelength,
+                state.settings.calibrated,
                 CALIBRATION_REQUIRED_ERROR,
             )?;
             wavelengths.push(w);
@@ -1098,21 +1098,16 @@ impl Session {
         for state in &states {
             self.control.check()?;
             let image = state
-                .checkpoint
                 .image
                 .as_ref()
                 .ok_or("Load all detector images first.")?;
             sub_images.push((state.sub_values.clone(), state.shape, empty_var.clone()));
 
-            if state
-                .checkpoint
-                .processing
-                .has_background(image.source_shape)
-            {
-                let snapshot = state.checkpoint.processing.series_snapshot(
+            if state.processing.has_background(image.source_shape) {
+                let snapshot = state.processing.series_snapshot(
                     image,
-                    &state.checkpoint.settings.geometry,
-                    state.checkpoint.settings.polarization,
+                    &state.settings.geometry,
+                    state.settings.polarization,
                     state.proc_mask.as_deref().map(Vec::as_slice),
                     &self.control,
                 )?;
@@ -1123,13 +1118,12 @@ impl Session {
                 unsub_images.push((Arc::new(unsub), state.shape, empty_var.clone()));
 
                 let bg_name = state
-                    .checkpoint
                     .processing
                     .project_background()
                     .map(|(p, _, _, _)| display_file_name(p))
                     .unwrap_or_else(|| "Background".into());
-                let bg_scale = state.checkpoint.processing.scale;
-                let bg_offset = state.checkpoint.processing.offset;
+                let bg_scale = state.processing.scale;
+                let bg_offset = state.processing.offset;
                 bkg_entries.push((bg_name, bg_scale, bg_offset));
 
                 if include_background {
@@ -1247,7 +1241,7 @@ impl Session {
         let (_, _, frame_index) = self.glassure_image_metadata(image);
         let detector_paths: Vec<&Path> = states
             .iter()
-            .filter_map(|s| s.checkpoint.image.as_ref())
+            .filter_map(|s| s.image.as_ref())
             .map(|img| img.path.as_path())
             .collect();
         let name = if detector_paths.len() == states.len() {

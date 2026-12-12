@@ -288,6 +288,7 @@ export default function App() {
   const [showImagePhases, setShowImagePhases] = useState(false);
   const [phaseGuides, setPhaseGuides] = useState<RingOverlay[]>([]);
   const phaseGuideRevision = useRef<number | null>(null);
+  const phaseGuideKey = useRef<string | null>(null);
   const [calibrationStep, setCalibrationStep] = useState(0);
   const [wavelengthHint, setWavelengthHint] = useState<NonNullable<
     import("./types").Response["wavelengthHint"]
@@ -713,6 +714,7 @@ export default function App() {
   const hoverLatest = useRef<{ x: number; y: number } | null>(null);
   const hoverLastSent = useRef(0);
   const hoverRequest = useRef(false);
+  const sampleHoverRef = useRef<(() => void) | null>(null);
   const canDeferIntegration = useRef(false);
   const apply = useCallback(
     (result: Response, resetImageView = true, retainClick = false) =>
@@ -745,14 +747,20 @@ export default function App() {
               !correctedImageRef.current,
             levels: setLimits,
             resetView: () => setResetKey((k) => k + 1),
-            invalidateHover: (clearTimer) => {
+            invalidateHover: (clearTimer, keepReadout = false) => {
               ++hoverSequence.current;
-              hoverLatest.current = null;
+              if (!keepReadout) {
+                hoverLatest.current = null;
+              }
               if (clearTimer) {
                 if (hoverTimer.current) clearTimeout(hoverTimer.current);
                 hoverTimer.current = null;
               }
-              setPixel(null);
+              if (!keepReadout) {
+                setPixel(null);
+              } else if (hoverLatest.current) {
+                sampleHoverRef.current?.();
+              }
             },
           },
           cake: {
@@ -1150,13 +1158,17 @@ export default function App() {
     registerEuxfelExecutor(async (action, payload) => {
       const isSilentDark =
         action === "euxfel_live_dark" && payload.silent === true;
+      const isQuietLiveControl =
+        action === "live_stream_control" &&
+        (payload.operation === "pause" || payload.operation === "resume");
       const invoke = bridge.current;
       if (!invoke) {
         const msg = "Web transport is not connected.";
         if (action !== "euxfel_poll_latest" && !isSilentDark) setError(msg);
         return { ok: false, error: msg };
       }
-      const trackLoading = action !== "euxfel_poll_latest" && !isSilentDark;
+      const trackLoading =
+        action !== "euxfel_poll_latest" && !isSilentDark && !isQuietLiveControl;
       const cleanPayload = isSilentDark
         ? Object.fromEntries(
             Object.entries(payload).filter(([k]) => k !== "silent"),
@@ -1189,14 +1201,18 @@ export default function App() {
             ) => Promise<Record<string, unknown>>
           )(action, effectivePayload)) as Record<string, unknown> | undefined;
         } catch (err) {
-          if (!isSilentDark && mySeq !== euxfelActionSeq) {
+          if (
+            !isSilentDark &&
+            !isQuietLiveControl &&
+            mySeq !== euxfelActionSeq
+          ) {
             return { ok: true, unchanged: true };
           }
           const msg = err instanceof Error ? err.message : String(err);
           if (trackLoading) setError(msg);
           return { ok: false, error: msg };
         }
-        if (!isSilentDark && mySeq !== euxfelActionSeq) {
+        if (!isSilentDark && !isQuietLiveControl && mySeq !== euxfelActionSeq) {
           return { ok: true, unchanged: true };
         }
         if (!raw || raw.ok === false) {
@@ -1257,7 +1273,7 @@ export default function App() {
         // Re-check sequence, revision, and configuration after awaiting
         // prepareDetectorImage so a superseded load or concurrent configuration
         // switch is never overwritten by a stale EuXFEL reply.
-        if (!isSilentDark && mySeq !== euxfelActionSeq) {
+        if (!isSilentDark && !isQuietLiveControl && mySeq !== euxfelActionSeq) {
           return { ok: true, unchanged: true };
         }
         const latestCurRev = currentState.current?.revision;
@@ -1303,7 +1319,12 @@ export default function App() {
               .join(" · "),
           );
         }
-        apply(prepared, isFileOpen || sizeChanged, false);
+        const retainClick =
+          action === "live_stream_control" &&
+          cleanPayload.operation !== "select_source" &&
+          !isFileOpen &&
+          !sizeChanged;
+        apply(prepared, isFileOpen || sizeChanged, retainClick);
         return { ok: true };
       } finally {
         if (trackLoading) {
@@ -1405,10 +1426,27 @@ export default function App() {
   useEffect(() => {
     if (mode !== "integration" || !liveConnected) return;
     const intervalMs = livePaused ? 500 : 200;
-    const timer = setInterval(() => {
-      if (!settingsOpen) void run("live_stream_poll", {}, "");
+    let cancelled = false;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    const tick = async () => {
+      const started = performance.now();
+      if (!settingsOpen) {
+        await run("live_stream_poll", {}, "");
+      }
+      if (cancelled) return;
+      const elapsed = performance.now() - started;
+      const delay = Math.max(50, intervalMs - elapsed);
+      timer = setTimeout(() => {
+        void tick();
+      }, delay);
+    };
+    timer = setTimeout(() => {
+      void tick();
     }, intervalMs);
-    return () => clearInterval(timer);
+    return () => {
+      cancelled = true;
+      if (timer) clearTimeout(timer);
+    };
   }, [mode, liveConnected, livePaused, settingsOpen, run]);
   useEffect(() => {
     if (
@@ -1878,6 +1916,7 @@ export default function App() {
       Math.max(0, 100 - (performance.now() - hoverLastSent.current)),
     );
   }, []);
+  sampleHoverRef.current = sampleHover;
   const onHover = useCallback(
     (point: { x: number; y: number } | null) => {
       hoverLatest.current = point;
@@ -2381,28 +2420,58 @@ export default function App() {
   const backgroundRange = inspectedBackground
     ? (liveBackground.settings.range ?? backgroundBounds)
     : undefined;
+  const nextPhaseGuideKey = state
+    ? JSON.stringify([
+        state.configurationContext ?? state.configurationIndex,
+        state.calibrated,
+        state.hasImage,
+        state.shape,
+        state.geometry,
+        state.unit,
+        state.calibration?.detector,
+        state.calibration?.pixelX,
+        state.calibration?.pixelY,
+        state.calibration?.detectorFile,
+        state.calibration?.distortionFile,
+        state.calibration?.detectorOrientation,
+        state.calibration?.transformations,
+        state.integration.phaseColdPressure,
+        state.integration.phaseDacThermalPressureFactor,
+        state.integration.phases,
+        state.combination?.patterns,
+        pattern?.phaseLines?.map((l) => [
+          l.phaseIndex ?? -1,
+          l.x,
+          l.name,
+          l.color,
+          l.hkl,
+        ]),
+      ])
+    : null;
   useEffect(() => {
     if (!showImagePhases) {
       phaseGuideRevision.current = null;
+      phaseGuideKey.current = null;
       return;
     }
     if (
       mode === "integration" &&
       ready &&
       state &&
-      phaseGuideRevision.current !== state.revision
+      phaseGuideKey.current !== nextPhaseGuideKey
     ) {
+      const targetKey = nextPhaseGuideKey;
+      phaseGuideKey.current = targetKey;
       phaseGuideRevision.current = state.revision;
-      const revision = state.revision;
       void run(
         "integration_phase_guides",
         state.supportsBinaryPhaseGuides ? { binary: true } : {},
         "",
         undefined,
-        () => phaseGuideRevision.current === revision,
+        () => phaseGuideKey.current === targetKey,
       );
     }
-  }, [mode, showImagePhases, state?.revision, ready]);
+  }, [mode, showImagePhases, nextPhaseGuideKey, ready, run]);
   const canIntegrate = !!state?.hasImage && !!state?.calibrated;
   const calibrationPreview =
     mode === "calibration" && busy ? progress?.calibration : undefined;
@@ -3248,6 +3317,7 @@ export default function App() {
                           >
                             <RasterView
                               exportRef={detectorExport}
+                              layoutKey={`${mode}:${calibrationStep}:${integrationDisplay}:${batchDockVisible ? 1 : 0}:${showCakeProfile ? 1 : 0}:${profileVisible ? 1 : 0}:${multipleImages ? 1 : 0}:${settingsOpen ? 1 : 0}:${validationPatternShare}:${correctionPreview.map ? 1 : 0}`}
                               raster={
                                 mode === "integration" &&
                                 !correctedImage &&
@@ -3429,6 +3499,7 @@ export default function App() {
                             >
                               <RasterView
                                 exportRef={cakeExport}
+                                layoutKey={`${mode}:${calibrationStep}:${integrationDisplay}:${batchDockVisible ? 1 : 0}:${showCakeProfile ? 1 : 0}:${profileVisible ? 1 : 0}:${multipleImages ? 1 : 0}:${settingsOpen ? 1 : 0}:${validationPatternShare}`}
                                 viewport={cakeNavigation.viewport}
                                 raster={displayedCake ?? cake}
                                 radialAxis={cakeRadialAxis}
@@ -3494,11 +3565,18 @@ export default function App() {
                                     displayedCake ?? cake,
                                     point,
                                   );
-                                  void run("validation_position", {
-                                    source: "cake",
-                                    unit: cake.unit,
-                                    ...coords,
-                                  });
+                                  void run(
+                                    "validation_position",
+                                    {
+                                      source: "cake",
+                                      unit: cake.unit,
+                                      ...coords,
+                                    },
+                                    "",
+                                    undefined,
+                                    undefined,
+                                    true,
+                                  );
                                 }}
                                 zoomMode={cakeZoom}
                                 onZoomMode={setCakeZoom}

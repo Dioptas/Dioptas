@@ -1400,38 +1400,158 @@ pub(crate) fn parse_euxfel_display_path(path: &str) -> Option<(u64, u64, String,
     Some((proposal, run, data, is_avg))
 }
 
-fn inject_result_field(packet: &[u8], key: &str, value: Value) -> Result<Vec<u8>, String> {
+fn json_references_buffer_id(value: &Value, target_id: &str) -> bool {
+    match value {
+        Value::Object(map) => {
+            if map.get("bufferId").and_then(Value::as_str) == Some(target_id) {
+                return true;
+            }
+            map.values()
+                .any(|v| json_references_buffer_id(v, target_id))
+        }
+        Value::Array(items) => items
+            .iter()
+            .any(|v| json_references_buffer_id(v, target_id)),
+        _ => false,
+    }
+}
+
+/// Rewrite a `dioptas-processor` binary packet header in a single pass:
+/// optionally inject `result["euxfel"]` / `result["euxfelRemembered"]` and/or
+/// strip an unreferenced `rawImage` buffer distinct from `image`.
+pub fn rewrite_packet(
+    packet: Vec<u8>,
+    euxfel: Option<Value>,
+    remembered: Option<Value>,
+    strip_raw_image: bool,
+) -> Vec<u8> {
+    if euxfel.is_none() && remembered.is_none() && !strip_raw_image {
+        return packet;
+    }
     if packet.len() < 4 {
-        return Err("Truncated processor packet".into());
+        return packet;
     }
     let header_len = u32::from_le_bytes(packet[..4].try_into().unwrap()) as usize;
-    if 4 + header_len > packet.len() {
-        return Err("Truncated processor packet header".into());
+    let Some(header_end) = 4usize.checked_add(header_len) else {
+        return packet;
+    };
+    if header_end > packet.len() {
+        return packet;
     }
-    let mut header: Value =
-        serde_json::from_slice(&packet[4..4 + header_len]).map_err(|e| e.to_string())?;
+    let Ok(mut header) = serde_json::from_slice::<Value>(&packet[4..header_end]) else {
+        return packet;
+    };
+
+    let strip_raw_id = if strip_raw_image {
+        let raw_id = header["result"]["rawImage"]["bufferId"]
+            .as_str()
+            .map(str::to_owned);
+        let img_id = header["result"]["image"]["bufferId"].as_str();
+        match (raw_id, img_id) {
+            (Some(raw), Some(img)) if raw != img => Some(raw),
+            _ => None,
+        }
+    } else {
+        None
+    };
+
+    if euxfel.is_none() && remembered.is_none() && strip_raw_id.is_none() {
+        return packet;
+    }
+
+    let mut removed_raw = None;
     if let Some(result) = header.get_mut("result").and_then(Value::as_object_mut) {
-        result.insert(key.into(), value);
+        if let Some(val) = euxfel {
+            result.insert("euxfel".into(), val);
+        }
+        if let Some(val) = remembered {
+            result.insert("euxfelRemembered".into(), val);
+        }
+        if let Some(raw_id) = strip_raw_id
+            && let Some(raw_val) = result.remove("rawImage")
+        {
+            removed_raw = Some((raw_id, raw_val));
+        }
     }
-    let new_header = serde_json::to_vec(&header).map_err(|e| e.to_string())?;
-    let trailing = &packet[4 + header_len..];
-    let mut out = Vec::with_capacity(4 + new_header.len() + trailing.len());
-    out.extend_from_slice(&(new_header.len() as u32).to_le_bytes());
+
+    let mut kept_slices: Vec<(usize, usize)> = Vec::new();
+    let mut stripped_bytes = 0usize;
+    let mut filtered_buffers = false;
+    let mut restore_raw_val = None;
+    if let Some((raw_id, raw_val)) = removed_raw {
+        let still_referenced = json_references_buffer_id(&header["result"], &raw_id);
+        if !still_referenced {
+            if let Some(buf_entries) = header["buffers"].as_array().cloned() {
+                let mut kept_entries = Vec::with_capacity(buf_entries.len());
+                let mut offset = header_end;
+                let mut valid = true;
+                for entry in buf_entries {
+                    let Some(len) = entry["length"].as_u64().map(|v| v as usize) else {
+                        valid = false;
+                        break;
+                    };
+                    let Some(end) = offset.checked_add(len) else {
+                        valid = false;
+                        break;
+                    };
+                    if end > packet.len() {
+                        valid = false;
+                        break;
+                    }
+                    if entry["id"].as_str() == Some(raw_id.as_str()) {
+                        stripped_bytes += len;
+                    } else {
+                        kept_entries.push(entry);
+                        kept_slices.push((offset, end));
+                    }
+                    offset = end;
+                }
+                if valid && offset == packet.len() {
+                    header["buffers"] = Value::Array(kept_entries);
+                    filtered_buffers = true;
+                } else {
+                    kept_slices.clear();
+                    stripped_bytes = 0;
+                    restore_raw_val = Some(raw_val);
+                }
+            } else {
+                restore_raw_val = Some(raw_val);
+            }
+        }
+    }
+    if let Some(raw_val) = restore_raw_val
+        && let Some(result) = header.get_mut("result").and_then(Value::as_object_mut)
+    {
+        result.insert("rawImage".into(), raw_val);
+    }
+
+    let Ok(mut new_header) = serde_json::to_vec(&header) else {
+        return packet;
+    };
+    new_header.resize(new_header.len().next_multiple_of(4), b' ');
+    let Ok(new_header_len) = u32::try_from(new_header.len()) else {
+        return packet;
+    };
+
+    let trailing_total = if filtered_buffers {
+        packet
+            .len()
+            .saturating_sub(header_end)
+            .saturating_sub(stripped_bytes)
+    } else {
+        packet.len().saturating_sub(header_end)
+    };
+    let mut out = Vec::with_capacity(4 + new_header.len() + trailing_total);
+    out.extend_from_slice(&new_header_len.to_le_bytes());
     out.extend_from_slice(&new_header);
-    out.extend_from_slice(trailing);
-    Ok(out)
-}
-
-/// Inject `result["euxfel"] = euxfel_meta` into a `dioptas-processor` binary packet
-/// without touching the trailing raw pixel buffers.
-pub fn inject_euxfel_metadata(packet: &[u8], euxfel_meta: Value) -> Result<Vec<u8>, String> {
-    inject_result_field(packet, "euxfel", euxfel_meta)
-}
-
-/// Inject `result["euxfelRemembered"]` into a `dioptas-processor` binary packet
-/// without touching the trailing raw pixel buffers.
-pub fn inject_remembered_metadata(packet: &[u8], remembered: Value) -> Result<Vec<u8>, String> {
-    inject_result_field(packet, "euxfelRemembered", remembered)
+    if filtered_buffers {
+        for (start, end) in kept_slices {
+            out.extend_from_slice(&packet[start..end]);
+        }
+    } else {
+        out.extend_from_slice(&packet[header_end..]);
+    }
+    out
 }
 
 fn is_safe_absolute_path(path: &Path) -> bool {
@@ -1986,7 +2106,7 @@ mod tests {
         packet.extend_from_slice(&header);
         packet.extend_from_slice(&[1, 2, 3, 4]);
 
-        let out = inject_euxfel_metadata(&packet, json!({ "run": 42 })).unwrap();
+        let out = rewrite_packet(packet, Some(json!({ "run": 42 })), None, false);
         let hlen = u32::from_le_bytes(out[..4].try_into().unwrap()) as usize;
         let parsed: Value = serde_json::from_slice(&out[4..4 + hlen]).unwrap();
         assert_eq!(parsed["result"]["euxfel"]["run"], json!(42));
