@@ -2136,6 +2136,7 @@ impl Session {
         }
         #[cfg(feature = "dioptrin")]
         if !skip_combination_update
+            && matches!(action, "combination_settings" | "configuration")
             && !self.combination_cakes_active()
             && self.control.cake_requested()
             && self.cake.is_none()
