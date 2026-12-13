@@ -42,6 +42,9 @@ try {
     try {
       let failPreview = false,
         delayPreview = false;
+      let replacementGate,
+        releaseReplacement,
+        replacementHeld = false;
       const commands = [];
       let latestRevision = -1,
         preparedRevision = -2,
@@ -155,6 +158,10 @@ try {
         if (a === "integration_correction" && applyAckGate) {
           heldApplyAcks++;
           await applyAckGate;
+        }
+        if (a === "integration_correction_preview" && replacementGate) {
+          replacementHeld = true;
+          await replacementGate;
         }
         if (a === "integration_correction_preview" && delayPreview) {
           delayPreview = false;
@@ -533,7 +540,24 @@ try {
         await expect(preview).toHaveAttribute("data-kind", "transfer");
         assert.match(await preview.innerText(), /response \/ original/);
         await type("Flat field").click();
+        if (!cycle)
+          replacementGate = new Promise((resolve) => {
+            releaseReplacement = resolve;
+          });
         await plot().click();
+        if (!cycle) {
+          await poll(() => replacementHeld).toBe(true);
+          // Keep the labelled map mounted while the replacement is in flight.
+          // Restoring Cake here flips both observed plot layouts twice.
+          assert.equal(
+            await cake.isVisible(),
+            false,
+            "Cake flashed during replacement",
+          );
+          assert.equal(await preview.getAttribute("data-kind"), "transfer");
+          replacementGate = undefined;
+          releaseReplacement();
+        }
         await expect(preview).toHaveAttribute("data-kind", "flat");
         await expect(page.locator(".operation-error-dialog")).toHaveCount(0, {
           timeout: 1000,
