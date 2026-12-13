@@ -167,6 +167,12 @@ export interface LiveStreamState {
     | "buffered"
     | string;
   paused: boolean;
+  awaitingSources?: boolean;
+  checkingPreset?: boolean;
+  presetSources?: Record<string, string> | null;
+  sourceShapes?: Record<string, [number, number]> | null;
+  playbackLinked?: boolean;
+  playbackView?: { index: number; count: number; waitingFor: string[] };
   endpoint: string;
   endpoints?: string[];
   protocol: "karabo_bridge" | "metro" | string;
@@ -207,6 +213,7 @@ export interface LiveStreamState {
 }
 
 export interface State {
+  isLiveImage?: boolean;
   processingWorkers?: {
     requested: number | null;
     effective: number;

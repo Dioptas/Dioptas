@@ -390,6 +390,10 @@
           "optional": true,
           "nullable": true
         },
+        "discover_only": {
+          "type": "boolean",
+          "optional": true
+        },
         "config_sources": {
           "type": "Record<string, string>",
           "optional": true,
@@ -407,6 +411,11 @@
     },
     "LiveStreamControlPayload": {
       "fields": {
+        "config_sources": {
+          "type": "Record<string, string>",
+          "optional": true,
+          "validate": false
+        },
         "operation": {
           "type": "string"
         },

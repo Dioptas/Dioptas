@@ -833,7 +833,13 @@ fn pause_freezes_display_but_receives_req_and_sub() {
         }
         assert!(mgr.buffer_count() >= 2);
 
-        mgr.set_primary_config(Some(0));
+        // Discovery leaves routing empty until the camera is confirmed.
+        let camera = mgr.snapshot_json()["sources"][0]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        mgr.assign_sources(0, [(0, camera)].into(), true, false, |_, _| Ok(()))
+            .unwrap();
         let (shown, _, _) = mgr.take_latest_for_poll(false).unwrap();
         mgr.mark_applied(&shown);
         mgr.pause();
@@ -926,7 +932,13 @@ fn pause_freezes_display_but_receives_req_and_sub() {
         }
         assert!(mgr.buffer_count() >= 2);
 
-        mgr.set_primary_config(Some(0));
+        // Discovery leaves routing empty until the camera is confirmed.
+        let camera = mgr.snapshot_json()["sources"][0]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        mgr.assign_sources(0, [(0, camera)].into(), true, false, |_, _| Ok(()))
+            .unwrap();
         let (shown, _, _) = mgr.take_latest_for_poll(false).unwrap();
         mgr.mark_applied(&shown);
         mgr.pause();
@@ -1770,4 +1782,149 @@ fn clearing_live_ring_keeps_displayed_exposure_identifiable() {
     mgr.push_test_train(Some(9002), one_plane("A", 2.));
     assert!(mgr.capture_dark_for_config(0, 1).is_err());
     assert_eq!(mgr.snapshot_json()["sourceViews"]["A"]["unseen"], 1);
+}
+
+#[test]
+fn linked_shots_keep_overlapping_varex_ids_and_both_paused_planes() {
+    for offset in [-2i64, -1, 0, 1, 2] {
+        let mgr = LiveStreamManager::default();
+        mgr.set_config_source(0, Some("VAREX".into()));
+        mgr.set_config_source(1, Some("JF".into()));
+        for id in [100u64, 102] {
+            mgr.push_test_train(
+                Some(id.checked_add_signed(offset).unwrap()),
+                one_plane("VAREX", id as f32),
+            );
+            mgr.push_test_train(Some(id), one_plane("JF", id as f32));
+        }
+        let (latest, idx, count) = mgr.poll_playback(false).unwrap();
+        assert_eq!((idx, count), (1, 2));
+        assert_eq!(latest.planes["JF"].data[0], 102.);
+        assert_eq!(latest.planes["VAREX"].data[0], 102.);
+        mgr.mark_applied(&latest);
+        let (first, _, _) = mgr.playback_frame(0, Playback::Step(-1)).unwrap();
+        assert_eq!(first.planes["JF"].data[0], 100.);
+        assert_eq!(first.planes["VAREX"].data[0], 100.);
+        mgr.mark_applied(&first);
+        mgr.shared.lock().unwrap().max_frames = 4;
+        for id in [120u64, 130] {
+            mgr.push_test_train(Some(id), one_plane("JF", id as f32));
+            mgr.push_test_train(
+                Some(id.checked_add_signed(offset).unwrap()),
+                one_plane("VAREX", id as f32),
+            );
+        }
+        for cfg in 0..2 {
+            assert_eq!(mgr.snapshot_for_config(cfg)["playbackView"]["index"], 1);
+        }
+        mgr.resume_config(Some(1));
+        let last = mgr.playback_frame(1, Playback::Latest).unwrap().0;
+        assert_eq!(last.planes["JF"].data[0], 130.);
+        assert_eq!(last.planes["VAREX"].data[0], 130.);
+    }
+}
+
+#[test]
+fn reconnect_waits_for_exact_names_and_checks_all_shapes_before_routing() {
+    let preset = json!({"endpoint":"tcp://localhost:4549","protocol":"karabo_bridge","socket_type":"SUB","topic":"","pulse_mode":"first","max_frames":50,"max_memory_mb":512,"linked":false,"sources":{"0":"A","1":"B"}});
+    assert!(
+        LiveStreamManager::from_project(&preset, 1)
+            .project_preset()
+            .is_none()
+    );
+    let mgr = LiveStreamManager::from_project(&preset, 2);
+    let push = |key| {
+        let mut st = mgr.shared.lock().unwrap();
+        st.connected = true;
+        st.active = true;
+        st.preset_buffer_only = Some(false);
+        st.push_train(DecodedTrain {
+            train_id: Some(42),
+            planes: one_plane(key, 2.),
+            ..Default::default()
+        });
+    };
+    push("A");
+    push("Renamed");
+    mgr.try_preset(0, 2, |_, _| Ok(()));
+    assert!(mgr.snapshot_json()["awaitingSources"] == true);
+    assert!(mgr.snapshot_json()["configSources"] == json!({}));
+    push("B");
+    mgr.try_preset(0, 2, |idx, _| {
+        if idx == 1 {
+            Err("wrong geometry".into())
+        } else {
+            Ok(())
+        }
+    });
+    let state = mgr.snapshot_json();
+    assert_eq!(state["error"], "wrong geometry");
+    assert_eq!(state["configSources"], json!({}));
+    assert_eq!(state["awaitingSources"], true);
+    assert_eq!(state["playbackLinked"], false);
+    assert_eq!(state["presetSources"], preset["sources"]);
+    assert_eq!(state["checkingPreset"], false);
+    assert_eq!(mgr.project_preset().unwrap()["sources"], preset["sources"]);
+    mgr.assign_sources(
+        0,
+        [(0, "A".into()), (1, "Renamed".into())].into(),
+        false,
+        true,
+        |_, _| Ok(()),
+    )
+    .unwrap();
+    assert!(mgr.is_held(0) && mgr.is_held(1));
+    assert!(mgr.poll_playback(false).is_none());
+    assert_eq!(
+        mgr.snapshot_json()["configSources"],
+        json!({"0":"A","1":"Renamed"})
+    );
+}
+
+#[test]
+fn discovery_never_routes_an_evicted_or_unconfirmed_source() {
+    let mut mgr = LiveStreamManager::default();
+    {
+        let mut st = mgr.shared.lock().unwrap();
+        st.connected = true;
+        st.active = true;
+        st.max_frames = 1;
+        for (id, key) in [(1, "A"), (2, "B")] {
+            st.push_train(DecodedTrain {
+                train_id: Some(id),
+                planes: one_plane(key, 1.),
+                ..Default::default()
+            });
+        }
+    }
+    let mapping = [(0, "A".into()), (1, "B".into())].into();
+    let err = mgr
+        .assign_sources(0, mapping, false, false, |_, _| Ok(()))
+        .unwrap_err();
+    assert!(err.contains("buffered image from A"));
+    let state = mgr.snapshot_json();
+    assert_eq!(state["configSources"], json!({}));
+    assert!(state["selectedSource"].is_null());
+    assert_eq!(state["awaitingSources"], true);
+    let stopped = mgr.disconnect(true);
+    assert!(stopped["selectedSource"].is_null());
+    assert_eq!(stopped["sources"], json!([]));
+}
+
+#[test]
+fn reviewing_sources_does_not_replace_a_saved_mapping_or_start_playback() {
+    let preset = json!({"endpoint":"tcp://localhost:4549","protocol":"karabo_bridge","socket_type":"SUB","topic":"","pulse_mode":"first","max_frames":50,"max_memory_mb":512,"linked":true,"sources":{"0":"A","1":"B"}});
+    let mut mgr = LiveStreamManager::from_project(&preset, 2);
+    {
+        let mut st = mgr.shared.lock().unwrap();
+        st.connected = true;
+        st.active = true;
+        st.preset_buffer_only = Some(false);
+    }
+    mgr.review_sources();
+    mgr.try_preset(0, 2, |_, _| panic!("manual review must not auto-assign"));
+    assert_eq!(mgr.snapshot_json()["checkingPreset"], false);
+    assert_eq!(mgr.project_preset().unwrap(), preset);
+    mgr.disconnect(true);
+    assert_eq!(mgr.project_preset().unwrap(), preset);
 }

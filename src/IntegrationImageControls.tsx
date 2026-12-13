@@ -1,3 +1,4 @@
+import { LivePlaybackLink } from "./LivePlaybackLink";
 import { forwardAction } from "./commandDispatch";
 import type { CommandInvocation, CheckedInvocation } from "./commandContracts";
 import { Input, Button, Select } from "./ui";
@@ -9,7 +10,11 @@ import type { IntegrationState } from "./integration";
 import { IntegrationFileNavigator } from "./IntegrationFileNavigator";
 import { IntegrationFrameNavigator } from "./IntegrationFrameNavigator";
 import { LiveStreamDialog } from "./LiveStreamDialog";
-import { isLiveStreamPath, liveStreamStatusLabel } from "./liveStreamState";
+import {
+  isLiveStreamPath,
+  liveStreamStatusLabel,
+  streamForConfiguration,
+} from "./liveStreamState";
 import "./integrationFileControls.css";
 
 /** File → source → frame, with the processor's committed folder as the authority. */
@@ -50,23 +55,27 @@ export function IntegrationImageControls({
   const [streamOpen, setStreamOpen] = useState(false);
   const [frameError, setFrameError] = useState<string | null>(null);
   const [sourceNotice, setSourceNotice] = useState<string | null>(null);
-  const isLiveImage = isLiveStreamPath(path);
+  const isLiveImage = state.isLiveImage ?? isLiveStreamPath(path);
   const live = state.liveStream;
   const liveActive = Boolean(live?.active || (live?.bufferCount ?? 0) > 0);
-  const configOwnsStream = Boolean(
-    liveActive &&
-    (live?.configSources?.[String(state.configurationIndex)] ||
-      (Object.keys(live?.configSources ?? {}).length === 0 &&
-        (live?.primaryConfig === undefined ||
-          live?.primaryConfig === null ||
-          live?.primaryConfig === state.configurationIndex))),
-  );
+  const hasPreset = !liveActive && live?.presetSources != null;
+  const waitingForPreset = live?.awaitingSources && live.checkingPreset;
+  const missingSources = waitingForPreset
+    ? Object.entries(live.presetSources ?? {}).filter(
+        ([, key]) => !live.sourceShapes?.[key],
+      )
+    : [];
+  const openStream = () => {
+    if (waitingForPreset)
+      send("live_stream_control", { operation: "review_sources" });
+    setStreamOpen(true);
+  };
+  const binding = streamForConfiguration(live, state.configurationIndex);
+  const configOwnsStream = Boolean(binding);
   const camera = state.combination?.configurations.find(
     (c) => c.index === state.configurationIndex,
   );
-  const selectedCamera =
-    live?.configSources?.[String(state.configurationIndex)] ??
-    live?.selectedSource;
+  const selectedCamera = binding?.source;
   const displayed = selectedCamera
     ? live?.sourceViews?.[selectedCamera]
     : undefined;
@@ -75,8 +84,15 @@ export function IntegrationImageControls({
     selectedCamera &&
     (camera?.liveSource !== selectedCamera ||
       live?.missingConfigs?.includes(state.configurationIndex));
-  const liveBufferCount = live?.bufferCount ?? 0;
-  const liveBufferIndex = live?.bufferIndex ?? 0;
+  const playback =
+    live?.playbackView ??
+    (live?.playbackLinked != null && Object.keys(live.configSources).length > 1
+      ? displayed
+      : undefined);
+  const liveBufferCount = configOwnsStream
+    ? (playback?.count ?? live?.bufferCount ?? 0)
+    : 0;
+  const liveBufferIndex = playback?.index ?? live?.bufferIndex ?? 0;
   const effectiveFrame = isLiveImage ? liveBufferIndex : source.frame;
   const effectiveFrames = isLiveImage ? liveBufferCount : source.frames;
   const background = !isLiveImage && live?.connected && live.paused;
@@ -198,7 +214,7 @@ export function IntegrationImageControls({
             >
               Folder…
             </Button>
-            {(showLiveStreamControls || liveActive) && (
+            {(showLiveStreamControls || liveActive || hasPreset) && (
               <Button
                 type="button"
                 aria-label="Live ZeroMQ stream…"
@@ -208,7 +224,7 @@ export function IntegrationImageControls({
                     ? `Live stream (${liveStatusLabel}): ${live.endpoint}`
                     : "Connect to a live ZeroMQ detector stream"
                 }
-                onClick={() => setStreamOpen(true)}
+                onClick={openStream}
               >
                 {live?.connected && (
                   <span
@@ -297,6 +313,40 @@ export function IntegrationImageControls({
           </span>
         )}
       </div>
+      {hasPreset && live && (
+        <div
+          className="live-stream-strip"
+          role="group"
+          aria-label="Saved stream"
+        >
+          <div className="live-stream-strip-top">
+            <span className="live-stream-badge">Saved stream · Offline</span>
+            <div className="live-stream-reconnect">
+              {Object.keys(live.presetSources ?? {}).length > 0 && (
+                <Button
+                  type="button"
+                  title="Receive shots in the background and keep the current images"
+                  onClick={() =>
+                    send("live_stream_control", { operation: "buffer_preset" })
+                  }
+                >
+                  Buffer only
+                </Button>
+              )}
+              <Button
+                type="button"
+                title="Check saved detector sources and follow incoming shots"
+                onClick={() =>
+                  send("live_stream_control", { operation: "reconnect_preset" })
+                }
+              >
+                Reconnect
+              </Button>
+            </div>
+          </div>
+          <span className="live-stream-address">{live.endpoint}</span>
+        </div>
+      )}
       {liveActive && live && (
         <div
           className="live-stream-strip"
@@ -308,26 +358,40 @@ export function IntegrationImageControls({
                 className={`live-stream-dot live-stream-dot-${live.paused && !background ? "paused" : live.status}`}
                 aria-hidden="true"
               />
-              {liveStatusLabel}
+              {waitingForPreset
+                ? "Checking saved sources"
+                : live.awaitingSources
+                  ? "Discovering"
+                  : liveStatusLabel}
             </span>
             <span className="live-stream-metrics">
-              <span>
-                {background
-                  ? "Saved image"
-                  : isLiveImage &&
-                      displayed?.evicted &&
-                      displayed.trainId != null
-                    ? "Train " + displayed.trainId + " · outside buffer"
-                    : waitingForCamera
-                      ? "Waiting for source"
-                      : camera?.liveTrainId != null
-                        ? `Train ${camera.liveTrainId}`
-                        : live.trainId !== null
-                          ? `Train ${live.trainId}`
-                          : live.seq > 0
-                            ? `Seq #${live.seq}`
-                            : "Waiting…"}
-              </span>
+              {!live.awaitingSources && (
+                <span>
+                  {!configOwnsStream
+                    ? "No source assigned"
+                    : background
+                      ? "Saved image"
+                      : isLiveImage &&
+                          displayed?.evicted &&
+                          displayed.trainId != null
+                        ? "Train " + displayed.trainId + " · outside buffer"
+                        : waitingForCamera
+                          ? "Waiting for source"
+                          : camera?.liveTrainId != null
+                            ? `Train ${camera.liveTrainId}`
+                            : live.trainId !== null
+                              ? `Train ${live.trainId}`
+                              : live.seq > 0
+                                ? `Seq #${live.seq}`
+                                : "Waiting…"}
+                </span>
+              )}
+              {!live.paused &&
+                Boolean(live.playbackView?.waitingFor.length) && (
+                  <span title={live.playbackView?.waitingFor.join(", ")}>
+                    Waiting for matching shot
+                  </span>
+                )}
               {live.connected && !live.paused && live.rateHz >= 0.05 && (
                 <span>{live.rateHz.toFixed(1)} Hz</span>
               )}
@@ -343,57 +407,57 @@ export function IntegrationImageControls({
                 ? `${live.endpoints![0]} +${live.endpoints!.length - 1}`
                 : live.endpoint}
             </span>
-            {(() => {
-              const activeDark =
-                live.configDarks?.[String(state.configurationIndex)] ?? null;
-              return activeDark ? (
-                <Button
-                  type="button"
-                  disabled={Boolean(displayed?.evicted)}
-                  aria-pressed={activeDark.enabled}
-                  title={
-                    activeDark.enabled
-                      ? `Subtracting live dark (${activeDark.label}) — click to disable`
-                      : `Enable loaded live dark (${activeDark.label})`
-                  }
-                  onClick={() =>
-                    send("live_stream_control", {
-                      operation: "set_live_dark",
-                      configuration_index: state.configurationIndex,
-                      enabled: !activeDark.enabled,
-                    })
-                  }
-                >
-                  {activeDark.label ? `Dark ${activeDark.label}` : "Dark"}
-                </Button>
-              ) : null;
-            })()}
-            <Button
-              type="button"
-              disabled={
-                !configOwnsStream ||
-                live.bufferCount === 0 ||
-                displayed?.evicted
-              }
-              title={
-                configOwnsStream
-                  ? "Average up to 10 buffered live trains as a live-only dark image"
-                  : "Current configuration is not receiving a live stream source"
-              }
-              onClick={() =>
-                send("live_stream_control", {
-                  operation: "capture_live_dark",
-                  configuration_index: state.configurationIndex,
-                  frames: 10,
-                })
-              }
-            >
-              Capture dark
-            </Button>
-            {live.connected && (
+            {isLiveImage &&
+              configOwnsStream &&
+              (() => {
+                const activeDark =
+                  live.configDarks?.[String(state.configurationIndex)] ?? null;
+                return activeDark ? (
+                  <Button
+                    type="button"
+                    disabled={Boolean(displayed?.evicted)}
+                    aria-pressed={activeDark.enabled}
+                    title={
+                      activeDark.enabled
+                        ? `Subtracting live dark (${activeDark.label}) — click to disable`
+                        : `Enable loaded live dark (${activeDark.label})`
+                    }
+                    onClick={() =>
+                      send("live_stream_control", {
+                        operation: "set_live_dark",
+                        configuration_index: state.configurationIndex,
+                        enabled: !activeDark.enabled,
+                      })
+                    }
+                  >
+                    {activeDark.label ? `Dark ${activeDark.label}` : "Dark"}
+                  </Button>
+                ) : null;
+              })()}
+            {isLiveImage && configOwnsStream && (
               <Button
                 type="button"
-                aria-pressed={live.paused}
+                disabled={live.bufferCount === 0 || displayed?.evicted}
+                title="Average up to 10 frames ending with the displayed frame and subtract from live images. Use beam-off frames only."
+                onClick={() =>
+                  send("live_stream_control", {
+                    operation: "capture_live_dark",
+                    configuration_index: state.configurationIndex,
+                    frames: 10,
+                  })
+                }
+              >
+                Capture dark
+              </Button>
+            )}
+            {live.connected && !configOwnsStream && (
+              <Button type="button" onClick={openStream}>
+                Choose sources
+              </Button>
+            )}
+            {live.connected && configOwnsStream && (
+              <Button
+                type="button"
                 title={
                   live.paused
                     ? "Show the latest buffered train and follow new arrivals"
@@ -402,25 +466,37 @@ export function IntegrationImageControls({
                 onClick={() =>
                   send("live_stream_control", {
                     operation: live.paused ? "resume" : "pause",
-                    ...(configOwnsStream
-                      ? { configuration_index: state.configurationIndex }
-                      : {}),
+                    configuration_index: state.configurationIndex,
                   })
                 }
               >
-                {background ? "Live" : "Pause"}
+                {background ? "Live" : live.paused ? "Play" : "Pause"}
               </Button>
             )}
-            <Button
-              type="button"
-              disabled={live.bufferCount === 0}
-              title="Clear buffered live frames"
-              onClick={() =>
-                send("live_stream_control", { operation: "clear_buffer" })
-              }
-            >
-              Clear
-            </Button>
+            {configOwnsStream && isLiveImage && (
+              <LivePlaybackLink
+                live={live}
+                onChange={(enabled) =>
+                  send("live_stream_control", {
+                    operation: "set_playback_linked",
+                    enabled,
+                    configuration_index: state.configurationIndex,
+                  })
+                }
+              />
+            )}
+            {!live.awaitingSources && (
+              <Button
+                type="button"
+                disabled={live.bufferCount === 0}
+                title="Clear buffered live frames"
+                onClick={() =>
+                  send("live_stream_control", { operation: "clear_buffer" })
+                }
+              >
+                Clear
+              </Button>
+            )}
             {live.connected ? (
               <Button
                 type="button"
@@ -443,6 +519,22 @@ export function IntegrationImageControls({
               </Button>
             )}
           </div>
+          {missingSources.length > 0 && (
+            <span
+              role="status"
+              title={missingSources.map(([, key]) => key).join("\n")}
+              className="live-stream-note live-stream-address"
+            >
+              Waiting for{" "}
+              {missingSources
+                .map(
+                  ([i]) =>
+                    state.configurationLabels?.[Number(i)] ||
+                    "Configuration " + (Number(i) + 1),
+                )
+                .join(", ")}
+            </span>
+          )}
           {live.error && (
             <span className="ui-field-error" role="alert">
               {live.error}

@@ -4,6 +4,21 @@ export function isLiveStreamPath(path: string): boolean {
   return path.startsWith("zmq://");
 }
 
+// A retained live image describes the displayed pixels. Only the receiver's
+// current routing determines whether this detector can follow the stream.
+export function streamForConfiguration(
+  live: LiveStreamState | null | undefined,
+  index: number,
+) {
+  if (!live || live.awaitingSources || !(live.active || live.bufferCount > 0))
+    return undefined;
+  const mapping = live.configSources ?? {};
+  if (Object.keys(mapping).length)
+    return mapping[index] ? { source: mapping[index] } : undefined;
+  if (live.primaryConfig !== index) return undefined;
+  return { source: live.selectedSource ?? live.sources?.[0] };
+}
+
 export function liveStreamStatusLabel(
   live: LiveStreamState | undefined,
 ): string {

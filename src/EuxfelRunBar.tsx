@@ -1,3 +1,4 @@
+import { LivePlaybackLink } from "./LivePlaybackLink";
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
   AlertTriangle,
@@ -25,7 +26,10 @@ import {
   type EuxfelSiblingRun,
   type LiveViewContext,
 } from "./webTransport";
-import { liveStreamStatusLabel } from "./liveStreamState";
+import {
+  liveStreamStatusLabel,
+  streamForConfiguration,
+} from "./liveStreamState";
 import "./euxfelRunBar.css";
 
 function receiptAge(receivedMs: number) {
@@ -503,17 +507,8 @@ export function EuxfelRunBar() {
   }, [hasState, activeRunLabel, activeDetectorLabel]);
 
   const live = liveCtx.liveStream;
-  const streamConfigured = Boolean(
-    live && (live.active || (live.bufferCount ?? 0) > 0),
-  );
-  const configSources = live?.configSources ?? {};
-  const hasExplicitMap = Object.keys(configSources).length > 0;
-  const configOwnsStream =
-    streamConfigured &&
-    (liveCtx.isLiveImage ||
-      (hasExplicitMap
-        ? Boolean(configSources[String(liveCtx.configIndex)])
-        : live?.primaryConfig === liveCtx.configIndex));
+  const binding = streamForConfiguration(live, liveCtx.configIndex);
+  const configOwnsStream = Boolean(binding);
   const ownRememberedFromRef =
     lastEuxfelByConfigRef.current.get(liveCtx.configContext) ?? null;
   const ownRememberedFromServer =
@@ -523,11 +518,37 @@ export function EuxfelRunBar() {
     state === null && liveCtx.isLiveImage && configOwnsStream;
   const activeDark = live?.configDarks?.[String(liveCtx.configIndex)] ?? null;
   const isConfigDarkLoading = darkLoadingConfigs.has(liveCtx.configContext);
-  const activeStreamSource =
-    configSources[String(liveCtx.configIndex)] ||
-    live?.selectedSource ||
-    live?.sources?.[0] ||
-    undefined;
+  const activeStreamSource = binding?.source;
+
+  const darkProposal = rememberedRun?.proposal ?? undefined;
+  const darkRun =
+    darkProposal != null ? (rememberedRun?.run ?? undefined) : undefined;
+  const darkRunLabel =
+    darkRun != null ? "r" + String(darkRun).padStart(4, "0") : null;
+  const darkFrames = rememberedRun?.autoDark?.frames ?? 5;
+  const darkRequest = useMemo(
+    () => ({
+      operation: "load_latest",
+      enabled: true,
+      configuration_index: liveCtx.configIndex,
+      proposal: darkProposal,
+      data: "all",
+      source: activeStreamSource,
+      frames: darkFrames,
+      ...(darkRun != null ? { run: darkRun, latest: false } : { latest: true }),
+    }),
+    [
+      liveCtx.configIndex,
+      darkProposal,
+      darkRun,
+      activeStreamSource,
+      darkFrames,
+    ],
+  );
+  const differentRun =
+    darkRun != null &&
+    activeDark?.run != null &&
+    (activeDark.run !== darkRun || activeDark.proposal !== darkProposal);
 
   useEffect(() => {
     const connected = Boolean(live?.connected);
@@ -539,13 +560,13 @@ export function EuxfelRunBar() {
   }, [live?.connected, live?.active]);
 
   useEffect(() => {
-    const key = `${live?.connected ? 1 : 0}|${activeStreamSource ?? ""}`;
+    const key = JSON.stringify([live?.connected, darkRequest]);
     const prev = lastStreamSourceByCfgRef.current.get(liveCtx.configContext);
     if (prev !== undefined && prev !== key) {
       autoDarkAttemptedRef.current.delete(liveCtx.configContext);
     }
     lastStreamSourceByCfgRef.current.set(liveCtx.configContext, key);
-  }, [live?.connected, activeStreamSource, liveCtx.configContext]);
+  }, [live?.connected, darkRequest, liveCtx.configContext]);
 
   useEffect(() => {
     const cfgCtx = liveCtx.configContext;
@@ -555,7 +576,7 @@ export function EuxfelRunBar() {
       !showLiveSwitcherBar ||
       !live ||
       (activeStreamSource && live.sourceViews?.[activeStreamSource]?.evicted) ||
-      activeDark !== null ||
+      isConfigDarkLoading ||
       darkLoadsInFlightRef.current.has(cfgCtx) ||
       autoDarkAttemptedRef.current.has(cfgCtx)
     ) {
@@ -572,19 +593,31 @@ export function EuxfelRunBar() {
       : isExplicitVarex || Boolean(rememberedRun?.autoDark?.enabled);
     if (!shouldAutoLoad) return;
     autoDarkAttemptedRef.current.add(cfgCtx);
+    // Keep an explicit off choice or a user-captured buffer dark. A run
+    // dark follows Runs only when the remembered proposal or run changes.
+    if (activeDark && (!activeDark.enabled || !differentRun)) return;
     darkLoadsInFlightRef.current.add(cfgCtx);
     setDarkLoadingConfigs(new Set(darkLoadsInFlightRef.current));
-    void runEuxfelAction("euxfel_live_dark", {
-      operation: "load_latest",
-      enabled: true,
-      configuration_index: liveCtx.configIndex,
-      proposal: rememberedRun?.proposal ?? undefined,
-      data: "all",
-      source: activeStreamSource,
-      frames: rememberedRun?.autoDark?.frames ?? 5,
-      silent: true,
-    })
-      .catch(() => undefined)
+    const reportFailure = (message?: string) => {
+      const current = getLiveViewContext();
+      if (
+        current.configContext === cfgCtx &&
+        current.isLiveImage &&
+        current.projectKey === liveCtx.projectKey
+      ) {
+        reportEuxfelError(
+          "Could not load live dark from " +
+            (darkRunLabel ?? "the latest run") +
+            ". " +
+            (message ?? "Check Live settings."),
+        );
+      }
+    };
+    void runEuxfelAction("euxfel_live_dark", { ...darkRequest, silent: true })
+      .then((result) => {
+        if (!result.ok) reportFailure(result.error);
+      })
+      .catch((error) => reportFailure(String(error)))
       .finally(() => {
         darkLoadsInFlightRef.current.delete(cfgCtx);
         setDarkLoadingConfigs(new Set(darkLoadsInFlightRef.current));
@@ -594,6 +627,11 @@ export function EuxfelRunBar() {
     showLiveSwitcherBar,
     live,
     activeDark,
+    differentRun,
+    darkRequest,
+    darkRunLabel,
+    isConfigDarkLoading,
+    liveCtx.projectKey,
     liveCtx.configContext,
     liveCtx.configIndex,
     rememberedRun,
@@ -640,7 +678,7 @@ export function EuxfelRunBar() {
     configOwnsStream &&
     live?.connected &&
     !live.paused &&
-    (view?.count ?? live.bufferCount) === 0;
+    (live.playbackView?.count ?? view?.count ?? live.bufferCount) === 0;
   const liveDotClass = !live?.connected
     ? ""
     : live?.status === "error" || Boolean(live?.error)
@@ -774,13 +812,21 @@ export function EuxfelRunBar() {
     }
   };
 
-  const toggleLivePause = async () => {
+  const toggleLivePause = async (link?: boolean) => {
     if (busyRef.current || !live) return;
-    const seq = beginNavAction(live.paused ? "Resuming…" : "Pausing…");
+    const seq = beginNavAction(
+      link != null
+        ? "Updating playback…"
+        : live.paused
+          ? "Resuming…"
+          : "Pausing…",
+    );
     try {
       const res = await runEuxfelAction("live_stream_control", {
         configuration_index: liveCtx.configIndex,
-        operation: live.paused ? "resume" : "pause",
+        ...(link == null
+          ? { operation: live.paused ? "resume" : "pause" }
+          : { operation: "set_playback_linked", enabled: link }),
       });
       if (seq === navSeqRef.current && !res.ok) {
         reportEuxfelError(
@@ -817,11 +863,16 @@ export function EuxfelRunBar() {
     }
   };
 
-  const toggleOrLoadLiveDark = async (forceRefresh: boolean) => {
+  const toggleOrLoadLiveDark = async (choice: "toggle" | "run" | "latest") => {
     const cfgCtx = liveCtx.configContext;
     if (busyRef.current || !live || darkLoadsInFlightRef.current.has(cfgCtx))
       return;
-    const isToggle = !forceRefresh && activeDark !== null;
+    const isToggle =
+      choice === "toggle" &&
+      activeDark !== null &&
+      (activeDark.enabled || !differentRun);
+    const latest = choice === "latest" || darkRun == null;
+    const origin = latest ? "latest run" : darkRunLabel;
     darkLoadsInFlightRef.current.add(cfgCtx);
     setDarkLoadingConfigs(new Set(darkLoadsInFlightRef.current));
     const seq = beginNavAction(
@@ -829,7 +880,7 @@ export function EuxfelRunBar() {
         ? activeDark?.enabled
           ? "Disabling dark…"
           : "Enabling dark…"
-        : "Loading dark…",
+        : "Loading dark from " + origin + "…",
     );
     try {
       const payload = isToggle
@@ -838,20 +889,12 @@ export function EuxfelRunBar() {
             enabled: !activeDark.enabled,
             configuration_index: liveCtx.configIndex,
           }
-        : {
-            operation: "load_latest",
-            enabled: true,
-            configuration_index: liveCtx.configIndex,
-            proposal: rememberedRun?.proposal ?? undefined,
-            data: "all",
-            source: activeStreamSource,
-            frames: rememberedRun?.autoDark?.frames ?? 5,
-          };
+        : latest
+          ? { ...darkRequest, latest: true, run: undefined }
+          : darkRequest;
       const res = await runEuxfelAction("euxfel_live_dark", payload);
       if (seq === navSeqRef.current && !res.ok) {
-        reportEuxfelError(
-          res.error ?? "Could not update live dark from latest EuXFEL run.",
-        );
+        reportEuxfelError(res.error ?? "Could not update live dark.");
       }
     } catch (err) {
       if (seq === navSeqRef.current) {
@@ -951,7 +994,7 @@ export function EuxfelRunBar() {
             busy ||
             !live ||
             Boolean(waiting) ||
-            (!live.connected && view?.count === 0)
+            (!live.connected && !view?.count)
           }
           onClick={() => {
             if (activeMode !== "live") void switchToLive();
@@ -976,8 +1019,10 @@ export function EuxfelRunBar() {
   };
 
   if (!state && showLiveSwitcherBar && live) {
-    const count = view?.count ?? live.bufferCount;
-    const index = view?.index ?? live.bufferIndex;
+    const playback = live.playbackView ?? view;
+    const count = playback?.count ?? live.bufferCount;
+    const index = playback?.index ?? live.bufferIndex;
+    const missing = live.playbackView?.waitingFor ?? [];
     const train = view ? view.trainId : live.trainId;
     const received = view ? view.receivedMs : live.receivedMs;
     const darkDisabled = busy || isConfigDarkLoading || Boolean(view?.evicted);
@@ -1002,14 +1047,19 @@ export function EuxfelRunBar() {
                 disabled={busy}
                 title={
                   live.paused
-                    ? "Follow the newest buffered frame"
+                    ? "Show the latest buffered train and follow new arrivals"
                     : "Freeze the display while incoming frames continue buffering"
                 }
                 onClick={() => void toggleLivePause()}
               >
-                {live.paused ? "Resume" : "Pause"}
+                {live.paused ? "Play" : "Pause"}
               </Button>
             )}
+            <LivePlaybackLink
+              live={live}
+              disabled={busy}
+              onChange={(enabled) => void toggleLivePause(enabled)}
+            />
             <div
               className="euxfel-shot-stepper euxfel-live-stepper"
               role="group"
@@ -1053,6 +1103,10 @@ export function EuxfelRunBar() {
                 <strong>{liveLabel}</strong>
               ) : live.error ? (
                 <strong title={live.error}>Stream error</strong>
+              ) : missing.length && !live.paused ? (
+                <strong title={missing.join(", ")}>
+                  Waiting for {missing.map(compactKaraboChannel).join(", ")}
+                </strong>
               ) : !live.paused ? (
                 <strong>Following</strong>
               ) : null}
@@ -1066,6 +1120,11 @@ export function EuxfelRunBar() {
                     : "Waiting for first shot"}
               </span>
               {!!received && <ReceiptAge receivedMs={received} />}
+              {isConfigDarkLoading ? (
+                <span role="status">Loading dark…</span>
+              ) : activeDark?.enabled ? (
+                <span>Dark {activeDark.label}</span>
+              ) : null}
               {busy && <span role="status">{busyLabel}</span>}
             </div>
           </div>
@@ -1077,9 +1136,9 @@ export function EuxfelRunBar() {
               title={
                 activeDark
                   ? `Live dark from ${activeDark.label} (${activeDark.usedFrames} ${activeDark.basis} frames)`
-                  : "Load pre-shot dark for live frames only"
+                  : "Load live dark from " + (darkRunLabel ?? "latest run")
               }
-              onClick={() => void toggleOrLoadLiveDark(!activeDark)}
+              onClick={() => void toggleOrLoadLiveDark("toggle")}
             >
               <span className="euxfel-status-dot" aria-hidden="true" />
               Dark
@@ -1115,18 +1174,34 @@ export function EuxfelRunBar() {
             {live.error && <div role="alert">{live.error}</div>}
             {activeDark && (
               <div>
-                Dark {activeDark.label} · {activeDark.usedFrames}{" "}
-                {activeDark.basis} frames
+                {activeDark.enabled ? "Subtracting" : "Off ·"}{" "}
+                {activeDark.label} · {activeDark.usedFrames} {activeDark.basis}{" "}
+                frames
               </div>
             )}
             <div className="euxfel-cluster">
               <Button
-                disabled={darkDisabled}
-                onClick={() => void toggleOrLoadLiveDark(true)}
+                disabled={darkDisabled || !darkRunLabel}
+                title={
+                  darkRunLabel
+                    ? "Use the run selected in Runs for this detector"
+                    : "Select a run in Runs first"
+                }
+                onClick={() => void toggleOrLoadLiveDark("run")}
               >
                 <RefreshCw size={13} />
-                Refresh live dark
+                {darkRunLabel
+                  ? "Use " + darkRunLabel + " dark"
+                  : "Use selected run"}
               </Button>
+              <Button
+                disabled={darkDisabled}
+                onClick={() => void toggleOrLoadLiveDark("latest")}
+              >
+                Use latest run
+              </Button>
+            </div>
+            <div className="euxfel-cluster euxfel-buffer-capture">
               <Button
                 disabled={darkDisabled || !count}
                 onClick={() => void captureLiveDarkFromBuffer()}
@@ -1134,6 +1209,10 @@ export function EuxfelRunBar() {
                 <Camera size={13} />
                 Capture from buffer
               </Button>
+              <span>
+                Average up to {darkFrames} frames ending with the displayed
+                frame. Use beam-off frames only.
+              </span>
             </div>
           </Popover>
         )}

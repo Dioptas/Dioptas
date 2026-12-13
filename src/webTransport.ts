@@ -1954,8 +1954,10 @@ export class WebSocketTransport {
               nextState.projectPath ?? nextState.projectName ?? "",
             ),
             isLiveImage:
-              typeof nextState.imagePath === "string" &&
-              nextState.imagePath.startsWith("zmq://"),
+              typeof nextState.isLiveImage === "boolean"
+                ? nextState.isLiveImage
+                : typeof nextState.imagePath === "string" &&
+                  nextState.imagePath.startsWith("zmq://"),
             liveStream:
               (nextState.liveStream as
                 import("./types").LiveStreamState | undefined) ??

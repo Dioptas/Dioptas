@@ -82,7 +82,8 @@ impl LiveStreamShared {
                 self.known_sources.push(key);
             }
         }
-        if self.selected_source.as_ref().is_none_or(|s| s.is_empty())
+        if !self.awaiting_sources()
+            && self.selected_source.as_ref().is_none_or(|s| s.is_empty())
             && let Some(first) = self.known_sources.first()
         {
             self.selected_source = Some(first.clone());
@@ -249,7 +250,17 @@ impl LiveStreamShared {
                 .frames
                 .iter()
                 .take(self.frames.len() - 1)
-                .position(|t| Some(t.seq) != self.pinned_seq)
+                .position(|t| {
+                    Some(t.seq) != self.pinned_seq
+                        && !(self.paused
+                            && self.config_sources.len() > 1
+                            && !self.unlinked
+                            && t.source_seqs.iter().any(|(key, &seq)| {
+                                self.displayed_sources
+                                    .get(key)
+                                    .is_some_and(|v| v.seq == seq)
+                            }))
+                })
                 .unwrap_or(0);
             if self.frames.len() == 1 {
                 break;

@@ -802,12 +802,25 @@
   max-width: none;
 }
 .euxfel-switch {
-  flex: 0 0 145px;
+  display: inline-grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  flex: 0 0 166px;
 }
-.euxfel-switch .ui-button:last-child {
-  flex: 1;
+.euxfel-run-bar .euxfel-switch .ui-button {
+  min-width: 0;
+  padding-inline: 0;
+  justify-content: center;
+  gap: 3px;
+}
+.euxfel-buffer-capture {
+  white-space: normal;
+  color: var(--ui-muted);
+}
+.euxfel-buffer-capture .ui-button {
+  flex-shrink: 0;
 }
 .euxfel-unseen {
+  font-size: var(--text-meta);
   color: var(--ui-text);
   border-radius: 9px;
   background: var(--bar-pill-hover);
@@ -852,9 +865,6 @@
   .has-stream .euxfel-cluster {
     gap: 3px;
   }
-  .has-stream .euxfel-switch {
-    flex-basis: 135px;
-  }
   .has-stream .euxfel-detector-group,
   .has-stream .euxfel-source {
     flex-basis: 122px;
@@ -865,6 +875,16 @@
 }
 
 @media (max-width: 1200px) {
+  .has-stream .euxfel-middle .euxfel-run-icon-btn {
+    width: 22px;
+    min-width: 22px;
+  }
+  .has-stream .euxfel-middle .euxfel-toggle-pill {
+    padding-inline: 3px;
+  }
+  .has-stream .euxfel-middle .euxfel-cluster {
+    gap: 2px;
+  }
   .has-stream .euxfel-run-badge,
   .has-stream .euxfel-middle .euxfel-toggle-pill .euxfel-status-dot {
     display: none;

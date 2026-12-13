@@ -270,7 +270,7 @@ impl Session {
             }
             "new_project" => {
                 check_keys(args, &["defer_integration"])?;
-                self.live_stream.disconnect(true);
+                self.live_stream = Default::default();
                 let mut fresh = Session::new(self.root.clone());
                 fresh.revision = self.revision;
                 std::mem::swap(&mut self.project, &mut fresh.project);
@@ -635,7 +635,10 @@ impl Session {
             return Err("Project changed while its snapshot was being restored.".into());
         }
         // No automatic saves, incoming-file watchers, or prior live ZMQ streams remain armed.
-        self.live_stream.disconnect(true);
+        self.live_stream = crate::live_stream::LiveStreamManager::from_project(
+            &desktop["live_stream_preset"],
+            docs.len(),
+        );
         std::mem::swap(&mut self.project, &mut candidate.project);
         std::mem::swap(&mut self.combination, &mut candidate.combination);
         self.restore_checkpoint(candidate.checkpoint());
@@ -765,6 +768,11 @@ impl Session {
         let mut metadata = read_json_attr(&file, "react_desktop")?.unwrap_or(json!({}));
         merge(&mut metadata, &config::desktop_metadata(self));
         if let Some(obj) = metadata.as_object_mut() {
+            if let Some(preset) = self.live_stream.project_preset() {
+                obj.insert("live_stream_preset".into(), preset);
+            } else {
+                obj.remove("live_stream_preset");
+            }
             match euxfel {
                 Some(v) if v.is_object() => {
                     obj.insert("euxfel".into(), v.clone());

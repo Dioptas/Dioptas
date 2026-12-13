@@ -171,3 +171,31 @@
   white-space: nowrap;
   margin-right: auto;
 }
+
+.live-stream-discovery {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.live-stream-address {
+  overflow-wrap: anywhere;
+}
+.live-stream-dialog:has(.live-stream-discovery) {
+  width: min(640px, calc(100vw - 32px));
+}
+.live-stream-config-row.is-discovery {
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: 4px;
+}
+.live-stream-config-row.is-discovery select {
+  grid-column: 1 / -1;
+}
+
+.live-stream-reconnect {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-left: auto;
+}

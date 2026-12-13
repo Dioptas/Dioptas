@@ -1436,6 +1436,10 @@ impl Plans {
 
 impl Session {
     fn live_trains_aligned(&self, indices: &[usize]) -> bool {
+        // A receiver buffering in the background does not constrain saved runs.
+        if !indices.iter().any(|&i| self.config_displays_live(i)) {
+            return true;
+        }
         // Compare every known live ID against a common range. Pairwise
         // chaining could otherwise turn two offsets of 2 into a spread of 4.
         let mut min = u64::MAX;
@@ -1624,6 +1628,12 @@ impl Session {
                 "Load an image and calibration for configuration {}.",
                 missing.join(", ")
             ))
+        } else if active_indices.iter().any(|&i| self.config_displays_live(i))
+            && active_indices.iter().any(|&i| {
+                !self.config_displays_live(i) && !self.live_stream.source_matches_config(i, None)
+            })
+        {
+            Some("Choose Runs or Live for both mapped detectors to combine them.".to_owned())
         } else if !self.live_trains_aligned(&active_indices) {
             Some("Waiting for matching live train IDs (Varex tolerance ±2).".to_owned())
         } else {

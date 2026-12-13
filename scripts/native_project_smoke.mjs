@@ -156,11 +156,15 @@ try {
       };
       const waitActiveConfig = (expected) =>
         page.waitForFunction((exp) => {
-          const el = document.querySelector('[aria-label="Active configuration"]');
+          const el = document.querySelector(
+            '[aria-label="Active configuration"]',
+          );
           if (!el) return false;
           if (el.tagName === "SELECT") {
-            const countOk = exp.count === undefined || el.options.length === exp.count;
-            const indexOk = exp.index === undefined || el.value === String(exp.index);
+            const countOk =
+              exp.count === undefined || el.options.length === exp.count;
+            const indexOk =
+              exp.index === undefined || el.value === String(exp.index);
             const labelOk =
               exp.label === undefined ||
               el.selectedOptions[0]?.textContent === exp.label;
@@ -170,7 +174,8 @@ try {
           const activeIdx = buttons.findIndex(
             (b) => b.getAttribute("aria-pressed") === "true",
           );
-          const countOk = exp.count === undefined || buttons.length === exp.count;
+          const countOk =
+            exp.count === undefined || buttons.length === exp.count;
           const indexOk = exp.index === undefined || activeIdx === exp.index;
           const labelOk =
             exp.label === undefined ||
@@ -317,6 +322,22 @@ try {
         name: "Combined cake",
         exact: true,
       });
+      const autoMatch = group.getByRole("button", {
+        name: "Auto match",
+        exact: true,
+      });
+      const toggleState = async (control, enabled) => {
+        await control
+          .getByText(enabled ? "On" : "Off", { exact: true })
+          .waitFor();
+        assert.equal(
+          await control.getAttribute("aria-pressed"),
+          String(enabled),
+        );
+      };
+      await toggleState(autoMatch, false);
+      await toggleState(combinePatterns, false);
+      await toggleState(combineImages, false);
       assert.equal(await combinePatterns.isVisible(), true);
       assert.equal(await combineImages.isVisible(), true);
       assert.match(
@@ -325,6 +346,8 @@ try {
       );
       await combinePatterns.click();
       await page.waitForFunction(() => !document.querySelector(".spin"));
+      await toggleState(combinePatterns, true);
+      await toggleState(autoMatch, false);
       await combineImages.click();
       await page.waitForFunction(
         () =>
@@ -349,7 +372,7 @@ try {
       });
       await page.getByRole("button", { name: "Mask", exact: true }).click();
       assert.equal(await combinePatterns.getAttribute("aria-pressed"), "true");
-      assert.equal(await combineImages.getAttribute("aria-pressed"), "true");
+      await toggleState(combineImages, true);
       await combinePatterns.click();
       await page.waitForFunction(() => !document.querySelector(".spin"));
       await combineImages.click();
@@ -451,6 +474,39 @@ try {
         name: "Detector factor",
         exact: true,
       });
+      await page
+        .getByRole("button", { name: "Factor matching options" })
+        .click();
+      const options = page.getByRole("dialog", {
+        name: "Factor matching options",
+      });
+      await options.getByRole("button", { name: "Match now" }).waitFor();
+      assert.match(await options.innerText(), /Enable Combine patterns/);
+      await page.keyboard.press("Escape");
+      const once = group.getByRole("button", {
+        name: "Match now",
+        exact: true,
+      });
+      await once.click();
+      await idle();
+      assert.equal(
+        calls.findLast(([action]) => action === "combination_settings")[1]
+          .match_factors,
+        true,
+      );
+      await toggleState(autoMatch, false);
+      await autoMatch.click();
+      await toggleState(autoMatch, true);
+      await toggleState(combinePatterns, false);
+      await autoMatch.click();
+      await toggleState(autoMatch, false);
+      const matchX = (await autoMatch.boundingBox()).x;
+      await factor.fill("1.2345");
+      assert.equal(
+        (await autoMatch.boundingBox()).x,
+        matchX,
+        "Factor edits should not shift the matching controls",
+      );
       await factor.fill("2");
       await factor.press("Enter");
       await page
@@ -459,8 +515,8 @@ try {
       await page.waitForFunction(
         () =>
           document.querySelector(
-            '.configuration-combination button[aria-pressed="true"]',
-          )?.textContent === "Combine patterns",
+            '.configuration-combine-btn[aria-pressed="true"] .configuration-toggle-state',
+          )?.textContent === "On",
       );
       await page
         .getByRole("button", { name: "Combined cake", exact: true })

@@ -214,6 +214,7 @@ pub struct LiveStreamConnectPayloadFields<'a> {
     pub max_frames: Option<f64>,
     pub max_memory_mb: Option<f64>,
     pub selected_source: Option<&'a str>,
+    pub discover_only: Option<bool>,
 }
 
 #[derive(Debug, Deserialize)]

@@ -139,6 +139,7 @@ export interface LiveStreamConnectPayload {
   max_frames?: number;
   max_memory_mb?: number;
   selected_source?: string | null;
+  discover_only?: boolean;
   config_sources?: Record<string, string>;
 }
 
@@ -147,6 +148,7 @@ export interface LiveStreamDisconnectPayload {
 }
 
 export interface LiveStreamControlPayload {
+  config_sources?: Record<string, string>;
   operation: string;
   source?: string | null;
   frame?: number;

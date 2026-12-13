@@ -94,13 +94,14 @@ try {
             configContext: cfg + 10,
             projectKey: "test",
             isLiveImage: live,
-            rememberedRuns: { 1: run },
+            rememberedRuns: { 1: { ...run, ...window.runOverride } },
             liveStream: {
               active: true,
               connected: true,
               paused: !live,
               status: "live",
-              configSources: { [cfg]: "VAREX" },
+              configSources: { [cfg]: "VAREX", [1 - cfg]: "JF" },
+              playbackLinked: true,
               sources: ["VAREX", "JF"],
               trainId: 123456780,
               rateHz: 0,
@@ -114,6 +115,8 @@ try {
                   usedFrames: 5,
                   basis: "pre-shot",
                   label: "r0123",
+                  run: 123,
+                  proposal: 11658,
                 },
               },
               sourceViews: {
@@ -150,7 +153,12 @@ try {
           else if (action === "live_stream_control") {
             const { liveStream, isLiveImage, configIndex } =
               t.getLiveViewContext();
-            if (payload.operation === "pause")
+            if (payload.operation === "set_playback_linked")
+              window.show(isLiveImage, {
+                playbackLinked: payload.enabled,
+                paused: liveStream.paused,
+              });
+            else if (payload.operation === "pause")
               window.show(isLiveImage, { paused: true });
             else if (payload.operation === "resume")
               window.show(
@@ -179,7 +187,43 @@ try {
             ".euxfel-settings-btn",
           ].map((s) => e.querySelector(s).getBoundingClientRect().left),
         ]);
+      const checkSwitch = async () => {
+        const [runs, live, overflow] = await bar
+          .locator(".euxfel-switch")
+          .evaluate((group) => {
+            const [a, b] = group.querySelectorAll("button");
+            return [
+              a.offsetWidth,
+              b.offsetWidth,
+              b.scrollWidth - b.clientWidth,
+            ];
+          });
+        assert.ok(
+          Math.abs(runs - live) <= 1,
+          "Runs and Live must have equal width",
+        );
+        assert.ok(overflow <= 1, "Live badge must fit");
+      };
       await bar.waitFor();
+      await page.evaluate(() =>
+        window.show(true, { configSources: { 0: "JF" }, selectedSource: "JF" }),
+      );
+      await bar.waitFor({ state: "hidden" });
+      await page.evaluate(() =>
+        window.show(false, {
+          configSources: { 0: "JF" },
+          selectedSource: "JF",
+        }),
+      );
+      await bar.waitFor();
+      assert.equal(await bar.locator(".euxfel-switch").count(), 0);
+      await page.evaluate(() =>
+        window.show(false, { connected: false, sourceViews: {} }),
+      );
+      await button("Live").waitFor();
+      assert.ok(await button("Live").isDisabled());
+      await page.evaluate(() => window.show(false));
+      await bar.locator(".euxfel-unseen").waitFor();
       for (const width of [1440, 1280, 1000]) {
         await page.setViewportSize({ width, height: 800 });
         for (const size of ["normal", "large"]) {
@@ -187,6 +231,7 @@ try {
             .locator(".app")
             .evaluate((e, s) => (e.dataset.textSize = s), size);
           const runs = await layout();
+          await checkSwitch();
           const visible = await button("Average").evaluate(
             (e) =>
               e.getBoundingClientRect().right <=
@@ -209,6 +254,7 @@ try {
             configuration_index: 1,
           });
           assert.deepEqual(await layout(), runs);
+          await checkSwitch();
           assert.match(await bar.innerText(), /Train 123456782/);
           assert.match(await bar.innerText(), /Received 10s ago/);
           assert.doesNotMatch(await bar.innerText(), /Hz|tcp:/);
@@ -233,8 +279,23 @@ try {
       assert.equal((await last()).action, "euxfel_poll_latest");
       await page.evaluate(() => window.finishAuto());
       await button("Pause").click();
-      await button("Resume").waitFor();
+      await button("Play").waitFor();
       await bar.getByText("Paused", { exact: true }).waitFor();
+      const link = button("Link detector playback");
+      assert.equal(await link.getAttribute("aria-pressed"), "true");
+      await link.click();
+      assert.equal((await last()).operation, "set_playback_linked");
+      assert.equal(await link.getAttribute("aria-pressed"), "false");
+      await link.click();
+      assert.equal(await link.getAttribute("aria-pressed"), "true");
+      await button("Play").click();
+      assert.deepEqual(await last(), {
+        action: "live_stream_control",
+        configuration_index: 1,
+        operation: "resume",
+      });
+      await button("Pause").waitFor();
+      await bar.getByText("Following").waitFor();
       await page.evaluate(() =>
         window.show(true, { paused: true }, { index: 2, count: 3, unseen: 1 }),
       );
@@ -249,6 +310,13 @@ try {
       assert.equal((await last()).direction, 1);
       await button("Latest").click();
       assert.equal((await last()).operation, "resume");
+      await page.evaluate(() =>
+        window.show(true, {
+          playbackView: { count: 2, index: 2, waitingFor: ["JF"] },
+        }),
+      );
+      await bar.getByText("Waiting for JF").waitFor();
+      await bar.getByText("2/2", { exact: true }).waitFor();
       await button("Live settings").click();
       await page.getByText("tcp://detector:4501").waitFor();
       await page.keyboard.press("Escape");
@@ -298,6 +366,73 @@ try {
       await bar.getByText(/Offline/).waitFor();
       await button("Runs").click();
       await page.waitForFunction(() => window.browsed);
+      // Switch to a Varex run without a dark. Do not select the newest
+      // run just because its detector happens to have the same dimensions.
+      await page.evaluate(() => {
+        window.runOverride = { run: 508 };
+        window.show(false, { configDarks: {} }, { unseen: 125 });
+      });
+      await bar.getByText("99+").waitFor();
+      await checkSwitch();
+      await page.evaluate(() => window.show(true, { configDarks: {} }));
+      await page.waitForFunction(() => window.actions.at(-1)?.silent === true);
+      assert.deepEqual(await last(), {
+        action: "euxfel_live_dark",
+        operation: "load_latest",
+        enabled: true,
+        configuration_index: 1,
+        proposal: 11658,
+        run: 508,
+        latest: false,
+        frames: 5,
+        data: "all",
+        source: "VAREX",
+        silent: true,
+      });
+      await button("Live settings").click();
+      const dialog = page.getByRole("dialog", { name: "Live settings" });
+      await dialog.getByRole("button", { name: "Use r0508 dark" }).click();
+      assert.equal((await last()).run, 508);
+      assert.equal((await last()).latest, false);
+      await dialog.getByRole("button", { name: "Use latest run" }).click();
+      assert.equal((await last()).latest, true);
+      assert.equal((await last()).run, undefined);
+      await dialog.getByRole("button", { name: "Capture from buffer" }).click();
+      assert.equal((await last()).operation, "capture_live_dark");
+      await page.keyboard.press("Escape");
+      await page.evaluate(() => {
+        window.runOverride = { run: 509 };
+        window.show(true, {
+          configDarks: {
+            1: {
+              label: "r0508",
+              run: 508,
+              proposal: 11658,
+              enabled: true,
+              usedFrames: 5,
+              basis: "pre-shot",
+            },
+          },
+        });
+      });
+      await page.waitForFunction(() => window.actions.at(-1)?.run === 509);
+      assert.equal((await last()).latest, false);
+      await page.evaluate(() => {
+        window.runOverride = { run: 510 };
+        window.show(true, {
+          configDarks: {
+            1: {
+              label: "live (3f)",
+              run: null,
+              enabled: true,
+              usedFrames: 3,
+              basis: "live-buffer",
+            },
+          },
+        });
+      });
+      await bar.getByText("Dark live (3f)").waitFor();
+      assert.equal((await last()).run, 509);
       console.log(name, "EuXFEL Runs/Live controls passed");
     } finally {
       await browser.close();

@@ -759,3 +759,46 @@ fn project_restores_combination_groups_exclusions_and_auto_match_reference() {
     assert!(restored.combination.auto_match);
     assert_eq!(restored.combination.match_reference, 3);
 }
+
+#[test]
+fn stream_preset_roundtrips_offline_and_cannot_leak_into_another_project() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("live.dio");
+    let plain = dir.path().join("plain.dio");
+    let mut s = Session::new(root());
+    s.save_native_project(&plain).unwrap();
+    call(&mut s, "configuration", json!({"operation":"add"}));
+    call(
+        &mut s,
+        "live_stream_connect",
+        json!({"endpoint":"tcp://127.0.0.1:1, tcp://127.0.0.1:2","socket_type":"SUB","topic":"detectors","pulse_mode":"mean","max_frames":75,"max_memory_mb":256,"config_sources":{"0":"Varex","1":"JF"}}),
+    );
+    let preset = s.live_stream.project_preset().unwrap();
+    s.save_native_project(&path).unwrap();
+    s.open_native_project(&path).unwrap();
+    let state = s.live_stream.snapshot_json();
+    assert_eq!(state["presetSources"], json!({"0":"Varex","1":"JF"}));
+    assert_eq!(state["connected"], false);
+    assert_eq!(state["active"], false);
+    assert_eq!(state["bufferCount"], 0);
+    assert_eq!(state["configDarks"], json!({}));
+    assert_eq!(state["configSources"], json!({}));
+    assert_eq!(s.live_stream.project_preset().unwrap(), preset);
+    s.live_stream.on_configuration_removed(0);
+    assert_eq!(
+        s.live_stream.snapshot_json()["presetSources"],
+        json!({"0":"JF"})
+    );
+    s.open_native_project(&plain).unwrap();
+    assert!(s.live_stream.project_preset().is_none());
+    assert_eq!(s.live_stream.snapshot_json()["endpoint"], "");
+    s.open_native_project(&path).unwrap();
+    call(
+        &mut s,
+        "live_stream_control",
+        json!({"operation":"forget_preset"}),
+    );
+    s.save_native_project(&path).unwrap();
+    s.open_native_project(&path).unwrap();
+    assert!(s.live_stream.project_preset().is_none());
+}
