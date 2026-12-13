@@ -463,8 +463,9 @@ impl Session {
                         }
                         // A dark first exposure cannot establish acquisition
                         // margins; use per-frame refresh until evidence exists.
-                        if self.detector_mask.borrow().as_ref().is_some_and(|entry| {
+                        if self.detector_mask.borrow().last().is_some_and(|entry| {
                             entry.probe_frame.is_some()
+                                && entry.shape == image.shape
                                 && self
                                     .settings
                                     .geometry

@@ -167,6 +167,7 @@ export interface LiveStreamControlPayload {
 
 export interface LiveStreamPollPayload {
   defer_integration?: boolean;
+  skip_raw_image?: boolean;
   requested_products?: RequestedProducts;
 }
 

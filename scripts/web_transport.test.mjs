@@ -8,8 +8,10 @@ import {
   readWebFetchError,
   recordChunkedThroughput,
   resetAdaptiveProgressiveState,
+  resetDecodeWorkerForTests,
   resolveWebSocketUrl,
   shouldRequestProgressive,
+  subscribeTransferStatus,
   upscaleBlockMeanPreview,
 } from "../src/webTransport.ts";
 
@@ -204,7 +206,8 @@ test("WebSocketTransport does not misclassify JSON serialization errors as serve
     circular.self = circular;
     await assert.rejects(
       transport.invoke("pixel", circular, [], {}),
-      (err) => err instanceof TypeError && !(err instanceof ServerConnectionError),
+      (err) =>
+        err instanceof TypeError && !(err instanceof ServerConnectionError),
     );
   } finally {
     globalThis.window = prevWindow;
@@ -284,7 +287,10 @@ test("adaptive progressive mode enables on slow links, uses hysteresis, and resp
 
     // URL override `?progressive=0` forces off even on slow links.
     globalThis.window = {
-      location: { href: "http://127.0.0.1:8080/?progressive=0", search: "?progressive=0" },
+      location: {
+        href: "http://127.0.0.1:8080/?progressive=0",
+        search: "?progressive=0",
+      },
     };
     assert.equal(shouldRequestProgressive(), false);
 
@@ -298,11 +304,309 @@ test("adaptive progressive mode enables on slow links, uses hysteresis, and resp
 
     // URL override `?progressive=1` forces on even on fast links.
     globalThis.window = {
-      location: { href: "http://127.0.0.1:8080/?progressive=1", search: "?progressive=1" },
+      location: {
+        href: "http://127.0.0.1:8080/?progressive=1",
+        search: "?progressive=1",
+      },
     };
     assert.equal(shouldRequestProgressive(), true);
   } finally {
     resetAdaptiveProgressiveState();
+    globalThis.window = prevWindow;
+  }
+});
+
+function frameChunk(id, flags, chunkIndex, totalChunks, slice) {
+  const frame = new Uint8Array(17 + slice.byteLength);
+  const view = new DataView(frame.buffer);
+  view.setUint32(0, id >>> 0, true);
+  view.setUint32(4, Math.floor(id / 0x1_0000_0000) >>> 0, true);
+  view.setUint8(8, flags);
+  view.setUint32(9, chunkIndex, true);
+  view.setUint32(13, totalChunks, true);
+  frame.set(slice, 17);
+  return frame.buffer;
+}
+
+test("chunked live_stream_poll suppresses transfer status while open_image emits active and clear updates", async () => {
+  const prevWindow = globalThis.window;
+  const prevWs = globalThis.WebSocket;
+  const sockets = [];
+  globalThis.window = {
+    location: { href: "http://127.0.0.1:8080/", search: "" },
+  };
+  globalThis.WebSocket = createFakeWebSocketClass((ws) => {
+    sockets.push(ws);
+    queueMicrotask(() => ws.open());
+  });
+  const statuses = [];
+  const unsubscribe = subscribeTransferStatus((status) =>
+    statuses.push(status),
+  );
+  try {
+    const transport = new WebSocketTransport();
+
+    // Chunked live_stream_poll reply: must stay quiet (no active transfer overlay).
+    statuses.length = 0;
+    const pollPromise = transport.invoke("live_stream_poll", {}, [], {});
+    await new Promise((r) => setTimeout(r, 0));
+    const ws = sockets[0];
+    const pollReq = ws.sent.find((m) => m.action === "live_stream_poll");
+    const pollPacket = new Uint8Array(
+      encodeMetadataPacket({ ok: true, revision: 1 }),
+    );
+    const pollSplit = Math.floor(pollPacket.byteLength / 2);
+    ws.onmessage({
+      data: frameChunk(pollReq.id, 2, 0, 2, pollPacket.subarray(0, pollSplit)),
+    });
+    ws.onmessage({
+      data: frameChunk(pollReq.id, 2, 1, 2, pollPacket.subarray(pollSplit)),
+    });
+    await pollPromise;
+    assert.equal(
+      statuses.some((s) => s?.active),
+      false,
+      "live_stream_poll chunks should not emit active transfer status",
+    );
+
+    // Chunked open_image reply: must emit active chunk progress and then null when complete.
+    statuses.length = 0;
+    const openPromise = transport.invoke(
+      "open_image",
+      { path: "foo.tif" },
+      [],
+      {},
+    );
+    await new Promise((r) => setTimeout(r, 0));
+    const openReq = ws.sent.find((m) => m.action === "open_image");
+    const openPacket = new Uint8Array(
+      encodeMetadataPacket({ ok: true, revision: 2 }),
+    );
+    const openSplit = Math.floor(openPacket.byteLength / 2);
+    ws.onmessage({
+      data: frameChunk(openReq.id, 2, 0, 2, openPacket.subarray(0, openSplit)),
+    });
+    assert.equal(statuses.at(-1)?.active, true);
+    assert.equal(statuses.at(-1)?.received, 1);
+    assert.equal(statuses.at(-1)?.total, 2);
+    ws.onmessage({
+      data: frameChunk(openReq.id, 2, 1, 2, openPacket.subarray(openSplit)),
+    });
+    await openPromise;
+    assert.equal(statuses.at(-1), null);
+  } finally {
+    unsubscribe();
+    globalThis.WebSocket = prevWs;
+    globalThis.window = prevWindow;
+  }
+});
+
+test("pending progressive pass does not block validation_position RPC delivery", async () => {
+  const prevWindow = globalThis.window;
+  const prevWs = globalThis.WebSocket;
+  const sockets = [];
+  globalThis.window = {
+    location: { href: "http://127.0.0.1:8080/", search: "" },
+  };
+  globalThis.WebSocket = createFakeWebSocketClass((ws) => {
+    sockets.push(ws);
+    queueMicrotask(() => ws.open());
+  });
+  try {
+    const transport = new WebSocketTransport();
+    const firstPromise = transport.invoke("state", {}, [], {});
+    await new Promise((r) => setTimeout(r, 0));
+    const ws = sockets[0];
+    ws.deliver(ws.sent[0].id, { ok: true });
+    await firstPromise;
+
+    // Stall progressiveDecodeChain and also push a progressive frame (flags === 4);
+    // validation_position on decodeChain must still resolve immediately without waiting.
+    const events = [];
+    transport.progressiveDecodeChain = new Promise((resolve) => {
+      setTimeout(() => {
+        events.push("progressive-settled");
+        resolve();
+      }, 60);
+    });
+    const progFrame = new Uint8Array(9);
+    new DataView(progFrame.buffer).setUint8(8, 4);
+    ws.onmessage({ data: progFrame.buffer });
+
+    const rpcPromise = transport.invoke(
+      "validation_position",
+      { tth: 10.0 },
+      [],
+      {},
+    );
+    await new Promise((r) => setTimeout(r, 0));
+    const rpcReq = ws.sent.at(-1);
+    ws.deliver(rpcReq.id, { ok: true, pos: 10.0 });
+    await rpcPromise;
+    events.push("rpc-resolved");
+
+    await transport.progressiveDecodeChain;
+    assert.deepEqual(events, ["rpc-resolved", "progressive-settled"]);
+  } finally {
+    globalThis.WebSocket = prevWs;
+    globalThis.window = prevWindow;
+  }
+});
+
+test("interleaved RPC does not clear active chunk transfer status, and onclose clears it", async () => {
+  const prevWindow = globalThis.window;
+  const prevWs = globalThis.WebSocket;
+  const sockets = [];
+  globalThis.window = {
+    location: { href: "http://127.0.0.1:8080/", search: "" },
+  };
+  globalThis.WebSocket = createFakeWebSocketClass((ws) => {
+    sockets.push(ws);
+    queueMicrotask(() => ws.open());
+  });
+  const statuses = [];
+  const unsubscribe = subscribeTransferStatus((status) =>
+    statuses.push(status),
+  );
+  try {
+    const transport = new WebSocketTransport();
+    const openPromise = transport.invoke(
+      "open_image",
+      { path: "big.tif" },
+      [],
+      {},
+    );
+    await new Promise((r) => setTimeout(r, 0));
+    const ws = sockets[0];
+    const openReq = ws.sent.find((m) => m.action === "open_image");
+    const openPacket = new Uint8Array(encodeMetadataPacket({ ok: true }));
+    const openSplit = Math.floor(openPacket.byteLength / 2);
+
+    // First chunk activates transfer status for open_image.
+    statuses.length = 0;
+    ws.onmessage({
+      data: frameChunk(openReq.id, 2, 0, 2, openPacket.subarray(0, openSplit)),
+    });
+    assert.deepEqual(statuses.at(-1), { active: true, received: 1, total: 2 });
+
+    // Interleaved single-frame pixel RPC completes while open_image is mid-transfer.
+    const pixelPromise = transport.invoke("pixel", { x: 1, y: 2 }, [], {});
+    await new Promise((r) => setTimeout(r, 0));
+    const pixelReq = ws.sent.find((m) => m.action === "pixel");
+    ws.deliver(pixelReq.id, { ok: true, pixel: { x: 1, y: 2 } });
+    await pixelPromise;
+    assert.deepEqual(
+      statuses.at(-1),
+      { active: true, received: 1, total: 2 },
+      "unrelated RPC completion must not clear active chunk transfer status",
+    );
+
+    // Mid-transfer disconnect rejects openPromise and clears transfer status to null.
+    ws.close();
+    await assert.rejects(openPromise, /Lost connection/);
+    assert.equal(statuses.at(-1), null);
+  } finally {
+    unsubscribe();
+    globalThis.WebSocket = prevWs;
+    globalThis.window = prevWindow;
+  }
+});
+
+test("decode worker handshake delays blob revocation until ready and handles fallback without recursion", async () => {
+  const prevWindow = globalThis.window;
+  const prevWs = globalThis.WebSocket;
+  const prevWorker = globalThis.Worker;
+  const prevCreate = URL.createObjectURL;
+  const prevRevoke = URL.revokeObjectURL;
+
+  const createdWorkers = [];
+  const revokedUrls = [];
+  let blobUrlCounter = 0;
+
+  class MockWorker {
+    onmessage = null;
+    onerror = null;
+    onmessageerror = null;
+    posted = [];
+    terminated = false;
+    constructor(url) {
+      this.url = url;
+      createdWorkers.push(this);
+    }
+    postMessage(msg) {
+      this.posted.push(msg);
+      queueMicrotask(() => {
+        this.onmessage?.({
+          data: {
+            id: msg.id,
+            ok: false,
+            fallback: true,
+            body: msg.body,
+          },
+        });
+      });
+    }
+    terminate() {
+      this.terminated = true;
+    }
+  }
+
+  globalThis.window = {
+    location: { href: "http://127.0.0.1:8080/", search: "" },
+  };
+  const sockets = [];
+  globalThis.WebSocket = createFakeWebSocketClass((ws) => {
+    sockets.push(ws);
+    queueMicrotask(() => ws.open());
+  });
+  globalThis.Worker = MockWorker;
+  URL.createObjectURL = () => `blob:mock-${++blobUrlCounter}`;
+  URL.revokeObjectURL = (url) => revokedUrls.push(url);
+
+  try {
+    resetDecodeWorkerForTests();
+    const transport = new WebSocketTransport();
+    const bigResult = { ok: true, pad: "x".repeat(40000) };
+
+    // 1. First >= 32 KiB message spawns the worker and falls back cleanly while booting;
+    // the blob URL must NOT be revoked before "ready".
+    const p1 = transport.invoke("state", {}, [], {});
+    await new Promise((r) => setTimeout(r, 0));
+    const ws = sockets[0];
+    ws.deliver(ws.sent.at(-1).id, bigResult);
+    const r1 = await p1;
+    assert.ok(r1.byteLength > 32768);
+    assert.equal(createdWorkers.length, 1);
+    assert.equal(revokedUrls.length, 0);
+    assert.equal(createdWorkers[0].posted.length, 0);
+
+    // 2. Worker posts ready -> blob URL is revoked, and next >= 32 KiB message routes to worker,
+    // which returns fallback: true -> worker is terminated and message decodes without recursion.
+    createdWorkers[0].onmessage?.({ data: { id: 0, kind: "ready" } });
+    assert.deepEqual(revokedUrls, ["blob:mock-1"]);
+
+    const p2 = transport.invoke("state", {}, [], {});
+    await new Promise((r) => setTimeout(r, 0));
+    ws.deliver(ws.sent.at(-1).id, bigResult);
+    const r2 = await p2;
+    assert.ok(r2.byteLength > 32768);
+    assert.equal(createdWorkers[0].posted.length, 1);
+    assert.equal(createdWorkers[0].terminated, true);
+
+    // 3. Subsequent >= 32 KiB calls bypass the disabled worker directly.
+    const p3 = transport.invoke("state", {}, [], {});
+    await new Promise((r) => setTimeout(r, 0));
+    ws.deliver(ws.sent.at(-1).id, bigResult);
+    const r3 = await p3;
+    assert.ok(r3.byteLength > 32768);
+    assert.equal(createdWorkers.length, 1);
+    assert.equal(createdWorkers[0].posted.length, 1);
+  } finally {
+    resetDecodeWorkerForTests();
+    URL.createObjectURL = prevCreate;
+    URL.revokeObjectURL = prevRevoke;
+    globalThis.Worker = prevWorker;
+    globalThis.WebSocket = prevWs;
     globalThis.window = prevWindow;
   }
 });

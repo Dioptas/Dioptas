@@ -120,6 +120,7 @@ export function commandPolicy({
       [
         "cake_profile",
         "detect_detector_modules",
+        "validation_position",
         "integration_phase_state",
         "integration_phase_guides",
         "image_levels",

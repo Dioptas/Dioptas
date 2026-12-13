@@ -263,17 +263,20 @@ export async function handleCommandResponse(
       (!!previous &&
         result.image.width === previous.width &&
         result.image.height === previous.height);
+    const retainLiveClick =
+      result.ok &&
+      !!previous &&
+      sameDimensions &&
+      !result.imageStateReset &&
+      (command === "live_stream_poll" ||
+        (command === "live_stream_control" &&
+          args.operation !== "select_source"));
     const preserveView =
       (["settings", "integration_settings"].includes(command) &&
         Object.keys(args).length === 1 &&
         "unit" in args) ||
-      (!!previous &&
-        sameDimensions &&
-        !result.imageStateReset &&
-        (command === "live_stream_poll" ||
-          (command === "live_stream_control" &&
-            args.operation !== "select_source")));
-    ports.apply(result, !preserveView, retainMapClick);
+      retainLiveClick;
+    ports.apply(result, !preserveView, retainMapClick || retainLiveClick);
     ports.trace("command-applied", result);
     complete(
       commandCompletion(

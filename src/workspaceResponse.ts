@@ -36,7 +36,7 @@ export interface WorkspaceResponsePorts {
   detector: {
     source: Ref<Raster | null>;
     rawSource: Ref<Raster | null>;
-    invalidateHover(clearTimer: boolean): void;
+    invalidateHover(clearTimer: boolean, keepReadout?: boolean): void;
     autoActive: Ref<boolean>;
     useRaw(): boolean;
     levels(value: [number, number]): void;
@@ -121,7 +121,10 @@ export function applyWorkspaceResponse(
       ports.detector.source.current,
     );
     ports.detector.source.current = result.image;
-    ports.detector.invalidateHover(true);
+    ports.detector.invalidateHover(
+      !retainClick || resetImageView,
+      retainClick && !resetImageView,
+    );
     if (
       sourceChanged &&
       (ports.detector.autoActive.current || display.configurationChanged)
