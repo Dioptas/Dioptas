@@ -85,8 +85,9 @@ export function useCorrectionPreview(
     settings?: AutoLevels,
   ) => {
     const epoch = ++generation.current;
-    // A failed or superseded request must never leave a preceding map visible.
-    if (!settings) setSelected(null);
+    // Swap labelled maps in one render. Clearing first briefly restores Cake
+    // and resizes both plots again during ResizeObserver delivery. Failure,
+    // dismissal and context changes still clear the preview.
     let received = false;
     await run(
       "integration_correction_preview",

@@ -29,7 +29,7 @@ env:
 # Pull requests run the fast subset: no coverage instrumentation, a fast
 # `cargo check --no-default-features --lib` instead of full no-features Clippy
 # and tests, WebKit on the curated engine-sensitive UI subset (all workflows
-# still run in Chromium), and on Windows only the native tests. Pushes to
+# still run in Chromium), plus Windows native tests and correction previews. Pushes to
 # develop, tags and manual runs (Actions > Rust desktop > Run workflow, on any
 # branch) run everything, including coverage, full no-features Clippy/tests,
 # full Chromium+WebKit UI checks, and Windows headless UI.
@@ -306,8 +306,9 @@ jobs:
       - name: Build optimized processor and fixture helpers for Windows UI checks
         if: github.event_name != 'pull_request'
         run: cargo build --locked --manifest-path backend/Cargo.toml --all-features --bin dioptas-processor --example test_fixtures --example hdf5_master_fixture --example hdf5_source_fixture
+      # On PRs reuse the processor built for the integration tests. No
+      # fixture helpers or second optimized build are needed for previews.
       - uses: actions/upload-artifact@v7
-        if: github.event_name != 'pull_request'
         with:
           name: windows-ui-binaries
           path: |
@@ -318,9 +319,12 @@ jobs:
           retention-days: 1
 
   windows-ui:
-    name: Windows headless UI
-    if: github.event_name != 'pull_request'
+    name: Windows headless UI (${{ matrix.shard }}/${{ strategy.job-total }})
     needs: [windows, ui-build]
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: ${{ fromJSON(github.event_name == 'pull_request' && '[1]' || '[1,2,3]') }}
     runs-on: windows-2022
     timeout-minutes: 60
     steps:
@@ -362,12 +366,21 @@ jobs:
         with:
           name: ui-frontend
           path: dist
+      - name: Check correction previews on Windows
+        if: github.event_name == 'pull_request'
+        env:
+          DIOPTAS_GATE_UI_BROWSERS: chromium
+        run: node scripts/correction_previews_smoke.mjs
       - uses: actions/download-artifact@v8
+        if: github.event_name != 'pull_request'
         with:
           name: ui-harnesses
           path: target/test-harnesses
       - name: Run headless UI, data flow and stdio checks on Windows
+        if: github.event_name != 'pull_request'
         env:
+          DIOPTAS_GATE_UI_SHARD: ${{ matrix.shard }}/${{ strategy.job-total }}
+          DIOPTAS_GATE_UI_JOBS: '1'
           DIOPTAS_GATE_PREBUILT: '1'
           DIOPTAS_GATE_UI_BROWSERS: chromium
           DIOPTAS_GATE_UI_KEEP_GOING: '1'
@@ -375,5 +388,5 @@ jobs:
       - uses: actions/upload-artifact@v7
         if: always()
         with:
-          name: native-windows-ui
+          name: native-windows-ui-${{ matrix.shard }}
           path: artifacts/
