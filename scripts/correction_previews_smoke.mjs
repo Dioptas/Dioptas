@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 import { chromium, webkit } from "playwright";
+import { expect } from "playwright/test";
 import { withWebkit } from "./ui_browsers.mjs";
 import { nativeClient, root } from "./native_backend_client.mjs";
 const temp = await mkdtemp(path.join(tmpdir(), "dioptas-correction-preview-"));
@@ -161,16 +162,6 @@ try {
         }
         return result;
       });
-      await page.exposeFunction("__heldPreloads", () => heldPreloads);
-      await page.exposeFunction("__heldApplyAcks", () => heldApplyAcks);
-      await page.exposeFunction(
-        "__latestCorrectionRevision",
-        () => latestRevision,
-      );
-      await page.exposeFunction(
-        "__correctionPreloadReady",
-        () => !preloadExpected || latestRevision === preparedRevision,
-      );
       await page.addInitScript(() => {
         window.pywebview = {
           api: { invoke: (a, p) => window.__nativeInvoke(a, p) },
@@ -190,10 +181,14 @@ try {
         const action = document.querySelector(".correction-plot-button");
         return action instanceof HTMLButtonElement && !action.disabled;
       };
+      // These counters live in Node. An async waitForFunction predicate can
+      // return a truthy Promise before the bridge resolves it to false.
+      const poll = (read) =>
+        expect.poll(read, { timeout: 10000, intervals: [10, 25, 50] });
       const preloadReady = () =>
-        page.waitForFunction(
-          async () => await window.__correctionPreloadReady(),
-        );
+        poll(
+          () => !preloadExpected || latestRevision === preparedRevision,
+        ).toBe(true);
       const compactAction = async () => {
         const row = page.locator(".correction-apply-row");
         const label = await row.locator(".check-row").boundingBox();
@@ -309,9 +304,7 @@ try {
           exact: true,
         })
         .check();
-      await page.waitForFunction(
-        async () => (await window.__heldApplyAcks()) > 0,
-      );
+      await poll(() => heldApplyAcks).toBeGreaterThan(0);
       // A quiet queued edit has no workflow spinner. Prove that the old idle
       // check can pass before its acknowledgement and local switching cleanup.
       await ready();
@@ -329,7 +322,7 @@ try {
       // Leave background loading held: if Apply waits on it, this bounded
       // observable completion check must fail instead of releasing that gate.
       await Promise.all([
-        page.waitForFunction(async () => (await window.__heldPreloads()) > 0),
+        poll(() => heldPreloads).toBeGreaterThan(0),
         applyFinished,
       ]);
       assert.notEqual(preloadGate, null);
@@ -347,18 +340,14 @@ try {
       await thickness.fill("44");
       await thickness.press("Enter");
       await ready();
-      await page.waitForFunction(
-        async (revision) =>
-          (await window.__latestCorrectionRevision()) > revision,
-        previousRevision,
-      );
+      await poll(() => latestRevision).toBeGreaterThan(previousRevision);
       preloadGate = null;
       releasePreload();
-      await preloadReady();
-      assert(
-        discardedPreloads > 0,
-        "Superseded background responses must be rejected quietly",
-      );
+      // The current preload may finish before the stale reply arrives.
+      await Promise.all([
+        preloadReady(),
+        poll(() => discardedPreloads).toBeGreaterThan(0),
+      ]);
       for (const large of [false, true]) {
         await button("Settings").click();
         await button(large ? "Larger" : "Standard").click();
@@ -526,23 +515,30 @@ try {
       await type("Transfer").click();
       await compactAction();
       assert.equal(await plot().isEnabled(), false);
-      await button("Load transfer original…").click();
-      await ready();
+      const loadTransfer = async (label) => {
+        const beforeLoad = latestRevision;
+        await button(label).click();
+        await poll(() => latestRevision).toBeGreaterThan(beforeLoad);
+        await ready();
+      };
+      await loadTransfer("Load transfer original…");
       assert.equal(await plot().isEnabled(), false);
-      await button("Load transfer response…").click();
-      await ready();
+      await loadTransfer("Load transfer response…");
       await preloadReady();
-      await plot().click();
-      await preview.waitFor();
-      assert.match(await preview.innerText(), /response \/ original/);
-      await type("Flat field").click();
-      await preloadReady();
-      await plot().click();
-      await page.waitForFunction(
-        () =>
-          document.querySelector(".correction-preview")?.dataset.kind ===
-          "flat",
-      );
+      // Exercise replacement in both directions. A stale map or a modal
+      // error must fail here, before the next click can time out.
+      for (let cycle = 0; cycle < 3; cycle++) {
+        if (cycle) await type("Transfer").click();
+        await plot().click();
+        await expect(preview).toHaveAttribute("data-kind", "transfer");
+        assert.match(await preview.innerText(), /response \/ original/);
+        await type("Flat field").click();
+        await plot().click();
+        await expect(preview).toHaveAttribute("data-kind", "flat");
+        await expect(page.locator(".operation-error-dialog")).toHaveCount(0, {
+          timeout: 1000,
+        });
+      }
       await button("Remove flat field").click();
       await preview.waitFor({ state: "detached" });
       await ready();
