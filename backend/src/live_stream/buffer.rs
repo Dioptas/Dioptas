@@ -1,6 +1,81 @@
 //! Exact train storage and Varex matching for live and paused views.
 use super::*;
 impl LiveStreamShared {
+    pub(super) fn source_for_config(&self, cfg: usize) -> Option<&String> {
+        if self.config_sources.is_empty() && self.primary_config == Some(cfg) {
+            self.selected_source.as_ref()
+        } else {
+            self.config_sources.get(&cfg)
+        }
+    }
+
+    // A companion may have allocated a slot before this detector arrived.
+    // Order exact exposures by train ID, or receipt for streams without IDs.
+    pub(super) fn source_positions(&self, key: &str) -> Vec<usize> {
+        let mut positions: Vec<_> = self
+            .frames
+            .iter()
+            .enumerate()
+            .filter_map(|(i, t)| t.source_seqs.contains_key(key).then_some(i))
+            .collect();
+        if positions.iter().all(|&i| self.frames[i].train_id.is_some()) {
+            positions.sort_unstable_by_key(|&i| self.frames[i].train_id);
+        } else {
+            positions.sort_unstable_by_key(|&i| self.frames[i].source_seqs[key]);
+        }
+        positions
+    }
+
+    pub(super) fn follows_source(&self, key: &str) -> bool {
+        if self.config_sources.is_empty() {
+            self.primary_config
+                .is_some_and(|cfg| !self.held.contains(&cfg))
+                && self.selected_source.as_deref() == Some(key)
+        } else {
+            self.config_sources
+                .iter()
+                .any(|(cfg, src)| src == key && !self.held.contains(cfg))
+        }
+    }
+
+    // Browsing older frames must not make previously seen shots new.
+    pub(super) fn source_views(&self) -> BTreeMap<&String, Value> {
+        self.routed_sources()
+            .map(|key| {
+                let view = self.displayed_sources.get(key);
+                let positions = self.source_positions(key);
+                let count = positions.len();
+                let mut index = 0;
+                let mut unseen = 0;
+                for (i, &pos) in positions.iter().enumerate() {
+                    let train = &self.frames[pos];
+                    let seq = train.source_seqs[key];
+                    if view.is_some_and(|v| v.seq == seq) {
+                        index = i + 1;
+                    }
+                    if view.is_none_or(|v| match (train.train_id, v.seen_train) {
+                        (Some(id), Some(seen)) if id != seen => id > seen,
+                        _ => seq > v.seen_through,
+                    }) {
+                        unseen += 1;
+                    }
+                }
+                let latest = positions.last().map(|&pos| &self.frames[pos]);
+                (
+                    key,
+                    json!({
+                        "count":count, "index":index, "unseen":unseen,
+                        "evicted":view.is_some() && index == 0,
+                        "trainId":view.and_then(|v| v.train_id),
+                        "receivedMs":view.map(|v| v.received_ms),
+                        "latestTrainId":latest.and_then(|t| t.train_id),
+                        "latestReceivedMs":latest.map(|t| t.source_arrivals[key]),
+                    }),
+                )
+            })
+            .collect()
+    }
+
     pub(super) fn record_known_sources(&mut self, sources: impl IntoIterator<Item = String>) {
         for key in sources {
             if !self.known_sources.contains(&key) {
@@ -124,7 +199,7 @@ impl LiveStreamShared {
                 }
                 self.total_bytes += added;
             }
-            if newest {
+            if newest && self.pinned_seq != Some(target.seq) {
                 target.seq = seq;
             }
             self.enforce_budget();
@@ -132,6 +207,7 @@ impl LiveStreamShared {
         }
 
         let train = BufferedTrain {
+            manual_config: None,
             source_seqs: decoded.planes.keys().map(|k| (k.clone(), seq)).collect(),
             source_ids: BTreeMap::new(),
             source_arrivals: decoded
@@ -167,14 +243,14 @@ impl LiveStreamShared {
         {
             // Keep the frame the user is actively inspecting while paused, if there is another
             // older unpinned frame we can drop first.
-            let evict_idx = if let Some(pin) = self.pinned_seq {
-                self.frames.iter().position(|t| t.seq != pin)
-            } else {
-                Some(0)
-            };
-            let Some(idx) = evict_idx else {
-                break;
-            };
+            // With room for only one frame, prefer the new shot. The
+            // displayed image is separately owned by the session.
+            let idx = self
+                .frames
+                .iter()
+                .take(self.frames.len() - 1)
+                .position(|t| Some(t.seq) != self.pinned_seq)
+                .unwrap_or(0);
             if self.frames.len() == 1 {
                 break;
             }

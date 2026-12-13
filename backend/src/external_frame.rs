@@ -280,10 +280,8 @@ impl Session {
                     if let Some(info) = args["file_info"].as_str() {
                         image.file_info = Arc::new(info.to_owned());
                     }
-                    if self.live_stream.is_following()
-                        && self.live_stream.owns_config(self.project.selected)
-                    {
-                        self.live_stream.pause();
+                    if self.live_stream.owns_config(self.project.selected) {
+                        self.live_stream.hold_config(self.project.selected, false);
                     }
                     if !self.files.auto_process {
                         self.files.image_directory = image

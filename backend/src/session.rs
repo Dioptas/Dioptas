@@ -971,7 +971,7 @@ impl Session {
                 if self.live_stream.is_following()
                     && self.live_stream.owns_config(self.project.selected)
                 {
-                    self.live_stream.pause();
+                    self.live_stream.hold_config(self.project.selected, false);
                 }
                 return self.image_batch(paths, args);
             }
@@ -1084,7 +1084,7 @@ impl Session {
                 if self.live_stream.is_following()
                     && self.live_stream.owns_config(self.project.selected)
                 {
-                    self.live_stream.pause();
+                    self.live_stream.hold_config(self.project.selected, false);
                 }
                 if let Some(reply) = self.open_image_model(args, defer)? {
                     return Ok(reply);
@@ -2168,16 +2168,40 @@ impl Session {
                     .ok_or("live_stream_control requires operation.")?;
                 match op {
                     "pause" => {
-                        self.live_stream.pause();
+                        if let Some(cfg) = args.get("configuration_index") {
+                            let cfg = integer(
+                                cfg,
+                                "Configuration",
+                                0,
+                                self.project.configurations.len().saturating_sub(1),
+                            )?;
+                            self.live_stream.hold_config(cfg, true);
+                        } else {
+                            self.live_stream.pause();
+                        }
                         self.revision += 1;
                         return Ok(self.snapshot(false));
                     }
                     "resume" => {
+                        let config = args
+                            .get("configuration_index")
+                            .map(|cfg| {
+                                integer(
+                                    cfg,
+                                    "Configuration",
+                                    0,
+                                    self.project.configurations.len().saturating_sub(1),
+                                )
+                            })
+                            .transpose()?;
                         let rollback = self.live_stream.save_view_state();
-                        self.live_stream.resume();
-                        if let Some((train, idx, count)) =
+                        self.live_stream.resume_config(config);
+                        let latest = if let Some(cfg) = config {
+                            self.live_stream.source_frame(cfg, None)
+                        } else {
                             self.live_stream.take_latest_for_poll(true)
-                        {
+                        };
+                        if let Some((train, idx, count)) = latest {
                             let saved_project = self.project.clone();
                             let saved_checkpoint = self.checkpoint();
                             match self.apply_live_train(&train, idx, count, defer, None) {
@@ -2213,7 +2237,9 @@ impl Session {
                     "select_frame" => {
                         let frame = integer(&args["frame"], "Frame", 1, 100_000)?;
                         let rollback = self.live_stream.save_view_state();
-                        let (train, idx, count) = self.live_stream.select_buffer_frame(frame)?;
+                        let (mut train, idx, count) =
+                            self.live_stream.select_buffer_frame(frame)?;
+                        train.manual_config = Some(self.project.selected);
                         let saved_project = self.project.clone();
                         let saved_checkpoint = self.checkpoint();
                         match self.apply_live_train(&train, idx, count, defer, None) {
@@ -2244,8 +2270,22 @@ impl Session {
                             .transpose()?
                             .unwrap_or(1);
                         let rollback = self.live_stream.save_view_state();
-                        let (train, idx, count) =
-                            self.live_stream.step_buffer_frame(direction, step)?;
+                        let (train, idx, count) = if let Some(cfg) = args.get("configuration_index")
+                        {
+                            let cfg = integer(
+                                cfg,
+                                "Configuration",
+                                0,
+                                self.project.configurations.len().saturating_sub(1),
+                            )?;
+                            self.live_stream.source_frame(cfg, Some(direction * step as i64))
+                                .ok_or("The displayed frame is no longer buffered. Choose Latest to continue.")?
+                        } else {
+                            let (mut train, idx, count) =
+                                self.live_stream.step_buffer_frame(direction, step)?;
+                            train.manual_config = Some(self.project.selected);
+                            (train, idx, count)
+                        };
                         let saved_project = self.project.clone();
                         let saved_checkpoint = self.checkpoint();
                         match self.apply_live_train(&train, idx, count, defer, None) {
@@ -2297,9 +2337,17 @@ impl Session {
                         let prev_primary = self.live_stream.save_view_state().primary_config;
                         self.live_stream.set_config_source(cfg_idx, source);
                         if !removing
-                            && let Some((train, idx, count)) =
+                            && let Some((mut train, idx, count)) =
                                 self.live_stream.current_train_for_reapply()
                         {
+                            // Binding a paused camera is explicit navigation. A saved
+                            // run, however, must stay visible until Live is requested.
+                            if self.config_displays_live(cfg_idx) {
+                                train.manual_config = Some(cfg_idx);
+                            } else if self.live_stream.is_held(cfg_idx) {
+                                self.revision += 1;
+                                return Ok(self.snapshot(false));
+                            }
                             let source_in_train = source_clone
                                 .as_deref()
                                 .is_some_and(|s| train.planes.contains_key(s));
@@ -2482,7 +2530,7 @@ impl Session {
                             return Ok(Reply::metadata(json!({
                                 "ok": true,
                                 "unchanged": true,
-                                "liveStream": self.live_stream.snapshot_json(),
+                                "liveStream": self.live_stream.snapshot_for_config(self.project.selected),
                                 "liveStreamUpdatedConfigs": updated,
                             })));
                         }
@@ -2497,7 +2545,7 @@ impl Session {
                 return Ok(Reply::metadata(json!({
                     "ok": true,
                     "unchanged": true,
-                    "liveStream": self.live_stream.snapshot_json(),
+                    "liveStream": self.live_stream.snapshot_for_config(self.project.selected),
                 })));
             }
             _ => {
@@ -2550,13 +2598,8 @@ impl Session {
         Ok(())
     }
 
-    fn finish_live_dark_update(
-        &mut self,
-        cfg_idx: usize,
-        prev_dark: Option<crate::live_stream::LiveDarkPlane>,
-        defer: bool,
-    ) -> Result<Reply, String> {
-        let target_is_live = if cfg_idx == self.project.selected {
+    fn config_displays_live(&self, cfg_idx: usize) -> bool {
+        if cfg_idx == self.project.selected {
             self.image
                 .as_ref()
                 .is_some_and(|im| im.options.get("live_stream") == Some(&json!(true)))
@@ -2567,11 +2610,20 @@ impl Session {
                 .and_then(|c| c.as_ref())
                 .and_then(|c| c.state.image.as_ref())
                 .is_some_and(|im| im.options.get("live_stream") == Some(&json!(true)))
-        };
+        }
+    }
+
+    fn finish_live_dark_update(
+        &mut self,
+        cfg_idx: usize,
+        prev_dark: Option<crate::live_stream::LiveDarkPlane>,
+        defer: bool,
+    ) -> Result<Reply, String> {
         if self.live_stream.owns_config(cfg_idx)
-            && target_is_live
-            && let Some((train, idx, count)) = self.live_stream.train_for_dark_update(cfg_idx)
+            && self.config_displays_live(cfg_idx)
+            && let Some((mut train, idx, count)) = self.live_stream.train_for_dark_update(cfg_idx)
         {
+            train.manual_config = Some(cfg_idx);
             let saved_project = self.project.clone();
             let saved_checkpoint = self.checkpoint();
             match self.apply_live_train(&train, idx, count, defer, Some(cfg_idx)) {
@@ -2647,7 +2699,8 @@ impl Session {
         } else {
             None
         };
-        if let Some((train, idx, count)) = selected_train {
+        if let Some((mut train, idx, count)) = selected_train {
+            train.manual_config = Some(active_cfg);
             let saved_project = self.project.clone();
             let saved_checkpoint = self.checkpoint();
             match self.apply_live_train(&train, idx, count, defer, None) {
@@ -2953,11 +3006,8 @@ impl Session {
         // Opening a reference image or live ZMQ stream must not redirect an
         // active acquisition watcher or local input folder.
         let is_live = image.options.get("live_stream") == Some(&json!(true));
-        if !is_live
-            && self.live_stream.owns_config(self.project.selected)
-            && self.live_stream.is_following()
-        {
-            self.live_stream.pause();
+        if !is_live && self.live_stream.owns_config(self.project.selected) {
+            self.live_stream.hold_config(self.project.selected, false);
         }
         if !self.files.auto_process && !is_live {
             self.files.image_directory = image
@@ -3749,7 +3799,7 @@ impl Session {
         result["state"]["integration"]["fileIteration"] = json!(self.files.image_mode);
         result["state"]["integration"]["autoProcess"] = json!(self.files.auto_process);
         result["state"]["integration"]["autoProcessError"] = json!(self.files.auto_error);
-        result["state"]["liveStream"] = self.live_stream.snapshot_json();
+        result["state"]["liveStream"] = self.live_stream.snapshot_for_config(self.project.selected);
         result["state"]["integration"]["fileInfo"] = json!(
             self.image
                 .as_ref()
@@ -3951,6 +4001,71 @@ mod external_frame_cache_tests {
             out.extend_from_slice(&value.to_le_bytes());
         }
         std::fs::write(path, out).unwrap();
+    }
+
+    #[test]
+    fn saved_run_holds_pixels_and_revision_until_resume_even_for_one_shot() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("run.npy");
+        write_npy_f32(&path, 16, 16, 42.);
+        let mut s = Session::new(dir.path().to_path_buf());
+        let call = |s: &mut Session, action: &str, payload: Value| {
+            let r = s.invoke(&Request {
+                id: 1,
+                action: action.into(),
+                payload,
+                cached_buffers: vec![],
+            });
+            assert_eq!(r.result["ok"], true, "{action}: {}", r.result);
+            r.result
+        };
+        let push = |s: &Session, tid: u64| {
+            s.live_stream.push_test_train(
+                Some(tid),
+                std::collections::BTreeMap::from([(
+                    "VAREX".into(),
+                    crate::live_stream::BufferedPlane {
+                        shape: [16, 16],
+                        dtype: "F32".into(),
+                        data: Arc::new(vec![tid as f32; 256]),
+                        pulses: 1,
+                    },
+                )]),
+            )
+        };
+        push(&s, 100);
+        call(&mut s, "live_stream_poll", json!({}));
+        for tid in [101, 102] {
+            let run = call(
+                &mut s,
+                "open_external_frame",
+                json!({"data_path":path,"display_path":"p011658 / r1130","frame":7,"frames":10,"sources":[],"selected_source":"disk"}),
+            );
+            assert_eq!(run["state"]["liveStream"]["paused"], true);
+            let before = (s.revision, s.image_generation, s.scientific_generation);
+            push(&s, tid);
+            for _ in 0..3 {
+                let poll = call(&mut s, "live_stream_poll", json!({}));
+                assert_eq!(poll["unchanged"], true);
+                assert_eq!(poll["liveStream"]["sourceViews"]["VAREX"]["unseen"], 1);
+                assert_eq!(
+                    (s.revision, s.image_generation, s.scientific_generation),
+                    before
+                );
+                assert_eq!(s.image.as_ref().unwrap().frame, 7);
+                assert_eq!(s.image.as_ref().unwrap().options["dataset"], "disk");
+            }
+            let resumed = call(
+                &mut s,
+                "live_stream_control",
+                json!({"operation":"resume","configuration_index":0}),
+            );
+            assert_eq!(
+                resumed["state"]["liveStream"]["sourceViews"]["VAREX"]["unseen"],
+                0
+            );
+            assert_eq!(s.image.as_ref().unwrap().options["live_train_id"], tid);
+        }
     }
 
     #[cfg(feature = "dioptrin")]
@@ -4675,7 +4790,9 @@ mod external_frame_cache_tests {
         .unwrap();
         offline1.options = json!({});
         session.publish_image(offline1).unwrap();
-        let snap = session.live_stream.snapshot_json();
+        let snap = session
+            .live_stream
+            .snapshot_for_config(session.project.selected);
         assert_eq!(snap["paused"], true);
         assert_eq!(snap["bufferCount"], 1);
         let _ = session.live_stream.disconnect(true);
@@ -4892,7 +5009,12 @@ mod external_frame_cache_tests {
             payload: json!({ "path": "/tmp/nonexistent_cfg0_frame.tif" }),
             cached_buffers: vec![],
         });
-        assert_eq!(session.live_stream.snapshot_json()["paused"], false);
+        assert_eq!(
+            session
+                .live_stream
+                .snapshot_for_config(session.project.selected)["paused"],
+            false
+        );
 
         // Opening another offline image via publish_image on Config 0 also leaves Config 1 streaming
         let mut offline0 = crate::image::Image::from_in_memory(
@@ -4909,7 +5031,12 @@ mod external_frame_cache_tests {
         .unwrap();
         offline0.options = json!({});
         session.publish_image(offline0).unwrap();
-        assert_eq!(session.live_stream.snapshot_json()["paused"], false);
+        assert_eq!(
+            session
+                .live_stream
+                .snapshot_for_config(session.project.selected)["paused"],
+            false
+        );
 
         // Switching to owned Config 1 and loading a non-live image DOES pause the stream
         session.invoke(&Request {
@@ -4924,7 +5051,12 @@ mod external_frame_cache_tests {
             payload: json!({ "path": "/tmp/nonexistent_cfg1_frame.tif" }),
             cached_buffers: vec![],
         });
-        assert_eq!(session.live_stream.snapshot_json()["paused"], true);
+        assert_eq!(
+            session
+                .live_stream
+                .snapshot_for_config(session.project.selected)["paused"],
+            true
+        );
         let _ = session.live_stream.disconnect(true);
     }
 

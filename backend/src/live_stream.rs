@@ -134,6 +134,8 @@ impl BufferedPlane {
 
 #[derive(Clone)]
 pub struct BufferedTrain {
+    // Explicit navigation may update its own paused configuration.
+    pub(crate) manual_config: Option<usize>,
     // Only populated on read, when a neighbouring Varex exposure is included.
     source_ids: BTreeMap<String, u64>,
     // Each plane keeps its receipt sequence across coalescing and Varex matching.
@@ -270,11 +272,21 @@ pub struct LiveDarkPlane {
 }
 
 #[derive(Default)]
+struct DisplayedSource {
+    seq: u64,
+    seen_through: u64,
+    seen_train: Option<u64>,
+    train_id: Option<u64>,
+    received_ms: u64,
+}
+
+#[derive(Default)]
 struct LiveStreamShared {
     active: bool,
     connected: bool,
     status: String,
     paused: bool,
+    held: HashSet<usize>,
     endpoint: String,
     endpoints: Vec<String>,
     endpoint_statuses: BTreeMap<String, String>,
@@ -299,13 +311,14 @@ struct LiveStreamShared {
     dropped_count: u64,
     arrival_times: VecDeque<Instant>,
     known_sources: Vec<String>,
-    displayed_sources: BTreeMap<String, u64>,
+    displayed_sources: BTreeMap<String, DisplayedSource>,
     error: Option<String>,
 }
 
 #[derive(Clone)]
 pub struct LiveStreamViewRollback {
     paused: bool,
+    held: HashSet<usize>,
     pinned_seq: Option<u64>,
     viewed_seq: Option<u64>,
     selected_source: Option<String>,
@@ -360,25 +373,10 @@ impl LiveStreamShared {
     fn update_endpoint_state(&mut self, endpoint: &str, status: &str, err: Option<String>) {
         self.endpoint_statuses
             .insert(endpoint.to_owned(), status.to_owned());
-        if !self.paused {
-            if let Some(e) = err {
-                self.endpoint_errors.insert(endpoint.to_owned(), e);
-            } else {
-                self.endpoint_errors.remove(endpoint);
-            }
-            if self.endpoint_errors.is_empty() {
-                self.error = None;
-            } else if self.endpoint_errors.len() == 1 {
-                self.error = self.endpoint_errors.values().next().cloned();
-            } else {
-                self.error = Some(
-                    self.endpoint_errors
-                        .iter()
-                        .map(|(ep, msg)| format!("{ep}: {msg}"))
-                        .collect::<Vec<_>>()
-                        .join(" · "),
-                );
-            }
+        if let Some(e) = err {
+            self.endpoint_errors.insert(endpoint.to_owned(), e);
+        } else {
+            self.endpoint_errors.remove(endpoint);
         }
         if self.endpoint_statuses.values().any(|s| s == "live") {
             self.status = "live".into();
@@ -413,11 +411,7 @@ impl LiveStreamShared {
 
     fn snapshot_json(&mut self) -> Value {
         self.reset_defaults_if_needed();
-        let rate_hz = if self.connected && !self.paused {
-            self.rate_hz()
-        } else {
-            0.0
-        };
+        let rate_hz = if self.connected { self.rate_hz() } else { 0.0 };
         let buffer_count = self.frames.len();
         let view_idx = self.current_view_index();
         let current = self.frames.get(view_idx);
@@ -486,13 +480,18 @@ impl LiveStreamShared {
             "rateHz": rate_hz,
             "receivedCount": self.received_count,
             "droppedCount": self.dropped_count,
+            "sourceViews": self.source_views(),
             "sources": self.known_sources,
             "selectedSource": self.selected_source,
             "configSources": cfg_map,
             "missingConfigs": missing,
             "configDarks": dark_map,
             "primaryConfig": self.primary_config,
-            "error": self.error,
+            "error": self.error.clone().or_else(|| match self.endpoint_errors.len() {
+                0 => None,
+                1 => self.endpoint_errors.values().next().cloned(),
+                _ => Some(self.endpoint_errors.iter().map(|(ep,msg)| format!("{ep}: {msg}")).collect::<Vec<_>>().join(" · ")),
+            }),
         })
     }
 }
@@ -568,6 +567,7 @@ impl LiveStreamManager {
                 st.dropped_count = 0;
                 st.arrival_times.clear();
                 st.displayed_sources.clear();
+                st.held.clear();
             }
             st.active = true;
             st.connected = true;
@@ -691,6 +691,7 @@ impl LiveStreamManager {
             st.primary_config = None;
             st.config_darks.clear();
             st.displayed_sources.clear();
+            st.held.clear();
             st.status = "disconnected".into();
             st.error = None;
         } else {
@@ -717,10 +718,24 @@ impl LiveStreamManager {
         let mut st = self.shared.lock().unwrap();
         if st.connected && !st.paused {
             st.paused = true;
-            st.arrival_times.clear();
             if st.pinned_seq.is_none() && st.last_applied_seq > 0 {
                 st.pinned_seq = st.viewed_seq.or(Some(st.last_applied_seq));
             }
+        }
+    }
+
+    // Holding one display must not stop other mapped detectors.
+    pub fn is_held(&self, cfg: usize) -> bool {
+        self.shared.lock().unwrap().held.contains(&cfg)
+    }
+
+    pub fn hold_config(&self, cfg: usize, pin: bool) {
+        let mut st = self.shared.lock().unwrap();
+        st.held.insert(cfg);
+        if pin {
+            st.pinned_seq = st.viewed_seq;
+        } else if st.config_sources.len() <= 1 {
+            st.pinned_seq = None;
         }
     }
 
@@ -728,7 +743,6 @@ impl LiveStreamManager {
         let mut st = self.shared.lock().unwrap();
         if st.connected {
             st.paused = true;
-            st.arrival_times.clear();
         }
         if st.pinned_seq.is_none() && st.last_applied_seq > 0 {
             st.pinned_seq = st.viewed_seq.or(Some(st.last_applied_seq));
@@ -736,14 +750,22 @@ impl LiveStreamManager {
         st.error = Some(message);
     }
 
+    #[cfg(test)]
     pub fn resume(&self) {
+        self.resume_config(None);
+    }
+
+    pub fn resume_config(&self, cfg: Option<usize>) {
         let mut st = self.shared.lock().unwrap();
+        if let Some(cfg) = cfg {
+            st.held.remove(&cfg);
+        } else {
+            st.held.clear();
+        }
         if st.connected {
             st.paused = false;
-            st.arrival_times.clear();
             st.pinned_seq = None;
             st.viewed_seq = None;
-            st.endpoint_errors.clear();
             st.error = None;
         }
     }
@@ -751,12 +773,13 @@ impl LiveStreamManager {
     pub fn clear_buffer(&self) {
         let mut st = self.shared.lock().unwrap();
         st.frames.clear();
+        st.arrival_times.clear();
         st.total_bytes = 0;
         st.pinned_seq = None;
         st.viewed_seq = None;
         st.last_applied_seq = 0;
         st.dropped_count = 0;
-        st.displayed_sources.clear();
+        // The session still owns the displayed pixels and their provenance.
         if !st.connected {
             st.active = false;
             st.status = "disconnected".into();
@@ -779,6 +802,13 @@ impl LiveStreamManager {
             })
             .collect();
         st.config_sources = next;
+        st.held = st
+            .held
+            .iter()
+            .copied()
+            .filter(|&idx| idx != removed)
+            .map(|idx| if idx > removed { idx - 1 } else { idx })
+            .collect();
         let next_darks = st
             .config_darks
             .iter()
@@ -820,13 +850,14 @@ impl LiveStreamManager {
 
     pub fn target_configs(&self, train: &BufferedTrain) -> Vec<(usize, String)> {
         let st = self.shared.lock().unwrap();
+        let accepts = |cfg: usize| !st.held.contains(&cfg) || train.manual_config == Some(cfg);
         if !st.config_sources.is_empty() {
             st.config_sources
                 .iter()
-                .filter(|&(_, src_key)| train.planes.contains_key(src_key))
+                .filter(|&(cfg, src_key)| accepts(*cfg) && train.planes.contains_key(src_key))
                 .map(|(&cfg_idx, src_key)| (cfg_idx, src_key.clone()))
                 .collect()
-        } else if let Some(target_cfg) = st.primary_config {
+        } else if let Some(target_cfg) = st.primary_config.filter(|&cfg| accepts(cfg)) {
             let key = st
                 .selected_source
                 .as_deref()
@@ -843,6 +874,7 @@ impl LiveStreamManager {
         let st = self.shared.lock().unwrap();
         LiveStreamViewRollback {
             paused: st.paused,
+            held: st.held.clone(),
             pinned_seq: st.pinned_seq,
             viewed_seq: st.viewed_seq,
             selected_source: st.selected_source.clone(),
@@ -856,6 +888,7 @@ impl LiveStreamManager {
         st.primary_config = saved.primary_config;
         if restore_pause_and_pin {
             st.paused = saved.paused;
+            st.held = saved.held;
             st.pinned_seq = saved.pinned_seq;
             st.viewed_seq = saved.viewed_seq;
         }
@@ -931,6 +964,37 @@ impl LiveStreamManager {
             .cloned()
     }
 
+    /// Resolve navigation against the current ring under one lock. A numeric
+    /// index from the last UI poll can shift as new frames evict old ones.
+    pub fn source_frame(
+        &self,
+        cfg: usize,
+        delta: Option<i64>,
+    ) -> Option<(BufferedTrain, usize, usize)> {
+        let mut st = self.shared.lock().unwrap();
+        let key = st.source_for_config(cfg)?;
+        let positions = st.source_positions(key);
+        let idx = if let Some(delta) = delta {
+            let shown = st.displayed_sources.get(key)?.seq;
+            let current = positions
+                .iter()
+                .position(|&i| st.frames[i].source_seqs[key] == shown)?;
+            positions[(current as i64 + delta).clamp(0, positions.len() as i64 - 1) as usize]
+        } else {
+            *positions.last()?
+        };
+        let mut train = st.matched_train(idx);
+        train.manual_config = Some(cfg);
+        if delta.is_some() && st.connected {
+            st.held.insert(cfg);
+        }
+        if delta.is_some() || !st.connected {
+            st.pinned_seq = Some(train.seq);
+            st.viewed_seq = Some(train.seq);
+        }
+        Some((train, idx, st.frames.len()))
+    }
+
     pub fn select_buffer_frame(
         &self,
         one_based: usize,
@@ -944,7 +1008,6 @@ impl LiveStreamManager {
         let train = st.matched_train(idx);
         if st.connected {
             st.paused = true;
-            st.arrival_times.clear();
         }
         st.pinned_seq = Some(train.seq);
         st.viewed_seq = Some(train.seq);
@@ -967,7 +1030,6 @@ impl LiveStreamManager {
         let train = st.matched_train(next_idx);
         if st.connected {
             st.paused = true;
-            st.arrival_times.clear();
         }
         st.pinned_seq = Some(train.seq);
         st.viewed_seq = Some(train.seq);
@@ -984,30 +1046,36 @@ impl LiveStreamManager {
         // Prefer the least recently displayed detector so a faster stream
         // cannot starve it. On resume or ties prefer the newest train.
         let candidate = |key: &String| {
-            let idx = st.frames.iter().rposition(|t| t.planes.contains_key(key))?;
-            let shown = st.displayed_sources.get(key).copied().unwrap_or_default();
-            (force || st.frames[idx].source_seqs[key] != shown)
-                .then_some((if force { 0 } else { shown }, std::cmp::Reverse(idx)))
+            if !st.follows_source(key) {
+                return None;
+            }
+            let idx = *st.source_positions(key).last()?;
+            let shown = st.displayed_sources.get(key).map_or(0, |v| v.seq);
+            let receipt = st.frames[idx].source_seqs[key];
+            (force || receipt != shown).then_some((
+                if force { 0 } else { shown },
+                std::cmp::Reverse(st.frames[idx].seq),
+                idx,
+            ))
         };
-        let (_, std::cmp::Reverse(idx)) = st.routed_sources().filter_map(candidate).min()?;
+        let (_, _, idx) = st.routed_sources().filter_map(candidate).min()?;
         let mut train = st.matched_train(idx);
         if !force {
             // A late companion must not rewind a detector already showing
             // a more recent train or republish an unchanged plane.
             train.planes.retain(|key, _| {
                 let seq = train.source_seqs[key];
-                let Some(&shown) = st.displayed_sources.get(key) else {
+                let Some(shown) = st.displayed_sources.get(key).map(|v| v.seq) else {
                     return true;
                 };
-                // Receipt order can differ from buffer order on late updates.
                 seq != shown
                     && st
-                        .frames
+                        .source_positions(key)
                         .iter()
                         .rev()
-                        .filter_map(|t| t.source_seqs.get(key))
-                        .find(|&&id| id == seq || id == shown)
-                        == Some(&seq)
+                        .map(|&idx| st.frames[idx].source_seqs[key])
+                        .find(|&id| id == seq || id == shown)
+                        == Some(seq)
             });
         }
         Some((train, idx, st.frames.len()))
@@ -1018,11 +1086,19 @@ impl LiveStreamManager {
         st.last_applied_seq = st.last_applied_seq.max(train.seq);
         st.viewed_seq = Some(train.seq);
         for key in train.planes.keys() {
-            if !st.routed_sources().any(|src| src == key) {
+            if !st.follows_source(key)
+                && !train
+                    .manual_config
+                    .is_some_and(|cfg| st.source_for_config(cfg) == Some(key))
+            {
                 continue;
             }
-            st.displayed_sources
-                .insert(key.clone(), train.source_seqs[key]);
+            let view = st.displayed_sources.entry(key.clone()).or_default();
+            view.seq = train.source_seqs[key];
+            view.seen_through = view.seen_through.max(view.seq);
+            view.train_id = train.source_train_id(key);
+            view.seen_train = view.seen_train.max(view.train_id);
+            view.received_ms = train.source_arrivals[key];
         }
     }
 
@@ -1037,6 +1113,15 @@ impl LiveStreamManager {
 
     pub fn pulse_mode(&self) -> PulseReduction {
         self.shared.lock().unwrap().pulse_mode
+    }
+
+    pub fn snapshot_for_config(&self, cfg: usize) -> Value {
+        let mut st = self.shared.lock().unwrap();
+        let mut snapshot = st.snapshot_json();
+        if st.connected && st.held.contains(&cfg) {
+            snapshot["paused"] = json!(true);
+        }
+        snapshot
     }
 
     pub fn snapshot_json(&self) -> Value {

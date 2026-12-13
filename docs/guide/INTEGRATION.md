@@ -142,3 +142,29 @@ deduplicate shared arrays across configurations and cached frames. The plan
 count covers exposed masks, normalization arrays and lookup tables. These
 figures exclude private Dioptrin allocations, GPU storage and history.
 The live buffer has its own memory counter.
+
+## EuXFEL runs and live shots
+
+With a stream connected, **Runs** and **Pause** leave the receiver running.
+You can inspect a saved run or a frozen live frame while new shots enter the
+buffer. The number beside **Live** counts newer buffered frames for the
+selected detector. **Live** shows the newest available frame immediately,
+even if it arrived several seconds ago. Until the first shot arrives, the
+saved image stays visible. Choose **Cancel** to keep viewing the run.
+Hover over **Live** to check the latest buffered train and its receipt age.
+Each configuration can stay on a saved run while another follows live shots.
+
+The arrows browse that detector's frames and pause automatic display updates.
+**Latest** jumps to the newest frame and resumes following a connected stream.
+The train ID belongs to the displayed detector. The age is time since receipt
+by Dioptas. A Varex exposure can match a companion train up to two IDs away.
+
+**Runs** reopens the configuration's remembered run and frame, or opens the
+browser if there is no remembered run. Run and live dark subtraction have
+separate settings. Live settings show the endpoints and buffer usage.
+
+Retention depends on the frame and memory limits. If the displayed exposure
+falls outside the buffer, the image stays on screen but cannot be revisited
+after leaving it. **Stop** ends reception and keeps the buffer. **Clear**
+discards buffered frames while keeping the displayed train ID and receipt age.
+Dioptas cannot recover shots missed while offline.

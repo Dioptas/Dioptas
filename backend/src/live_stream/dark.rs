@@ -21,12 +21,16 @@ impl LiveStreamShared {
 
         // A matched exposure can sit *after* the selected train. Use the
         // committed plane even if a closer match has arrived since display.
-        let anchor = self.displayed_sources.get(&src_key).copied().or_else(|| {
-            self.matched_train(view_idx)
-                .source_seqs
-                .get(&src_key)
-                .copied()
-        });
+        let anchor = self
+            .displayed_sources
+            .get(&src_key)
+            .map(|v| v.seq)
+            .or_else(|| {
+                self.matched_train(view_idx)
+                    .source_seqs
+                    .get(&src_key)
+                    .copied()
+            });
         let end = match anchor {
             Some(seq) => self.frames.iter().rposition(|t| t.source_seqs.get(&src_key) == Some(&seq))
                 .ok_or("The displayed exposure is no longer buffered. Select a buffered frame before capturing a dark.")?,
@@ -60,11 +64,12 @@ impl LiveStreamManager {
         let per_pulse_div = st.pulse_mode == PulseReduction::Sum;
         // Pin immutable pixel arrays only. The receiver can continue pushing
         // and evicting trains during the expensive per-pixel accumulation.
-        let mut available = st
-            .frames
-            .range(..=end)
+        let positions = st.source_positions(&src_key);
+        let mut available = positions
+            .iter()
             .rev()
-            .filter_map(|train| train.planes.get(&src_key))
+            .skip_while(|&&idx| idx != end)
+            .map(|&idx| &st.frames[idx].planes[&src_key])
             .filter(|p| p.data.len() == p.shape[0].saturating_mul(p.shape[1]));
         let first = available
             .next()

@@ -182,6 +182,19 @@ export interface LiveStreamState {
   trainId: number | null;
   receivedMs: number;
   rateHz: number;
+  sourceViews?: Record<
+    string,
+    {
+      index: number;
+      count: number;
+      unseen: number;
+      evicted: boolean;
+      trainId: number | null;
+      receivedMs: number | null;
+      latestTrainId: number | null;
+      latestReceivedMs: number | null;
+    }
+  >;
   receivedCount: number;
   droppedCount: number;
   sources: string[];

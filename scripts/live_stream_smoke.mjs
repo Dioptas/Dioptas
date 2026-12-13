@@ -1,6 +1,10 @@
 // Full-app Rust + Vite + Playwright E2E regression test for live ZeroMQ streaming.
 import assert from "node:assert/strict";
 import net from "node:net";
+import { mkdtemp, writeFile, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 import { createServer } from "vite";
 import { chromium, webkit } from "playwright";
 import { nativeClient, root } from "./native_backend_client.mjs";
@@ -84,7 +88,7 @@ function makeFloat32Plane(val) {
   return buf;
 }
 
-function encodeKbTrain(trainId, baseVal, varexOffset) {
+function encodeKbTrain(trainId, baseVal, varexOffset = 0) {
   const h1 = encodeMsgpackMap({
     source: "DET/A:xtdf",
     content: "array",
@@ -112,7 +116,7 @@ function encodeKbTrain(trainId, baseVal, varexOffset) {
   ]);
 }
 
-async function startMockZmtpRepServer(varexOffset = 0) {
+async function startMockZmtpRepServer(varexOffset = 0, shots = null) {
   const sockets = new Set();
   let seq = 0;
   const server = net.createServer((socket) => {
@@ -168,6 +172,15 @@ async function startMockZmtpRepServer(varexOffset = 0) {
         if ((frame.flags & 0x01) === 0) {
           reqParts.length = 0;
           const mySeq = ++seq;
+          if (shots) {
+            const shot = shots[mySeq - 1];
+            if (shot)
+              void shot.then((tid) => {
+                if (!socket.destroyed)
+                  socket.write(encodeKbTrain(tid, mySeq * 10, varexOffset));
+              });
+            continue;
+          }
           const delayMs = mySeq <= 2 ? 0 : 120;
           pendingTimer = setTimeout(() => {
             if (!socket.destroyed) {
@@ -194,6 +207,161 @@ async function startMockZmtpRepServer(varexOffset = 0) {
     },
   };
 }
+
+// The sender emits exactly once, after a disk frame has been committed.
+// No subsequent packet can trigger a catch-up display.
+async function checkSingleShot() {
+  const dir = await mkdtemp(join(tmpdir(), "dioptas-shot-"));
+  const native = nativeClient();
+  let fire;
+  const mock = await startMockZmtpRepServer(0, [
+    new Promise((resolve) => {
+      fire = () => resolve(9001);
+    }),
+  ]);
+  try {
+    const data_path = join(dir, "run.npy");
+    const header = Buffer.from(
+      "{'descr': '<f4', 'fortran_order': False, 'shape': (8, 8), }".padEnd(
+        117,
+      ) + "\n",
+    );
+    const prefix = Buffer.from([
+      0x93,
+      0x4e,
+      0x55,
+      0x4d,
+      0x50,
+      0x59,
+      1,
+      0,
+      header.length,
+      0,
+    ]);
+    await writeFile(
+      data_path,
+      Buffer.concat([prefix, header, makeFloat32Plane(42)]),
+    );
+    const source = "DET/A:xtdf::image.data";
+    const connected = await native.invoke("live_stream_connect", {
+      endpoint: mock.endpoint,
+      selected_source: source,
+    });
+    assert.ok(connected.ok, connected.error);
+    const disk = {
+      data_path,
+      display_path: "p011658 / r0124",
+      frame: 7,
+      frames: 10,
+      sources: [],
+      selected_source: "disk",
+    };
+    const run = await native.invoke("open_external_frame", disk);
+    assert.ok(run.ok, run.error);
+    assert.equal(run.state.liveStream.paused, true);
+    fire();
+    let poll;
+    for (let i = 0; i < 100; i++) {
+      await delay(20);
+      poll = await native.invoke("live_stream_poll", {});
+      assert.equal(poll.unchanged, true);
+      if (poll.liveStream.sourceViews[source]?.unseen) break;
+    }
+    assert.equal(poll.liveStream.sourceViews[source]?.unseen, 1);
+    const resumed = await native.invoke("live_stream_control", {
+      operation: "resume",
+      configuration_index: 0,
+    });
+    assert.ok(resumed.ok, resumed.error);
+    assert.equal(resumed.state.liveStream.sourceViews[source].trainId, 9001);
+    assert.equal(resumed.state.liveStream.receivedCount, 1);
+    assert.match(resumed.state.imagePath, /^zmq:\/\//);
+    // Reconnecting to the same silent endpoint must leave Runs selectable
+    // and keep the original shot available without a second packet.
+    const receipt = resumed.state.liveStream.sourceViews[source].receivedMs;
+    const reopened = await native.invoke("open_external_frame", disk);
+    assert.ok(reopened.ok, reopened.error);
+    await native.invoke("live_stream_disconnect", { clear_buffer: false });
+    const again = await native.invoke("live_stream_connect", {
+      endpoint: mock.endpoint,
+      selected_source: source,
+    });
+    assert.equal(again.state.liveStream.paused, true);
+    assert.equal(again.state.imagePath, disk.display_path);
+    assert.equal((await native.invoke("live_stream_poll", {})).unchanged, true);
+    const replay = await native.invoke("live_stream_control", {
+      operation: "resume",
+      configuration_index: 0,
+    });
+    assert.equal(
+      replay.state.liveStream.sourceViews[source].receivedMs,
+      receipt,
+    );
+    assert.equal(replay.state.imagePath, resumed.state.imagePath);
+    const cleared = await native.invoke("live_stream_control", {
+      operation: "clear_buffer",
+    });
+    assert.equal(cleared.state.imagePath, resumed.state.imagePath);
+    assert.equal(cleared.state.liveStream.sourceViews[source].trainId, 9001);
+    assert.equal(cleared.state.liveStream.sourceViews[source].evicted, true);
+    console.log("Single shot received during Runs and displayed on resume");
+  } finally {
+    await native.close();
+    await mock.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+}
+// The second primary exposure shares an exact train ID with the first Varex
+// plane. A ring ordered by first arrival of any detector returns 9001 here.
+async function checkOverlappingShots() {
+  const mock = await startMockZmtpRepServer(2, [
+    Promise.resolve(9001),
+    Promise.resolve(9003),
+  ]);
+  const native = nativeClient();
+  try {
+    const source = "DET/A:xtdf::image.data";
+    const connected = await native.invoke("live_stream_connect", {
+      endpoint: mock.endpoint,
+      selected_source: source,
+    });
+    assert.ok(connected.ok, connected.error);
+    await native.invoke("live_stream_control", {
+      operation: "pause",
+      configuration_index: 0,
+    });
+    let view;
+    for (let i = 0; i < 100; i++) {
+      await delay(20);
+      const poll = await native.invoke("live_stream_poll", {});
+      view = poll.liveStream.sourceViews[source];
+      if (view?.count === 2) break;
+    }
+    assert.equal(view.count, 2);
+    assert.equal(view.latestTrainId, 9003);
+    const control = async (operation, direction) => {
+      const result = await native.invoke("live_stream_control", {
+        operation,
+        direction,
+        configuration_index: 0,
+      });
+      assert.ok(result.ok, result.error);
+      return result.state.liveStream.sourceViews[source];
+    };
+    const displayed = await control("resume");
+    assert.equal(displayed.trainId, 9003);
+    assert.equal(displayed.unseen, 0);
+    assert.equal((await control("step_frame", -1)).trainId, 9001);
+    assert.equal((await control("step_frame", 1)).trainId, 9003);
+    console.log("Overlapping Varex and primary train IDs preserve frame order");
+  } finally {
+    await native.close();
+    await mock.close();
+  }
+}
+
+await checkSingleShot();
+await checkOverlappingShots();
 
 const server = await createServer({
   root,
@@ -392,7 +560,7 @@ try {
       );
       assert.equal(await pauseBtn.getAttribute("aria-pressed"), "true");
 
-      // Wait briefly for any in-flight REQ reply, then assert Pause freezes buffer growth
+      // Pause must hold the image while the receiver keeps buffering.
       await page.waitForTimeout(250);
       const pausedCount = await readBufferCount();
       const pausedTrainId = await readTrainId();
@@ -400,12 +568,13 @@ try {
         pausedCount >= 3 && pausedCount <= 50,
         `${name}: unexpected pausedCount=${pausedCount}`,
       );
-      await page.waitForTimeout(700);
-      assert.equal(
-        await readBufferCount(),
-        pausedCount,
-        `${name}: paused stream must freeze collection and keep ring buffer unchanged`,
-      );
+      await page.waitForFunction((before) => {
+        const label =
+          document.querySelector(".live-stream-metrics span:last-child")
+            ?.textContent ?? "";
+        return Number(label.split("/")[0]) > before;
+      }, pausedCount);
+      assert.equal(await readTrainId(), pausedTrainId);
 
       const prevFrameBtn = page.getByLabel("Integration previous frame");
       await prevFrameBtn.click();
@@ -418,7 +587,7 @@ try {
         return Boolean(mCur && Number(mCur[1]) < prevTid);
       }, pausedTrainId);
 
-      // Resume live collection and confirm new trains arrive again
+      // Resume following and confirm new trains arrive again
       await pauseBtn.click();
       await page.waitForFunction(
         () =>
