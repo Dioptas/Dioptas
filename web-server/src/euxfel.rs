@@ -1810,21 +1810,25 @@ pub fn packet_state(packet: &[u8]) -> Option<Value> {
 /// Inspect a processor packet to check whether an `open_image` / `open_project` / `new_project`
 /// call actually committed a replacement (not an error, cancellation, or deferred modal prompt).
 pub fn packet_committed_replacement(packet: &[u8]) -> bool {
+    committed_result(packet).is_some()
+}
+
+pub fn packet_replaced_detector(packet: &[u8]) -> bool {
+    committed_result(packet).is_some_and(|result| result["image"].is_object())
+}
+
+fn committed_result(packet: &[u8]) -> Option<Value> {
     if packet.len() < 4 {
-        return false;
+        return None;
     }
     let header_len = u32::from_le_bytes(packet[..4].try_into().unwrap()) as usize;
     if 4 + header_len > packet.len() {
-        return false;
+        return None;
     }
-    let Ok(header) = serde_json::from_slice::<Value>(&packet[4..4 + header_len]) else {
-        return false;
-    };
-    let Some(result) = header.get("result") else {
-        return false;
-    };
+    let mut header = serde_json::from_slice::<Value>(&packet[4..4 + header_len]).ok()?;
+    let result = header.get_mut("result")?.take();
     if result["ok"].as_bool() != Some(true) {
-        return false;
+        return None;
     }
     if result["cancelled"].as_bool() == Some(true)
         || result["unchanged"].as_bool() == Some(true)
@@ -1832,9 +1836,9 @@ pub fn packet_committed_replacement(packet: &[u8]) -> bool {
         || result["confirmCalibrationReset"].as_bool() == Some(true)
         || result["needsDecision"].as_bool() == Some(true)
     {
-        return false;
+        return None;
     }
-    true
+    Some(result)
 }
 
 pub fn packet_live_stream_updated_configs(packet: &[u8]) -> Option<Vec<usize>> {

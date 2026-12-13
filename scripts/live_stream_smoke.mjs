@@ -84,7 +84,7 @@ function makeFloat32Plane(val) {
   return buf;
 }
 
-function encodeKbTrain(trainId, baseVal) {
+function encodeKbTrain(trainId, baseVal, varexOffset) {
   const h1 = encodeMsgpackMap({
     source: "DET/A:xtdf",
     content: "array",
@@ -95,12 +95,12 @@ function encodeKbTrain(trainId, baseVal) {
   });
   const p1 = makeFloat32Plane(baseVal);
   const h2 = encodeMsgpackMap({
-    source: "DET/B:xtdf",
+    source: varexOffset ? "VAREX/B:xtdf" : "DET/B:xtdf",
     content: "array",
     path: "image.data",
     dtype: "float32",
     shape: [8, 8],
-    metadata: { "timestamp.tid": trainId },
+    metadata: { "timestamp.tid": trainId + varexOffset },
   });
   const p2 = makeFloat32Plane(baseVal + 100);
   return Buffer.concat([
@@ -112,7 +112,7 @@ function encodeKbTrain(trainId, baseVal) {
   ]);
 }
 
-async function startMockZmtpRepServer() {
+async function startMockZmtpRepServer(varexOffset = 0) {
   const sockets = new Set();
   let seq = 0;
   const server = net.createServer((socket) => {
@@ -171,7 +171,9 @@ async function startMockZmtpRepServer() {
           const delayMs = mySeq <= 2 ? 0 : 120;
           pendingTimer = setTimeout(() => {
             if (!socket.destroyed) {
-              socket.write(encodeKbTrain(9000 + mySeq, mySeq * 10));
+              // Space shifted events apart to avoid an exact ID in another shot.
+              const tid = 9000 + mySeq * (varexOffset ? 6 : 1);
+              socket.write(encodeKbTrain(tid, mySeq * 10, varexOffset));
             }
           }, delayMs);
         }
@@ -495,6 +497,44 @@ try {
       await assert.rejects(
         page.getByLabel("Integration previous frame").waitFor({ timeout: 250 }),
       );
+
+      // Exercise two real configuration bindings with a mixed-ID Karabo packet.
+      const shifted = await startMockZmtpRepServer(2);
+      try {
+        await native.invoke("configuration", { operation: "add" });
+        await page.reload();
+        await button("Integration").click();
+        await tab("Image").click();
+        await streamTrigger.click();
+        await endpointInput.fill(shifted.endpoint);
+        await dialog.getByRole("button", { name: "Connect" }).click();
+        await strip.getByText(/^Train [0-9]+$/).waitFor();
+        await strip.getByRole("button", { name: "Pause" }).click();
+        await streamTrigger.click();
+        assert.equal(
+          await dialog.getByLabel("Active stream source").inputValue(),
+          "DET/A:xtdf::image.data",
+        );
+        await dialog
+          .locator(".live-stream-config-row select")
+          .first()
+          .selectOption("VAREX/B:xtdf::image.data");
+        const readings = dialog
+          .locator(".live-stream-config-map span.live-stream-note")
+          .filter({ hasText: /Train [0-9]+/ });
+        await readings.nth(1).waitFor();
+        const ids = (await readings.allTextContents()).map((text) =>
+          Number(text.match(/Train ([0-9]+)/)?.[1]),
+        );
+        assert.equal(ids[0] - ids[1], 2);
+        assert.ok(
+          await dialog.evaluate((el) => el.scrollWidth <= el.clientWidth + 2),
+        );
+        await dialog.getByRole("button", { name: "Close" }).click();
+        await strip.getByRole("button", { name: "Stop" }).click();
+      } finally {
+        await shifted.close();
+      }
 
       assert.deepEqual(errors, [], `${name}: uncaught page errors: ${errors}`);
       console.log(`${name}: live_stream_smoke passed`);

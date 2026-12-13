@@ -81,6 +81,7 @@ export function sameLiveStreamState(
     a.error === b.error &&
     a.sources.length === b.sources.length &&
     a.sources.every((s, idx) => s === b.sources[idx]) &&
+    JSON.stringify(a.missingConfigs) === JSON.stringify(b.missingConfigs) &&
     JSON.stringify(a.configSources) === JSON.stringify(b.configSources) &&
     JSON.stringify(a.configDarks ?? {}) === JSON.stringify(b.configDarks ?? {})
   );

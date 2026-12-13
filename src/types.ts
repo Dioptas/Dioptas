@@ -187,6 +187,7 @@ export interface LiveStreamState {
   sources: string[];
   selectedSource: string | null;
   configSources: Record<string, string>;
+  missingConfigs?: number[];
   configDarks?: Record<string, LiveStreamDarkInfo>;
   primaryConfig?: number | null;
   error: string | null;
@@ -271,6 +272,9 @@ export interface State {
       imageName: string;
       calibrated: boolean;
       factor: number;
+      liveTrainId?: number | null;
+      liveArrivalMs?: number | null;
+      liveSource?: string | null;
       combineGroup?: number | null;
       inActiveGroup?: boolean;
     }[];

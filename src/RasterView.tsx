@@ -7,6 +7,7 @@ import { useCakeProfileResize } from "./useCakeProfileResize";
 import { navigationTrace } from "./navigationTiming";
 import {
   getProgressiveRasterVersion,
+  isProgressiveIncomplete,
   subscribeProgressiveRaster,
 } from "./webTransport";
 import {
@@ -1376,7 +1377,10 @@ export function RasterView({
           label="Cake"
         />
       )}
-      <span className="zoom-badge">{number(zoom, 1)}×</span>
+      <span className="zoom-badge">
+        {isProgressiveIncomplete(raster.bufferId) ? "Preview · " : ""}
+        {number(zoom, 1)}×
+      </span>
     </div>
   );
 }

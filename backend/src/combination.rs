@@ -248,6 +248,25 @@ pub(super) struct PlanCache {
 
 #[cfg(feature = "dioptrin")]
 impl PlanCache {
+    pub(super) fn plan_array_bytes(&self) -> usize {
+        self.entries
+            .iter()
+            .map(|plan| {
+                plan.native_masks.iter().map(Vec::capacity).sum::<usize>()
+                    + plan
+                        .compatible
+                        .iter()
+                        .flatten()
+                        .map(|d| {
+                            d.last_cake_mask.capacity()
+                                + d.normalization.capacity() * size_of::<f64>()
+                                + crate::integration::lut_bytes(&d.pattern)
+                        })
+                        .sum::<usize>()
+            })
+            .sum()
+    }
+
     pub(super) fn clear(&mut self) {
         self.entries.clear();
     }
@@ -1416,20 +1435,69 @@ impl Plans {
 }
 
 impl Session {
+    fn live_trains_aligned(&self, indices: &[usize]) -> bool {
+        // Compare every known live ID against a common range. Pairwise
+        // chaining could otherwise turn two offsets of 2 into a spread of 4.
+        let mut min = u64::MAX;
+        let mut max = 0;
+        let mut exact = None;
+        let mut unknown_seq = None;
+        for &idx in indices {
+            let image = if idx == self.project.selected {
+                self.image.as_ref()
+            } else {
+                self.project.configurations[idx]
+                    .as_ref()
+                    .and_then(|c| c.state.image.as_ref())
+            };
+            let Some(image) = image else { continue };
+            let live_source = image.options["dataset"]
+                .as_str()
+                .filter(|_| image.options["live_stream"] == true);
+            if !self.live_stream.source_matches_config(idx, live_source) {
+                return false;
+            }
+            let Some(seq) = image.options["live_seq"].as_u64() else {
+                continue;
+            };
+            let Some(id) = image.options["live_train_id"].as_u64() else {
+                if max >= min || unknown_seq.replace(seq).is_some_and(|prev| prev != seq) {
+                    return false;
+                }
+                continue;
+            };
+            if unknown_seq.is_some() {
+                return false;
+            }
+            min = min.min(id);
+            max = max.max(id);
+            if max - min > crate::live_stream::VAREX_TRAIN_OFFSET {
+                return false;
+            }
+            if !crate::live_stream::is_varex(image.options["dataset"].as_str().unwrap_or_default())
+                && exact.replace(id).is_some_and(|prev| prev != id)
+            {
+                return false;
+            }
+        }
+        true
+    }
+
     pub(super) fn combination_ready(&self) -> bool {
         let active_indices = self.active_combination_indices();
         if self.project.configurations.len() < 2 || active_indices.len() < 2 {
             return false;
         }
-        active_indices.iter().all(|&idx| {
-            if idx == self.project.selected {
-                self.image.is_some() && self.settings.calibrated
-            } else {
-                self.project.configurations[idx]
-                    .as_ref()
-                    .is_some_and(|c| c.state.image.is_some() && c.state.settings.calibrated)
-            }
-        })
+        self.live_trains_aligned(&active_indices)
+            && active_indices.iter().all(|&idx| {
+                if idx == self.project.selected {
+                    self.image.is_some() && self.settings.calibrated
+                } else {
+                    self.project.configurations[idx]
+                        .as_ref()
+                        .is_some_and(|c| c.state.image.is_some() && c.state.settings.calibrated)
+                }
+            })
     }
 
     pub(super) fn combination_patterns_active(&self) -> bool {
@@ -1556,6 +1624,8 @@ impl Session {
                 "Load an image and calibration for configuration {}.",
                 missing.join(", ")
             ))
+        } else if !self.live_trains_aligned(&active_indices) {
+            Some("Waiting for matching live train IDs (Varex tolerance ±2).".to_owned())
         } else {
             None
         };
@@ -1586,6 +1656,9 @@ impl Session {
                 json!({
                     "index":i,"imageName":img.as_ref().and_then(|im|im.path.file_name()).map(|n|n.to_string_lossy()),
                     "calibrated":s.calibrated,"factor":proc.factor,
+                    "liveTrainId":img.as_ref().and_then(|i|i.options["live_train_id"].as_u64()),
+                    "liveArrivalMs":img.as_ref().and_then(|i|i.options["live_arrival_ms"].as_u64()),
+                    "liveSource":img.as_ref().filter(|i|i.options["live_stream"]==true).and_then(|i|i.options["dataset"].as_str()),
                     "combineGroup":self.combine_group_of(i),
                     "inActiveGroup":active_indices.contains(&i)
                 })
@@ -2262,6 +2335,11 @@ impl Session {
                     && !(self.combination_patterns_active() && self.combination.pattern.is_some())
             );
         }
+        let live_inputs: Vec<_> = reply.result["state"]["combination"]["configurations"]
+            .as_array().into_iter().flatten()
+            .filter(|cfg| cfg["inActiveGroup"] == true && cfg["liveSource"].is_string())
+            .map(|cfg|json!({"index":cfg["index"],"source":cfg["liveSource"],"trainId":cfg["liveTrainId"]}))
+            .collect();
         if self.combination.patterns
             && let Some(combined) = self.combination.pattern.as_ref()
             && reply.result.get("pattern").is_some()
@@ -2272,6 +2350,9 @@ impl Session {
             p["phaseLines"] = self
                 .phases
                 .lines(&unit, self.settings.geometry.wavelength * 1e10);
+            if !live_inputs.is_empty() {
+                p["liveInputs"] = json!(live_inputs);
+            }
             reply.result["pattern"] = json!(Some(p));
         }
         if self.combination.cakes
@@ -2285,6 +2366,9 @@ impl Session {
                 .as_ref()
                 .map(|r| r.metadata.clone())
                 .unwrap_or(Value::Null);
+            if !live_inputs.is_empty() {
+                reply.result["cake"]["liveInputs"] = json!(live_inputs);
+            }
             if let Some(raster) = &self.combination.cake {
                 reply.buffers.push(raster.buffer.clone());
             }

@@ -61,6 +61,17 @@ export function IntegrationImageControls({
           live?.primaryConfig === null ||
           live?.primaryConfig === state.configurationIndex))),
   );
+  const camera = state.combination?.configurations.find(
+    (c) => c.index === state.configurationIndex,
+  );
+  const selectedCamera =
+    live?.configSources?.[String(state.configurationIndex)] ??
+    live?.selectedSource;
+  const waitingForCamera =
+    configOwnsStream &&
+    selectedCamera &&
+    (camera?.liveSource !== selectedCamera ||
+      live?.missingConfigs?.includes(state.configurationIndex));
   const liveBufferCount = live?.bufferCount ?? 0;
   const liveBufferIndex = live?.bufferIndex ?? 0;
   const effectiveFrame = isLiveImage ? liveBufferIndex : source.frame;
@@ -294,11 +305,15 @@ export function IntegrationImageControls({
             </span>
             <span className="live-stream-metrics">
               <span>
-                {live.trainId !== null
-                  ? `Train ${live.trainId}`
-                  : live.seq > 0
-                    ? `Seq #${live.seq}`
-                    : "Waiting…"}
+                {waitingForCamera
+                  ? "Waiting for source"
+                  : camera?.liveTrainId != null
+                    ? `Train ${camera.liveTrainId}`
+                    : live.trainId !== null
+                      ? `Train ${live.trainId}`
+                      : live.seq > 0
+                        ? `Seq #${live.seq}`
+                        : "Waiting…"}
               </span>
               {live.connected && !live.paused && (
                 <span>{live.rateHz.toFixed(1)} Hz</span>

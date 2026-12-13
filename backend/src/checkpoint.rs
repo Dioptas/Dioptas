@@ -22,6 +22,7 @@ checkpoint! {
     files:file_workflow::Files,
     integration_history:integration_history::IntegrationHistory,
     inspection:Option<linked::Inspection>,
+    last_external_file_hash:Option<(u64,[u8;32])>,
     effective_mask:Arc<Vec<u8>>,plugins:Plugins,image_generation:u64,mask_raster:Option<Raster>,
     undo:Vec<MaskSnapshot>,redo:Vec<MaskSnapshot>,revision:u64,elapsed_ms:Option<f64>,
     pattern:Option<Arc<Value>>,cake:Option<Raster>,cake_values:Option<Arc<Vec<f64>>>,
