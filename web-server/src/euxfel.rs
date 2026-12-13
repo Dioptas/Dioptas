@@ -881,6 +881,11 @@ impl EuxfelSessionBridge {
                     } else {
                         json!(cfg.active.selected_source)
                     },
+                    "frame": cfg.active.frame,
+                    "pulseMode": meta.get("pulseMode"),
+                    "pulsePicker": meta.get("pulsePicker"),
+                    "averageRun": meta.get("averageRun"),
+                    "detectorLock": meta.get("detectorLock"),
                     "autoDark": meta.get("autoDark").cloned().unwrap_or(Value::Null),
                 }),
             );
@@ -2135,10 +2140,10 @@ mod tests {
             ActiveEuxfel {
                 display_path: "/gpfs/exfel/exp/HED/202601/p011658/proc/r1352".into(),
                 selected_source: "HED_IA1_JF500K2/DET/JNGFR02:daqOutput::data.adc".into(),
-                frame: 0,
+                frame: 7,
                 frames: 10,
             },
-            json!({ "proposal": 11658, "run": 1352, "data": "all", "label": "r1352" }),
+            json!({ "proposal": 11658, "run": 1352, "data": "all", "label": "r1352", "pulseMode":"sum","pulsePicker":{"enabled":true,"offset":2}, "averageRun":true,"autoDark":{"enabled":true,"frames":6} }),
         ));
         assert!(bridge.meta_for(1).is_some());
 
@@ -2147,6 +2152,11 @@ mod tests {
         assert!(!bridge.suspend_config(1));
         assert!(bridge.meta_for(1).is_none());
         let remembered = bridge.remembered_summary();
+        assert_eq!(remembered["1"]["frame"], json!(7));
+        assert_eq!(remembered["1"]["pulseMode"], "sum");
+        assert_eq!(remembered["1"]["pulsePicker"]["offset"], 2);
+        assert_eq!(remembered["1"]["averageRun"], true);
+        assert_eq!(remembered["1"]["autoDark"]["frames"], 6);
         assert_eq!(remembered["1"]["run"], json!(1352));
         assert_eq!(
             remembered["1"]["selectedSource"],

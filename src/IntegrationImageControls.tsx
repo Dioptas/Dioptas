@@ -67,6 +67,9 @@ export function IntegrationImageControls({
   const selectedCamera =
     live?.configSources?.[String(state.configurationIndex)] ??
     live?.selectedSource;
+  const displayed = selectedCamera
+    ? live?.sourceViews?.[selectedCamera]
+    : undefined;
   const waitingForCamera =
     configOwnsStream &&
     selectedCamera &&
@@ -76,7 +79,11 @@ export function IntegrationImageControls({
   const liveBufferIndex = live?.bufferIndex ?? 0;
   const effectiveFrame = isLiveImage ? liveBufferIndex : source.frame;
   const effectiveFrames = isLiveImage ? liveBufferCount : source.frames;
-  const liveStatusLabel = liveStreamStatusLabel(live);
+  const background = !isLiveImage && live?.connected && live.paused;
+  const liveStatusLabel =
+    background && live.status === "live"
+      ? "Buffering"
+      : liveStreamStatusLabel(background ? { ...live, paused: false } : live);
   const id = useId();
   const statusId = `${id}-status`;
   const previous = useRef({
@@ -205,7 +212,7 @@ export function IntegrationImageControls({
               >
                 {live?.connected && (
                   <span
-                    className={`live-stream-dot live-stream-dot-${live.paused ? "paused" : live.status}`}
+                    className={`live-stream-dot live-stream-dot-${live.paused && !background ? "paused" : live.status}`}
                     aria-hidden="true"
                   />
                 )}
@@ -298,24 +305,30 @@ export function IntegrationImageControls({
           <div className="live-stream-strip-top">
             <span className="live-stream-badge">
               <span
-                className={`live-stream-dot live-stream-dot-${live.paused ? "paused" : live.status}`}
+                className={`live-stream-dot live-stream-dot-${live.paused && !background ? "paused" : live.status}`}
                 aria-hidden="true"
               />
               {liveStatusLabel}
             </span>
             <span className="live-stream-metrics">
               <span>
-                {waitingForCamera
-                  ? "Waiting for source"
-                  : camera?.liveTrainId != null
-                    ? `Train ${camera.liveTrainId}`
-                    : live.trainId !== null
-                      ? `Train ${live.trainId}`
-                      : live.seq > 0
-                        ? `Seq #${live.seq}`
-                        : "Waiting…"}
+                {background
+                  ? "Saved image"
+                  : isLiveImage &&
+                      displayed?.evicted &&
+                      displayed.trainId != null
+                    ? "Train " + displayed.trainId + " · outside buffer"
+                    : waitingForCamera
+                      ? "Waiting for source"
+                      : camera?.liveTrainId != null
+                        ? `Train ${camera.liveTrainId}`
+                        : live.trainId !== null
+                          ? `Train ${live.trainId}`
+                          : live.seq > 0
+                            ? `Seq #${live.seq}`
+                            : "Waiting…"}
               </span>
-              {live.connected && !live.paused && (
+              {live.connected && !live.paused && live.rateHz >= 0.05 && (
                 <span>{live.rateHz.toFixed(1)} Hz</span>
               )}
               <span>
@@ -336,6 +349,7 @@ export function IntegrationImageControls({
               return activeDark ? (
                 <Button
                   type="button"
+                  disabled={Boolean(displayed?.evicted)}
                   aria-pressed={activeDark.enabled}
                   title={
                     activeDark.enabled
@@ -356,7 +370,11 @@ export function IntegrationImageControls({
             })()}
             <Button
               type="button"
-              disabled={!configOwnsStream || live.bufferCount === 0}
+              disabled={
+                !configOwnsStream ||
+                live.bufferCount === 0 ||
+                displayed?.evicted
+              }
               title={
                 configOwnsStream
                   ? "Average up to 10 buffered live trains as a live-only dark image"
@@ -378,16 +396,19 @@ export function IntegrationImageControls({
                 aria-pressed={live.paused}
                 title={
                   live.paused
-                    ? "Resume collecting incoming trains"
-                    : "Pause collecting incoming trains and keep current buffer"
+                    ? "Show the latest buffered train and follow new arrivals"
+                    : "Freeze this image while new trains continue buffering"
                 }
                 onClick={() =>
                   send("live_stream_control", {
                     operation: live.paused ? "resume" : "pause",
+                    ...(configOwnsStream
+                      ? { configuration_index: state.configurationIndex }
+                      : {}),
                   })
                 }
               >
-                Pause
+                {background ? "Live" : "Pause"}
               </Button>
             )}
             <Button

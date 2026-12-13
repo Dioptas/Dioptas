@@ -715,7 +715,7 @@ fn config_removal_shifts_indices_and_reconnect_enforces_changed_settings() {
 }
 
 #[test]
-fn pause_freezes_collection_and_ring_buffer_until_resumed_req_and_sub() {
+fn pause_freezes_display_but_receives_req_and_sub() {
     use std::sync::atomic::AtomicUsize;
 
     let build_train_frames = |tid: u64| {
@@ -740,7 +740,7 @@ fn pause_freezes_collection_and_ring_buffer_until_resumed_req_and_sub() {
         (hdr, bytes)
     };
 
-    // 1) REQ/REP: pausing stops sending "next" requests and freezes bufferCount / receivedCount
+    // 1) REQ/REP: keep requesting during review
     {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
@@ -833,37 +833,33 @@ fn pause_freezes_collection_and_ring_buffer_until_resumed_req_and_sub() {
         }
         assert!(mgr.buffer_count() >= 2);
 
+        mgr.set_primary_config(Some(0));
+        let (shown, _, _) = mgr.take_latest_for_poll(false).unwrap();
+        mgr.mark_applied(&shown);
         mgr.pause();
-        thread::sleep(Duration::from_millis(100));
-        let paused_buf = mgr.buffer_count();
-        let paused_reqs = req_count.load(Ordering::Acquire);
-        let paused_snap = mgr.snapshot_json();
-        let paused_recv = paused_snap["receivedCount"].as_u64().unwrap();
-        assert_eq!(paused_snap["paused"], true);
-        assert_eq!(paused_snap["rateHz"], 0.0);
-
-        thread::sleep(Duration::from_millis(320));
-        assert_eq!(mgr.buffer_count(), paused_buf);
-        assert_eq!(req_count.load(Ordering::Acquire), paused_reqs);
-        assert_eq!(
-            mgr.snapshot_json()["receivedCount"].as_u64().unwrap(),
-            paused_recv
-        );
-
-        mgr.resume();
-        let deadline = Instant::now() + Duration::from_secs(2);
-        while Instant::now() < deadline && mgr.buffer_count() <= paused_buf {
-            thread::sleep(Duration::from_millis(15));
+        let before = mgr.snapshot_json()["receivedCount"].as_u64().unwrap();
+        let requests = req_count.load(Ordering::Acquire);
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline
+            && mgr.snapshot_json()["receivedCount"].as_u64().unwrap() < before + 2
+        {
+            thread::sleep(Duration::from_millis(10));
         }
-        assert!(mgr.buffer_count() > paused_buf);
-        assert!(mgr.snapshot_json()["receivedCount"].as_u64().unwrap() > paused_recv);
+        let paused = mgr.snapshot_json();
+        assert_eq!(paused["paused"], true);
+        assert!(paused["receivedCount"].as_u64().unwrap() >= before + 2);
+        assert!(req_count.load(Ordering::Acquire) > requests);
+        assert_eq!(paused["trainId"], json!(shown.train_id));
+        assert!(mgr.take_latest_for_poll(false).is_none());
+        mgr.resume();
+        assert!(mgr.take_latest_for_poll(true).unwrap().0.train_id > shown.train_id);
 
         stop_srv.store(true, Ordering::Release);
         let _ = mgr.disconnect(true);
         let _ = server.join();
     }
 
-    // 2) PUB/SUB: pausing ignores incoming published frames without filling ring buffer
+    // 2) PUB/SUB: keep recording publications during review
     {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
@@ -930,27 +926,24 @@ fn pause_freezes_collection_and_ring_buffer_until_resumed_req_and_sub() {
         }
         assert!(mgr.buffer_count() >= 2);
 
+        mgr.set_primary_config(Some(0));
+        let (shown, _, _) = mgr.take_latest_for_poll(false).unwrap();
+        mgr.mark_applied(&shown);
         mgr.pause();
-        thread::sleep(Duration::from_millis(100));
-        let paused_buf = mgr.buffer_count();
-        let paused_snap = mgr.snapshot_json();
-        let paused_recv = paused_snap["receivedCount"].as_u64().unwrap();
-        assert_eq!(paused_snap["paused"], true);
-        assert_eq!(paused_snap["rateHz"], 0.0);
-
-        thread::sleep(Duration::from_millis(320));
-        assert_eq!(mgr.buffer_count(), paused_buf);
-        assert_eq!(
-            mgr.snapshot_json()["receivedCount"].as_u64().unwrap(),
-            paused_recv
-        );
-
-        mgr.resume();
-        let deadline = Instant::now() + Duration::from_secs(2);
-        while Instant::now() < deadline && mgr.buffer_count() <= paused_buf {
-            thread::sleep(Duration::from_millis(15));
+        let before = mgr.snapshot_json()["receivedCount"].as_u64().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline
+            && mgr.snapshot_json()["receivedCount"].as_u64().unwrap() < before + 2
+        {
+            thread::sleep(Duration::from_millis(10));
         }
-        assert!(mgr.buffer_count() > paused_buf);
+        let paused = mgr.snapshot_json();
+        assert_eq!(paused["paused"], true);
+        assert!(paused["receivedCount"].as_u64().unwrap() >= before + 2);
+        assert_eq!(paused["trainId"], json!(shown.train_id));
+        assert!(mgr.take_latest_for_poll(false).is_none());
+        mgr.resume();
+        assert!(mgr.take_latest_for_poll(true).unwrap().0.train_id > shown.train_id);
 
         stop_srv.store(true, Ordering::Release);
         let _ = mgr.disconnect(true);
@@ -1655,4 +1648,126 @@ fn dark_starts_at_displayed_varex_even_when_it_follows_the_selected_train() {
     assert_eq!(reapplied.planes["VAREX"].data[0], 102.);
     mgr.push_test_train(Some(102), one_plane("VAREX", 999.));
     assert!(mgr.capture_dark_for_config(1, 1).is_err());
+}
+
+#[test]
+fn paused_source_navigation_tracks_exact_arrivals_and_preserves_newest_under_pressure() {
+    let mgr = LiveStreamManager::default();
+    mgr.set_config_source(0, Some("JF".into()));
+    mgr.set_config_source(1, Some("VAREX".into()));
+    mgr.push_test_train(Some(102), one_plane("VAREX", 1.));
+    mgr.push_test_train(Some(100), one_plane("JF", 2.));
+    let (shown, _, _) = mgr.source_frame(0, None).unwrap();
+    mgr.mark_applied(&shown);
+    mgr.pause();
+    mgr.push_test_train(Some(108), one_plane("JF", 3.));
+    mgr.push_test_train(Some(110), one_plane("VAREX", 4.));
+    mgr.push_test_train(Some(120), one_plane("other", 5.));
+    let snap = mgr.snapshot_json();
+    let v = &snap["sourceViews"]["VAREX"];
+    assert_eq!(v["unseen"], 1);
+    assert_eq!(v["trainId"], 102);
+    assert_eq!(v["latestTrainId"], 110);
+    assert_eq!(v["index"], 1);
+    let next = mgr.source_frame(1, Some(1)).unwrap().0;
+    assert_eq!(next.train_id, Some(110));
+    mgr.mark_applied(&next);
+    let prev = mgr.source_frame(1, Some(-1)).unwrap().0;
+    mgr.mark_applied(&prev);
+    assert_eq!(mgr.snapshot_json()["sourceViews"]["VAREX"]["unseen"], 0);
+    mgr.shared.lock().unwrap().max_frames = 1;
+    mgr.push_test_train(Some(130), one_plane("VAREX", 6.));
+    let snap = mgr.snapshot_json();
+    assert_eq!(snap["sourceViews"]["VAREX"]["evicted"], true);
+    assert_eq!(snap["sourceViews"]["VAREX"]["trainId"], 102);
+    assert_eq!(mgr.source_frame(1, None).unwrap().0.train_id, Some(130));
+}
+
+#[test]
+fn overlapping_varex_ids_keep_detector_order_for_poll_resume_steps_and_dark() {
+    for offset in [-2i64, -1, 1, 2] {
+        let mgr = LiveStreamManager::default();
+        mgr.set_config_source(0, Some("JF".into()));
+        mgr.set_config_source(1, Some("VAREX".into()));
+        let first = 9001u64;
+        let second = first + offset.unsigned_abs();
+        let varex = |id: u64| id.checked_add_signed(offset).unwrap();
+        // Mixed packets put the Varex plane into the ring before the primary.
+        for id in [first, second] {
+            mgr.push_test_train(Some(varex(id)), one_plane("VAREX", id as f32));
+            mgr.push_test_train(Some(id), one_plane("JF", id as f32));
+        }
+        let latest = mgr.take_latest_for_poll(false).unwrap().0;
+        assert_eq!(latest.source_train_id("JF"), Some(second));
+        mgr.mark_applied(&latest);
+        for (cfg, key, expected) in [(0, "JF", second), (1, "VAREX", varex(second))] {
+            let frame = mgr.source_frame(cfg, None).unwrap().0;
+            assert_eq!(frame.source_train_id(key), Some(expected));
+            mgr.mark_applied(&frame);
+            let snap = mgr.snapshot_json();
+            let view = &snap["sourceViews"][key];
+            assert_eq!(view["latestTrainId"], expected);
+            assert_eq!(view["index"], 2);
+            assert_eq!(view["unseen"], 0);
+            assert_eq!(mgr.capture_dark_for_config(cfg, 2).unwrap().used_frames, 2);
+            let prev = mgr.source_frame(cfg, Some(-1)).unwrap().0;
+            assert_eq!(prev.planes[key].data[0], first as f32);
+            mgr.mark_applied(&prev);
+            assert_eq!(mgr.capture_dark_for_config(cfg, 2).unwrap().used_frames, 1);
+            let next = mgr.source_frame(cfg, Some(1)).unwrap().0;
+            assert_eq!(next.planes[key].data[0], second as f32);
+            mgr.mark_applied(&next);
+        }
+    }
+}
+
+#[test]
+fn held_run_and_paused_camera_are_independent_of_companion_updates() {
+    let mgr = LiveStreamManager::default();
+    mgr.set_config_source(0, Some("JF".into()));
+    mgr.set_config_source(1, Some("VAREX".into()));
+    mgr.push_test_train(Some(100), one_plane("JF", 1.));
+    mgr.push_test_train(Some(102), one_plane("VAREX", 2.));
+    mgr.hold_config(0, false);
+    mgr.resume_config(Some(1));
+    let live = mgr.source_frame(1, None).unwrap().0;
+    assert_eq!(mgr.target_configs(&live), vec![(1, "VAREX".to_owned())]);
+    mgr.mark_applied(&live);
+    assert_eq!(mgr.snapshot_for_config(0)["paused"], true);
+    assert_eq!(mgr.snapshot_for_config(1)["paused"], false);
+    assert_eq!(mgr.snapshot_json()["sourceViews"]["JF"]["unseen"], 1);
+    assert!(mgr.take_latest_for_poll(false).is_none());
+    mgr.hold_config(1, true);
+    mgr.resume_config(Some(0));
+    let jf = mgr.source_frame(0, None).unwrap().0;
+    assert_eq!(mgr.target_configs(&jf), vec![(0, "JF".to_owned())]);
+    mgr.mark_applied(&jf);
+    mgr.push_test_train(Some(110), one_plane("JF", 3.));
+    mgr.push_test_train(Some(112), one_plane("VAREX", 4.));
+    let poll = mgr.take_latest_for_poll(false).unwrap().0;
+    assert_eq!(mgr.target_configs(&poll), vec![(0, "JF".to_owned())]);
+    mgr.mark_applied(&poll);
+    assert_eq!(mgr.snapshot_json()["sourceViews"]["VAREX"]["trainId"], 102);
+    mgr.on_configuration_removed(0);
+    assert_eq!(mgr.snapshot_for_config(0)["paused"], true);
+    assert!(mgr.take_latest_for_poll(false).is_none());
+}
+
+#[test]
+fn clearing_live_ring_keeps_displayed_exposure_identifiable() {
+    let mgr = LiveStreamManager::default();
+    mgr.push_test_train(Some(9001), one_plane("A", 1.));
+    mgr.mark_applied(&mgr.source_frame(0, None).unwrap().0);
+    let received = mgr.snapshot_json()["sourceViews"]["A"]["receivedMs"].clone();
+    mgr.hold_config(0, true);
+    mgr.clear_buffer();
+    let snap = mgr.snapshot_json();
+    let view = &snap["sourceViews"]["A"];
+    assert_eq!(view["trainId"], 9001);
+    assert_eq!(view["receivedMs"], received);
+    assert_eq!(view["count"], 0);
+    assert_eq!(view["evicted"], true);
+    mgr.push_test_train(Some(9002), one_plane("A", 2.));
+    assert!(mgr.capture_dark_for_config(0, 1).is_err());
+    assert_eq!(mgr.snapshot_json()["sourceViews"]["A"]["unseen"], 1);
 }

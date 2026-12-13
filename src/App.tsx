@@ -1184,7 +1184,10 @@ export default function App() {
         deferrableEuxfel && cleanPayload.defer_integration === undefined
           ? { ...cleanPayload, defer_integration: true }
           : cleanPayload;
-      const mySeq = trackLoading ? ++euxfelActionSeq : euxfelActionSeq;
+      const mySeq =
+        trackLoading || isQuietLiveControl
+          ? ++euxfelActionSeq
+          : euxfelActionSeq;
       if (trackLoading) {
         setError(null);
         euxfelBusyCount += 1;
@@ -1201,18 +1204,14 @@ export default function App() {
             ) => Promise<Record<string, unknown>>
           )(action, effectivePayload)) as Record<string, unknown> | undefined;
         } catch (err) {
-          if (
-            !isSilentDark &&
-            !isQuietLiveControl &&
-            mySeq !== euxfelActionSeq
-          ) {
+          if (!isSilentDark && mySeq !== euxfelActionSeq) {
             return { ok: true, unchanged: true };
           }
           const msg = err instanceof Error ? err.message : String(err);
           if (trackLoading) setError(msg);
           return { ok: false, error: msg };
         }
-        if (!isSilentDark && !isQuietLiveControl && mySeq !== euxfelActionSeq) {
+        if (!isSilentDark && mySeq !== euxfelActionSeq) {
           return { ok: true, unchanged: true };
         }
         if (!raw || raw.ok === false) {
@@ -1273,7 +1272,7 @@ export default function App() {
         // Re-check sequence, revision, and configuration after awaiting
         // prepareDetectorImage so a superseded load or concurrent configuration
         // switch is never overwritten by a stale EuXFEL reply.
-        if (!isSilentDark && !isQuietLiveControl && mySeq !== euxfelActionSeq) {
+        if (!isSilentDark && mySeq !== euxfelActionSeq) {
           return { ok: true, unchanged: true };
         }
         const latestCurRev = currentState.current?.revision;

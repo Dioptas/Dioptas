@@ -199,6 +199,11 @@ export function isEuxfelEnabled(): boolean {
 }
 
 export interface RememberedEuxfelRun {
+  frame?: number;
+  pulseMode?: EuxfelRunState["pulseMode"] | null;
+  pulsePicker?: EuxfelRunState["pulsePicker"] | null;
+  averageRun?: boolean | null;
+  detectorLock?: boolean | null;
   proposal: number | null;
   run: number | null;
   data: string;

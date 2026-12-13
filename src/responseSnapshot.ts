@@ -75,6 +75,7 @@ export function sameLiveStreamState(
     a.receivedMs === b.receivedMs &&
     a.rateHz === b.rateHz &&
     a.receivedCount === b.receivedCount &&
+    JSON.stringify(a.sourceViews) === JSON.stringify(b.sourceViews) &&
     a.droppedCount === b.droppedCount &&
     a.selectedSource === b.selectedSource &&
     a.primaryConfig === b.primaryConfig &&

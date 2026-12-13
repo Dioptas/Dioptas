@@ -776,3 +776,101 @@
   text-overflow: ellipsis;
   white-space: nowrap;
 }
+
+.euxfel-middle {
+  display: contents;
+}
+
+/* Keep navigation and dark controls anchored when switching data sources. */
+.euxfel-run-bar.has-stream {
+  height: 42px;
+  flex-wrap: nowrap;
+  white-space: nowrap;
+}
+.has-stream .euxfel-middle {
+  display: flex;
+  flex: 1;
+  min-width: 0;
+  align-items: center;
+  gap: 6px;
+  overflow-x: auto;
+  scrollbar-width: thin;
+}
+.has-stream .euxfel-middle > * {
+  flex-shrink: 0;
+  flex-wrap: nowrap;
+  max-width: none;
+}
+.euxfel-switch {
+  flex: 0 0 145px;
+}
+.euxfel-switch .ui-button:last-child {
+  flex: 1;
+}
+.euxfel-unseen {
+  color: var(--ui-text);
+  border-radius: 9px;
+  background: var(--bar-pill-hover);
+  padding: 2px 4px;
+  font-variant-numeric: tabular-nums;
+}
+.has-stream .euxfel-detector-group,
+.euxfel-source {
+  flex: 0 0 clamp(120px, 13vw, 205px);
+  min-width: 0;
+}
+.has-stream .euxfel-run-detector {
+  flex: 1;
+  min-width: 0;
+  width: 0 !important;
+}
+.euxfel-source {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  text-align: center;
+}
+.euxfel-live-settings {
+  overflow-wrap: anywhere;
+}
+.euxfel-wait,
+.euxfel-live-summary strong {
+  color: var(--bar-text-strong);
+}
+
+@media (max-width: 1399px) {
+  .euxfel-run-bar.has-stream {
+    padding-inline: 6px;
+    column-gap: 4px;
+  }
+  .has-stream .euxfel-toggle-pill,
+  .has-stream .euxfel-mode-btn,
+  .has-stream .euxfel-run-browse {
+    padding-inline: 5px;
+    gap: 4px;
+  }
+  .has-stream .euxfel-middle,
+  .has-stream .euxfel-cluster {
+    gap: 3px;
+  }
+  .has-stream .euxfel-switch {
+    flex-basis: 135px;
+  }
+  .has-stream .euxfel-detector-group,
+  .has-stream .euxfel-source {
+    flex-basis: 122px;
+  }
+  .has-stream .euxfel-run-divider {
+    display: none;
+  }
+}
+
+@media (max-width: 1200px) {
+  .has-stream .euxfel-run-badge,
+  .has-stream .euxfel-middle .euxfel-toggle-pill .euxfel-status-dot {
+    display: none;
+  }
+  .has-stream .euxfel-shot-stepper-label,
+  .has-stream .euxfel-frame-jump {
+    padding-inline: 3px;
+  }
+}

@@ -85,23 +85,18 @@ pub(super) fn receiver_loop(
         let mut awaiting_reply = false;
         let mut req_sent_at = Instant::now();
         while !stop.load(Ordering::Acquire) {
-            let is_paused = shared.lock().unwrap().paused;
-            if opts.socket_type == SocketKind::Req {
-                if is_paused && !awaiting_reply {
-                    sleep_interruptible(&stop, Duration::from_millis(50));
-                    continue;
-                }
-                if !is_paused && !awaiting_reply {
-                    if let Err(err) = zmq_client.send_req_next() {
-                        if !stop.load(Ordering::Acquire) {
-                            let mut st = shared.lock().unwrap();
-                            st.update_endpoint_state(&opts.endpoint, "reconnecting", Some(err));
-                        }
-                        break;
+            // Pause freezes presentation only. Even a single exposure sent
+            // while browsing a saved run must reach the bounded ring.
+            if opts.socket_type == SocketKind::Req && !awaiting_reply {
+                if let Err(err) = zmq_client.send_req_next() {
+                    if !stop.load(Ordering::Acquire) {
+                        let mut st = shared.lock().unwrap();
+                        st.update_endpoint_state(&opts.endpoint, "reconnecting", Some(err));
                     }
-                    awaiting_reply = true;
-                    req_sent_at = Instant::now();
+                    break;
                 }
+                awaiting_reply = true;
+                req_sent_at = Instant::now();
             }
             match zmq_client.read_multipart() {
                 Ok(None) => {
@@ -162,27 +157,20 @@ pub(super) fn receiver_loop(
                                 train_id,
                                 plane,
                             }) => {
-                                if shared.lock().unwrap().paused {
-                                    continue;
-                                }
                                 let mut planes = BTreeMap::new();
                                 planes.insert(view_name, plane);
                                 let mut st = shared.lock().unwrap();
                                 st.update_endpoint_state(&opts.endpoint, "live", None);
-                                if !st.paused {
-                                    st.push_train(DecodedTrain {
-                                        train_id,
-                                        planes,
-                                        ..Default::default()
-                                    });
-                                }
+                                st.push_train(DecodedTrain {
+                                    train_id,
+                                    planes,
+                                    ..Default::default()
+                                });
                             }
                             Ok(MetroMessage::Ignored) => {}
                             Err(err) => {
                                 let mut st = shared.lock().unwrap();
-                                if !st.paused {
-                                    st.update_endpoint_state(&opts.endpoint, "live", Some(err));
-                                }
+                                st.update_endpoint_state(&opts.endpoint, "live", Some(err));
                             }
                         }
                         continue;
@@ -201,22 +189,15 @@ pub(super) fn receiver_loop(
                     {
                         frames.remove(0);
                     }
-                    if shared.lock().unwrap().paused {
-                        continue;
-                    }
                     match decode_karabo_bridge_multipart(&frames, opts.pulse_mode) {
                         Ok(decoded) => {
                             let mut st = shared.lock().unwrap();
                             st.update_endpoint_state(&opts.endpoint, "live", None);
-                            if !st.paused {
-                                st.push_train(decoded);
-                            }
+                            st.push_train(decoded);
                         }
                         Err(err) => {
                             let mut st = shared.lock().unwrap();
-                            if !st.paused {
-                                st.update_endpoint_state(&opts.endpoint, "live", Some(err));
-                            }
+                            st.update_endpoint_state(&opts.endpoint, "live", Some(err));
                         }
                     }
                 }
