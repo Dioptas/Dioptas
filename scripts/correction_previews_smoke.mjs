@@ -35,11 +35,13 @@ try {
   ]) {
     const native = nativeClient(),
       browser = await engine.launch({ headless: true });
+    let page;
+    const responses = [];
+    const errors = [];
     try {
       let failPreview = false,
         delayPreview = false;
-      const commands = [],
-        errors = [];
+      const commands = [];
       let latestRevision = -1,
         preparedRevision = -2,
         preloadExpected = false;
@@ -76,7 +78,7 @@ try {
         cake_bins: 12,
         poisson_errors: true,
       });
-      const page = await browser.newPage({
+      page = await browser.newPage({
         viewport: { width: 1440, height: 900 },
       });
       page.on("pageerror", (e) => errors.push(e.message));
@@ -116,6 +118,20 @@ try {
               "Ready Plot must use background-preloaded pixels",
             );
         } else rawResult = await native.invoke(a, p);
+        if (a.startsWith("integration_") || !rawResult.ok) {
+          responses.push({
+            action: a,
+            kind: p.kind,
+            requestedRevision: p.revision,
+            revision: rawResult.state?.revision ?? rawResult.revision,
+            ok: rawResult.ok,
+            error: rawResult.error,
+            pending: rawResult.correctionPreviewPending,
+            discarded: rawResult.discarded,
+            preview: rawResult.correctionPreview?.kind,
+          });
+          if (responses.length > 20) responses.shift();
+        }
         if (rawResult.state) {
           latestRevision = rawResult.state.revision;
           const integration = rawResult.state.integration;
@@ -636,6 +652,34 @@ try {
           ([a]) => a === "integration_correction_preview",
         ).length,
       });
+    } catch (error) {
+      // Preserve the actual dialog and native replies behind a Playwright timeout.
+      // Avoid dumping binary buffers or entire session snapshots.
+      const dialog = await page
+        ?.evaluate(() => ({
+          message: document.querySelector(".operation-error-dialog")?.innerText,
+          report: document.querySelector(".operation-error-dialog textarea")
+            ?.value,
+        }))
+        .catch(() => null);
+      const details = {
+        dialog,
+        errors,
+        responses,
+        stderr: native.diagnostics.slice(-10),
+      };
+      console.error("Correction preview failure", details);
+      await Promise.allSettled([
+        writeFile(
+          path.join(out, `${name}-failure.json`),
+          JSON.stringify(details, null, 2),
+        ),
+        page?.screenshot({
+          path: path.join(out, `${name}-failure.png`),
+          timeout: 5000,
+        }),
+      ]);
+      throw error;
     } finally {
       await browser.close();
       await native.close();
