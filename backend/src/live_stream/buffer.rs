@@ -49,10 +49,12 @@ impl LiveStreamShared {
                         tid,
                         other.planes.get(source)?,
                         other.source_arrivals[source],
+                        other.source_seqs[source],
                     ))
                 })
-                .min_by_key(|&(dist, tid, _, _)| (dist, tid));
-            if let Some((_, tid, plane, arrived)) = nearest {
+                .min_by_key(|&(dist, tid, _, _, _)| (dist, tid));
+            if let Some((_, tid, plane, arrived, seq)) = nearest {
+                train.source_seqs.insert(source.clone(), seq);
                 train.source_arrivals.insert(source.clone(), arrived);
                 train.source_ids.insert(source.clone(), tid);
                 train.planes.insert(source.clone(), plane.clone());
@@ -104,29 +106,17 @@ impl LiveStreamShared {
     }
 
     fn push_exact(&mut self, decoded: DecodedTrain, received_ms: u64) {
+        self.next_seq += 1;
+        let seq = self.next_seq;
         // Coalesce matching train_id arrivals from concurrent endpoints or asynchronous Metro views
         // into the same BufferedTrain so multi-detector frames stay aligned by train ID.
         if let Some(tid) = decoded.train_id
             && let Some(pos) = self.frames.iter().rposition(|t| t.train_id == Some(tid))
         {
             let newest = pos + 1 == self.frames.len();
-            let mut late_keys: Vec<String> = Vec::new();
-            if !newest {
-                for key in decoded.planes.keys() {
-                    if !self
-                        .frames
-                        .range(pos + 1..)
-                        .any(|f| f.planes.contains_key(key))
-                    {
-                        late_keys.push(key.clone());
-                    }
-                }
-            }
             let target = &mut self.frames[pos];
             for (key, plane) in decoded.planes {
-                if newest {
-                    self.pending_late.remove(&key);
-                }
+                target.source_seqs.insert(key.clone(), seq);
                 target.source_arrivals.insert(key.clone(), received_ms);
                 let added = plane.byte_len();
                 if let Some(prev) = target.planes.insert(key, plane) {
@@ -135,25 +125,14 @@ impl LiveStreamShared {
                 self.total_bytes += added;
             }
             if newest {
-                self.next_seq += 1;
-                target.seq = self.next_seq;
-            } else if !late_keys.is_empty() {
-                self.next_seq += 1;
-                for key in late_keys {
-                    self.pending_late.insert(key, (self.next_seq, tid));
-                }
+                target.seq = seq;
             }
             self.enforce_budget();
             return;
         }
 
-        for key in decoded.planes.keys() {
-            self.pending_late.remove(key);
-        }
-
-        self.next_seq += 1;
-        let seq = self.next_seq;
         let train = BufferedTrain {
+            source_seqs: decoded.planes.keys().map(|k| (k.clone(), seq)).collect(),
             source_ids: BTreeMap::new(),
             source_arrivals: decoded
                 .planes
@@ -201,9 +180,6 @@ impl LiveStreamShared {
             }
             if let Some(removed) = self.frames.remove(idx) {
                 self.total_bytes = self.total_bytes.saturating_sub(removed.byte_len());
-                if let Some(id) = removed.train_id {
-                    self.pending_late.retain(|_, (_, tid)| *tid != id);
-                }
                 if removed.seq > self.last_applied_seq {
                     self.dropped_count += 1;
                 }

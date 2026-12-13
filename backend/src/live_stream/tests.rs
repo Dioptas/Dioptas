@@ -140,7 +140,7 @@ fn ring_buffer_evicts_oldest_unpinned_and_supports_step_pause_resume() {
     mgr.push_test_train(Some(1001), make_plane(1.0));
     mgr.push_test_train(Some(1002), make_plane(2.0));
     let (latest, idx, count) = mgr.take_latest_for_poll(false).unwrap();
-    mgr.mark_applied(latest.seq);
+    mgr.mark_applied(&latest);
     assert_eq!(latest.train_id, Some(1002));
     assert_eq!((idx, count), (1, 2));
 
@@ -504,7 +504,7 @@ fn zmtp_pub_sub_topic_stripping_ping_pong_and_live_status() {
         max_memory_mb: 64,
         selected_source: None,
         config_sources: BTreeMap::new(),
-        primary_config: None,
+        primary_config: Some(0),
     })
     .unwrap();
 
@@ -1403,6 +1403,8 @@ fn multi_endpoint_coalesces_matching_train_ids_and_captures_live_dark() {
 #[test]
 fn lagging_coalesced_train_still_delivers_second_detector_plane() {
     let mgr = LiveStreamManager::default();
+    mgr.set_config_source(0, Some("CAM/1::pixels".into()));
+    mgr.set_config_source(1, Some("CAM/2::pixels".into()));
     {
         let mut st = mgr.shared.lock().unwrap();
         st.active = true;
@@ -1426,7 +1428,7 @@ fn lagging_coalesced_train_still_delivers_second_detector_plane() {
     }
     let (first, _, _) = mgr.take_latest_for_poll(false).unwrap();
     assert_eq!(first.train_id, Some(101));
-    mgr.mark_applied(first.seq);
+    mgr.mark_applied(&first);
     assert!(mgr.take_latest_for_poll(false).is_none());
 
     // Now lagging CAM/2 arrives for already-older train 100 while 101 is already at head
@@ -1451,7 +1453,7 @@ fn lagging_coalesced_train_still_delivers_second_detector_plane() {
         .expect("lagging CAM/2 plane must surface on next poll");
     assert_eq!(late.planes["CAM/2::pixels"].data[0], 9.0);
     assert!(!late.planes.contains_key("CAM/1::pixels"));
-    mgr.mark_applied(late.seq);
+    mgr.mark_applied(&late);
     assert!(mgr.take_latest_for_poll(false).is_none());
 }
 
@@ -1472,17 +1474,14 @@ fn explicit_source_waits_for_selected_camera_even_during_discovery() {
     let mgr = LiveStreamManager::default();
     mgr.select_source(Some("A".into()));
     mgr.push_test_train(Some(10), one_plane("B", 1.));
-    let (b, _, _) = mgr.take_latest_for_poll(false).unwrap();
-    assert!(mgr.target_configs(&b).is_empty());
+    assert!(mgr.take_latest_for_poll(false).is_none());
     assert_eq!(mgr.snapshot_json()["selectedSource"], "A");
     mgr.push_test_train(Some(11), one_plane("A", 2.));
     let (a, _, _) = mgr.take_latest_for_poll(false).unwrap();
     assert_eq!(mgr.target_configs(&a), vec![(0, "A".to_owned())]);
+    mgr.mark_applied(&a);
     mgr.push_test_train(Some(12), one_plane("B", 3.));
-    assert!(
-        mgr.target_configs(&mgr.take_latest_for_poll(false).unwrap().0)
-            .is_empty()
-    );
+    assert!(mgr.take_latest_for_poll(false).is_none());
 }
 
 #[test]
@@ -1527,11 +1526,14 @@ fn late_plane_before_poll_keeps_its_original_id_and_index() {
     let (new, _, _) = mgr.take_latest_for_poll(false).unwrap();
     assert_eq!(new.train_id, Some(11));
     assert!(!new.planes.contains_key("B"));
-    mgr.mark_applied(new.seq);
+    mgr.mark_applied(&new);
+    // A replacement for the older train must not roll A back from 11.
+    mgr.push_test_train(Some(10), one_plane("A", 99.));
     let (late, idx, _) = mgr.take_latest_for_poll(false).unwrap();
     assert_eq!((late.train_id, idx), (Some(10), 0));
     assert_eq!(late.planes["B"].data[0], 10.);
-    mgr.mark_applied(late.seq);
+    assert!(!late.planes.contains_key("A"));
+    mgr.mark_applied(&late);
     assert!(mgr.take_latest_for_poll(false).is_none());
 }
 
@@ -1542,7 +1544,10 @@ fn unmapped_view_does_not_repeat_a_neighbouring_varex_frame() {
     mgr.push_test_train(Some(100), one_plane("VAREX/1", 1.));
     mgr.push_test_train(Some(101), one_plane("unmapped", 2.));
     let (t, _, _) = mgr.take_latest_for_poll(false).unwrap();
-    assert!(mgr.target_configs(&t).is_empty());
+    assert_eq!(t.train_id, Some(100));
+    mgr.mark_applied(&t);
+    mgr.push_test_train(Some(102), one_plane("unmapped", 3.));
+    assert!(mgr.take_latest_for_poll(false).is_none());
 }
 
 #[test]
@@ -1588,4 +1593,66 @@ fn karabo_multipart_keeps_each_camera_timestamp() {
             assert_eq!(train.source_train_id("VAREX::data"), Some(100 + offset));
         }
     }
+}
+
+#[test]
+fn selected_detector_survives_unrelated_arrivals_before_and_during_poll() {
+    let mgr = LiveStreamManager::default();
+    mgr.select_source(Some("A".into()));
+    mgr.push_test_train(Some(100), one_plane("A", 1.));
+    mgr.push_test_train(Some(101), one_plane("B", 2.));
+    let (a, idx, _) = mgr.take_latest_for_poll(false).unwrap();
+    assert_eq!((a.train_id, idx), (Some(100), 0));
+    mgr.push_test_train(Some(102), one_plane("A", 3.));
+    mgr.push_test_train(Some(103), one_plane("B", 4.));
+    mgr.mark_applied(&a);
+    let (next, _, _) = mgr.take_latest_for_poll(false).unwrap();
+    assert_eq!(next.train_id, Some(102));
+    mgr.mark_applied(&next);
+    assert!(mgr.take_latest_for_poll(false).is_none());
+    assert_eq!(
+        mgr.take_latest_for_poll(true).unwrap().0.train_id,
+        Some(102)
+    );
+}
+
+#[test]
+fn busy_mapped_detector_does_not_starve_an_unmatched_companion() {
+    let mgr = LiveStreamManager::default();
+    mgr.set_config_source(0, Some("A".into()));
+    mgr.set_config_source(1, Some("B".into()));
+    mgr.push_test_train(Some(100), one_plane("A", 1.));
+    mgr.push_test_train(Some(101), one_plane("B", 2.));
+    let (first, _, _) = mgr.take_latest_for_poll(false).unwrap();
+    assert_eq!(first.train_id, Some(101));
+    mgr.mark_applied(&first);
+    mgr.push_test_train(Some(102), one_plane("B", 3.));
+    let (a, _, _) = mgr.take_latest_for_poll(false).unwrap();
+    assert_eq!(a.train_id, Some(100));
+    mgr.mark_applied(&a);
+    let (b, _, _) = mgr.take_latest_for_poll(false).unwrap();
+    assert_eq!(b.train_id, Some(102));
+    mgr.mark_applied(&b);
+    assert!(mgr.take_latest_for_poll(false).is_none());
+}
+
+#[test]
+fn dark_starts_at_displayed_varex_even_when_it_follows_the_selected_train() {
+    let mgr = LiveStreamManager::default();
+    mgr.set_config_source(0, Some("JF".into()));
+    mgr.set_config_source(1, Some("VAREX".into()));
+    mgr.push_test_train(Some(90), one_plane("VAREX", 90.));
+    mgr.push_test_train(Some(100), one_plane("JF", 100.));
+    mgr.push_test_train(Some(102), one_plane("VAREX", 102.));
+    let (t, _, _) = mgr.select_buffer_frame(2).unwrap();
+    assert_eq!(t.planes["VAREX"].data[0], 102.);
+    assert_eq!(mgr.capture_dark_for_config(1, 1).unwrap().data[0], 102.);
+    mgr.mark_applied(&t);
+    assert_eq!(mgr.capture_dark_for_config(1, 2).unwrap().data[0], 96.);
+    mgr.push_test_train(Some(100), one_plane("VAREX", 100.));
+    assert_eq!(mgr.capture_dark_for_config(1, 1).unwrap().data[0], 102.);
+    let (reapplied, _, _) = mgr.train_for_dark_update(1).unwrap();
+    assert_eq!(reapplied.planes["VAREX"].data[0], 102.);
+    mgr.push_test_train(Some(102), one_plane("VAREX", 999.));
+    assert!(mgr.capture_dark_for_config(1, 1).is_err());
 }

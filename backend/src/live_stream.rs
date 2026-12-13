@@ -136,6 +136,8 @@ impl BufferedPlane {
 pub struct BufferedTrain {
     // Only populated on read, when a neighbouring Varex exposure is included.
     source_ids: BTreeMap<String, u64>,
+    // Each plane keeps its receipt sequence across coalescing and Varex matching.
+    source_seqs: BTreeMap<String, u64>,
     pub source_arrivals: BTreeMap<String, u64>,
     pub seq: u64,
     pub train_id: Option<u64>,
@@ -297,7 +299,7 @@ struct LiveStreamShared {
     dropped_count: u64,
     arrival_times: VecDeque<Instant>,
     known_sources: Vec<String>,
-    pending_late: BTreeMap<String, (u64, u64)>, // source -> (notification sequence, train ID)
+    displayed_sources: BTreeMap<String, u64>,
     error: Option<String>,
 }
 
@@ -321,6 +323,14 @@ impl LiveStreamShared {
         if self.max_memory_mb == 0 {
             self.max_memory_mb = DEFAULT_MAX_MEMORY_MB;
         }
+    }
+
+    fn routed_sources(&self) -> impl Iterator<Item = &String> {
+        self.config_sources.values().chain(
+            self.selected_source
+                .iter()
+                .filter(|_| self.config_sources.is_empty() && self.primary_config.is_some()),
+        )
     }
 
     fn current_view_index(&self) -> usize {
@@ -557,7 +567,7 @@ impl LiveStreamManager {
                 st.received_count = 0;
                 st.dropped_count = 0;
                 st.arrival_times.clear();
-                st.pending_late.clear();
+                st.displayed_sources.clear();
             }
             st.active = true;
             st.connected = true;
@@ -680,7 +690,7 @@ impl LiveStreamManager {
             st.last_applied_seq = 0;
             st.primary_config = None;
             st.config_darks.clear();
-            st.pending_late.clear();
+            st.displayed_sources.clear();
             st.status = "disconnected".into();
             st.error = None;
         } else {
@@ -709,7 +719,7 @@ impl LiveStreamManager {
             st.paused = true;
             st.arrival_times.clear();
             if st.pinned_seq.is_none() && st.last_applied_seq > 0 {
-                st.pinned_seq = Some(st.last_applied_seq);
+                st.pinned_seq = st.viewed_seq.or(Some(st.last_applied_seq));
             }
         }
     }
@@ -721,7 +731,7 @@ impl LiveStreamManager {
             st.arrival_times.clear();
         }
         if st.pinned_seq.is_none() && st.last_applied_seq > 0 {
-            st.pinned_seq = Some(st.last_applied_seq);
+            st.pinned_seq = st.viewed_seq.or(Some(st.last_applied_seq));
         }
         st.error = Some(message);
     }
@@ -746,7 +756,7 @@ impl LiveStreamManager {
         st.viewed_seq = None;
         st.last_applied_seq = 0;
         st.dropped_count = 0;
-        st.pending_late.clear();
+        st.displayed_sources.clear();
         if !st.connected {
             st.active = false;
             st.status = "disconnected".into();
@@ -964,42 +974,56 @@ impl LiveStreamManager {
         Ok((train, next_idx, count))
     }
 
-    /// Peek the latest unread train when live-following (or on explicit `force` after resume).
-    /// Call `mark_applied(train.seq)` once the train has actually been committed to `Session`.
+    /// Peek without consuming anything until Session commits the images.
     pub fn take_latest_for_poll(&self, force: bool) -> Option<(BufferedTrain, usize, usize)> {
         let st = self.shared.lock().unwrap();
         if (!force && (!st.connected || st.paused)) || st.frames.is_empty() {
             return None;
         }
-        let count = st.frames.len();
-        let idx = count - 1;
-        if force || st.frames[idx].seq > st.last_applied_seq {
-            return Some((st.matched_train(idx), idx, count));
+        // Only the newest buffered occurrence of each source is eligible.
+        // Prefer the least recently displayed detector so a faster stream
+        // cannot starve it. On resume or ties prefer the newest train.
+        let candidate = |key: &String| {
+            let idx = st.frames.iter().rposition(|t| t.planes.contains_key(key))?;
+            let shown = st.displayed_sources.get(key).copied().unwrap_or_default();
+            (force || st.frames[idx].source_seqs[key] != shown)
+                .then_some((if force { 0 } else { shown }, std::cmp::Reverse(idx)))
+        };
+        let (_, std::cmp::Reverse(idx)) = st.routed_sources().filter_map(candidate).min()?;
+        let mut train = st.matched_train(idx);
+        if !force {
+            // A late companion must not rewind a detector already showing
+            // a more recent train or republish an unchanged plane.
+            train.planes.retain(|key, _| {
+                let seq = train.source_seqs[key];
+                let Some(&shown) = st.displayed_sources.get(key) else {
+                    return true;
+                };
+                // Receipt order can differ from buffer order on late updates.
+                seq != shown
+                    && st
+                        .frames
+                        .iter()
+                        .rev()
+                        .filter_map(|t| t.source_seqs.get(key))
+                        .find(|&&id| id == seq || id == shown)
+                        == Some(&seq)
+            });
         }
-        // Never attach an unrelated late plane to the newest train. Deliver
-        // the missing sources separately, with their original buffer position.
-        let &(seq, tid) = st.pending_late.values().min()?;
-        let pos = st.frames.iter().position(|t| t.train_id == Some(tid))?;
-        let mut late = st.frames[pos].clone();
-        late.planes
-            .retain(|key, _| st.pending_late.get(key) == Some(&(seq, tid)));
-        late.seq = seq;
-        Some((late, pos, count))
+        Some((train, idx, st.frames.len()))
     }
 
-    pub fn mark_applied(&self, seq: u64) {
+    pub fn mark_applied(&self, train: &BufferedTrain) {
         let mut st = self.shared.lock().unwrap();
-        if seq > st.last_applied_seq {
-            st.last_applied_seq = seq;
+        st.last_applied_seq = st.last_applied_seq.max(train.seq);
+        st.viewed_seq = Some(train.seq);
+        for key in train.planes.keys() {
+            if !st.routed_sources().any(|src| src == key) {
+                continue;
+            }
+            st.displayed_sources
+                .insert(key.clone(), train.source_seqs[key]);
         }
-        // An unrelated newer arrival must not acknowledge an undelivered
-        // source. A newer plane of the same source supersedes it in push_train.
-        st.pending_late.retain(|_, (pending, _)| *pending != seq);
-        st.viewed_seq = if st.frames.iter().any(|t| t.seq == seq) {
-            Some(seq)
-        } else {
-            st.frames.back().map(|t| t.seq)
-        };
     }
 
     pub fn metadata_snapshot(&self) -> (String, Option<String>, BTreeMap<usize, String>) {

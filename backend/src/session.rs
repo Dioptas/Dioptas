@@ -585,7 +585,7 @@ impl Session {
             active_updated = true;
         }
         if only_config.is_none() {
-            self.live_stream.mark_applied(train.seq);
+            self.live_stream.mark_applied(train);
         }
         Ok((active_updated, updated_configs))
     }
@@ -2456,12 +2456,6 @@ impl Session {
                 if let Some((train, idx, count)) = polled_train {
                     let saved_project = self.project.clone();
                     let saved_checkpoint = self.checkpoint();
-                    if self.live_stream.target_configs(&train).is_empty() {
-                        self.live_stream.mark_applied(train.seq);
-                        return Ok(Reply::metadata(json!({
-                            "ok": true, "unchanged": true, "liveStream": self.live_stream.snapshot_json(),
-                        })));
-                    }
                     let was_ready = self.combination_ready();
                     match self.apply_live_train(&train, idx, count, defer, None) {
                         Ok((true, updated)) => {
@@ -2576,7 +2570,7 @@ impl Session {
         };
         if self.live_stream.owns_config(cfg_idx)
             && target_is_live
-            && let Some((train, idx, count)) = self.live_stream.current_train_for_reapply()
+            && let Some((train, idx, count)) = self.live_stream.train_for_dark_update(cfg_idx)
         {
             let saved_project = self.project.clone();
             let saved_checkpoint = self.checkpoint();

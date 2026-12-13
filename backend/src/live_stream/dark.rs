@@ -1,36 +1,68 @@
 //! Capture an independent per-pulse dark from buffered frames.
 use super::*;
+impl LiveStreamShared {
+    fn dark_anchor(&self, cfg_idx: usize) -> Result<(String, usize), String> {
+        if self.frames.is_empty() {
+            return Err(
+                "Live stream buffer is empty; wait for frames before capturing a dark.".into(),
+            );
+        }
+        let view_idx = self.current_view_index();
+        let src_key = if !self.config_sources.is_empty() {
+            self.config_sources.get(&cfg_idx).cloned()
+        } else if self.primary_config == Some(cfg_idx) {
+            self.selected_source
+                .clone()
+                .or_else(|| self.frames[view_idx].planes.keys().next().cloned())
+        } else {
+            None
+        }
+        .ok_or("This configuration is not receiving a live stream source.")?;
+
+        // A matched exposure can sit *after* the selected train. Use the
+        // committed plane even if a closer match has arrived since display.
+        let anchor = self.displayed_sources.get(&src_key).copied().or_else(|| {
+            self.matched_train(view_idx)
+                .source_seqs
+                .get(&src_key)
+                .copied()
+        });
+        let end = match anchor {
+            Some(seq) => self.frames.iter().rposition(|t| t.source_seqs.get(&src_key) == Some(&seq))
+                .ok_or("The displayed exposure is no longer buffered. Select a buffered frame before capturing a dark.")?,
+            None => view_idx,
+        };
+        Ok((src_key, end))
+    }
+}
+
 impl LiveStreamManager {
+    pub fn train_for_dark_update(&self, cfg_idx: usize) -> Option<(BufferedTrain, usize, usize)> {
+        let st = self.shared.lock().unwrap();
+        let (key, idx) = st.dark_anchor(cfg_idx).ok()?;
+        let view_idx = st.current_view_index();
+        let view = st.matched_train(view_idx);
+        if view.source_seqs.get(&key) == st.frames[idx].source_seqs.get(&key) {
+            Some((view, view_idx, st.frames.len()))
+        } else {
+            Some((st.matched_train(idx), idx, st.frames.len()))
+        }
+    }
+
     pub fn capture_dark_for_config(
         &self,
         cfg_idx: usize,
         max_frames: usize,
     ) -> Result<LiveDarkPlane, String> {
         let st = self.shared.lock().unwrap();
-        if st.frames.is_empty() {
-            return Err(
-                "Live stream buffer is empty; wait for frames before capturing a dark.".into(),
-            );
-        }
-        let view_idx = st.current_view_index();
-        let src_key = if !st.config_sources.is_empty() {
-            st.config_sources.get(&cfg_idx).cloned()
-        } else if st.primary_config == Some(cfg_idx) {
-            st.selected_source
-                .clone()
-                .or_else(|| st.frames[view_idx].planes.keys().next().cloned())
-        } else {
-            None
-        }
-        .ok_or("This configuration is not receiving a live stream source.")?;
-
+        let (src_key, end) = st.dark_anchor(cfg_idx)?;
         let limit = max_frames.clamp(1, 50);
         let per_pulse_div = st.pulse_mode == PulseReduction::Sum;
         // Pin immutable pixel arrays only. The receiver can continue pushing
         // and evicting trains during the expensive per-pixel accumulation.
         let mut available = st
             .frames
-            .range(..=view_idx)
+            .range(..=end)
             .rev()
             .filter_map(|train| train.planes.get(&src_key))
             .filter(|p| p.data.len() == p.shape[0].saturating_mul(p.shape[1]));
