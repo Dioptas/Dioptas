@@ -449,6 +449,36 @@ export function LiveStreamDialog({
                   <span className="live-stream-config-map-title">
                     Configuration source mapping
                   </span>
+                  {state.combination?.configurations.map((camera) => {
+                    const source =
+                      effectiveConfigSources[String(camera.index)] ??
+                      (!hasExplicitMapping && camera.index === primaryCfg
+                        ? live?.selectedSource
+                        : null);
+                    if (!source || !isActiveOrBuffered) return null;
+                    const delta =
+                      camera.liveArrivalMs && live?.receivedMs
+                        ? camera.liveArrivalMs - live.receivedMs
+                        : null;
+                    const status =
+                      camera.liveSource !== source ||
+                      live?.missingConfigs?.includes(camera.index)
+                        ? "Waiting for source"
+                        : camera.liveTrainId == null
+                          ? "No train ID"
+                          : `Train ${camera.liveTrainId}${delta == null ? "" : ` · ${delta > 0 ? "+" : ""}${delta} ms`}`;
+                    return (
+                      <span
+                        key={camera.index}
+                        className="live-stream-note"
+                        title={source}
+                      >
+                        {state.configurationLabels?.[camera.index] ??
+                          `Configuration ${camera.index + 1}`}{" "}
+                        · {status}
+                      </span>
+                    );
+                  })}
                   {configurations.map((cfg) => (
                     <label key={cfg.index} className="live-stream-config-row">
                       <span
@@ -513,6 +543,13 @@ export function LiveStreamDialog({
               );
             })()}
 
+          {live?.connected && configurations.length > 1 && (
+            <p className="live-stream-note">
+              Arrival times are relative to the displayed buffer train. Varex
+              accepts offsets up to ±2 train IDs. Other detectors require an
+              exact match.
+            </p>
+          )}
           {protocol === "metro" && (
             <p className="live-stream-note">
               Metro subscribes to <code>index</code> over XPUB/SUB, discovers 2D

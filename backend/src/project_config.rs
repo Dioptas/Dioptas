@@ -1013,6 +1013,9 @@ pub(super) fn save(
         let mut opts = i.options.clone();
         if let Some(obj) = opts.as_object_mut() {
             obj.remove("live_stream");
+            obj.remove("live_train_id");
+            obj.remove("live_arrival_ms");
+            obj.remove("live_seq");
             obj.remove("dataset");
         }
         opts

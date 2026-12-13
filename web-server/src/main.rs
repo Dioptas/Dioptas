@@ -1021,6 +1021,22 @@ fn action_supersedes_progressive(action: &str) -> bool {
     )
 }
 
+// A failed, cancelled or metadata-only command leaves the same preview on
+// screen. Revoke its second pass only for a successful detector replacement.
+fn refinement_generation(
+    generation: &std::sync::atomic::AtomicU64,
+    action: &str,
+    packet: &[u8],
+) -> u64 {
+    if (action_supersedes_progressive(action) || action == "live_stream_poll")
+        && euxfel::packet_replaced_detector(packet)
+    {
+        generation.fetch_add(1, Ordering::AcqRel) + 1
+    } else {
+        generation.load(Ordering::Acquire)
+    }
+}
+
 fn action_replaces_image(action: &str) -> bool {
     matches!(
         action,
@@ -1865,8 +1881,6 @@ async fn run_euxfel_step(
             None,
         );
     }
-    // Only cancel in-flight progressive passes once we actually have a new frame to load.
-    let my_gen = progressive_gen.fetch_add(1, std::sync::atomic::Ordering::AcqRel) + 1;
 
     let keep_active_image = reply["keepActiveImage"].as_bool() == Some(true);
     let mut companion_errors: Vec<String> = Vec::new();
@@ -2033,7 +2047,7 @@ async fn run_euxfel_step(
         let remembered = euxfel_bridge.remembered_summary();
         let out =
             euxfel::rewrite_packet(packet, Some(active_meta), Some(remembered), skip_raw_image);
-        return (out, Some(my_gen));
+        return (out, Some(progressive_gen.load(Ordering::Acquire)));
     }
 
     let data_path = reply["dataPath"].as_str().unwrap_or("").to_owned();
@@ -2111,7 +2125,10 @@ async fn run_euxfel_step(
     }
     let remembered = euxfel_bridge.remembered_summary();
     let out = euxfel::rewrite_packet(packet, Some(final_euxfel), Some(remembered), skip_raw_image);
-    (out, Some(my_gen))
+    (
+        out,
+        Some(progressive_gen.fetch_add(1, Ordering::AcqRel) + 1),
+    )
 }
 
 /// Pick up to 5 sibling run indices to prefetch based on browse direction:
@@ -2857,12 +2874,11 @@ async fn handle_socket(
 
                 if let Some(action) = euxfel_action {
                     let is_live_poll = req.action == "euxfel_poll_latest";
-                    // User-initiated navigation supersedes any queued or in-flight EuXFEL
-                    // load and cancels any in-flight progressive Pass 2 transfer immediately.
+                    // Cancel stale navigation immediately, but retain refinement of
+                    // the visible image until a replacement has committed.
                     let expected_gen = if is_live_poll {
                         euxfel_bridge.generation()
                     } else {
-                        progressive_gen.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
                         euxfel_bridge.bump_generation()
                     };
                     let my_prefetch_gen = if is_live_poll {
@@ -3003,11 +3019,6 @@ async fn handle_socket(
                 let progressive_msg_id = progressive_msg_id.clone();
                 let progressive_send_lock = progressive_send_lock.clone();
                 let supersedes = action_supersedes_progressive(&req.action);
-                let mut my_gen = if supersedes {
-                    progressive_gen.fetch_add(1, std::sync::atomic::Ordering::AcqRel) + 1
-                } else {
-                    progressive_gen.load(std::sync::atomic::Ordering::Acquire)
-                };
                 let use_progressive = allow_bf16
                     && req.progressive.unwrap_or(allow_progressive)
                     && !matches!(
@@ -3078,14 +3089,7 @@ async fn handle_socket(
                         Err(error) => metadata_packet(json!({ "ok": false, "error": error })),
                     };
                     let proc_ms = t_start.elapsed().as_secs_f64() * 1000.0;
-                    if req.action == "live_stream_poll"
-                        && euxfel::packet_committed_replacement(&packet)
-                        && euxfel::packet_live_stream_updated_configs(&packet)
-                            .is_none_or(|cfgs| cfgs.contains(&prev_cfg))
-                    {
-                        my_gen =
-                            progressive_gen.fetch_add(1, std::sync::atomic::Ordering::AcqRel) + 1;
-                    }
+                    let my_gen = refinement_generation(&progressive_gen, &req.action, &packet);
                     if supersedes
                         && req.action != "state"
                         && euxfel::packet_committed_replacement(&packet)
@@ -3815,6 +3819,28 @@ async fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn refinement_survives_failed_cancelled_and_metadata_only_navigation() {
+        let generation = std::sync::atomic::AtomicU64::new(7);
+        for result in [
+            json!({"ok":false,"error":"file unavailable"}),
+            json!({"ok":true,"cancelled":true}),
+            json!({"ok":true,"unchanged":true}),
+            json!({"ok":true,"needsDecision":true}),
+            json!({"ok":true,"state":{}}),
+        ] {
+            assert_eq!(
+                refinement_generation(&generation, "open_image", &metadata_packet(result)),
+                7
+            );
+        }
+        let replaced = metadata_packet(json!({"ok":true,"image":{"bufferId":"replacement"}}));
+        assert_eq!(
+            refinement_generation(&generation, "open_image", &replaced),
+            8
+        );
+    }
 
     #[test]
     fn inline_json_escapes_script_breakout() {

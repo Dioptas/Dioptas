@@ -2172,7 +2172,7 @@ export function EuxfelRunBar() {
                   className="euxfel-cache-clear-btn"
                   aria-label="Clear EuXFEL run cache"
                   disabled={busy}
-                  title="Release cached runs, metadata, darks, averages, and rolling disk cache entries"
+                  title="Clear personal memory and disk caches. Shared proposal entries remain available."
                   onClick={() => void handleClearCache()}
                 >
                   {busy && busyLabel === "Clearing…" ? "Clearing…" : "Clear"}

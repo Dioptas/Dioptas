@@ -739,3 +739,23 @@ fn a_large_latest_format_root_attribute_survives_save_and_pruning() {
     );
     assert!(!file.link_exists(&format!("cache/{orphan}")));
 }
+
+#[test]
+fn project_restores_combination_groups_exclusions_and_auto_match_reference() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("groups.dio");
+    let mut s = Session::new(root());
+    for _ in 0..3 {
+        call(&mut s, "configuration", json!({"operation":"add"}));
+    }
+    s.combination.groups = [(0, Some(2)), (1, None), (2, Some(3)), (3, Some(2))].into();
+    s.combination.auto_match = true;
+    s.combination.match_reference = 3;
+    s.save_native_project(&path).unwrap();
+    let mut restored = Session::new(root());
+    restored.open_native_project(&path).unwrap();
+    assert_eq!(restored.combination.groups, s.combination.groups);
+    assert_eq!(restored.active_combination_indices(), vec![0, 3]);
+    assert!(restored.combination.auto_match);
+    assert_eq!(restored.combination.match_reference, 3);
+}
