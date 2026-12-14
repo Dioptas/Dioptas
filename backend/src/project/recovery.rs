@@ -67,6 +67,7 @@ impl Session {
         // The normal project loader leaves file watchers and automatic exports
         // disarmed. Restoring a checkpoint must not replay old acquisitions.
         self.control.check()?;
+        std::mem::swap(&mut self.live_stream, &mut candidate.live_stream);
         std::mem::swap(&mut self.project, &mut candidate.project);
         std::mem::swap(&mut self.combination, &mut candidate.combination);
         self.restore_checkpoint(candidate.checkpoint());

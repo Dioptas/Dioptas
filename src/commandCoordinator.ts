@@ -74,6 +74,7 @@ export function commandPolicy({
     [
       "pause",
       "resume",
+      "set_playback_linked",
       "clear_buffer",
       "select_frame",
       "step_frame",

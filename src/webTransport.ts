@@ -216,6 +216,8 @@ export interface RememberedEuxfelRun {
 }
 
 export interface LiveViewContext {
+  manualBackground: boolean;
+  backgroundRun?: number | null;
   configIndex: number;
   configContext: number;
   projectKey: string;
@@ -227,6 +229,7 @@ export interface LiveViewContext {
 type LiveViewListener = (ctx: LiveViewContext) => void;
 const liveViewListeners = new Set<LiveViewListener>();
 let currentLiveViewContext: LiveViewContext = {
+  manualBackground: false,
   configIndex: 0,
   configContext: 0,
   projectKey: "",
@@ -251,6 +254,8 @@ export function subscribeLiveViewContext(
 
 function publishLiveViewContext(next: LiveViewContext) {
   if (
+    next.manualBackground === currentLiveViewContext.manualBackground &&
+    next.backgroundRun === currentLiveViewContext.backgroundRun &&
     next.configIndex === currentLiveViewContext.configIndex &&
     next.configContext === currentLiveViewContext.configContext &&
     next.projectKey === currentLiveViewContext.projectKey &&
@@ -1947,15 +1952,25 @@ export class WebSocketTransport {
             : currentLiveViewContext.rememberedRuns;
         const nextState = result.state as Record<string, unknown> | undefined;
         if (nextState && typeof nextState === "object") {
+          const background = (
+            nextState.integration as
+              import("./integration").IntegrationState | undefined
+          )?.imageBackground;
           publishLiveViewContext({
+            backgroundRun: background?.runDark?.run,
+            manualBackground: Boolean(
+              background?.filename && background.enabled,
+            ),
             configIndex: Number(nextState.configurationIndex ?? 0),
             configContext: Number(nextState.configurationContext ?? 0),
             projectKey: String(
               nextState.projectPath ?? nextState.projectName ?? "",
             ),
             isLiveImage:
-              typeof nextState.imagePath === "string" &&
-              nextState.imagePath.startsWith("zmq://"),
+              typeof nextState.isLiveImage === "boolean"
+                ? nextState.isLiveImage
+                : typeof nextState.imagePath === "string" &&
+                  nextState.imagePath.startsWith("zmq://"),
             liveStream:
               (nextState.liveStream as
                 import("./types").LiveStreamState | undefined) ??

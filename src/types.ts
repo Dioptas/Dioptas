@@ -167,6 +167,12 @@ export interface LiveStreamState {
     | "buffered"
     | string;
   paused: boolean;
+  awaitingSources?: boolean;
+  checkingPreset?: boolean;
+  presetSources?: Record<string, string> | null;
+  sourceShapes?: Record<string, [number, number]> | null;
+  playbackLinked?: boolean;
+  playbackView?: { index: number; count: number; waitingFor: string[] };
   endpoint: string;
   endpoints?: string[];
   protocol: "karabo_bridge" | "metro" | string;
@@ -202,11 +208,13 @@ export interface LiveStreamState {
   configSources: Record<string, string>;
   missingConfigs?: number[];
   configDarks?: Record<string, LiveStreamDarkInfo>;
+  appliedDarks?: Record<string, string>;
   primaryConfig?: number | null;
   error: string | null;
 }
 
 export interface State {
+  isLiveImage?: boolean;
   processingWorkers?: {
     requested: number | null;
     effective: number;
@@ -258,6 +266,8 @@ export interface State {
   combination?: {
     patterns: boolean;
     cakes: boolean;
+    fixedReferenceAvailable?: boolean;
+    fixedReference?: boolean;
     outerEdgeTrim?: number;
     autoMatch?: boolean;
     matchMethod?: "median_ratio" | "huber" | "integral" | "weighted_lsq";

@@ -1150,7 +1150,9 @@ export default function App() {
         case "euxfel_live_dark":
           if (payload?.operation === "toggle") return "Updating live dark";
           if (payload?.operation === "clear") return "Clearing live dark";
-          return "Loading latest run dark";
+          return payload?.latest === false
+            ? "Loading EuXFEL run dark"
+            : "Loading latest run dark";
         default:
           return "Loading EuXFEL frame";
       }
@@ -1160,7 +1162,9 @@ export default function App() {
         action === "euxfel_live_dark" && payload.silent === true;
       const isQuietLiveControl =
         action === "live_stream_control" &&
-        (payload.operation === "pause" || payload.operation === "resume");
+        (payload.operation === "pause" ||
+          payload.operation === "resume" ||
+          payload.operation === "set_playback_linked");
       const invoke = bridge.current;
       if (!invoke) {
         const msg = "Web transport is not connected.";

@@ -810,11 +810,11 @@ impl Session {
             .glassure_engine
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let has_2d_bg = self.processing.has_background(image.source_shape);
+        let has_2d_bg = self.processing.uses_background(&image);
         let bg_2d_name = self
             .processing
             .project_background()
-            .filter(|(_, shape, _, enabled)| *enabled && *shape == image.source_shape)
+            .filter(|_| has_2d_bg)
             .map(|(p, _, _, _)| display_file_name(p));
 
         if !has_2d_bg {
@@ -889,7 +889,7 @@ impl Session {
         let mut sub_2d_pixels = image.values.as_ref().clone();
         snapshot.apply(&mut sub_2d_pixels, None, &self.control)?;
 
-        let bg_scale = self.processing.scale;
+        let bg_scale = self.processing.background_scale(&image);
         let bg_offset = self.processing.offset;
         let preapply_bg = bg_offset != 0.0;
         let bkg_pixels = if include_background {
@@ -980,11 +980,7 @@ impl Session {
         });
         let image_2d_info = Some((
             bg_2d_name.unwrap_or_else(|| "Background".into()),
-            if preapply_bg {
-                1.0
-            } else {
-                self.processing.scale
-            },
+            if preapply_bg { 1.0 } else { bg_scale },
             bkg_trimmed,
         ));
         self.finish_single_image_reply(
@@ -1103,7 +1099,7 @@ impl Session {
                 .ok_or("Load all detector images first.")?;
             sub_images.push((state.sub_values.clone(), state.shape, empty_var.clone()));
 
-            if state.processing.has_background(image.source_shape) {
+            if state.processing.uses_background(image) {
                 let snapshot = state.processing.series_snapshot(
                     image,
                     &state.settings.geometry,
@@ -1122,7 +1118,7 @@ impl Session {
                     .project_background()
                     .map(|(p, _, _, _)| display_file_name(p))
                     .unwrap_or_else(|| "Background".into());
-                let bg_scale = state.processing.scale;
+                let bg_scale = state.processing.background_scale(image);
                 let bg_offset = state.processing.offset;
                 bkg_entries.push((bg_name, bg_scale, bg_offset));
 

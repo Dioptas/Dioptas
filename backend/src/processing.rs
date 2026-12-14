@@ -70,11 +70,25 @@ struct Cached {
     values: Arc<Vec<f64>>,
     variance: Arc<Vec<f64>>,
 }
+/// Copied run references store one pulse. File backgrounds retain the
+/// ordinary user-controlled scale and have no detector binding.
+#[derive(Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct RunDark {
+    pub source: String,
+    pub proposal: Option<u64>,
+    pub run: Option<u64>,
+    pub frames: Option<u64>,
+    pub basis: Option<String>,
+    pub pulse_mode: Option<String>,
+}
+
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
 #[serde(from = "ProcessingWire")]
 pub(crate) struct Processing {
     background: Option<Plane>,
     background_enabled: bool,
+    pub run_dark: Option<RunDark>,
     pub scale: f64,
     pub offset: f64,
     pub factor: f64,
@@ -103,6 +117,7 @@ struct ProcessingWire {
     background: Option<Plane>,
     #[serde(default)]
     background_enabled: Option<bool>,
+    run_dark: Option<RunDark>,
     scale: f64,
     offset: f64,
     factor: f64,
@@ -122,6 +137,7 @@ impl From<ProcessingWire> for Processing {
             raw.background_enabled.unwrap_or(raw.background.is_some()) && raw.background.is_some();
         Self {
             background: raw.background,
+            run_dark: raw.run_dark,
             background_enabled,
             scale: raw.scale,
             offset: raw.offset,
@@ -218,6 +234,7 @@ impl PartialEq for Processing {
         self.scale == other.scale
             && self.offset == other.offset
             && self.factor == other.factor
+            && self.run_dark == other.run_dark
             && self.background_enabled == other.background_enabled
             && self.flat_enabled == other.flat_enabled
             && self.transfer_enabled == other.transfer_enabled
@@ -233,6 +250,7 @@ impl Default for Processing {
     fn default() -> Self {
         Self {
             background: None,
+            run_dark: None,
             background_enabled: false,
             scale: 1.0,
             offset: 0.0,
@@ -592,13 +610,8 @@ impl Processing {
         let orient = |p: &Plane| {
             crate::transform::apply(&p.values, p.shape, &image.transformations, control)
         };
-        let background = if processing.background_enabled {
-            processing
-                .background
-                .as_ref()
-                .filter(|p| p.shape == image.source_shape)
-                .map(orient)
-                .transpose()?
+        let background = if processing.uses_background(image) {
+            processing.background.as_ref().map(orient).transpose()?
         } else {
             None
         };
@@ -642,7 +655,7 @@ impl Processing {
         Ok(SeriesProcessing {
             operations,
             background,
-            scale: self.scale,
+            scale: self.background_scale(image),
             offset: self.offset,
             factor: self.factor,
             background_poisson: self.background_poisson,
@@ -673,8 +686,11 @@ impl Processing {
         self.maps.diagnostics()
     }
     pub fn active(&self) -> bool {
+        self.active_for_background(true)
+    }
+    fn active_for_background(&self, allow_background: bool) -> bool {
         self.factor != 1.0
-            || (self.background_enabled && self.background.is_some())
+            || (allow_background && self.background_enabled && self.background.is_some())
             || self.flat_enabled
             || self.transfer_enabled
             || self
@@ -693,6 +709,35 @@ impl Processing {
                 self.background_enabled,
             )
         })
+    }
+    pub fn uses_background(&self, image: &Image) -> bool {
+        !image.manages_dark()
+            && self.has_background(image.source_shape)
+            && self.background_matches(image)
+    }
+    pub fn background_matches(&self, image: &Image) -> bool {
+        let Some(reference) = &self.run_dark else {
+            return true;
+        };
+        if let Some(source) = image.options["live_source"].as_str() {
+            return !source.is_empty()
+                && crate::live_stream::live_dark_matches_source(source, Some(&reference.source));
+        }
+        image.options["external"] == true
+            && image.options["dataset"].as_str() == Some(reference.source.as_str())
+    }
+    pub fn background_scale(&self, image: &Image) -> f64 {
+        if self.run_dark.is_none() {
+            return self.scale;
+        }
+        let pulses = image
+            .options
+            .get("live_dark_scale")
+            .or_else(|| image.options.get("run_frame")?.get("darkScale"))
+            .and_then(Value::as_f64)
+            .filter(|n| *n >= 1.0 && n.is_finite())
+            .unwrap_or(1.0);
+        self.scale * pulses
     }
     pub fn has_background(&self, shape: [usize; 2]) -> bool {
         self.background_enabled && self.background.as_ref().is_some_and(|p| p.shape == shape)
@@ -805,6 +850,7 @@ impl Processing {
         values: Vec<f64>,
         enabled: bool,
     ) {
+        self.run_dark = None;
         self.background = Some(Plane {
             path,
             shape,
@@ -886,6 +932,7 @@ impl Processing {
             .transpose()?;
         let path = args.get("path").and_then(Value::as_str);
         if reset {
+            self.run_dark = None;
             self.background = None;
             self.background_enabled = false;
         } else if let Some(path) = path {
@@ -896,6 +943,7 @@ impl Processing {
                 transformations,
                 control,
             )?);
+            self.run_dark = None;
             self.background_enabled = enabled.unwrap_or(true);
         } else if let Some(flag) = enabled {
             if flag && self.background.is_none() {
@@ -1174,6 +1222,7 @@ impl Processing {
             .as_ref()
             .is_some_and(|p| p.shape != image.source_shape)
         {
+            self.run_dark = None;
             self.background = None;
             self.background_enabled = false;
             self.cache = None;
@@ -1201,7 +1250,7 @@ impl Processing {
             self.transfer_enabled = false;
             self.cache = None;
         }
-        if !self.active() {
+        if !self.active_for_background(self.uses_background(image)) {
             self.cache = None;
             return Ok(image.values.clone());
         }
@@ -1235,7 +1284,7 @@ impl Processing {
             .input_variance()
             .map(|v| v.as_ref().clone())
             .unwrap_or_else(|| values.iter().map(|v| v.max(0.0)).collect());
-        if self.background_enabled
+        if self.uses_background(image)
             && let Some(background) = &self.background
         {
             let background = crate::transform::apply(
@@ -1244,10 +1293,11 @@ impl Processing {
                 &image.transformations,
                 control,
             )?;
+            let scale = self.background_scale(image);
             for ((v, var), b) in values.iter_mut().zip(&mut variance).zip(background.iter()) {
-                *v -= self.scale * b + self.offset;
+                *v -= scale * b + self.offset;
                 if self.background_poisson {
-                    *var += self.scale * self.scale * b.max(0.0);
+                    *var += scale * scale * b.max(0.0);
                 }
             }
         }

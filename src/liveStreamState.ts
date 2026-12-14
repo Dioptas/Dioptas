@@ -1,7 +1,37 @@
 import type { LiveStreamState } from "./types";
 
+// Use the detector identity shared by Runs and Live, keeping the channel in the tooltip.
+export function liveDetectorLabel(source: string): string {
+  const name = source.split(":")[0];
+  if (/VAREX/i.test(name)) {
+    const id = name.match(/\/(?:CAM|DET)\/([^/]+)/i)?.[1];
+    return id ? "Varex " + id : "Varex";
+  }
+  const model =
+    name.match(/(?:^|[^A-Z0-9])(JF\d[A-Z0-9]*)/i)?.[1] ??
+    name.match(/(JNGFR\d+)/i)?.[1];
+  if (model) return "Jungfrau " + model.toUpperCase();
+  if (/JNGFR|JUNGFRAU|(?:^|[^A-Z0-9])JF(?:\d|$)/i.test(name)) return "Jungfrau";
+  return source;
+}
+
 export function isLiveStreamPath(path: string): boolean {
   return path.startsWith("zmq://");
+}
+
+// A retained live image describes the displayed pixels. Only the receiver's
+// current routing determines whether this detector can follow the stream.
+export function streamForConfiguration(
+  live: LiveStreamState | null | undefined,
+  index: number,
+) {
+  if (!live || live.awaitingSources || !(live.active || live.bufferCount > 0))
+    return undefined;
+  const mapping = live.configSources ?? {};
+  if (Object.keys(mapping).length)
+    return mapping[index] ? { source: mapping[index] } : undefined;
+  if (live.primaryConfig !== index) return undefined;
+  return { source: live.selectedSource ?? live.sources?.[0] };
 }
 
 export function liveStreamStatusLabel(
@@ -81,4 +111,32 @@ export function validateLiveStreamEndpoints(
     if (err) return err;
   }
   return null;
+}
+
+// The processor decides whether the displayed frames form a linked shot.
+// A late detector must not invalidate an older complete pair still on screen.
+export function unpairedTrains(live: LiveStreamState) {
+  const playback = live.playbackView;
+  if (!playback || playback.index || !playback.waitingFor.length) return;
+  const keys = Object.values(live.configSources);
+  if (keys.length !== 2 || keys[0] === keys[1]) return;
+  const [a, b] = keys.map((key) => live.sourceViews?.[key]);
+  if (
+    a?.trainId == null ||
+    b?.trainId == null ||
+    a.evicted ||
+    b.evicted ||
+    a.trainId === b.trainId
+  )
+    return;
+  return [a.trainId, b.trainId];
+}
+
+export function receiptAge(receivedMs: number) {
+  const seconds = Math.max(0, Math.floor((Date.now() - receivedMs) / 1000));
+  return seconds < 60
+    ? seconds + "s"
+    : seconds < 3600
+      ? Math.floor(seconds / 60) + "m"
+      : Math.floor(seconds / 3600) + "h";
 }

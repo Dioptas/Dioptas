@@ -59,6 +59,12 @@ export function sameLiveStreamState(
     a.connected === b.connected &&
     a.status === b.status &&
     a.paused === b.paused &&
+    a.awaitingSources === b.awaitingSources &&
+    a.checkingPreset === b.checkingPreset &&
+    JSON.stringify(a.presetSources) === JSON.stringify(b.presetSources) &&
+    JSON.stringify(a.sourceShapes) === JSON.stringify(b.sourceShapes) &&
+    a.playbackLinked === b.playbackLinked &&
+    JSON.stringify(a.playbackView) === JSON.stringify(b.playbackView) &&
     a.endpoint === b.endpoint &&
     JSON.stringify(a.endpoints ?? []) === JSON.stringify(b.endpoints ?? []) &&
     a.protocol === b.protocol &&
@@ -84,6 +90,7 @@ export function sameLiveStreamState(
     a.sources.every((s, idx) => s === b.sources[idx]) &&
     JSON.stringify(a.missingConfigs) === JSON.stringify(b.missingConfigs) &&
     JSON.stringify(a.configSources) === JSON.stringify(b.configSources) &&
+    JSON.stringify(a.appliedDarks) === JSON.stringify(b.appliedDarks) &&
     JSON.stringify(a.configDarks ?? {}) === JSON.stringify(b.configDarks ?? {})
   );
 }

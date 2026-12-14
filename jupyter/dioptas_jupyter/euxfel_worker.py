@@ -2315,7 +2315,7 @@ class EuxfelSession:
         self.locked_calibrated = bool(cfg.get("locked_calibrated", False))
         self.auto_dark = dict(cfg.get("auto_dark") or {"enabled": False, "frames": 10})
         self.pulse_mode = str(cfg.get("pulse_mode") or "step")
-        self.average_run = bool(cfg.get("average_run", False))
+        self._apply_run_modes({"averageRun": cfg.get("average_run", False)})
         self.pp_config = dict(
             cfg.get("pp_config")
             or {"enabled": False, "channel": "", "offset": 0, "window": 0, "check": True}
@@ -2410,28 +2410,23 @@ class EuxfelSession:
         target_shot: int | None,
         fallback_frame: int,
         target_pulse: int | None = None,
-    ) -> int:
-        if not self.frame_entries:
-            return 0
-        if target_pulse is not None:
-            for i, entry in enumerate(self.frame_entries):
-                if entry[0] == target_tid and entry[1] == target_pulse:
-                    return i
-        for i, entry in enumerate(self.frame_entries):
-            if entry[0] == target_tid:
-                return i
-        if target_shot is not None:
-            for i, entry in enumerate(self.frame_entries):
-                if entry[3] == target_shot:
-                    return i
-        best_i = 0
-        best_dist = abs(self.frame_entries[0][0] - target_tid)
-        for i, entry in enumerate(self.frame_entries):
-            dist = abs(entry[0] - target_tid)
-            if dist < best_dist:
-                best_dist = dist
-                best_i = i
-        return best_i
+        *,
+        target_source: str,
+    ) -> int | None:
+        # A missing primary detector has no train to match. For averages the
+        # index is only a navigation cursor, not the identity of the pixels.
+        if not target_tid or self.average_run:
+            return min(fallback_frame, len(self.frame_entries) - 1)
+        tolerance = 2 if "VAREX" in (target_source + self.selected_source).upper() else 0
+        # Shot numbers can restart or shift when a detector misses a train.
+        # Only use them to disambiguate candidates within the allowed range.
+        candidates = (
+            (abs(tid - target_tid), pulse != target_pulse, shot != target_shot, i)
+            for i, (tid, pulse, _, shot) in enumerate(self.frame_entries)
+            if abs(tid - target_tid) <= tolerance
+        )
+        best = min(candidates, default=None)
+        return best[-1] if best is not None else None
 
     @staticmethod
     def _make_run_cache_key(
@@ -3187,7 +3182,13 @@ class EuxfelSession:
                         target_shot,
                         fallback_frame,
                         target_pulse=target_pulse,
+                        target_source=saved_active["selected_source"],
                     )
+                    if matched_idx is None:
+                        warnings.append(
+                            f"Config {cfg_idx + 1} ({self.locked_label}): no match for train {target_tid}"
+                        )
+                        continue
                     comp_reply = (
                         self._read_frame(matched_idx, no_write_npy=True)
                         if no_write_npy
@@ -4007,8 +4008,19 @@ class EuxfelSession:
         self._shot_check_cache[cache_key] = result
         return result
 
-    def _apply_auto_dark_patch(self, patch: dict[str, Any]) -> None:
-        if "enabled" in patch:
+    def _apply_run_modes(self, req: dict[str, Any]) -> None:
+        # A newly selected mode wins. Older projects can request both at
+        # once, in which case retain the run average without subtraction.
+        patch = req.get("autoDark")
+        if not isinstance(patch, dict):
+            patch = {}
+        if "averageRun" in req:
+            self.average_run = bool(req["averageRun"])
+        elif patch.get("enabled"):
+            self.average_run = False
+        if self.average_run:
+            self.auto_dark["enabled"] = False
+        elif "enabled" in patch:
             self.auto_dark["enabled"] = bool(patch["enabled"])
         if "frames" in patch:
             self.auto_dark["frames"] = _clamp_int(
@@ -4565,7 +4577,7 @@ class EuxfelSession:
         return result
 
     def _read_frame(
-        self, frame_index: int, *, no_write_npy: bool = False
+        self, frame_index: int, *, no_write_npy: bool = False, copy_dark: bool = False
     ) -> dict[str, Any]:
         if not self.frame_entries:
             raise ValueError(
@@ -4692,17 +4704,31 @@ class EuxfelSession:
 
         dark_used = 0
         dark_basis = ""
-        if self.auto_dark.get("enabled"):
+        reference = None
+        if not self.average_run and self.auto_dark.get("enabled"):
             dark_info = self._get_dark_frame(src_meta)
             if dark_info is not None:
-                dark2d, dark_used, dark_basis = dark_info
+                dark2d, used, basis = dark_info
                 if dark2d.shape == frame2d.shape:
-                    if dark_scale > 1.0:
-                        frame2d = frame2d.astype(np.float32, copy=False) - (
-                            dark2d * float(dark_scale)
-                        )
-                    else:
-                        frame2d = frame2d.astype(np.float32, copy=False) - dark2d
+                    dark_used, dark_basis = used, basis
+                    reference = dark2d
+                    if not copy_dark:
+                        scaled = dark2d * dark_scale if dark_scale > 1 else dark2d
+                        frame2d = frame2d.astype(np.float32, copy=False) - scaled
+
+        if copy_dark:
+            if reference is None or not dark_used:
+                return {"ok": False, "error": "No usable Auto dark for this frame."}
+            label = self.display_label
+            if self.proposal is not None and self.run_number is not None:
+                label = f"p{self.proposal:06d} r{self.run_number:04d}"
+            return {
+                "ok": True,
+                "darkReference": {
+                    "path": self._write_frame_npy(reference),
+                    "label": f"{label} · {self.locked_label or self.selected_source} · {dark_used} {dark_basis}",
+                },
+            }
 
         data_path = "" if no_write_npy else self._write_frame_npy(frame2d)
         run_idx = next(
@@ -4751,8 +4777,6 @@ class EuxfelSession:
                 else:
                     frame_word = "frame" if avg_frames == 1 else "frames"
                     file_info_parts.append(f"Average ({avg_frames} {frame_word})")
-            if self.auto_dark.get("enabled") and dark_used > 0:
-                file_info_parts.append(f"Dark −{dark_used} ({dark_basis})")
         else:
             file_info_parts = [
                 self.display_label,
@@ -4830,6 +4854,7 @@ class EuxfelSession:
                 "frame": idx,
                 "frames": len(self.frame_entries),
                 "averageRun": self.average_run,
+                "darkScale": dark_scale,
                 "averageFrames": avg_frames if self.average_run else None,
                 "averageTrains": avg_trains if self.average_run else None,
                 "averageShots": (
@@ -5875,12 +5900,9 @@ class EuxfelSession:
             self._last_cache_hit = cache_hit
             if isinstance(req.get("pulsePicker"), dict):
                 self._apply_pp_patch(req["pulsePicker"])
-            if isinstance(req.get("autoDark"), dict):
-                self._apply_auto_dark_patch(req["autoDark"])
+            self._apply_run_modes(req)
             if req.get("pulseMode") in ("step", "mean", "sum"):
                 self.pulse_mode = req["pulseMode"]
-            if "averageRun" in req:
-                self.average_run = bool(req["averageRun"])
 
             self.sources = active
             self.empty_sources = empty_xrd
@@ -6150,6 +6172,9 @@ class EuxfelSession:
                         or "__LAZY_PROC__" in src_u
                         or dtype == "proc"
                     )
+                average_run = bool(raw.get("averageRun", raw.get("average_run", False)))
+                if average_run:
+                    ad_cfg["enabled"] = False
                 self.config_states[idx] = {
                     "selected_source": src,
                     "detector_lock": bool(raw.get("detectorLock", raw.get("detector_lock", True))),
@@ -6157,7 +6182,7 @@ class EuxfelSession:
                     "locked_calibrated": bool(locked_cal),
                     "auto_dark": ad_cfg,
                     "pulse_mode": pulse_mode,
-                    "average_run": bool(raw.get("averageRun", raw.get("average_run", False))),
+                    "average_run": average_run,
                     "pp_config": pp_cfg,
                     "current_frame": frame_val,
                     "proposal": prop_val,
@@ -6475,6 +6500,19 @@ class EuxfelSession:
                 return {"ok": False, "error": "No EuXFEL run is open."}
             snap = self._snapshot_state()
             try:
+                if req.get("copyAutoDark"):
+                    if cfg is not None and not self._config_matches_loaded_run(cfg):
+                        opened = self._reopen_saved_config_run(cfg, root=root)
+                        if not opened or not opened.get("ok"):
+                            self._restore_state(snap)
+                            return opened or {"ok": False, "error": "Run unavailable."}
+                    if (not self.auto_dark.get("enabled") or self.average_run
+                            or self.selected_source != req.get("source")
+                            or self.run_number != req.get("run")
+                            or self.proposal != req.get("proposal")
+                            or self.current_frame != req.get("frame")):
+                        return {"ok": False, "error": "Run or Auto dark changed. Select the frame again."}
+                    return self._read_frame(self.current_frame, copy_dark=True)
                 index_changed = False
                 if "detectorLock" in req:
                     self.detector_lock = bool(req["detectorLock"])
@@ -6487,10 +6525,7 @@ class EuxfelSession:
                     if req["pulseMode"] != self.pulse_mode:
                         self.pulse_mode = req["pulseMode"]
                         index_changed = True
-                if isinstance(req.get("autoDark"), dict):
-                    self._apply_auto_dark_patch(req["autoDark"])
-                if "averageRun" in req:
-                    self.average_run = bool(req["averageRun"])
+                self._apply_run_modes(req)
                 if cfg is not None and not self._config_matches_loaded_run(cfg):
                     reopened = self._reopen_saved_config_run(
                         cfg,

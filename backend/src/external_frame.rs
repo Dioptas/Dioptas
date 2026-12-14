@@ -186,6 +186,9 @@ impl Session {
                 "sources",
                 "selected_source",
                 "file_info",
+                "auto_dark",
+                "run_frame",
+                "dark_reference",
                 "defer_integration",
                 "configuration_index",
                 "silent",
@@ -202,6 +205,11 @@ impl Session {
         let frame = args["frame"].as_u64().unwrap_or(0) as usize;
         let frames = args["frames"].as_u64().unwrap_or(1).max(1) as usize;
         let selected_source = args["selected_source"].as_str().unwrap_or("");
+        let auto_dark = args
+            .get("auto_dark")
+            .map(|v| boolean(v, "Auto dark"))
+            .transpose()?
+            .unwrap_or(false);
         let silent = args
             .get("silent")
             .map(|v| boolean(v, "Silent"))
@@ -218,6 +226,59 @@ impl Session {
                 )
             })
             .transpose()?;
+        if let Some(label) = args.get("dark_reference") {
+            let label = label
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .ok_or("Missing dark reference label.")?;
+            let image = self
+                .image
+                .as_ref()
+                .ok_or("Select an Auto dark run first.")?;
+            if selected_source.is_empty()
+                || target_config != Some(self.project.selected)
+                || !image.manages_dark()
+                || image.options["external"] != true
+                || image.options["dataset"] != selected_source
+                || image.path != Path::new(display_path)
+                || image.frame != frame
+            {
+                return Err("The displayed run frame changed. Select the frame again.".into());
+            }
+            let dark = Image::open(Path::new(data_path), &json!({}))?;
+            if dark.source_shape != image.source_shape {
+                return Err("Auto dark dimensions differ from the detector.".into());
+            }
+            self.processing.restore_background(
+                label.into(),
+                dark.source_shape,
+                Arc::unwrap_or_clone(dark.source_values),
+                true,
+            );
+            let meta = &image.options["run_frame"];
+            self.processing.run_dark = Some(crate::processing::RunDark {
+                source: selected_source.to_owned(),
+                proposal: meta["proposal"].as_u64(),
+                run: meta["run"].as_u64(),
+                frames: meta["darkFrames"].as_u64(),
+                basis: meta["darkBasis"].as_str().map(str::to_owned),
+                pulse_mode: meta["pulseMode"].as_str().map(str::to_owned),
+            });
+            self.processing.scale = 1.;
+            self.processing.offset = 0.;
+            // Use this refreshed reference on raw Live frames, even if an
+            // older Live dark was previously selected for this detector.
+            if self
+                .live_stream
+                .config_dark_for(self.project.selected)
+                .is_some()
+            {
+                self.live_stream
+                    .set_config_dark_enabled(self.project.selected, false)?;
+            }
+            self.revision += 1;
+            return Ok(self.snapshot(false));
+        }
         let sources: Vec<crate::hdf5_sources::Source> = args
             .get("sources")
             .cloned()
@@ -225,6 +286,10 @@ impl Session {
             .transpose()
             .map_err(|e| format!("Invalid external sources: {e}"))?
             .unwrap_or_default();
+        let options = json!({
+            "dataset": selected_source, "external": true,
+            "detector_dark": auto_dark, "run_frame": args["run_frame"],
+        });
         let original_selected = self.project.selected;
         let switched = target_config.is_some_and(|idx| idx != original_selected);
         if let Some(idx) = target_config
@@ -249,6 +314,7 @@ impl Session {
                 if let Some(pos) = self.external_frame_cache.iter().position(|e| {
                     e.config_id == self.project.active_id
                         && e.file_hash == fh
+                        && e.image.options == options
                         && e.settings == self.settings
                         && Arc::ptr_eq(&e.mask, &self.mask)
                         && e.plugins_details == plugins_details
@@ -273,10 +339,7 @@ impl Session {
                     image.sources = sources;
                     image.automatic_source = false;
                     image.source_discovery_error = None;
-                    image.options = json!({
-                        "dataset": selected_source,
-                        "external": true,
-                    });
+                    image.options = options;
                     if let Some(info) = args["file_info"].as_str() {
                         image.file_info = Arc::new(info.to_owned());
                     }
@@ -366,10 +429,7 @@ impl Session {
             candidate.sources = sources;
             candidate.automatic_source = false;
             candidate.source_discovery_error = None;
-            candidate.options = json!({
-                "dataset": selected_source,
-                "external": true,
-            });
+            candidate.options = options;
             if let Some(info) = args["file_info"].as_str() {
                 candidate.file_info = Arc::new(info.to_owned());
             }

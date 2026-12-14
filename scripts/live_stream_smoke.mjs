@@ -208,6 +208,29 @@ async function startMockZmtpRepServer(varexOffset = 0, shots = null) {
   };
 }
 
+async function writeTestImage(data_path) {
+  const header = Buffer.from(
+    "{'descr': '<f4', 'fortran_order': False, 'shape': (8, 8), }".padEnd(117) +
+      "\n",
+  );
+  const prefix = Buffer.from([
+    0x93,
+    0x4e,
+    0x55,
+    0x4d,
+    0x50,
+    0x59,
+    1,
+    0,
+    header.length,
+    0,
+  ]);
+  await writeFile(
+    data_path,
+    Buffer.concat([prefix, header, makeFloat32Plane(42)]),
+  );
+}
+
 // The sender emits exactly once, after a disk frame has been committed.
 // No subsequent packet can trigger a catch-up display.
 async function checkSingleShot() {
@@ -221,27 +244,7 @@ async function checkSingleShot() {
   ]);
   try {
     const data_path = join(dir, "run.npy");
-    const header = Buffer.from(
-      "{'descr': '<f4', 'fortran_order': False, 'shape': (8, 8), }".padEnd(
-        117,
-      ) + "\n",
-    );
-    const prefix = Buffer.from([
-      0x93,
-      0x4e,
-      0x55,
-      0x4d,
-      0x50,
-      0x59,
-      1,
-      0,
-      header.length,
-      0,
-    ]);
-    await writeFile(
-      data_path,
-      Buffer.concat([prefix, header, makeFloat32Plane(42)]),
-    );
+    await writeTestImage(data_path);
     const source = "DET/A:xtdf::image.data";
     const connected = await native.invoke("live_stream_connect", {
       endpoint: mock.endpoint,
@@ -452,7 +455,33 @@ try {
 
       // Connect to mock pure-Node ZMTP Karabo Bridge REP server
       await endpointInput.fill(zmqMock.endpoint);
+      const beforeDiscovery = (await native.invoke("state", {})).state
+        .imagePath;
       await dialog.getByRole("button", { name: "Connect" }).click();
+      const applySources = dialog.getByRole("button", { name: "Use sources" });
+      const firstSource = dialog.getByLabel("Active stream source");
+      await firstSource.waitFor();
+      await dialog.getByRole("button", { name: "Cancel connection" }).click();
+      await dialog.waitFor({ state: "hidden" });
+      await streamTrigger.click();
+      await dialog.getByRole("button", { name: "Connect" }).click();
+      await firstSource.waitFor();
+      assert.equal(
+        (await native.invoke("state", {})).state.liveStream.awaitingSources,
+        true,
+      );
+      assert.equal(await applySources.isDisabled(), true);
+      await firstSource.selectOption("DET/A:xtdf::image.data");
+      await dialog.getByText(/8 × 8/).waitFor();
+      await page.waitForTimeout(500);
+      const pending = (await native.invoke("state", {})).state;
+      assert.ok(
+        pending.liveStream.awaitingSources &&
+          pending.liveStream.bufferCount > 0,
+      );
+      assert.equal(pending.imagePath, beforeDiscovery);
+      assert.equal(await firstSource.inputValue(), "DET/A:xtdf::image.data");
+      await applySources.click();
       await dialog.waitFor({ state: "hidden" });
 
       const strip = page.getByLabel("Live ZeroMQ stream status");
@@ -506,6 +535,7 @@ try {
         `${name}: Stream dialog must reflect current Active stream source`,
       );
       await activeSourceSelect.selectOption("DET/A:xtdf::image.data");
+      await dialog.getByRole("button", { name: "Done" }).waitFor();
       await endpointInput.fill("tcp://edited-draft:7777");
       await page.waitForTimeout(700);
       assert.equal(
@@ -513,6 +543,7 @@ try {
         "tcp://edited-draft:7777",
         `${name}: polling must not overwrite open dialog draft`,
       );
+      await dialog.getByRole("button", { name: "Reconnect" }).waitFor();
       await dialog.getByRole("button", { name: "Close" }).click();
       await dialog.waitFor({ state: "hidden" });
       await page.waitForFunction(() => {
@@ -530,7 +561,7 @@ try {
             .locator(".live-stream-metrics span")
             .last()
             .textContent()) ?? "";
-        const m = text.match(/^(\d+)\/50/);
+        const m = text.match(/^Buffer (\d+)\/50/);
         return m ? Number(m[1]) : 0;
       };
       const readTrainId = async () => {
@@ -547,7 +578,7 @@ try {
           document.querySelector(
             '[aria-label="Live ZeroMQ stream status"] .live-stream-metrics span:last-child',
           )?.textContent ?? "";
-        const m = text.match(/^(\d+)\/50/);
+        const m = text.match(/^Buffer (\d+)\/50/);
         return Boolean(m && Number(m[1]) >= 3);
       });
       const pauseBtn = strip.getByRole("button", { name: "Pause" });
@@ -558,7 +589,9 @@ try {
             .querySelector('[aria-label="Live ZeroMQ stream status"]')
             ?.textContent?.includes("Paused") ?? false,
       );
-      assert.equal(await pauseBtn.getAttribute("aria-pressed"), "true");
+      const playBtn = strip.getByRole("button", { name: "Play", exact: true });
+      await playBtn.waitFor();
+      assert.equal(await pauseBtn.count(), 0);
 
       // Pause must hold the image while the receiver keeps buffering.
       await page.waitForTimeout(250);
@@ -568,12 +601,17 @@ try {
         pausedCount >= 3 && pausedCount <= 50,
         `${name}: unexpected pausedCount=${pausedCount}`,
       );
-      await page.waitForFunction((before) => {
-        const label =
-          document.querySelector(".live-stream-metrics span:last-child")
-            ?.textContent ?? "";
-        return Number(label.split("/")[0]) > before;
-      }, pausedCount);
+      // A full ring keeps receiving even when its displayed count stays at 50.
+      const received = async () =>
+        (await native.invoke("state", {})).state.liveStream.receivedCount;
+      const before = await received();
+      const deadline = Date.now() + 10000;
+      while ((await received()) === before && Date.now() < deadline)
+        await delay(100);
+      assert.ok(
+        (await received()) > before,
+        "The paused receiver must continue receiving shots",
+      );
       assert.equal(await readTrainId(), pausedTrainId);
 
       const prevFrameBtn = page.getByLabel("Integration previous frame");
@@ -588,7 +626,8 @@ try {
       }, pausedTrainId);
 
       // Resume following and confirm new trains arrive again
-      await pauseBtn.click();
+      await playBtn.click();
+      await pauseBtn.waitFor();
       await page.waitForFunction(
         () =>
           document
@@ -606,7 +645,7 @@ try {
               document.querySelector(
                 '[aria-label="Live ZeroMQ stream status"] .live-stream-metrics span:first-child',
               )?.textContent ?? "";
-            const mc = countText.match(/^(\d+)\/50/);
+            const mc = countText.match(/^Buffer (\d+)\/50/);
             const mt = trainText.match(/Train (\d+)/);
             return Boolean(
               (mc && Number(mc[1]) > minCount) ||
@@ -669,6 +708,10 @@ try {
 
       // Exercise two real configuration bindings with a mixed-ID Karabo packet.
       const shifted = await startMockZmtpRepServer(2);
+      const independent = await startMockZmtpRepServer(2);
+      const projectDir = await mkdtemp(
+        join(tmpdir(), "dioptas-stream-project-"),
+      );
       try {
         await native.invoke("configuration", { operation: "add" });
         await page.reload();
@@ -677,17 +720,23 @@ try {
         await streamTrigger.click();
         await endpointInput.fill(shifted.endpoint);
         await dialog.getByRole("button", { name: "Connect" }).click();
+        const mapping = dialog.locator(".live-stream-config-row select");
+        await mapping.nth(1).waitFor();
+        await mapping.first().selectOption("VAREX/B:xtdf::image.data");
+        await mapping.nth(1).selectOption("DET/A:xtdf::image.data");
+        await applySources.click();
+        await dialog.waitFor({ state: "hidden" });
         await strip.getByText(/^Train [0-9]+$/).waitFor();
         await strip.getByRole("button", { name: "Pause" }).click();
         await streamTrigger.click();
         assert.equal(
-          await dialog.getByLabel("Active stream source").inputValue(),
+          await mapping.first().inputValue(),
+          "VAREX/B:xtdf::image.data",
+        );
+        assert.equal(
+          await mapping.nth(1).inputValue(),
           "DET/A:xtdf::image.data",
         );
-        await dialog
-          .locator(".live-stream-config-row select")
-          .first()
-          .selectOption("VAREX/B:xtdf::image.data");
         const readings = dialog
           .locator(".live-stream-config-map span.live-stream-note")
           .filter({ hasText: /Train [0-9]+/ });
@@ -700,9 +749,200 @@ try {
           await dialog.evaluate((el) => el.scrollWidth <= el.clientWidth + 2),
         );
         await dialog.getByRole("button", { name: "Close" }).click();
+        const link = strip.getByRole("button", {
+          name: "Link detector playback",
+        });
+        await link.waitFor();
+        const linkedState = await native.invoke("state", {});
+        assert.equal(linkedState.state.liveStream.paused, true);
+        assert.ok(linkedState.state.liveStream.playbackView?.count > 0);
+        assert.equal(await link.getAttribute("aria-pressed"), "true");
+        await link.click();
+        await strip
+          .locator(
+            '[aria-label="Link detector playback"][aria-pressed="false"]',
+          )
+          .waitFor();
+        const path = join(projectDir, "preset.dio");
+        assert.ok((await native.invoke("save_project", { path })).ok);
         await strip.getByRole("button", { name: "Stop" }).click();
+        await strip.getByRole("button", { name: "Close" }).waitFor();
+        const restored = await native.invoke("open_project", { path });
+        assert.equal(restored.state.isLiveImage, false);
+        assert.equal(restored.state.liveStream.connected, false);
+        assert.equal(restored.state.liveStream.bufferCount, 0);
+        assert.deepEqual(
+          restored.state.liveStream.presetSources,
+          linkedState.state.liveStream.configSources,
+        );
+        await page.reload();
+        await button("Integration").click();
+        await tab("Image").click();
+        const saved = page.getByRole("group", { name: "Saved stream" });
+        await saved.getByText(shifted.endpoint).waitFor();
+        await streamTrigger.click();
+        await dialog.getByText(/VAREX\/B:xtdf/).waitFor();
+        await dialog.getByRole("button", { name: "Reconnect" }).waitFor();
+        await dialog.getByRole("button", { name: "Cancel" }).click();
+        assert.equal(
+          (await native.invoke("state", {})).state.liveStream.connected,
+          false,
+        );
+        await saved.getByRole("button", { name: "Reconnect" }).click();
+        await strip.getByText(/^Train [0-9]+$/).waitFor();
+        await link.waitFor();
+        assert.equal(await link.getAttribute("aria-pressed"), "false");
+        const resumed = await native.invoke("state", {});
+        assert.deepEqual(
+          resumed.state.liveStream.configSources,
+          linkedState.state.liveStream.configSources,
+        );
+        assert.equal(resumed.state.isLiveImage, true);
+        await strip.getByRole("button", { name: "Stop" }).click();
+        await strip.getByRole("button", { name: "Close" }).waitFor();
+        await native.invoke("open_project", { path });
+        await page.reload();
+        await button("Integration").click();
+        await tab("Image").click();
+        await saved.getByRole("button", { name: "Buffer only" }).click();
+        await strip.getByText("Saved image").waitFor();
+        const held = (await native.invoke("state", {})).state;
+        assert.ok(held.liveStream.bufferCount > 0);
+        assert.equal(held.isLiveImage, false);
+        assert.equal(
+          await strip.getByRole("button", { name: "Capture dark" }).count(),
+          0,
+        );
+        assert.equal(held.imagePath, restored.state.imagePath);
+        await streamTrigger.click();
+        await dialog.getByLabel("Pulse reduction").selectOption("mean");
+        await dialog.getByRole("button", { name: "Reconnect" }).click();
+        await dialog.waitFor({ state: "hidden" });
+        await page.waitForFunction(async () => {
+          const { state } = await window.__liveInvoke("state", {});
+          return (
+            state.liveStream.pulseMode === "mean" &&
+            state.liveStream.bufferCount > 0
+          );
+        });
+        await page.waitForTimeout(700);
+        const changed = (await native.invoke("state", {})).state;
+        assert.equal(changed.liveStream.paused, true);
+        assert.equal(changed.liveStream.playbackLinked, false);
+        assert.equal(changed.isLiveImage, false);
+        assert.equal(changed.imagePath, held.imagePath);
+        await strip.getByText(/^Latest train /).waitFor();
+        await strip.getByText(/^Received /).waitFor();
+        await strip.getByRole("button", { name: "Stop" }).click();
+        await strip.getByRole("button", { name: "View buffered" }).click();
+        await strip.getByText(/^Train [0-9]+$/).waitFor();
+        const offline = (await native.invoke("state", {})).state;
+        assert.equal(offline.liveStream.connected, false);
+        assert.equal(offline.isLiveImage, true);
+        await native.invoke("open_project", { path });
+        await page.reload();
+        await button("Integration").click();
+        await tab("Image").click();
+        await saved.getByRole("button", { name: "Buffer only" }).click();
+        await strip.getByText("Saved image").waitFor();
+        await strip.getByRole("button", { name: "Live", exact: true }).click();
+        await strip.getByText(/^Train [0-9]+$/).waitFor();
+        assert.equal(
+          (await native.invoke("state", {})).state.isLiveImage,
+          true,
+        );
+        await link.click();
+        await strip.getByRole("button", { name: "Both live" }).click();
+        await page.waitForFunction(async () => {
+          const { state } = await window.__liveInvoke("state", {});
+          return (
+            state.liveStream.playbackView?.index > 0 &&
+            state.combination.configurations.every((c) => c.liveTrainId != null)
+          );
+        });
+        await strip.getByRole("button", { name: "Stop" }).click();
+        await strip.getByRole("button", { name: "Clear" }).click();
+        await strip.waitFor({ state: "hidden" });
+
+        // A file and an independently mapped stream can coexist. Only explicit
+        // consent enables combined products for this particular file frame.
+        const file = join(projectDir, "reference.npy");
+        await writeTestImage(file);
+        const calibration = join(projectDir, "reference.poni");
+        await writeFile(
+          calibration,
+          [
+            "poni_version: 2.1",
+            "Detector: Detector",
+            'Detector_config: {"pixel1":0.0001,"pixel2":0.0001,"max_shape":[8,8],"orientation":3}',
+            "Distance: 0.1",
+            "Poni1: 0.0004",
+            "Poni2: 0.0004",
+            "Rot1: 0",
+            "Rot2: 0",
+            "Rot3: 0",
+            "Wavelength: 3e-11",
+            "",
+          ].join("\n"),
+        );
+        for (const index of [1, 0]) {
+          for (const [action, args] of [
+            ["configuration", { operation: "select", index }],
+            ["open_image", { path: file }],
+            ["open_calibration", { path: calibration }],
+          ]) {
+            const result = await native.invoke(action, args);
+            assert.ok(result.ok, result.error);
+          }
+        }
+        await page.evaluate(() =>
+          localStorage.setItem("dioptas-layout:configuration-controls", "true"),
+        );
+        await page.reload();
+        await button("Integration").click();
+        await tab("Image").click();
+        const group = page.getByRole("combobox", { name: "Combine group" });
+        await group.waitFor();
+        assert.equal(await group.inputValue(), "1");
+        await streamTrigger.click();
+        await endpointInput.fill(independent.endpoint);
+        await dialog
+          .getByRole("button", { name: "Connect", exact: true })
+          .click();
+        await mapping.nth(1).waitFor();
+        await mapping.first().selectOption("");
+        await mapping.nth(1).selectOption("VAREX/B:xtdf::image.data");
+        await applySources.click();
+        await dialog.waitFor({ state: "hidden" });
+        await strip.getByText(/Varex · Live in background/).waitFor();
+        assert.equal(await strip.getByRole("button").count(), 0);
+        const allow = button("Allow fixed reference");
+        await allow.waitFor();
+        const mixed = (await native.invoke("state", {})).state;
+        assert.equal(mixed.imagePath, file);
+        assert.equal(mixed.combination.ready, false);
+        assert.ok(mixed.combination.configurations[1].liveTrainId);
+        await allow.click();
+        await page
+          .locator(".configuration-combination button[aria-pressed=true]")
+          .filter({ hasText: "Fixed reference" })
+          .waitFor();
+        assert.equal(
+          (await native.invoke("state", {})).state.combination.ready,
+          true,
+        );
+        await group.selectOption("");
+        await page.getByText("Standalone detector", { exact: true }).waitFor();
+        await group.selectOption("1");
+        await allow.waitFor();
+        assert.equal(
+          (await native.invoke("state", {})).state.combination.ready,
+          false,
+        );
       } finally {
+        await rm(projectDir, { recursive: true, force: true });
         await shifted.close();
+        await independent.close();
       }
 
       assert.deepEqual(errors, [], `${name}: uncaught page errors: ${errors}`);

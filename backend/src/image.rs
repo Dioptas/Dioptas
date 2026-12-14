@@ -120,6 +120,15 @@ pub struct Image {
     file_identity: Option<FileIdentity>,
 }
 impl Image {
+    /// The run reader or live receiver owns dark subtraction for these pixels.
+    /// Keep this on the image so switching sources cannot leak correction state.
+    pub(crate) fn manages_dark(&self) -> bool {
+        self.options
+            .get("detector_dark")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+    }
+
     pub(crate) fn orient(
         &mut self,
         ops: &[crate::transform::Transform],
@@ -444,6 +453,18 @@ impl Image {
             }
         }
         let mut options = options.clone();
+        // A newly decoded file cannot inherit a previous frame's dark state.
+        if let Some(fields) = options.as_object_mut() {
+            for key in [
+                "detector_dark",
+                "run_frame",
+                "live_source",
+                "live_dark_scale",
+                "live_dark_label",
+            ] {
+                fields.remove(key);
+            }
+        }
         if codec == dioptrin_io::discovery::Codec::Hdf5 && options.get("dataset").is_none() {
             let first = sources.first().ok_or_else(|| {
                 source_discovery_error.clone().unwrap_or_else(|| {

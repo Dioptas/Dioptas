@@ -230,6 +230,10 @@
           "nullable": true,
           "optional": true
         },
+        "fixed_reference": {
+          "type": "boolean",
+          "optional": true
+        },
         "combine_group_index": {
           "type": "number",
           "optional": true
@@ -390,6 +394,10 @@
           "optional": true,
           "nullable": true
         },
+        "discover_only": {
+          "type": "boolean",
+          "optional": true
+        },
         "config_sources": {
           "type": "Record<string, string>",
           "optional": true,
@@ -407,6 +415,11 @@
     },
     "LiveStreamControlPayload": {
       "fields": {
+        "config_sources": {
+          "type": "Record<string, string>",
+          "optional": true,
+          "validate": false
+        },
         "operation": {
           "type": "string"
         },

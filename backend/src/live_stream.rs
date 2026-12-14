@@ -282,10 +282,15 @@ struct DisplayedSource {
 
 #[derive(Default)]
 struct LiveStreamShared {
+    preset_sources: Option<BTreeMap<usize, String>>,
+    // Some only while automatically checking a preset. Manual review keeps
+    // the last confirmed mapping available for saving without activating it.
+    preset_buffer_only: Option<bool>,
     active: bool,
     connected: bool,
     status: String,
     paused: bool,
+    unlinked: bool,
     held: HashSet<usize>,
     endpoint: String,
     endpoints: Vec<String>,
@@ -318,6 +323,7 @@ struct LiveStreamShared {
 #[derive(Clone)]
 pub struct LiveStreamViewRollback {
     paused: bool,
+    unlinked: bool,
     held: HashSet<usize>,
     pinned_seq: Option<u64>,
     viewed_seq: Option<u64>,
@@ -326,6 +332,32 @@ pub struct LiveStreamViewRollback {
 }
 
 impl LiveStreamShared {
+    fn route_sources(
+        &mut self,
+        primary: usize,
+        mapping: BTreeMap<usize, String>,
+        single: bool,
+        buffer_only: bool,
+    ) {
+        self.preset_sources = None;
+        self.preset_buffer_only = None;
+        self.selected_source = mapping
+            .get(&primary)
+            .or_else(|| mapping.values().next())
+            .cloned();
+        self.primary_config = mapping.contains_key(&primary).then_some(primary);
+        if buffer_only {
+            self.held.extend(mapping.keys().copied());
+        } else {
+            self.held.retain(|idx| !mapping.contains_key(idx));
+        }
+        if !single {
+            self.config_sources = mapping;
+        }
+        self.paused = false;
+        self.error = None;
+    }
+
     fn reset_defaults_if_needed(&mut self) {
         if self.status.is_empty() {
             self.status = "disconnected".into();
@@ -409,6 +441,20 @@ impl LiveStreamShared {
         }
     }
 
+    fn awaiting_sources(&self) -> bool {
+        self.connected && self.primary_config.is_none() && self.config_sources.is_empty()
+    }
+
+    fn source_shapes(&self) -> BTreeMap<&str, [usize; 2]> {
+        let mut shapes = BTreeMap::new();
+        for train in &self.frames {
+            for (key, plane) in &train.planes {
+                shapes.insert(key.as_str(), plane.shape);
+            }
+        }
+        shapes
+    }
+
     fn snapshot_json(&mut self) -> Value {
         self.reset_defaults_if_needed();
         let rate_hz = if self.connected { self.rate_hz() } else { 0.0 };
@@ -459,6 +505,7 @@ impl LiveStreamShared {
             "connected": self.connected,
             "status": self.status,
             "paused": self.paused,
+            "playbackLinked": !self.unlinked,
             "endpoint": self.endpoint,
             "endpoints": if self.endpoints.is_empty() && !self.endpoint.is_empty() {
                 vec![self.endpoint.clone()]
@@ -482,6 +529,10 @@ impl LiveStreamShared {
             "droppedCount": self.dropped_count,
             "sourceViews": self.source_views(),
             "sources": self.known_sources,
+            "awaitingSources":self.awaiting_sources(),
+            "presetSources":self.preset_sources,
+            "checkingPreset":self.preset_buffer_only.is_some(),
+            "sourceShapes":if self.awaiting_sources(){Some(self.source_shapes())} else {None},
             "selectedSource": self.selected_source,
             "configSources": cfg_map,
             "missingConfigs": missing,
@@ -547,11 +598,13 @@ impl LiveStreamManager {
             } else {
                 st.endpoints.clone()
             };
-            let same_stream = prev_endpoints == endpoints
+            let same_connection = prev_endpoints == endpoints
                 && st.protocol == opts.protocol
                 && st.socket_type == opts.socket_type
-                && st.topic == opts.topic
-                && st.pulse_mode == opts.pulse_mode;
+                && st.topic == opts.topic;
+            let same_stream = same_connection && st.pulse_mode == opts.pulse_mode;
+            let discovery = opts.primary_config.is_none() && opts.config_sources.is_empty();
+            let keep_paused = same_connection && st.connected && st.paused && !discovery;
             let prev_sources = st.config_sources.clone();
             let prev_selected = st.selected_source.clone();
             let prev_primary = st.primary_config;
@@ -567,13 +620,24 @@ impl LiveStreamManager {
                 st.dropped_count = 0;
                 st.arrival_times.clear();
                 st.displayed_sources.clear();
-                st.held.clear();
             }
+            // Pulse reduction changes invalidate pixels and darks, not the
+            // user's choice of Runs, Pause or independent playback.
+            if !same_connection {
+                st.held.clear();
+                st.unlinked = false;
+            }
+            if !same_connection || !discovery {
+                st.preset_sources = None;
+            }
+            st.preset_buffer_only = None;
             st.active = true;
             st.connected = true;
-            st.paused = false;
-            st.pinned_seq = None;
-            st.viewed_seq = None;
+            st.paused = keep_paused;
+            if !keep_paused {
+                st.pinned_seq = None;
+                st.viewed_seq = None;
+            }
             st.status = "connecting".into();
             st.endpoint = opts.endpoint.clone();
             st.endpoints = endpoints.clone();
@@ -597,7 +661,7 @@ impl LiveStreamManager {
                 .is_some_and(|s| !s.is_empty())
             {
                 st.selected_source = opts.selected_source.clone();
-            } else if !same_stream {
+            } else if !same_stream || discovery {
                 st.selected_source = None;
             }
             st.config_sources = opts.config_sources.clone();
@@ -676,12 +740,20 @@ impl LiveStreamManager {
     pub fn disconnect(&mut self, clear_buffer: bool) -> Value {
         self.stop_worker();
         let mut st = self.shared.lock().unwrap();
+        let discovering = st.awaiting_sources();
+        st.preset_buffer_only = None;
         st.connected = false;
         st.paused = false;
         st.arrival_times.clear();
         st.endpoint_statuses.clear();
         st.endpoint_errors.clear();
         if clear_buffer {
+            if discovering {
+                st.selected_source = None;
+                st.known_sources.clear();
+            } else {
+                st.preset_sources = None;
+            }
             st.active = false;
             st.frames.clear();
             st.total_bytes = 0;
@@ -788,6 +860,15 @@ impl LiveStreamManager {
 
     pub fn on_configuration_removed(&self, removed: usize) {
         let mut st = self.shared.lock().unwrap();
+        if let Some(sources) = st.preset_sources.take() {
+            st.preset_sources = Some(
+                sources
+                    .into_iter()
+                    .filter(|(i, _)| *i != removed)
+                    .map(|(i, key)| (if i > removed { i - 1 } else { i }, key))
+                    .collect(),
+            );
+        }
         let next = st
             .config_sources
             .iter()
@@ -830,9 +911,42 @@ impl LiveStreamManager {
         };
     }
 
+    // Only publish routing after all detector assignments have been checked.
+    // The receiver and the buffered shot are preserved throughout discovery.
+    pub fn assign_sources(
+        &self,
+        primary: usize,
+        mapping: BTreeMap<usize, String>,
+        single: bool,
+        buffer_only: bool,
+        check: impl Fn(usize, [usize; 2]) -> Result<(), String>,
+    ) -> Result<(), String> {
+        let mut st = self.shared.lock().unwrap();
+        if !st.awaiting_sources() || mapping.is_empty() {
+            return Err("Connect and select a stream source first.".into());
+        }
+        let shapes = st.source_shapes();
+        for (&idx, key) in &mapping {
+            if !st.known_sources.contains(key) {
+                return Err("Select a source from the current stream.".into());
+            }
+            let Some(&shape) = shapes.get(key.as_str()) else {
+                return Err(format!(
+                    "Waiting for a buffered image from {key} to check detector dimensions."
+                ));
+            };
+            if let Err(error) = check(idx, shape) {
+                st.error = Some(error);
+                return Ok(());
+            }
+        }
+        st.route_sources(primary, mapping, single, buffer_only);
+        Ok(())
+    }
+
     pub fn source_matches_config(&self, idx: usize, source: Option<&str>) -> bool {
         let st = self.shared.lock().unwrap();
-        !st.connected
+        !st.active
             || st
                 .config_sources
                 .get(&idx)
@@ -874,6 +988,7 @@ impl LiveStreamManager {
         let st = self.shared.lock().unwrap();
         LiveStreamViewRollback {
             paused: st.paused,
+            unlinked: st.unlinked,
             held: st.held.clone(),
             pinned_seq: st.pinned_seq,
             viewed_seq: st.viewed_seq,
@@ -888,6 +1003,7 @@ impl LiveStreamManager {
         st.primary_config = saved.primary_config;
         if restore_pause_and_pin {
             st.paused = saved.paused;
+            st.unlinked = saved.unlinked;
             st.held = saved.held;
             st.pinned_seq = saved.pinned_seq;
             st.viewed_seq = saved.viewed_seq;
@@ -1118,6 +1234,9 @@ impl LiveStreamManager {
     pub fn snapshot_for_config(&self, cfg: usize) -> Value {
         let mut st = self.shared.lock().unwrap();
         let mut snapshot = st.snapshot_json();
+        if let Some(view) = st.playback_view(cfg) {
+            snapshot["playbackView"] = view;
+        }
         if st.connected && st.held.contains(&cfg) {
             snapshot["paused"] = json!(true);
         }
@@ -1150,6 +1269,9 @@ impl LiveStreamManager {
 }
 
 mod buffer;
+mod playback;
+mod preset;
+pub(crate) use playback::Playback;
 mod dark;
 mod receiver;
 use receiver::receiver_loop;
