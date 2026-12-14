@@ -208,6 +208,7 @@ export interface LiveStreamState {
   configSources: Record<string, string>;
   missingConfigs?: number[];
   configDarks?: Record<string, LiveStreamDarkInfo>;
+  appliedDarks?: Record<string, string>;
   primaryConfig?: number | null;
   error: string | null;
 }

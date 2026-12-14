@@ -1434,27 +1434,81 @@ impl Plans {
     }
 }
 
+/// Use the same rule for saved and live exposures. Comparing the full
+/// range prevents a chain of ±2 offsets from accepting a spread of four.
+#[derive(Default)]
+struct TrainRange {
+    bounds: Option<(u64, u64)>,
+    non_varex: Option<u64>,
+}
+
+impl TrainRange {
+    fn include(&mut self, image: &Image, id: u64) -> bool {
+        let (min, max) = self.bounds.get_or_insert((id, id));
+        *min = (*min).min(id);
+        *max = (*max).max(id);
+        *max - *min <= crate::live_stream::VAREX_TRAIN_OFFSET
+            && (crate::live_stream::is_varex(image.options["dataset"].as_str().unwrap_or_default())
+                || *self.non_varex.get_or_insert(id) == id)
+    }
+}
+
 impl Session {
+    // Check the actual frames, including a companion left on its previous
+    // exposure when the requested train or detector was absent.
+    fn saved_run_conflict(&self, indices: &[usize]) -> Option<&'static str> {
+        let mut first: Option<&Image> = None;
+        let mut trains = TrainRange::default();
+        let mut live = false;
+        for &idx in indices {
+            let Some((image, _)) = self.detector_view(idx) else {
+                continue;
+            };
+            live |= image.options["live_stream"] == true;
+            let meta = &image.options["run_frame"];
+            if !meta.is_object() {
+                continue;
+            }
+            let base_image = *first.get_or_insert(image);
+            let base = &base_image.options["run_frame"];
+            if base["proposal"] != meta["proposal"]
+                || base["run"] != meta["run"]
+                || (meta["run"].is_null() && image.path != base_image.path)
+            {
+                return Some("Different saved runs");
+            }
+            if base["averageRun"] != meta["averageRun"] {
+                return Some("Different averaging modes");
+            }
+            if meta["averageRun"] == true {
+                if base["averageShots"] != meta["averageShots"]
+                    || base["averageTrains"] != meta["averageTrains"]
+                {
+                    return Some("Different run averages");
+                }
+                continue;
+            }
+            let Some(id) = meta["trainId"].as_u64() else {
+                return Some("Missing saved train ID");
+            };
+            if !trains.include(image, id) {
+                return Some("Different saved trains (Varex tolerance ±2)");
+            }
+        }
+        (live && first.is_some()).then_some("Choose Runs or Live for both detectors")
+    }
+
     fn live_trains_aligned(&self, indices: &[usize]) -> bool {
         // A receiver buffering in the background does not constrain saved runs.
         if !indices.iter().any(|&i| self.config_displays_live(i)) {
             return true;
         }
-        // Compare every known live ID against a common range. Pairwise
-        // chaining could otherwise turn two offsets of 2 into a spread of 4.
-        let mut min = u64::MAX;
-        let mut max = 0;
-        let mut exact = None;
+        let mut trains = TrainRange::default();
         let mut unknown_seq = None;
         for &idx in indices {
-            let image = if idx == self.project.selected {
-                self.image.as_ref()
-            } else {
-                self.project.configurations[idx]
-                    .as_ref()
-                    .and_then(|c| c.state.image.as_ref())
+            let Some((image, _)) = self.detector_view(idx) else {
+                continue;
             };
-            let Some(image) = image else { continue };
             let live_source = image.options["dataset"]
                 .as_str()
                 .filter(|_| image.options["live_stream"] == true);
@@ -1465,22 +1519,14 @@ impl Session {
                 continue;
             };
             let Some(id) = image.options["live_train_id"].as_u64() else {
-                if max >= min || unknown_seq.replace(seq).is_some_and(|prev| prev != seq) {
+                if trains.bounds.is_some()
+                    || unknown_seq.replace(seq).is_some_and(|prev| prev != seq)
+                {
                     return false;
                 }
                 continue;
             };
-            if unknown_seq.is_some() {
-                return false;
-            }
-            min = min.min(id);
-            max = max.max(id);
-            if max - min > crate::live_stream::VAREX_TRAIN_OFFSET {
-                return false;
-            }
-            if !crate::live_stream::is_varex(image.options["dataset"].as_str().unwrap_or_default())
-                && exact.replace(id).is_some_and(|prev| prev != id)
-            {
+            if unknown_seq.is_some() || !trains.include(image, id) {
                 return false;
             }
         }
@@ -1492,7 +1538,8 @@ impl Session {
         if self.project.configurations.len() < 2 || active_indices.len() < 2 {
             return false;
         }
-        self.live_trains_aligned(&active_indices)
+        self.saved_run_conflict(&active_indices).is_none()
+            && self.live_trains_aligned(&active_indices)
             && active_indices.iter().all(|&idx| {
                 if idx == self.project.selected {
                     self.image.is_some() && self.settings.calibrated
@@ -1634,6 +1681,8 @@ impl Session {
             })
         {
             Some("Choose Runs or Live for both mapped detectors to combine them.".to_owned())
+        } else if let Some(reason) = self.saved_run_conflict(&active_indices) {
+            Some(reason.to_owned())
         } else if !self.live_trains_aligned(&active_indices) {
             Some("Waiting for matching live train IDs (Varex tolerance ±2).".to_owned())
         } else {
@@ -1641,8 +1690,7 @@ impl Session {
         };
         let any_image_background = active_indices.iter().any(|&idx| {
             let (img, _, proc) = cfg_view(idx);
-            img.as_ref()
-                .is_some_and(|im| proc.has_background(im.source_shape))
+            img.as_ref().is_some_and(|im| proc.uses_background(im))
         });
         let effective_match_ref = if active_indices.contains(&self.combination.match_reference) {
             self.combination.match_reference

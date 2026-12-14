@@ -6,6 +6,7 @@ import {
 } from "../src/commandCoordinator.ts";
 import { handleCommandResponse } from "../src/commandResponse.ts";
 import {
+  unpairedTrains,
   isLiveStreamPath,
   liveStreamStatusLabel,
   validateLiveStreamEndpoint,
@@ -123,6 +124,12 @@ test("reduceResponseSnapshot deduplicates unchanged liveStream polls and preserv
     }),
   });
   assert.notEqual(darkChanged, previous);
+  const copied = reduceResponseSnapshot(previous, {
+    ok: true,
+    unchanged: true,
+    liveStream: { ...initialLive, appliedDarks: { 0: "off", 1: "r0508" } },
+  });
+  assert.equal(copied.state.liveStream.appliedDarks[1], "r0508");
 
   const endpointChanged = reduceResponseSnapshot(previous, {
     ok: true,
@@ -404,4 +411,22 @@ test("liveStreamState helpers validate endpoints cleanly and map status labels",
     liveStreamStatusLabel(sampleLiveState({ status: "disconnected" })),
     "Disconnected",
   );
+});
+
+test("Only flag displayed unpaired detectors, preserving a held pair when a newer detector is late", () => {
+  const live = sampleLiveState({
+    configSources: { 0: "JF", 1: "VAREX" },
+    sourceViews: { JF: { trainId: 100 }, VAREX: { trainId: 103 } },
+    playbackView: { index: 0, count: 0, waitingFor: ["JF"] },
+  });
+  assert.deepEqual(unpairedTrains(live), [100, 103]);
+  live.sourceViews.VAREX.trainId = 102;
+  live.playbackView.index = 1;
+  live.playbackView.count = 1;
+  assert.equal(unpairedTrains(live), undefined);
+  live.playbackView.index = 0;
+  live.sourceViews.JF.evicted = true;
+  assert.equal(unpairedTrains(live), undefined);
+  delete live.playbackView;
+  assert.equal(unpairedTrains(live), undefined);
 });

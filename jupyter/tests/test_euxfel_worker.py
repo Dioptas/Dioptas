@@ -475,6 +475,15 @@ class TestEuxfelWorker(unittest.TestCase):
             self.assertEqual(arr.dtype, np.float32)
             self.assertAlmostEqual(float(arr[0, 0]), 500.0, places=3)
 
+            copy = {"op": "configure", "copyAutoDark": True, "proposal": 7316,
+                    "run": 500, "source": sub["selectedSource"], "frame": 8}
+            copied = session.handle(copy)
+            self.assertTrue(copied["ok"], copied)
+            self.assertIn("r0500", copied["darkReference"]["label"])
+            self.assertAlmostEqual(float(np.load(copied["darkReference"]["path"])[0, 0]), 26000.)
+            self.assertFalse(session.handle({**copy, "run": 501})["ok"])
+            self.assertEqual(session.current_frame, 8)
+
             # Checking dark frame idx=0 gives 0.0 (not uint16 underflow!).
             dark_check = session.handle({"op": "get_frame", "frame": 0})
             self.assertAlmostEqual(float(np.load(dark_check["dataPath"])[0, 0]), 0.0, places=3)
@@ -880,6 +889,18 @@ class TestEuxfelWorker(unittest.TestCase):
                 session.cleanup()
                 ew.extra_data = orig_ed
 
+    def test_saved_train_matching_is_bounded_even_for_matching_shot_numbers(self):
+        session = ew.EuxfelSession()
+        session.frame_entries = [(100, None, 1, 1), (200, None, 1, 2)]
+        session.selected_source = "JF1"
+        for target in ("VAREX", "JF2"):
+            for delta in (-42, -3, -2, 0, 2, 3, 42):
+                matched = session._find_frame_for_train(100 + delta, 2, 1, target_source=target)
+                expected = 0 if delta == 0 or (target == "VAREX" and abs(delta) <= 2) else None
+                self.assertEqual(matched, expected)
+        session.selected_source = "VAREX"
+        self.assertEqual(session._find_frame_for_train(198, 1, 0, target_source="JF"), 1)
+
     def test_auto_dark_scales_for_train_sum_and_never_subtracts_shot_frames(self) -> None:
         # 6 trains × 2 pulses: trains 0..3 dark (100/pulse), trains 4..5 shot (110/pulse -> sum=220).
         tids = list(range(9000, 9006))
@@ -924,6 +945,16 @@ class TestEuxfelWorker(unittest.TestCase):
             self.assertEqual(r["euxfel"]["autoDark"]["usedFrames"], 4)
             # Sum of 2 pulses (220) - 2 * dark (200) == 20.0!
             self.assertAlmostEqual(float(np.load(r["dataPath"])[0, 0]), 20.0, places=3)
+
+            self.assertEqual(r["euxfel"]["darkScale"], 2)
+            copied = session.handle({
+                "op": "configure", "copyAutoDark": True, "proposal": 7316,
+                "run": 600, "frame": 4, "source": r["selectedSource"],
+            })
+            self.assertTrue(copied["ok"])
+            np.testing.assert_array_equal(np.load(copied["darkReference"]["path"]), 100.)
+            mean = session.handle({"op": "configure", "pulseMode": "mean"})
+            self.assertEqual(mean["euxfel"]["darkScale"], 1)
 
             # Also verify cached single-pulse plane is an owned copy (not a view into train block).
             step_r = session.handle({"op": "configure", "pulseMode": "step"})
@@ -1445,25 +1476,32 @@ class TestEuxfelWorker(unittest.TestCase):
                     {"op": "configure", "autoDark": {"enabled": True, "frames": 4}}
                 )
                 self.assertTrue(avg_dark["ok"])
-                self.assertTrue(avg_dark["euxfel"]["averageRun"])
+                self.assertFalse(avg_dark["euxfel"]["averageRun"])
+                self.assertEqual(avg_dark["frame"], 3)
+                self.assertTrue(avg_dark["euxfel"]["autoDark"]["enabled"])
                 self.assertAlmostEqual(
-                    float(np.load(avg_dark["dataPath"])[0, 0]), 155.0 - 115.0, places=3
+                    float(np.load(avg_dark["dataPath"])[0, 0]), 130.0 - 115.0, places=3
                 )
 
                 # 4. Enable Shots (check=False so exact transitions idx 6 & 9 are selected).
-                # Shot mean = (160 + 190) / 2 = 175.0; minus dark 115.0 = 60.0.
+                # Averaging switches Auto dark off but preserves its frame count.
                 avg_shots = session.handle(
                     {
                         "op": "configure",
+                        "averageRun": True,
                         "pulsePicker": {"enabled": True, "check": False},
                     }
                 )
                 self.assertTrue(avg_shots["ok"])
                 self.assertTrue(avg_shots["euxfel"]["averageRun"])
+                self.assertFalse(avg_shots["euxfel"]["autoDark"]["enabled"])
+                self.assertEqual(avg_shots["euxfel"]["autoDark"]["frames"], 4)
+                self.assertEqual(avg_shots["euxfel"]["autoDark"]["usedFrames"], 0)
+                self.assertNotIn("Dark", avg_shots["fileInfo"])
                 self.assertEqual(avg_shots["euxfel"]["averageFrames"], 2)
                 self.assertIn("Average (2 shots)", avg_shots["fileInfo"])
                 self.assertAlmostEqual(
-                    float(np.load(avg_shots["dataPath"])[0, 0]), 175.0 - 115.0, places=3
+                    float(np.load(avg_shots["dataPath"])[0, 0]), 175.0, places=3
                 )
 
                 # Disable Shots & Auto Dark before testing detector switch and multi-pulse.
@@ -1492,22 +1530,19 @@ class TestEuxfelWorker(unittest.TestCase):
                 # Transient NaN (missing value 20.0 out of 24 planes): (24*33 - 20) / 23 = 772 / 23
                 self.assertAlmostEqual(float(jf_arr[0, 1]), 772.0 / 23.0, places=3)
 
-                # 6. pulseMode="sum" averages train-sums (mean = 66.0) and scales Auto Dark by 2x.
+                # 6. pulseMode="sum" averages train-sums (mean = 66.0) without enabling Auto dark.
                 avg_jf_sum = session.handle(
                     {
                         "op": "configure",
                         "pulseMode": "sum",
-                        "autoDark": {"enabled": True, "frames": 2},
+                        "autoDark": {"frames": 2},
                     }
                 )
                 self.assertTrue(avg_jf_sum["ok"])
                 self.assertTrue(avg_jf_sum["euxfel"]["averageRun"])
-                # Pre-shot dark uses trains 2 & 3 (guard of 2 before first shot idx 6):
-                # train 2 pulses (24, 28), train 3 pulses (26, 30) -> dark2d mean = 27.0 -> 2x = 54.0.
-                # Wait: first_shot_tid is idx 6, end = 6 - 2 = 4, start = 4 - 2 = 2 -> trains 2 & 3.
-                # Train 2: (24, 28), Train 3: (26, 30) -> mean = 27.0, dark_scale = 2.0 -> 66.0 - 54.0 = 12.0.
+                self.assertFalse(avg_jf_sum["euxfel"]["autoDark"]["enabled"])
                 self.assertAlmostEqual(
-                    float(np.load(avg_jf_sum["dataPath"])[2, 2]), 66.0 - 54.0, places=3
+                    float(np.load(avg_jf_sum["dataPath"])[2, 2]), 66.0, places=3
                 )
 
                 # 7. Switch back to Varex, turn off Auto Dark, then step_run to r0002 -> preserves averageRun=True!
@@ -1697,8 +1732,8 @@ class TestEuxfelWorker(unittest.TestCase):
                 finally:
                     session._read_frame = orig_read
 
-                # F. Multi-config companion sync: stepping a frame on config 0 exits
-                #    averageRun on synced same-run companion config 1 as well.
+                # F. The Jungfrau has only trains 100 and 101. Do not silently
+                # pair either with Varex 301, even though the shapes match.
                 session.handle({"op": "sync_config", "action": "duplicate"})
                 session.handle({"op": "get_frame", "source": jf1_ds, "frame": 0})
                 self.assertTrue(session.average_run)
@@ -1707,6 +1742,14 @@ class TestEuxfelWorker(unittest.TestCase):
                 stepped = session.handle({"op": "get_frame", "source": varex_ds, "frame": 1})
                 self.assertTrue(stepped["ok"])
                 self.assertFalse(stepped["euxfel"]["averageRun"])
+                self.assertFalse(stepped.get("companionFrames"))
+                self.assertIn("no match for train 301", stepped["companionWarnings"][0])
+
+                # A matching companion still leaves average mode on navigation.
+                session.handle({"op": "sync_config", "action": "select", "index": 1})
+                session.handle({"op": "get_frame", "source": varex_ds, "frame": 0})
+                session.handle({"op": "sync_config", "action": "select", "index": 0})
+                stepped = session.handle({"op": "get_frame", "source": varex_ds, "frame": 1})
                 companions = stepped.get("companionFrames") or []
                 self.assertEqual(len(companions), 1)
                 self.assertFalse(companions[0]["euxfel"]["averageRun"])
@@ -2229,6 +2272,7 @@ class TestEuxfelWorker(unittest.TestCase):
                                 "detectorLock": True,
                                 "lockedLabel": "Varex",
                                 "averageRun": True,
+                                "autoDark": {"enabled": True, "frames": 6},
                             },
                             "1": {
                                 "proposal": 11658,
@@ -2253,6 +2297,7 @@ class TestEuxfelWorker(unittest.TestCase):
                 self.assertEqual(read_pixels["jf"], 0)
                 self.assertEqual(session.current_frame, 1)
                 self.assertTrue(session.average_run)
+                self.assertEqual(session.auto_dark, {"enabled": False, "frames": 6})
                 self.assertIn(1, session.config_states)
 
                 # First frame step immediately works and syncs companion Config 1 (proc Jungfrau).
@@ -2750,7 +2795,7 @@ class TestEuxfelWorker(unittest.TestCase):
                 cache_dir=disk_cache_dir, max_bytes=32 * 1024 * 1024
             )
             try:
-                # 1) Cold open run 10 and run 11 (with Auto Dark + Average).
+                # 1) Cold open old settings that request both Auto dark and Average.
                 r10 = session.handle(
                     {
                         "op": "open_run",
@@ -2762,6 +2807,8 @@ class TestEuxfelWorker(unittest.TestCase):
                     }
                 )
                 self.assertTrue(r10["ok"])
+                self.assertTrue(r10["euxfel"]["averageRun"])
+                self.assertFalse(r10["euxfel"]["autoDark"]["enabled"])
                 self.assertFalse(r10["euxfel"]["cache"]["hit"])
                 r11 = session.handle(
                     {
@@ -2812,7 +2859,7 @@ class TestEuxfelWorker(unittest.TestCase):
                 self.assertTrue(opened_objs[11][0]._test_file.closed)
 
                 # 5) Brand-new session (restart) hits the rolling disk cache for run 10's
-                # metadata, frame index, dark & average with ZERO extra_data.open_run() calls
+                # metadata, frame index and average with ZERO extra_data.open_run() calls
                 # and ZERO HDF5 ndarray() reads!
                 session2 = ew.EuxfelSession()
                 session2._disk_cache = ew._RollingDiskCache(
@@ -2841,7 +2888,7 @@ class TestEuxfelWorker(unittest.TestCase):
                     self.assertEqual(
                         ndarray_reads.get(10, 0),
                         reads_r10_before,
-                        "expected dark & average arrays to be served from disk cache across restart",
+                        "expected average arrays to be served from disk cache across restart",
                     )
 
                     # Stepping to an uncached single frame transparently materializes the

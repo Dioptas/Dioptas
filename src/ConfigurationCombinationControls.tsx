@@ -266,6 +266,12 @@ export function ConfigurationCombinationControls({
     );
   };
 
+  const toggleLabel = (enabled: boolean) =>
+    !enabled
+      ? "Off"
+      : combination.ready || combination.excluded
+        ? "On"
+        : "Waiting";
   const autoMatchActive = Boolean(combination.autoMatch);
   const lastMatch = combination.lastMatch ?? null;
   const lastMatchError = combination.lastMatchError ?? null;
@@ -567,21 +573,25 @@ export function ConfigurationCombinationControls({
             aria-pressed={autoMatchActive}
             disabled={!ready || (!combination.ready && !autoMatchActive)}
             title={
-              autoMatchActive && lastMatchError
-                ? `Auto-match ON (${activeMethodInfo.label}) · waiting for match: ${lastMatchError}`
-                : autoMatchActive
-                  ? `Continuous auto-match ON (${activeMethodInfo.label}, ref: ${configLabel(matchReference)}${
-                      lastMatch?.residualPct != null
-                        ? ` · ${lastMatch.residualPct.toFixed(1)}% residual`
-                        : ""
-                    }) — click to turn off`
-                  : (combination.reason ??
-                    `Continuously auto-match detector factors on every reload using ${activeMethodInfo.label} (ref: ${configLabel(matchReference)})`)
+              autoMatchActive && !combination.ready && combination.reason
+                ? combination.reason
+                : autoMatchActive && lastMatchError
+                  ? `Auto-match ON (${activeMethodInfo.label}) · waiting for match: ${lastMatchError}`
+                  : autoMatchActive
+                    ? `Continuous auto-match ON (${activeMethodInfo.label}, ref: ${configLabel(matchReference)}${
+                        lastMatch?.residualPct != null
+                          ? ` · ${lastMatch.residualPct.toFixed(1)}% residual`
+                          : ""
+                      }) — click to turn off`
+                    : (combination.reason ??
+                      `Continuously auto-match detector factors on every reload using ${activeMethodInfo.label} (ref: ${configLabel(matchReference)})`)
             }
             onClick={toggleAutoMatch}
           >
             <span className="configuration-toggle-state" aria-hidden="true">
-              {autoMatchActive ? "On" : "Off"}
+              {autoMatchActive && combination.ready && lastMatchError
+                ? "Warning"
+                : toggleLabel(autoMatchActive)}
             </span>
             Auto match
           </Button>
@@ -619,7 +629,7 @@ export function ConfigurationCombinationControls({
                       className="configuration-toggle-state"
                       aria-hidden="true"
                     >
-                      {combination.patterns ? "On" : "Off"}
+                      {toggleLabel(combination.patterns)}
                     </span>
                     Combine patterns
                   </Button>
@@ -682,7 +692,7 @@ export function ConfigurationCombinationControls({
                     className="configuration-toggle-state"
                     aria-hidden="true"
                   >
-                    {combination.cakes ? "On" : "Off"}
+                    {toggleLabel(combination.cakes)}
                   </span>
                   Combined cake
                 </Button>
@@ -696,7 +706,7 @@ export function ConfigurationCombinationControls({
             className="configuration-reason"
             title={lastMatchError}
           >
-            Auto match failed
+            Auto match failed · previous factors
           </span>
         )}
         {combination.reason && (

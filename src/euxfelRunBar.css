@@ -754,7 +754,13 @@
 }
 
 .euxfel-live-summary {
-  display: inline-flex;
+  order: 1;
+  flex: 0 0 100%;
+  display: flex;
+  flex-wrap: wrap;
+  min-height: 32px;
+  border-top: 1px solid var(--border);
+  padding-top: 3px;
   align-items: center;
   gap: 10px;
   min-width: 0;
@@ -783,8 +789,7 @@
 
 /* Keep navigation and dark controls anchored when switching data sources. */
 .euxfel-run-bar.has-stream {
-  height: 42px;
-  flex-wrap: nowrap;
+  flex-wrap: wrap;
   white-space: nowrap;
 }
 .has-stream .euxfel-middle {
@@ -875,6 +880,14 @@
 }
 
 @media (max-width: 1200px) {
+  .has-stream .euxfel-detector-group,
+  .has-stream .euxfel-source {
+    flex-basis: 114px;
+  }
+  .has-stream .euxfel-detector-group .ui-select:not([multiple]):not([size]) {
+    padding-inline: 3px 17px;
+    background-position: right 2px center;
+  }
   .has-stream .euxfel-middle .euxfel-run-icon-btn {
     width: 22px;
     min-width: 22px;
@@ -893,4 +906,18 @@
   .has-stream .euxfel-frame-jump {
     padding-inline: 3px;
   }
+}
+
+.euxfel-live-summary .euxfel-dark-warning,
+.euxfel-live-summary .live-unpaired {
+  color: var(--ui-warning);
+}
+
+.euxfel-run-bar .euxfel-toggle-pill[aria-pressed="true"][data-warning="true"] {
+  --button-fill: var(--bar-pill-idle);
+  --button-edge: var(--ui-warning);
+  color: var(--ui-warning);
+}
+.euxfel-actions .euxfel-toggle-pill {
+  min-width: 4.5em;
 }

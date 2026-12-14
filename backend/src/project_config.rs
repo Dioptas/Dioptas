@@ -556,6 +556,10 @@ pub(super) fn load(
                 &s.control,
             )?;
         }
+        if let Some(meta) = doc["native_desktop"].get("run_dark") {
+            s.processing.run_dark = serde_json::from_value(meta.clone())
+                .map_err(|e| format!("Invalid run dark: {e}"))?;
+        }
         s.processing.scale = finite(&img["background_scaling"], "Background scale", -1e12, 1e12)?;
         s.processing.offset = finite(&img["background_offset"], "Background offset", -1e12, 1e12)?;
         if let Some(poisson) = doc["native_desktop"].get("background_poisson") {
@@ -1176,6 +1180,9 @@ pub(super) fn save(
     } else {
         Value::Null
     };
+    if let Some(meta) = &s.processing.run_dark {
+        doc["native_desktop"]["run_dark"] = json!(meta);
+    }
     doc["native_desktop"]["background_poisson"] = json!(s.processing.background_poisson);
     let mut transfer = json!({"enabled":processing["transfer"]["enabled"]});
     for source in ["original", "response"] {

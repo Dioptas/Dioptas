@@ -147,12 +147,12 @@
 }
 
 .live-stream-metrics {
-  display: flex;
-  align-items: center;
-  flex-wrap: wrap;
-  gap: 6px 10px;
+  display: contents;
   color: var(--muted);
   font-variant-numeric: tabular-nums;
+}
+
+.live-stream-metrics > span:last-child {
   margin-left: auto;
 }
 
@@ -198,4 +198,8 @@
   flex-wrap: wrap;
   gap: 6px;
   margin-left: auto;
+}
+
+.live-stream-metrics .live-unpaired {
+  color: var(--ui-warning);
 }

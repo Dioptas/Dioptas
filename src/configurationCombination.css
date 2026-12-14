@@ -312,7 +312,8 @@
 .configuration-toggle-state {
   display: inline-grid;
   place-items: center;
-  width: 2.5em;
+  min-width: 2.5em;
+  padding-inline: 4px;
   height: 20px;
   border-radius: 4px;
   border: 1px solid var(--bar-well-divider);

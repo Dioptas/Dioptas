@@ -1785,6 +1785,18 @@ fn merge_companion_warnings(meta: &mut Value, extra: &[String]) {
     obj.insert("companionWarnings".to_owned(), json!(merged));
 }
 
+// Forward only the metadata needed to identify the saved exposure and
+// apply a per-pulse dark. Never serialize the entire run browser into a frame.
+fn run_frame_meta(meta: &Value) -> Value {
+    json!({
+        "proposal": meta["proposal"], "run": meta["run"], "trainId": meta["trainId"],
+        "averageRun": meta["averageRun"], "averageShots": meta["averageShots"],
+        "averageTrains": meta["averageTrains"], "darkScale": meta["darkScale"],
+        "pulseMode": meta["pulseMode"], "darkFrames": meta["autoDark"]["usedFrames"],
+        "darkBasis": meta["autoDark"]["basis"]
+    })
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run_euxfel_step(
     euxfel_bridge: Arc<euxfel::EuxfelSessionBridge>,
@@ -1853,6 +1865,25 @@ async fn run_euxfel_step(
         obj.insert("activeConfig".to_owned(), json!(active_cfg));
     }
 
+    let copy_dark = worker_req["copyAutoDark"] == true;
+    if copy_dark
+        && (worker_req["op"] != "configure"
+            || worker_req["configIndex"] != json!(active_cfg)
+            || euxfel_bridge.meta_for(active_cfg).is_none_or(|meta| {
+                meta["autoDark"]["enabled"] != true
+                    || meta["averageRun"] == true
+                    || meta["autoDark"]["usedFrames"].as_u64().unwrap_or(0) == 0
+                    || meta["selectedSource"] != worker_req["source"]
+                    || meta["frame"] != worker_req["frame"]
+                    || meta["run"] != worker_req["run"]
+                    || meta["proposal"] != worker_req["proposal"]
+            }))
+    {
+        return (
+            metadata_packet(json!({"ok":false,"error":"The selected run or Auto dark changed."})),
+            None,
+        );
+    }
     let bridge_clone = euxfel_bridge.clone();
     let reply = match tokio::task::spawn_blocking(move || bridge_clone.call(worker_req)).await {
         Ok(Ok(val)) => val,
@@ -1880,6 +1911,35 @@ async fn run_euxfel_step(
             metadata_packet(json!({ "ok": true, "cancelled": true })),
             None,
         );
+    }
+
+    if copy_dark {
+        let Some(active) = euxfel_bridge.active() else {
+            return (
+                metadata_packet(json!({"ok":false,"error":"Select a run first."})),
+                None,
+            );
+        };
+        // Only the worker supplies the temporary path. Store the reference
+        // without replacing the displayed shot or re-integrating it.
+        let payload = json!({
+            "data_path": reply["darkReference"]["path"],
+            "dark_reference": reply["darkReference"]["label"],
+            "configuration_index": active_cfg,
+            "display_path": active.display_path,
+            "selected_source": active.selected_source,
+            "frame": active.frame,
+        });
+        let packet = session
+            .call(
+                "open_external_frame",
+                payload,
+                cached_buffers,
+                cached_products,
+            )
+            .await
+            .unwrap_or_else(|error| metadata_packet(json!({"ok":false,"error":error})));
+        return (packet, None);
     }
 
     let keep_active_image = reply["keepActiveImage"].as_bool() == Some(true);
@@ -1920,6 +1980,8 @@ async fn run_euxfel_step(
                 "sources": comp["sources"],
                 "selected_source": c_selected_source,
                 "file_info": comp["fileInfo"],
+                "run_frame": run_frame_meta(&comp["euxfel"]),
+                "auto_dark": comp["euxfel"]["autoDark"]["enabled"] == true,
                 "defer_integration": false,
                 "configuration_index": comp_idx,
                 "silent": true,
@@ -2064,6 +2126,8 @@ async fn run_euxfel_step(
         "sources": reply["sources"],
         "selected_source": selected_source,
         "file_info": reply["fileInfo"],
+        "run_frame": run_frame_meta(&reply["euxfel"]),
+        "auto_dark": reply["euxfel"]["autoDark"]["enabled"] == true,
     });
     if defer_integration {
         ext_payload["defer_integration"] = json!(true);

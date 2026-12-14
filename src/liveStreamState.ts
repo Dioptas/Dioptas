@@ -97,3 +97,31 @@ export function validateLiveStreamEndpoints(
   }
   return null;
 }
+
+// The processor decides whether the displayed frames form a linked shot.
+// A late detector must not invalidate an older complete pair still on screen.
+export function unpairedTrains(live: LiveStreamState) {
+  const playback = live.playbackView;
+  if (!playback || playback.index || !playback.waitingFor.length) return;
+  const keys = Object.values(live.configSources);
+  if (keys.length !== 2 || keys[0] === keys[1]) return;
+  const [a, b] = keys.map((key) => live.sourceViews?.[key]);
+  if (
+    a?.trainId == null ||
+    b?.trainId == null ||
+    a.evicted ||
+    b.evicted ||
+    a.trainId === b.trainId
+  )
+    return;
+  return [a.trainId, b.trainId];
+}
+
+export function receiptAge(receivedMs: number) {
+  const seconds = Math.max(0, Math.floor((Date.now() - receivedMs) / 1000));
+  return seconds < 60
+    ? seconds + "s"
+    : seconds < 3600
+      ? Math.floor(seconds / 60) + "m"
+      : Math.floor(seconds / 3600) + "h";
+}

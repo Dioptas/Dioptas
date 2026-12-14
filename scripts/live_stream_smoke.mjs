@@ -558,7 +558,7 @@ try {
             .locator(".live-stream-metrics span")
             .last()
             .textContent()) ?? "";
-        const m = text.match(/^(\d+)\/50/);
+        const m = text.match(/^Buffer (\d+)\/50/);
         return m ? Number(m[1]) : 0;
       };
       const readTrainId = async () => {
@@ -575,7 +575,7 @@ try {
           document.querySelector(
             '[aria-label="Live ZeroMQ stream status"] .live-stream-metrics span:last-child',
           )?.textContent ?? "";
-        const m = text.match(/^(\d+)\/50/);
+        const m = text.match(/^Buffer (\d+)\/50/);
         return Boolean(m && Number(m[1]) >= 3);
       });
       const pauseBtn = strip.getByRole("button", { name: "Pause" });
@@ -642,7 +642,7 @@ try {
               document.querySelector(
                 '[aria-label="Live ZeroMQ stream status"] .live-stream-metrics span:first-child',
               )?.textContent ?? "";
-            const mc = countText.match(/^(\d+)\/50/);
+            const mc = countText.match(/^Buffer (\d+)\/50/);
             const mt = trainText.match(/Train (\d+)/);
             return Boolean(
               (mc && Number(mc[1]) > minCount) ||
@@ -827,12 +827,35 @@ try {
         assert.equal(changed.liveStream.playbackLinked, false);
         assert.equal(changed.isLiveImage, false);
         assert.equal(changed.imagePath, held.imagePath);
+        await strip.getByText(/^Latest train /).waitFor();
+        await strip.getByText(/^Received /).waitFor();
+        await strip.getByRole("button", { name: "Stop" }).click();
+        await strip.getByRole("button", { name: "View buffered" }).click();
+        await strip.getByText(/^Train [0-9]+$/).waitFor();
+        const offline = (await native.invoke("state", {})).state;
+        assert.equal(offline.liveStream.connected, false);
+        assert.equal(offline.isLiveImage, true);
+        await native.invoke("open_project", { path });
+        await page.reload();
+        await button("Integration").click();
+        await tab("Image").click();
+        await saved.getByRole("button", { name: "Buffer only" }).click();
+        await strip.getByText("Saved image").waitFor();
         await strip.getByRole("button", { name: "Live", exact: true }).click();
         await strip.getByText(/^Train [0-9]+$/).waitFor();
         assert.equal(
           (await native.invoke("state", {})).state.isLiveImage,
           true,
         );
+        await link.click();
+        await strip.getByRole("button", { name: "Both live" }).click();
+        await page.waitForFunction(async () => {
+          const { state } = await window.__liveInvoke("state", {});
+          return (
+            state.liveStream.playbackView?.index > 0 &&
+            state.combination.configurations.every((c) => c.liveTrainId != null)
+          );
+        });
         await strip.getByRole("button", { name: "Stop" }).click();
       } finally {
         await rm(projectDir, { recursive: true, force: true });

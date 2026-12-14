@@ -1,3 +1,11 @@
+import {
+  appliedDark,
+  BothLive,
+  BufferedShot,
+  UnpairedShot,
+  PairedDetector,
+  ReceiptAge,
+} from "./LiveShotStatus";
 import { LivePlaybackLink } from "./LivePlaybackLink";
 import { forwardAction } from "./commandDispatch";
 import type { CommandInvocation, CheckedInvocation } from "./commandContracts";
@@ -11,6 +19,7 @@ import { IntegrationFileNavigator } from "./IntegrationFileNavigator";
 import { IntegrationFrameNavigator } from "./IntegrationFrameNavigator";
 import { LiveStreamDialog } from "./LiveStreamDialog";
 import {
+  unpairedTrains,
   isLiveStreamPath,
   liveStreamStatusLabel,
   streamForConfiguration,
@@ -57,6 +66,7 @@ export function IntegrationImageControls({
   const [sourceNotice, setSourceNotice] = useState<string | null>(null);
   const isLiveImage = state.isLiveImage ?? isLiveStreamPath(path);
   const live = state.liveStream;
+  const unpaired = live && isLiveImage ? unpairedTrains(live) : undefined;
   const liveActive = Boolean(live?.active || (live?.bufferCount ?? 0) > 0);
   const hasPreset = !liveActive && live?.presetSources != null;
   const waitingForPreset = live?.awaitingSources && live.checkingPreset;
@@ -95,11 +105,14 @@ export function IntegrationImageControls({
   const liveBufferIndex = playback?.index ?? live?.bufferIndex ?? 0;
   const effectiveFrame = isLiveImage ? liveBufferIndex : source.frame;
   const effectiveFrames = isLiveImage ? liveBufferCount : source.frames;
-  const background = !isLiveImage && live?.connected && live.paused;
+  const background =
+    !isLiveImage && configOwnsStream && (!live?.connected || live.paused);
   const liveStatusLabel =
-    background && live.status === "live"
+    background && live?.status === "live"
       ? "Buffering"
-      : liveStreamStatusLabel(background ? { ...live, paused: false } : live);
+      : liveStreamStatusLabel(
+          background && live ? { ...live, paused: false } : live,
+        );
   const id = useId();
   const statusId = `${id}-status`;
   const previous = useRef({
@@ -228,7 +241,7 @@ export function IntegrationImageControls({
               >
                 {live?.connected && (
                   <span
-                    className={`live-stream-dot live-stream-dot-${live.paused && !background ? "paused" : live.status}`}
+                    className={`live-stream-dot live-stream-dot-${unpaired || (live.paused && !background) ? "paused" : live.status}`}
                     aria-hidden="true"
                   />
                 )}
@@ -365,7 +378,7 @@ export function IntegrationImageControls({
                   : liveStatusLabel}
             </span>
             <span className="live-stream-metrics">
-              {!live.awaitingSources && (
+              {!live.awaitingSources && !unpaired && (
                 <span>
                   {!configOwnsStream
                     ? "No source assigned"
@@ -386,18 +399,44 @@ export function IntegrationImageControls({
                                 : "Waiting…"}
                 </span>
               )}
-              {!live.paused &&
+              {background && <BufferedShot view={displayed} />}
+              {isLiveImage && !!displayed?.receivedMs && (
+                <ReceiptAge receivedMs={displayed.receivedMs} />
+              )}
+              {isLiveImage &&
+                selectedCamera &&
+                (/VAREX/i.test(selectedCamera) ||
+                  live.appliedDarks?.[state.configurationIndex] !== "off") && (
+                  <span>
+                    {appliedDark(
+                      live,
+                      state.configurationIndex,
+                      Boolean(
+                        source.imageBackground.enabled &&
+                        source.imageBackground.filename,
+                      ),
+                    )}
+                  </span>
+                )}
+              {isLiveImage && configOwnsStream && (
+                <PairedDetector live={live} index={state.configurationIndex} />
+              )}
+              <UnpairedShot ids={unpaired} />
+              {!unpaired &&
+                !live.paused &&
                 Boolean(live.playbackView?.waitingFor.length) && (
                   <span title={live.playbackView?.waitingFor.join(", ")}>
-                    Waiting for matching shot
+                    {live.playbackView?.index
+                      ? "Waiting for next pair"
+                      : "Waiting for matching shot"}
                   </span>
                 )}
               {live.connected && !live.paused && live.rateHz >= 0.05 && (
                 <span>{live.rateHz.toFixed(1)} Hz</span>
               )}
               <span>
-                {live.bufferCount}/{live.maxFrames} · {live.bufferMb.toFixed(1)}{" "}
-                MB
+                Buffer {live.bufferCount}/{live.maxFrames} ·{" "}
+                {live.bufferMb.toFixed(1)} MB
               </span>
             </span>
           </div>
@@ -419,7 +458,7 @@ export function IntegrationImageControls({
                     aria-pressed={activeDark.enabled}
                     title={
                       activeDark.enabled
-                        ? `Subtracting live dark (${activeDark.label}) — click to disable`
+                        ? `Live dark enabled (${activeDark.label}) — click to disable`
                         : `Enable loaded live dark (${activeDark.label})`
                     }
                     onClick={() =>
@@ -430,7 +469,7 @@ export function IntegrationImageControls({
                       })
                     }
                   >
-                    {activeDark.label ? `Dark ${activeDark.label}` : "Dark"}
+                    Live dark
                   </Button>
                 ) : null;
               })()}
@@ -455,24 +494,41 @@ export function IntegrationImageControls({
                 Choose sources
               </Button>
             )}
-            {live.connected && configOwnsStream && (
-              <Button
-                type="button"
-                title={
-                  live.paused
-                    ? "Show the latest buffered train and follow new arrivals"
-                    : "Freeze this image while new trains continue buffering"
+            {configOwnsStream && (
+              <BothLive
+                live={live}
+                onResume={() =>
+                  send("live_stream_control", { operation: "resume" })
                 }
-                onClick={() =>
-                  send("live_stream_control", {
-                    operation: live.paused ? "resume" : "pause",
-                    configuration_index: state.configurationIndex,
-                  })
-                }
-              >
-                {background ? "Live" : live.paused ? "Play" : "Pause"}
-              </Button>
+              />
             )}
+            {configOwnsStream &&
+              (live.connected || (background && !!displayed?.count)) && (
+                <Button
+                  type="button"
+                  title={
+                    !live.connected
+                      ? "Show the latest buffered frame without reconnecting"
+                      : live.paused
+                        ? "Show the latest buffered train and follow new arrivals"
+                        : "Freeze this image while new trains continue buffering"
+                  }
+                  onClick={() =>
+                    send("live_stream_control", {
+                      operation: background || live.paused ? "resume" : "pause",
+                      configuration_index: state.configurationIndex,
+                    })
+                  }
+                >
+                  {!live.connected
+                    ? "View buffered"
+                    : background
+                      ? "Live"
+                      : live.paused
+                        ? "Play"
+                        : "Pause"}
+                </Button>
+              )}
             {configOwnsStream && isLiveImage && (
               <LivePlaybackLink
                 live={live}

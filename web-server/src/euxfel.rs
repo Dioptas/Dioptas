@@ -1352,6 +1352,15 @@ fn normalize_restored_meta(meta: &mut Value) {
             }),
         );
     }
+    // Older projects allowed both modes. Keep the saved average and the
+    // requested frame count, matching the worker's restore policy.
+    if obj.get("averageRun") == Some(&Value::Bool(true))
+        && let Some(dark) = obj.get_mut("autoDark").and_then(Value::as_object_mut)
+    {
+        dark.insert("enabled".into(), json!(false));
+        dark.insert("usedFrames".into(), json!(0));
+        dark.insert("basis".into(), json!("none"));
+    }
     if !obj.get("autoDark").is_some_and(Value::is_object) {
         obj.insert(
             "autoDark".into(),
@@ -2175,7 +2184,10 @@ mod tests {
             None,
         );
         assert!(restored.restore_recovery_snapshot(&snap));
-        assert!(restored.meta_for(1).is_some());
+        let meta = restored.meta_for(1).unwrap();
+        assert_eq!(meta["averageRun"], true);
+        assert_eq!(meta["autoDark"]["enabled"], false);
+        assert_eq!(meta["autoDark"]["frames"], 6);
     }
 
     #[test]

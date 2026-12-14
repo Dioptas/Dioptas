@@ -648,12 +648,13 @@ try {
                 ? wavelength / (2 * Math.sin((theta * Math.PI) / 360))
                 : theta;
           assert.ok(Math.abs(inspected.linked.radial - radial) < 1e-9);
-          assert.ok(
-            Math.abs(
-              Number(await canvas.getAttribute("data-linked-position")) -
-                payload.x,
-            ) < 1e-9,
-          );
+          // The native inspection can finish before React paints the linked marker.
+          await page.waitForFunction((expected) => {
+            const x = document
+              .querySelector('[data-testid="cake-canvas"]')
+              ?.getAttribute("data-linked-position");
+            return x != null && Math.abs(Number(x) - expected) < 1e-9;
+          }, payload.x);
           assert.equal(await page.getByRole("dialog").count(), 0);
         }
       }
@@ -789,6 +790,41 @@ try {
         state.state.configurationLabels,
       );
       assert.equal(afterHiding.state.configurationIndex, 1);
+
+      // Real processor, calibration and UI. Incompatible saved exposures
+      // temporarily suspend all three operations without clearing user choices.
+      const saved = (configuration_index, trainId, averageRun = false) =>
+        invoke("open_external_frame", {
+          data_path: path.join(root, "tests/data/CeO2_Pilatus1M.tif"),
+          display_path: "p011658 / r0508",
+          configuration_index,
+          selected_source: configuration_index ? "VAREX" : "JUNGFRAU",
+          run_frame: { proposal: 11658, run: 508, trainId, averageRun },
+        });
+      await saved(0, 2008);
+      await saved(1, 2010);
+      await invoke("combination_settings", {
+        patterns: true,
+        cakes: true,
+        auto_match: true,
+      });
+      for (const [train, average, reason] of [
+        [2050, false, /Different saved trains/],
+        [2008, true, /Different averaging modes/],
+      ]) {
+        const blocked = await saved(1, train, average);
+        assert.equal(blocked.state.combination.ready, false);
+        await page.reload();
+        await group.getByText(reason).waitFor();
+        for (const control of [combinePatterns, combineImages, autoMatch]) {
+          await control.getByText("Waiting", { exact: true }).waitFor();
+          assert.equal(await control.getAttribute("aria-pressed"), "true");
+        }
+      }
+      await saved(1, 2006);
+      await page.reload();
+      for (const control of [combinePatterns, combineImages, autoMatch])
+        await toggleState(control, true);
       assert.deepEqual(errors, []);
       receipts.push({
         browser: name,
