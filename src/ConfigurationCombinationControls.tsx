@@ -326,10 +326,7 @@ export function ConfigurationCombinationControls({
         </label>
       )}
       <>
-        {(combination.configurations.length >= 3 ||
-          combination.configurations.some(
-            (c) => c.combineGroup !== undefined && c.combineGroup !== 1,
-          )) && (
+        {combination.configurations.length >= 2 && (
           <label
             className="configuration-group"
             title="Choose which Combine group this configuration belongs to (Off = keep standalone)"
@@ -709,15 +706,36 @@ export function ConfigurationCombinationControls({
             Auto match failed · previous factors
           </span>
         )}
-        {combination.reason && (
-          <span
-            className="configuration-reason"
-            role="status"
-            title={combination.reason}
+        {combination.fixedReferenceAvailable && (
+          <Button
+            disabled={!ready}
+            aria-pressed={Boolean(combination.fixedReference)}
+            title="Allow combining and matching live shots with the current file frames in this group. Changing files or sources resets this choice."
+            onClick={() =>
+              update({ fixed_reference: !combination.fixedReference })
+            }
           >
-            {combination.excluded ? "Standalone detector" : combination.reason}
-          </span>
+            {combination.fixedReference
+              ? "Fixed reference"
+              : "Allow fixed reference"}
+            {combination.fixedReference && (
+              <span className="configuration-toggle-state">On</span>
+            )}
+          </Button>
         )}
+        {combination.reason &&
+          (!combination.fixedReferenceAvailable ||
+            combination.fixedReference) && (
+            <span
+              className="configuration-reason"
+              role="status"
+              title={combination.reason}
+            >
+              {combination.excluded
+                ? "Standalone detector"
+                : combination.reason}
+            </span>
+          )}
       </>
     </div>
   );

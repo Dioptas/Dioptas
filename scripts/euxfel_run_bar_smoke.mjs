@@ -92,6 +92,10 @@ try {
         };
         const t = window.transport;
         window.actions = [];
+        window.errors = [];
+        t.registerEuxfelErrorReporter((message) => {
+          if (message) window.errors.push(message);
+        });
         window.run = run;
         window.show = (live, overrides = {}, source = {}, cfg = 1) => {
           const receivedMs = Date.now() - 10000;
@@ -250,6 +254,44 @@ try {
           await page
             .locator(".app")
             .evaluate((e, s) => (e.dataset.textSize = s), size);
+          const trainVisible = () =>
+            bar.locator(".euxfel-telemetry-val").evaluate((e) => {
+              const rect = e.getBoundingClientRect();
+              const parent = e
+                .closest(".euxfel-run-bar")
+                .getBoundingClientRect();
+              return (
+                rect.left >= parent.left &&
+                rect.right <= parent.right &&
+                e.parentElement.scrollWidth <=
+                  e.parentElement.clientWidth + 1 &&
+                !e.closest(".euxfel-middle")
+              );
+            });
+          await page.evaluate(() =>
+            window.show(false, { active: false, bufferCount: 0 }),
+          );
+          await bar.locator(".euxfel-switch").waitFor({ state: "hidden" });
+          assert.ok(await trainVisible(), "Runs-only train ID must fit");
+          assert.ok(
+            await bar.evaluate(
+              (e) =>
+                Math.abs(
+                  e.querySelector(".euxfel-actions").getBoundingClientRect()
+                    .top -
+                    e
+                      .querySelector(".euxfel-detector-group")
+                      .getBoundingClientRect().top,
+                ) < 3,
+            ),
+            "Runs-only Dark and settings must stay on the detector row",
+          );
+          await page.evaluate(() => window.show(false));
+          await bar.getByText("Saved train").waitFor();
+          assert.ok(
+            await trainVisible(),
+            "Saved train must remain visible beside live telemetry",
+          );
           const runs = await layout();
           await checkSwitch();
           const visible = await button("Average").evaluate(
@@ -397,7 +439,7 @@ try {
           playbackView: { count: 2, index: 2, waitingFor: ["JF"] },
         }),
       );
-      await bar.getByText("Next shot · waiting for JF").waitFor();
+      await bar.getByText("Next shot · waiting for Jungfrau").waitFor();
       await bar.getByText("Paired · Jungfrau 123456780").waitFor();
       await bar.getByText("2/2", { exact: true }).waitFor();
       await button("Live settings").click();
@@ -443,6 +485,30 @@ try {
       assert.equal((await last()).operation, "pause");
       assert.equal((await last()).configuration_index, 1);
       await button("Cancel").waitFor({ state: "hidden" });
+      // A stream-only Varex setup has no proposal for a run dark.
+      const prior = await last();
+      await page.evaluate(() => window.show(true, { configDarks: {} }, {}, 2));
+      await bar.getByText("Dark off", { exact: true }).waitFor();
+      await button("Dark").click();
+      const capture = page.getByRole("dialog", { name: "Live settings" });
+      await capture.waitFor();
+      assert.ok(
+        await capture
+          .getByRole("button", { name: "Use selected run" })
+          .isDisabled(),
+      );
+      assert.ok(
+        await capture
+          .getByRole("button", { name: "Use latest run" })
+          .isDisabled(),
+      );
+      assert.ok(
+        await capture
+          .getByRole("button", { name: "Capture from buffer" })
+          .isEnabled(),
+      );
+      assert.deepEqual(await last(), prior);
+      await page.keyboard.press("Escape");
       await page.evaluate(() =>
         window.show(true, { connected: false, status: "buffered" }, {}, 2),
       );
@@ -504,6 +570,11 @@ try {
       assert.equal((await last()).latest, false);
       await button("Retry").waitFor();
       await button("Disable dark").waitFor();
+      assert.deepEqual(await page.evaluate(() => window.errors), []);
+      assert.equal(
+        await bar.getByRole("alert").getAttribute("title"),
+        "No pre-shot frames",
+      );
       assert.match(await bar.innerText(), /Dark load failed · r0509/);
       const visibleSummary = () =>
         bar.locator(".euxfel-live-summary").evaluate((e) => {

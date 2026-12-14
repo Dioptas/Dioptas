@@ -287,3 +287,26 @@ test("unexpected processor crashes show a clear title while preserving the diagn
   assert.match(failure.report, /Processor connection is closed/);
   dismissFailure();
 });
+
+test("live run-dark failures reach inline Retry while transport and toggle errors still open dialogs", async () => {
+  globalThis.window = new EventTarget();
+  dismissFailure();
+  resetServerConnectionNotice();
+  const fail = (error, operation = "load_latest") =>
+    withErrorReporting(async () => ({ ok: false, error }))("euxfel_live_dark", {
+      operation,
+    });
+  const reply = await fail("No pre-shot frames");
+  assert.equal(reply.error, "No pre-shot frames");
+  assert.equal(currentFailure(), null);
+  await fail("Processor connection is closed");
+  assert.equal(currentFailure().kind, "processor-stopped");
+  dismissFailure();
+  await fail("WebSocket connection interrupted");
+  assert.equal(currentFailure().kind, "server-connection");
+  dismissFailure();
+  await fail("Invalid configuration", "toggle");
+  assert.equal(currentFailure().details, "Invalid configuration");
+  dismissFailure();
+  resetServerConnectionNotice();
+});

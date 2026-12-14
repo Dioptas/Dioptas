@@ -208,6 +208,29 @@ async function startMockZmtpRepServer(varexOffset = 0, shots = null) {
   };
 }
 
+async function writeTestImage(data_path) {
+  const header = Buffer.from(
+    "{'descr': '<f4', 'fortran_order': False, 'shape': (8, 8), }".padEnd(117) +
+      "\n",
+  );
+  const prefix = Buffer.from([
+    0x93,
+    0x4e,
+    0x55,
+    0x4d,
+    0x50,
+    0x59,
+    1,
+    0,
+    header.length,
+    0,
+  ]);
+  await writeFile(
+    data_path,
+    Buffer.concat([prefix, header, makeFloat32Plane(42)]),
+  );
+}
+
 // The sender emits exactly once, after a disk frame has been committed.
 // No subsequent packet can trigger a catch-up display.
 async function checkSingleShot() {
@@ -221,27 +244,7 @@ async function checkSingleShot() {
   ]);
   try {
     const data_path = join(dir, "run.npy");
-    const header = Buffer.from(
-      "{'descr': '<f4', 'fortran_order': False, 'shape': (8, 8), }".padEnd(
-        117,
-      ) + "\n",
-    );
-    const prefix = Buffer.from([
-      0x93,
-      0x4e,
-      0x55,
-      0x4d,
-      0x50,
-      0x59,
-      1,
-      0,
-      header.length,
-      0,
-    ]);
-    await writeFile(
-      data_path,
-      Buffer.concat([prefix, header, makeFloat32Plane(42)]),
-    );
+    await writeTestImage(data_path);
     const source = "DET/A:xtdf::image.data";
     const connected = await native.invoke("live_stream_connect", {
       endpoint: mock.endpoint,
@@ -705,6 +708,7 @@ try {
 
       // Exercise two real configuration bindings with a mixed-ID Karabo packet.
       const shifted = await startMockZmtpRepServer(2);
+      const independent = await startMockZmtpRepServer(2);
       const projectDir = await mkdtemp(
         join(tmpdir(), "dioptas-stream-project-"),
       );
@@ -857,9 +861,88 @@ try {
           );
         });
         await strip.getByRole("button", { name: "Stop" }).click();
+        await strip.getByRole("button", { name: "Clear" }).click();
+        await strip.waitFor({ state: "hidden" });
+
+        // A file and an independently mapped stream can coexist. Only explicit
+        // consent enables combined products for this particular file frame.
+        const file = join(projectDir, "reference.npy");
+        await writeTestImage(file);
+        const calibration = join(projectDir, "reference.poni");
+        await writeFile(
+          calibration,
+          [
+            "poni_version: 2.1",
+            "Detector: Detector",
+            'Detector_config: {"pixel1":0.0001,"pixel2":0.0001,"max_shape":[8,8],"orientation":3}',
+            "Distance: 0.1",
+            "Poni1: 0.0004",
+            "Poni2: 0.0004",
+            "Rot1: 0",
+            "Rot2: 0",
+            "Rot3: 0",
+            "Wavelength: 3e-11",
+            "",
+          ].join("\n"),
+        );
+        for (const index of [1, 0]) {
+          for (const [action, args] of [
+            ["configuration", { operation: "select", index }],
+            ["open_image", { path: file }],
+            ["open_calibration", { path: calibration }],
+          ]) {
+            const result = await native.invoke(action, args);
+            assert.ok(result.ok, result.error);
+          }
+        }
+        await page.evaluate(() =>
+          localStorage.setItem("dioptas-layout:configuration-controls", "true"),
+        );
+        await page.reload();
+        await button("Integration").click();
+        await tab("Image").click();
+        const group = page.getByRole("combobox", { name: "Combine group" });
+        await group.waitFor();
+        assert.equal(await group.inputValue(), "1");
+        await streamTrigger.click();
+        await endpointInput.fill(independent.endpoint);
+        await dialog
+          .getByRole("button", { name: "Connect", exact: true })
+          .click();
+        await mapping.nth(1).waitFor();
+        await mapping.first().selectOption("");
+        await mapping.nth(1).selectOption("VAREX/B:xtdf::image.data");
+        await applySources.click();
+        await dialog.waitFor({ state: "hidden" });
+        await strip.getByText(/Varex · Live in background/).waitFor();
+        assert.equal(await strip.getByRole("button").count(), 0);
+        const allow = button("Allow fixed reference");
+        await allow.waitFor();
+        const mixed = (await native.invoke("state", {})).state;
+        assert.equal(mixed.imagePath, file);
+        assert.equal(mixed.combination.ready, false);
+        assert.ok(mixed.combination.configurations[1].liveTrainId);
+        await allow.click();
+        await page
+          .locator(".configuration-combination button[aria-pressed=true]")
+          .filter({ hasText: "Fixed reference" })
+          .waitFor();
+        assert.equal(
+          (await native.invoke("state", {})).state.combination.ready,
+          true,
+        );
+        await group.selectOption("");
+        await page.getByText("Standalone detector", { exact: true }).waitFor();
+        await group.selectOption("1");
+        await allow.waitFor();
+        assert.equal(
+          (await native.invoke("state", {})).state.combination.ready,
+          false,
+        );
       } finally {
         await rm(projectDir, { recursive: true, force: true });
         await shifted.close();
+        await independent.close();
       }
 
       assert.deepEqual(errors, [], `${name}: uncaught page errors: ${errors}`);

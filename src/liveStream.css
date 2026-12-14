@@ -111,6 +111,11 @@
   min-width: 0;
 }
 
+.live-stream-strip > .live-stream-badge {
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
 .live-stream-badge {
   display: inline-flex;
   align-items: center;

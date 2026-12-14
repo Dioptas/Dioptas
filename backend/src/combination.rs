@@ -70,8 +70,29 @@ impl MatchSummary {
 
 pub(super) const DEFAULT_OUTER_EDGE_TRIM: f64 = 0.05;
 
+// Session-only consent covers these exact file frames and live channels.
+// Weak references distinguish even a reload of the same path without retaining pixels.
+#[derive(Clone, Default)]
+struct FixedReference {
+    files: Vec<(usize, std::sync::Weak<Vec<f64>>)>,
+    sources: Vec<(usize, String)>,
+}
+
+impl PartialEq for FixedReference {
+    fn eq(&self, other: &Self) -> bool {
+        self.sources == other.sources
+            && self.files.len() == other.files.len()
+            && self
+                .files
+                .iter()
+                .zip(&other.files)
+                .all(|((i, a), (j, b))| i == j && a.ptr_eq(b))
+    }
+}
+
 #[derive(Clone)]
 pub(super) struct State {
+    fixed_reference: Option<FixedReference>,
     pub patterns: bool,
     pub cakes: bool,
     pub outer_edge_trim: f64,
@@ -95,6 +116,7 @@ pub(super) struct State {
 impl Default for State {
     fn default() -> Self {
         Self {
+            fixed_reference: None,
             patterns: false,
             cakes: false,
             outer_edge_trim: DEFAULT_OUTER_EDGE_TRIM,
@@ -1512,7 +1534,10 @@ impl Session {
             let live_source = image.options["dataset"]
                 .as_str()
                 .filter(|_| image.options["live_stream"] == true);
-            if !self.live_stream.source_matches_config(idx, live_source) {
+            if (live_source.is_none()
+                && (image.options["live_stream"] == true || self.live_stream.owns_config(idx)))
+                || !self.live_stream.source_matches_config(idx, live_source)
+            {
                 return false;
             }
             let Some(seq) = image.options["live_seq"].as_u64() else {
@@ -1533,6 +1558,37 @@ impl Session {
         true
     }
 
+    fn fixed_reference_candidate(&self, indices: &[usize]) -> Option<FixedReference> {
+        if !indices.iter().any(|&i| self.config_displays_live(i))
+            || indices.iter().all(|&i| self.config_displays_live(i))
+        {
+            return None;
+        }
+        let mut candidate = FixedReference::default();
+        for &idx in indices {
+            let (image, _) = self.detector_view(idx)?;
+            if image.options["run_frame"].is_object() {
+                return None;
+            }
+            if image.options["live_stream"] == true {
+                candidate
+                    .sources
+                    .push((idx, image.options["dataset"].as_str()?.to_owned()));
+            } else if self.live_stream.owns_config(idx) {
+                return None;
+            } else {
+                candidate
+                    .files
+                    .push((idx, Arc::downgrade(&image.source_values)));
+            }
+        }
+        Some(candidate)
+    }
+
+    pub(super) fn reset_fixed_reference(&mut self) {
+        self.combination.fixed_reference = None;
+    }
+
     pub(super) fn combination_ready(&self) -> bool {
         let active_indices = self.active_combination_indices();
         if self.project.configurations.len() < 2 || active_indices.len() < 2 {
@@ -1540,6 +1596,10 @@ impl Session {
         }
         self.saved_run_conflict(&active_indices).is_none()
             && self.live_trains_aligned(&active_indices)
+            && self
+                .fixed_reference_candidate(&active_indices)
+                .as_ref()
+                .is_none_or(|key| self.combination.fixed_reference.as_ref() == Some(key))
             && active_indices.iter().all(|&idx| {
                 if idx == self.project.selected {
                     self.image.is_some() && self.settings.calibrated
@@ -1658,6 +1718,8 @@ impl Session {
             })
             .map(|&idx| (idx + 1).to_string())
             .collect();
+        let candidate = self.fixed_reference_candidate(&active_indices);
+        let allowed = candidate.is_some() && self.combination.fixed_reference == candidate;
         let reason = if count < 2 {
             Some("Add another detector configuration to combine results.".to_string())
         } else if active_group.is_none() {
@@ -1676,9 +1738,9 @@ impl Session {
                 missing.join(", ")
             ))
         } else if active_indices.iter().any(|&i| self.config_displays_live(i))
-            && active_indices.iter().any(|&i| {
-                !self.config_displays_live(i) && !self.live_stream.source_matches_config(i, None)
-            })
+            && active_indices
+                .iter()
+                .any(|&i| !self.config_displays_live(i) && self.live_stream.owns_config(i))
         {
             Some("Choose Runs or Live for both mapped detectors to combine them.".to_owned())
         } else if let Some(reason) = self.saved_run_conflict(&active_indices) {
@@ -1688,6 +1750,13 @@ impl Session {
         } else {
             None
         };
+        let offer_reference = candidate.is_some() && reason.is_none();
+        let reason = reason.or_else(|| {
+            (offer_reference && !allowed).then(|| {
+                "Live and file frames are independent. Allow a fixed reference to combine them."
+                    .to_owned()
+            })
+        });
         let any_image_background = active_indices.iter().any(|&idx| {
             let (img, _, proc) = cfg_view(idx);
             img.as_ref().is_some_and(|im| proc.uses_background(im))
@@ -1698,6 +1767,8 @@ impl Session {
             active_indices.first().copied().unwrap_or(0)
         };
         json!({"patterns":self.combination.patterns,"cakes":self.combination.cakes,
+            "fixedReferenceAvailable":offer_reference || allowed,
+            "fixedReference":allowed,
             "outerEdgeTrim":self.combination.outer_edge_trim,
             "autoMatch":self.combination.auto_match,
             "matchMethod":self.combination.match_method.as_str(),
@@ -1954,8 +2025,29 @@ impl Session {
                         "auto_match",
                         "combine_group",
                         "combine_group_index",
+                        "fixed_reference",
                     ],
                 )?;
+                if let Some(value) = args.get("fixed_reference") {
+                    if args.as_object().is_none_or(|args| args.len() != 1) {
+                        return Err(
+                            "Set fixed reference separately from other combination settings."
+                                .into(),
+                        );
+                    }
+                    let enable = boolean(value, "Fixed reference")?;
+                    self.combination.fixed_reference = if enable {
+                        let indices = self.active_combination_indices();
+                        let candidate = self.fixed_reference_candidate(&indices);
+                        Some(candidate.ok_or(
+                            "Select a group with live data and an independent file first.",
+                        )?)
+                    } else {
+                        None
+                    };
+                    self.revision += 1;
+                    return Ok(Some(self.snapshot(true)));
+                }
                 let next_factor = match args.get("factor") {
                     Some(value) => Some(finite(value, "Detector factor", -1e12, 1e12)?),
                     None => None,
@@ -2080,6 +2172,7 @@ impl Session {
                     return Err(reason);
                 }
                 if changing_group {
+                    self.reset_fixed_reference();
                     self.combination.pattern = None;
                     self.combination.cake = None;
                     self.combination.cake_values = None;
@@ -2237,6 +2330,11 @@ impl Session {
                 | "save_distortion"
         ) || (action == "mask_file" && args["save"] == true);
         let current_indices = self.active_combination_indices();
+        if self.combination.fixed_reference.is_some()
+            && self.combination.fixed_reference != self.fixed_reference_candidate(&current_indices)
+        {
+            self.reset_fixed_reference();
+        }
         if !skip_combination_update && self.combination.active_indices != current_indices {
             self.combination.pattern = None;
             self.combination.cake = None;

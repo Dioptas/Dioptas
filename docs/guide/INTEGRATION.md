@@ -127,13 +127,23 @@ check the IDs before interpreting a combined pattern.
 updates the scale factors once. **Auto match** repeats the calculation as
 new data arrive. You can inspect the individual scaled curves before
 enabling **Combine patterns**. The orange **On** indicator marks enabled
-controls. An outlined amber **On** means the setting is enabled but unavailable
-for the current detector or shot. Check the message beside the controls.
+controls. Amber **Waiting** means the setting is enabled but unavailable
+for the current detector or shot. **Warning** means Auto match failed and
+the previous scale factors remain in use.
 
 You can combine two saved runs while the receiver buffers incoming shots.
 Check that you have selected the intended run and frame for each detector.
 If one mapped detector shows a run and the other shows Live, switch both to
 Runs or both to Live before combining or matching.
+
+To work with a file alongside a live detector, leave the file configuration
+unassigned in **Stream…**. Its Image panel shows which detector is streaming
+in the background. Set **Group** to **Off** to keep it standalone. If both
+configurations share a group, Dioptas suspends combination and matching until
+you choose **Allow fixed reference**. This lets each new live shot use the
+same file frame. Check the file and scale factors first, since enabled controls
+resume immediately. Changing the file, stream assignment or group clears this
+choice. A project does not store this permission.
 
 ### Reopening a project
 
@@ -199,7 +209,8 @@ buffer. The number beside **Live** counts newer buffered frames for the
 selected detector. **Live** shows the newest available frame immediately,
 even if it arrived several seconds ago. Until the first shot arrives, the
 saved image stays visible. Choose **Cancel** to keep viewing the run.
-Hover over **Live** to check the latest buffered train and its receipt age.
+In Runs, compare **Saved train** with **Latest train** to see which exposure
+is displayed and which arrived most recently.
 Each configuration can stay on a saved run while another follows live shots.
 
 Mapped live detectors start with **Link detector playback** enabled. **Pause**
@@ -219,8 +230,11 @@ browser if there is no remembered run. Run and live dark subtraction have
 separate settings. Live settings show the endpoints and buffer usage.
 
 For Varex, Live requests the dark from the selected run in that configuration.
-If no run is remembered, it requests the latest available run dark. Live settings
-let you choose **Use rXXXX dark** or **Use latest run**. Check the displayed
+On a first connection without a proposal, **Dark off** means the live image
+has no dark correction. Press **Dark** to open the buffer capture controls,
+or open a run in **Runs** to enable **Use rXXXX dark** and **Use latest run**.
+If a run dark fails to load, hover over the warning for details and use **Retry**
+when ready. Playback remains available. Check the displayed
 run number before interpreting the corrected data. Switching to another run
 leaves an explicitly disabled dark off and preserves a captured buffer dark.
 

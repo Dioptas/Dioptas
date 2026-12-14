@@ -221,9 +221,18 @@ export function reportFailure(
     return;
   }
   if (pendingFailure && quiet.has(action)) return;
+  const stopped = processorStoppedFailure(details);
+  // The Live bar shows the run-dark error and Retry beside the displayed shot.
+  if (
+    !stopped &&
+    action === "euxfel_live_dark" &&
+    "operation" in args &&
+    args.operation === "load_latest"
+  )
+    return;
   const short = details.includes("Open the matching detector image first.");
   const failure: OperationFailure = {
-    ...(processorStoppedFailure(details) ??
+    ...(stopped ??
       fileOperationFailure(action, details, args) ?? {
         title: "An error occurred",
         details,

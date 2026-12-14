@@ -266,6 +266,8 @@ export interface State {
   combination?: {
     patterns: boolean;
     cakes: boolean;
+    fixedReferenceAvailable?: boolean;
+    fixedReference?: boolean;
     outerEdgeTrim?: number;
     autoMatch?: boolean;
     matchMethod?: "median_ratio" | "huber" | "integral" | "weighted_lsq";

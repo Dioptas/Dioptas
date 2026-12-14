@@ -139,6 +139,7 @@ pub struct CombinationPayloadFields<'a> {
     pub match_reference: Option<f64>,
     pub auto_match: Option<bool>,
     pub combine_group: Option<f64>,
+    pub fixed_reference: Option<bool>,
     pub combine_group_index: Option<f64>,
 }
 

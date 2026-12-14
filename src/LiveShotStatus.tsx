@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
 import { Button } from "./ui";
 import type { LiveStreamState } from "./types";
-import { receiptAge } from "./liveStreamState";
+import { liveDetectorLabel, receiptAge } from "./liveStreamState";
 
 export function ReceiptAge({ receivedMs }: { receivedMs: number }) {
   const [, tick] = useState(0);
@@ -80,11 +80,7 @@ export function PairedDetector({
   const train = live.sourceViews?.[source]?.trainId;
   if (train == null || live.sourceViews?.[source]?.evicted) return null;
   const varex = /VAREX/i.test(source);
-  const name = varex
-    ? "Varex"
-    : /JNGFR|JUNGFRAU|(?:^|[^A-Z])JF/i.test(source)
-      ? "Jungfrau"
-      : "Detector " + (Number(key) + 1);
+  const name = liveDetectorLabel(source);
   const correction = appliedDark(live, Number(key));
   return (
     <span title={source}>

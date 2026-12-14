@@ -2188,6 +2188,7 @@ impl Session {
                         config_sources,
                         primary_config: (!discover).then_some(self.project.selected),
                     })?;
+                self.reset_fixed_reference();
                 self.revision += 1;
                 return Ok(self.snapshot(false));
             }
@@ -2195,6 +2196,7 @@ impl Session {
                 check_keys(args, &["clear_buffer", "defer_integration"])?;
                 let clear = args["clear_buffer"].as_bool().unwrap_or(false);
                 self.live_stream.disconnect(clear);
+                self.reset_fixed_reference();
                 self.revision += 1;
                 return Ok(self.snapshot(false));
             }
@@ -2227,11 +2229,13 @@ impl Session {
                 match op {
                     "reconnect_preset" | "buffer_preset" => {
                         self.live_stream.reconnect_preset(op == "buffer_preset")?;
+                        self.reset_fixed_reference();
                         self.revision += 1;
                         return Ok(self.snapshot(false));
                     }
                     "review_sources" => {
                         self.live_stream.review_sources();
+                        self.reset_fixed_reference();
                         self.revision += 1;
                         return Ok(self.snapshot(false));
                     }
@@ -2256,6 +2260,7 @@ impl Session {
                             op == "buffer_sources",
                             |idx, shape| self.check_stream_assignment(idx, shape),
                         )?;
+                        self.reset_fixed_reference();
                         self.revision += 1;
                         return Ok(self.snapshot(false));
                     }
@@ -2671,7 +2676,21 @@ impl Session {
                                 || self.combination.cakes)
                                 && (was_ready || self.combination_ready())
                                 && updated.iter().any(|cfg| active_indices.contains(cfg));
-                            if combine_affected {
+                            // Refresh the Combine controls on the first live frame of a
+                            // calibrated companion. Keep subsequent background polls cheap.
+                            let sources_changed = self.settings.calibrated
+                                && updated.iter().any(|&cfg| {
+                                    active_indices.contains(&cfg)
+                                        && saved_project.configurations[cfg].as_ref().is_some_and(
+                                            |c| {
+                                                c.state.settings.calibrated
+                                                    && c.state.image.as_ref().is_none_or(|im| {
+                                                        im.options["live_stream"] != true
+                                                    })
+                                            },
+                                        )
+                                });
+                            if combine_affected || sources_changed {
                                 return Ok(self.live_train_reply_with_options(
                                     false,
                                     &updated,
@@ -5903,9 +5922,42 @@ mod external_frame_cache_tests {
                 pulses: 1,
             },
         );
-        session.live_stream.push_test_train(Some(9301), planes);
+        session
+            .live_stream
+            .push_test_train(Some(9301), planes.clone());
 
-        // Background live update on Config 1 (same combine group as selected Config 0) refreshes combined pattern
+        // A live exposure must suspend the previous file/file combination.
+        let first = session.invoke(&Request {
+            id: 9,
+            action: "live_stream_poll".into(),
+            payload: json!({}),
+            cached_buffers: vec![],
+        });
+        let state = &first.result["state"]["combination"];
+        assert_eq!(state["fixedReferenceAvailable"], true);
+        assert_eq!(state["ready"], false);
+        assert!(session.combination.pattern.is_none() && session.combination.cake.is_none());
+        let change = |s: &mut Session, payload| {
+            s.invoke(&Request {
+                id: 10,
+                action: "combination_settings".into(),
+                payload,
+                cached_buffers: vec![],
+            })
+        };
+        assert_eq!(
+            change(&mut session, json!({"auto_match":true})).result["ok"],
+            false
+        );
+        let allowed = change(&mut session, json!({"fixed_reference":true}));
+        assert_eq!(
+            allowed.result["state"]["combination"]["fixedReference"],
+            true
+        );
+        assert!(session.combination_patterns_active() && session.combination_cakes_active());
+        session.live_stream.push_test_train(Some(9302), planes);
+
+        // A new train from the same source keeps the explicit reference.
         let poll = session.invoke(&Request {
             id: 9,
             action: "live_stream_poll".into(),
@@ -5925,6 +5977,26 @@ mod external_frame_cache_tests {
             after_max > before_max * 2.0,
             "Combined pattern max should reflect Config 1 live update (before={before_max}, after={after_max})"
         );
+        assert_eq!(
+            change(&mut session, json!({"fixed_reference":false})).result["ok"],
+            true
+        );
+        assert!(!session.combination_ready());
+        assert_eq!(
+            change(&mut session, json!({"fixed_reference":true})).result["ok"],
+            true
+        );
+        load_det(&mut session, 40.0, "c0");
+        assert!(
+            !session.combination_ready(),
+            "reloading the same path requires consent"
+        );
+        session.image.as_mut().unwrap().options["run_frame"] = json!({"run": 509, "trainId":9302});
+        assert_eq!(
+            change(&mut session, json!({"fixed_reference":true})).result["ok"],
+            false
+        );
+        assert!(!session.combination_ready());
         let _ = session.live_stream.disconnect(true);
     }
 

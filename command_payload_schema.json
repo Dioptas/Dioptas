@@ -230,6 +230,10 @@
           "nullable": true,
           "optional": true
         },
+        "fixed_reference": {
+          "type": "boolean",
+          "optional": true
+        },
         "combine_group_index": {
           "type": "number",
           "optional": true

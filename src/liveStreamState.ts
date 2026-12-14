@@ -1,5 +1,20 @@
 import type { LiveStreamState } from "./types";
 
+// Use the detector identity shared by Runs and Live, keeping the channel in the tooltip.
+export function liveDetectorLabel(source: string): string {
+  const name = source.split(":")[0];
+  if (/VAREX/i.test(name)) {
+    const id = name.match(/\/(?:CAM|DET)\/([^/]+)/i)?.[1];
+    return id ? "Varex " + id : "Varex";
+  }
+  const model =
+    name.match(/(?:^|[^A-Z0-9])(JF\d[A-Z0-9]*)/i)?.[1] ??
+    name.match(/(JNGFR\d+)/i)?.[1];
+  if (model) return "Jungfrau " + model.toUpperCase();
+  if (/JNGFR|JUNGFRAU|(?:^|[^A-Z0-9])JF(?:\d|$)/i.test(name)) return "Jungfrau";
+  return source;
+}
+
 export function isLiveStreamPath(path: string): boolean {
   return path.startsWith("zmq://");
 }

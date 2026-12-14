@@ -6,6 +6,7 @@ import {
 } from "../src/commandCoordinator.ts";
 import { handleCommandResponse } from "../src/commandResponse.ts";
 import {
+  liveDetectorLabel,
   unpairedTrains,
   isLiveStreamPath,
   liveStreamStatusLabel,
@@ -18,6 +19,26 @@ import {
   reduceResponseSnapshot,
 } from "../src/responseSnapshot.ts";
 import { submitWorkspaceCommand } from "../src/workspaceCommands.ts";
+
+test("live detector labels retain the detector number and model across modes", () => {
+  assert.equal(
+    liveDetectorLabel("HED_EXP_VAREX/CAM/1:daqOutput::image.data"),
+    "Varex 1",
+  );
+  assert.equal(
+    liveDetectorLabel("HED_IA1_JF500K1/DET/JNGFR01:daqOutput::data.adc"),
+    "Jungfrau JF500K1",
+  );
+  assert.equal(
+    liveDetectorLabel("HED_IA1_JF4M/DET/JNGFR01:daqOutput"),
+    "Jungfrau JF4M",
+  );
+  assert.equal(
+    liveDetectorLabel("HED/DET/JNGFR02:daqOutput"),
+    "Jungfrau JNGFR02",
+  );
+  assert.equal(liveDetectorLabel("other/DET/2:raw"), "other/DET/2:raw");
+});
 
 const gate = () => {
   let release;

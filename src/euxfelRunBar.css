@@ -856,55 +856,76 @@
 }
 
 @media (max-width: 1399px) {
-  .euxfel-run-bar.has-stream {
+  .euxfel-run-bar {
     padding-inline: 6px;
     column-gap: 4px;
   }
-  .has-stream .euxfel-toggle-pill,
-  .has-stream .euxfel-mode-btn,
-  .has-stream .euxfel-run-browse {
+  .euxfel-run-bar .euxfel-toggle-pill,
+  .euxfel-run-bar .euxfel-mode-btn,
+  .euxfel-run-bar .euxfel-run-browse {
     padding-inline: 5px;
     gap: 4px;
   }
-  .has-stream .euxfel-middle,
-  .has-stream .euxfel-cluster {
+  .euxfel-run-bar .euxfel-middle,
+  .euxfel-run-bar .euxfel-cluster {
     gap: 3px;
   }
-  .has-stream .euxfel-detector-group,
-  .has-stream .euxfel-source {
+  .euxfel-run-bar .euxfel-detector-group,
+  .euxfel-run-bar .euxfel-source {
     flex-basis: 122px;
   }
-  .has-stream .euxfel-run-divider {
+  .euxfel-run-bar .euxfel-run-divider {
     display: none;
   }
 }
 
 @media (max-width: 1200px) {
-  .has-stream .euxfel-detector-group,
-  .has-stream .euxfel-source {
+  .euxfel-run-bar .euxfel-source {
     flex-basis: 114px;
   }
-  .has-stream .euxfel-detector-group .ui-select:not([multiple]):not([size]) {
+  .euxfel-run-bar .euxfel-detector-group {
+    flex: 0 0 114px;
+    min-width: 0;
+  }
+  .euxfel-run-bar .euxfel-run-detector {
+    flex: 1;
+    min-width: 0;
+    width: 0 !important;
+  }
+  .euxfel-run-bar
+    .euxfel-detector-group
+    .ui-select:not([multiple]):not([size]) {
     padding-inline: 3px 17px;
     background-position: right 2px center;
   }
-  .has-stream .euxfel-middle .euxfel-run-icon-btn {
+  .euxfel-run-bar .euxfel-middle .euxfel-run-icon-btn {
     width: 22px;
     min-width: 22px;
   }
-  .has-stream .euxfel-middle .euxfel-toggle-pill {
+  .euxfel-run-bar .euxfel-middle .euxfel-toggle-pill {
     padding-inline: 3px;
   }
-  .has-stream .euxfel-middle .euxfel-cluster {
+  .euxfel-run-bar .euxfel-middle .euxfel-cluster {
     gap: 2px;
   }
   .has-stream .euxfel-run-badge,
-  .has-stream .euxfel-middle .euxfel-toggle-pill .euxfel-status-dot {
+  .euxfel-run-bar .euxfel-middle .euxfel-toggle-pill .euxfel-status-dot {
     display: none;
   }
-  .has-stream .euxfel-shot-stepper-label,
-  .has-stream .euxfel-frame-jump {
+  .euxfel-run-bar .euxfel-shot-stepper-label,
+  .euxfel-run-bar .euxfel-frame-jump {
     padding-inline: 3px;
+  }
+}
+
+.euxfel-live-summary .euxfel-telemetry {
+  margin-left: 0;
+  padding-left: 0;
+}
+
+@media (max-width: 1100px) {
+  .euxfel-run-bar:has(.euxfel-shot-stepper-label) .euxfel-run-badge {
+    display: none;
   }
 }
 

@@ -19,6 +19,7 @@ import { IntegrationFileNavigator } from "./IntegrationFileNavigator";
 import { IntegrationFrameNavigator } from "./IntegrationFrameNavigator";
 import { LiveStreamDialog } from "./LiveStreamDialog";
 import {
+  liveDetectorLabel,
   unpairedTrains,
   isLiveStreamPath,
   liveStreamStatusLabel,
@@ -82,6 +83,12 @@ export function IntegrationImageControls({
   };
   const binding = streamForConfiguration(live, state.configurationIndex);
   const configOwnsStream = Boolean(binding);
+  const routedSources = Object.values(live?.configSources ?? {});
+  const otherStream =
+    live &&
+    !configOwnsStream &&
+    !live.awaitingSources &&
+    (routedSources.length > 0 || live.primaryConfig != null);
   const camera = state.combination?.configurations.find(
     (c) => c.index === state.configurationIndex,
   );
@@ -360,7 +367,37 @@ export function IntegrationImageControls({
           <span className="live-stream-address">{live.endpoint}</span>
         </div>
       )}
-      {liveActive && live && (
+      {liveActive && live && otherStream && (
+        <div
+          className="live-stream-strip"
+          aria-label="Live ZeroMQ stream status"
+        >
+          <span
+            className="live-stream-badge"
+            title={
+              routedSources.join(", ") || live.selectedSource || live.endpoint
+            }
+          >
+            <span
+              className={"live-stream-dot live-stream-dot-" + live.status}
+              aria-hidden="true"
+            />
+            {routedSources.length
+              ? routedSources.map(liveDetectorLabel).join(", ")
+              : liveDetectorLabel(
+                  live.selectedSource ?? live.sources?.[0] ?? "Stream",
+                )}
+            {" · "}
+            {liveStreamStatusLabel(live)} in background
+          </span>
+          {live.error && (
+            <span className="ui-field-error" role="alert">
+              {live.error}
+            </span>
+          )}
+        </div>
+      )}
+      {liveActive && live && !otherStream && (
         <div
           className="live-stream-strip"
           aria-label="Live ZeroMQ stream status"

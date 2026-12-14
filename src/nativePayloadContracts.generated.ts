@@ -79,6 +79,7 @@ export interface CombinationPayload {
   match_reference?: number;
   auto_match?: boolean;
   combine_group?: number | null;
+  fixed_reference?: boolean;
   combine_group_index?: number;
 }
 

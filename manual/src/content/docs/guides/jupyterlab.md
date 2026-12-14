@@ -111,6 +111,8 @@ To refresh the manual reference, open a run with **Dark** enabled and choose **B
 
 In **Live**, the receiver can use a dark from a run or one captured from beam-off frames. If you have enabled a manual image background and no Live dark is active, the manual background applies to raw Live frames. Select **Dark** to use a Live dark instead.
 
+On a first connection without a proposal, select **Dark** to access **Capture from buffer**. Use only beam-off frames for this. Open a run in **Runs** to make its dark available in **Live**. If loading fails, you can continue watching the stream and select **Retry** when ready.
+
 Dioptas keeps the file selected under **Integration → Background → Image**. It suspends that subtraction while Auto dark is enabled or a Live dark has been applied. If the run has no usable dark frames, **Dark unavailable** means the frame has no dark subtraction. Turn off Auto dark to use the manual background. The independent 1D pattern background is unchanged.
 
 A copied reference is stored per pulse. **Sum** scales it by the number of pulses in the train. **Mean** and individual pulses use it once. The project saves the detector source, proposal, run, frame count and pulse mode. If you select a different detector, Dioptas skips the copied reference even when both detectors have the same dimensions.
@@ -120,6 +122,8 @@ A copied reference is stored per pulse. **Sum** scales it by the number of pulse
 **Combine patterns**, **Combined cake** and **Auto match** show **Waiting** while the detectors show different runs, a mixture of averages and single shots, or incompatible train IDs. Live and saved shots use the same train tolerance. Varex can differ by up to two train IDs in either direction. Other detectors must agree exactly. You can continue inspecting individual detectors. The selected operations resume when the frames match again.
 
 An amber **Warning** on **Auto match** means the latest fit failed and the previous factors are still in use. The Live status row shows the correction applied to each displayed detector, including a copied run reference.
+
+To browse files while another configuration streams, choose **Keep current image** for the file configuration during source selection. Set **Group** to **Off** to keep it independent. To combine its current frame with each live shot, put both configurations in the same group and select **Allow fixed reference**. Changing the file, stream assignment or group clears this choice. You must enable it again after reopening a project.
 
 ## Glassure live data bridge
 
