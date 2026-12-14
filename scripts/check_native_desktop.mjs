@@ -36,10 +36,8 @@ const artifacts = path.join(desktop, "artifacts/ci-native");
 const coverage =
   coverageRequested(process.env.DIOPTAS_GATE_COVERAGE) &&
   selected.has("--processor");
-// DIOPTAS_GATE_CORE_CLIPPY=0 and DIOPTAS_GATE_CORE_TESTS=0 (set by CI on pull
-// requests) skip linting and testing the build without default features. They
-// trigger a second full compile of the processor crate for a non-default
-// feature configuration; CI runs both on develop and local runs keep them.
+// PRs replace no-features Clippy with a library check and run the diagnostic
+// tests with the same backend optimization level as the all-features tests.
 const coreClippy = gateSwitch(
   "DIOPTAS_GATE_CORE_CLIPPY",
   process.env.DIOPTAS_GATE_CORE_CLIPPY,
@@ -321,6 +319,7 @@ if (selected.has("--processor")) {
       "backend/Cargo.toml",
       "--no-default-features",
       "--lib",
+      ...backendOptArgs,
     ]);
   run("rust-clippy", "cargo", [
     "clippy",

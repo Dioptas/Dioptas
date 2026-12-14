@@ -4656,12 +4656,16 @@ mod external_frame_cache_tests {
                 .options["live_train_id"],
             100
         );
-        call(
-            &mut s,
-            "combination_settings",
-            json!({"patterns":true,"cakes":true}),
-        );
-        assert!(s.combination.pattern.is_some());
+        // Both builds track train alignment. Only Dioptrin produces the
+        // combined pattern and cake, including their input metadata.
+        if cfg!(feature = "dioptrin") {
+            call(
+                &mut s,
+                "combination_settings",
+                json!({"patterns":true,"cakes":true}),
+            );
+            assert!(s.combination.pattern.is_some());
+        }
         // Independent displays may advance separately; combination must still wait.
         call(
             &mut s,
@@ -4669,12 +4673,18 @@ mod external_frame_cache_tests {
             json!({"operation":"set_playback_linked","enabled":false}),
         );
         let waiting = push(&mut s, 105, "JF");
-        assert_eq!(waiting["state"]["combination"]["ready"], false);
+        assert!(!s.combination_ready());
+        if cfg!(feature = "dioptrin") {
+            assert_eq!(waiting["state"]["combination"]["ready"], false);
+        }
         assert!(s.combination.pattern.is_none() && s.combination.cake.is_none());
         let recovered = push(&mut s, 104, "VAREX/shot/varex1");
-        assert!(s.combination_ready() && s.combination.pattern.is_some());
-        assert_eq!(recovered["pattern"]["liveInputs"][0]["trainId"], 105);
-        assert_eq!(recovered["cake"]["liveInputs"][1]["trainId"], 104);
+        assert!(s.combination_ready());
+        if cfg!(feature = "dioptrin") {
+            assert!(s.combination.pattern.is_some());
+            assert_eq!(recovered["pattern"]["liveInputs"][0]["trainId"], 105);
+            assert_eq!(recovered["cake"]["liveInputs"][1]["trainId"], 104);
+        }
         s.live_stream
             .set_config_source(1, Some("VAREX/shot/varex2".into()));
         assert!(!s.combination_ready());
@@ -4779,6 +4789,8 @@ mod external_frame_cache_tests {
         };
         push(&s, 100);
         call(&mut s, "live_stream_poll", json!({}));
+        assert!(s.combination_ready());
+        #[cfg(feature = "dioptrin")]
         call(&mut s, "combination_settings", json!({"patterns":true}));
         for i in [1, 0] {
             call(&mut s, "configuration_select", json!({"index":i}));
@@ -4799,13 +4811,14 @@ mod external_frame_cache_tests {
                 );
             }
         }
-        assert!(s.combination_patterns_active());
+        assert_eq!(s.combination_patterns_active(), cfg!(feature = "dioptrin"));
         push(&s, 110);
         assert_eq!(
             call(&mut s, "live_stream_poll", json!({}))["unchanged"],
             true
         );
-        assert!(s.combination_patterns_active());
+        assert!(s.combination_ready());
+        assert_eq!(s.combination_patterns_active(), cfg!(feature = "dioptrin"));
         for i in [0, 1] {
             call(
                 &mut s,
