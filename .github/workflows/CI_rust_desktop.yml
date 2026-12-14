@@ -26,9 +26,9 @@ env:
 # tests and headless UI checks on Windows. macOS and Windows runners build the
 # installers in native_*_artifacts.yml.
 #
-# Pull requests run the fast subset: no coverage instrumentation, a fast
-# `cargo check --no-default-features --lib` instead of full no-features Clippy
-# and tests, WebKit on the curated engine-sensitive UI subset (all workflows
+# Pull requests run the fast subset: no coverage instrumentation, a library
+# check in place of no-features Clippy, tests in both processor builds,
+# WebKit on the curated engine-sensitive UI subset (all workflows
 # still run in Chromium), plus Windows native tests and correction previews. Pushes to
 # develop, tags and manual runs (Actions > Rust desktop > Run workflow, on any
 # branch) run everything, including coverage, full no-features Clippy/tests,
@@ -74,12 +74,12 @@ jobs:
         # instrumentation makes the tests slower and needs a second,
         # uninstrumented build of the processor (about 6 of 10 minutes).
         #
-        # Pull requests downgrade no-features Clippy to a fast library `cargo
-        # check` and skip no-features tests; develop runs full Clippy and tests.
+        # Keep diagnostic library tests on PRs. Compilation alone cannot
+        # catch tests that request products unavailable without Dioptrin.
         env:
           DIOPTAS_GATE_COVERAGE: ${{ github.event_name == 'pull_request' && '0' || '1' }}
           DIOPTAS_GATE_CORE_CLIPPY: ${{ github.event_name == 'pull_request' && '0' || '1' }}
-          DIOPTAS_GATE_CORE_TESTS: ${{ github.event_name == 'pull_request' && '0' || '1' }}
+          DIOPTAS_GATE_CORE_TESTS: '1'
           # Dependencies (dioptrin, dioptrin-io, phasesmith, hdf5-bitshuffle, ...)
           # stay at opt-level=2 from Cargo.toml and rust-cache; lowering only
           # dioptas-backend cuts PR compile time by ~3x.

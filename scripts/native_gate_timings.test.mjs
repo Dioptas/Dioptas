@@ -538,8 +538,16 @@ describe(
     });
 
     it("forwards DIOPTAS_BACKEND_OPT_LEVEL to backend test and build commands", () => {
-      const r = gate.run(["--processor"], { DIOPTAS_BACKEND_OPT_LEVEL: "0" });
+      const r = gate.run(["--processor"], {
+        DIOPTAS_GATE_CORE_CLIPPY: "0",
+        DIOPTAS_BACKEND_OPT_LEVEL: "0",
+      });
       assert.equal(r.status, 0, r.stderr);
+      assert.ok(
+        r.calls.includes(
+          ".: cargo test --locked --manifest-path backend/Cargo.toml --no-default-features --lib --config profile.dev.package.dioptas-backend.opt-level=0",
+        ),
+      );
       assert.ok(
         r.calls.includes(
           ".: cargo test --locked --manifest-path backend/Cargo.toml --all-features --config profile.dev.package.dioptas-backend.opt-level=0",
