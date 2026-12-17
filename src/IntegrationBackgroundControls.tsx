@@ -1,5 +1,11 @@
 import { Button } from "./ui";
-import { useRef } from "react";
+import { useRef, useState, useSyncExternalStore } from "react";
+import {
+  getEuxfelState,
+  subscribeEuxfelState,
+  runEuxfelAction,
+  reportEuxfelError,
+} from "./webTransport";
 import { Eye, Save } from "lucide-react";
 import type { State } from "./types";
 import type { IntegrationRun } from "./integration";
@@ -16,6 +22,46 @@ import {
   ProcessingType,
 } from "./IntegrationProcessingFields";
 import "./integrationProcessingControls.css";
+
+function RunDarkButton({ configIndex }: { configIndex: number }) {
+  const run = useSyncExternalStore(subscribeEuxfelState, getEuxfelState);
+  const [copying, setCopying] = useState(false);
+  if (!run?.autoDark?.enabled || run.averageRun) return null;
+  const available = Boolean(run.autoDark.usedFrames && run.selectedSource);
+  const copy = async () => {
+    setCopying(true);
+    try {
+      const result = await runEuxfelAction("euxfel_configure", {
+        copyAutoDark: true,
+        configIndex,
+        proposal: run.proposal,
+        run: run.run,
+        source: run.selectedSource,
+        frame: run.frame,
+      });
+      if (!result.ok)
+        reportEuxfelError(result.error ?? "Could not copy the Auto dark.");
+    } catch (error) {
+      reportEuxfelError(String(error));
+    } finally {
+      setCopying(false);
+    }
+  };
+  return (
+    <Button
+      type="button"
+      disabled={copying || !available}
+      title={
+        available
+          ? "Replace this detector’s manual background with the current Auto dark and use it in Live"
+          : "No usable Auto dark for this frame"
+      }
+      onClick={() => void copy()}
+    >
+      {copying ? "Copying…" : "Use as background"}
+    </Button>
+  );
+}
 
 export function IntegrationBackgroundControls({
   state,
@@ -41,10 +87,22 @@ export function IntegrationBackgroundControls({
   onInspectChange: (inspect: boolean) => void;
 }) {
   const source = state.integration;
+  const detectorDark = Boolean(source.imageBackground.detectorDark);
+  const mismatch = Boolean(source.imageBackground.sourceMismatch);
+  const canEdit =
+    !detectorDark && !mismatch && !!source.imageBackground.filename;
+  const imageBackgroundEnabled =
+    !!source.imageBackground.filename &&
+    (source.imageBackground.enabled ?? true);
   const current = useRef(source.imageBackground);
   current.current = source.imageBackground;
   const tail = useRef(Promise.resolve());
-  const editImage = (patch: Record<string, number | boolean>) => {
+  const editImage = (patch: {
+    enabled?: boolean;
+    scale?: number;
+    offset?: number;
+    poisson?: boolean;
+  }) => {
     const task = tail.current.then(() =>
       run(
         "integration_image_background",
@@ -87,7 +145,7 @@ export function IntegrationBackgroundControls({
         <ProcessingType
           label="Image"
           selected={tab === "image"}
-          active={!!source.imageBackground.filename}
+          active={imageBackgroundEnabled}
           onClick={() => onTabChange("image")}
         />
         <ProcessingType
@@ -100,33 +158,52 @@ export function IntegrationBackgroundControls({
       <div className="processing-page">
         {tab === "image" ? (
           <div className="processing-form">
+            {(detectorDark || mismatch) && (
+              <div className="processing-toolbar">
+                <span className="integration-note">
+                  {mismatch
+                    ? "Stored dark belongs to another detector"
+                    : "Manual background paused"}
+                </span>
+                {detectorDark && !state.isLiveImage && (
+                  <RunDarkButton configIndex={state.configurationIndex} />
+                )}
+              </div>
+            )}
             <ProcessingFile
               kind="background"
               filename={source.imageBackground.filename}
-              disabled={!state.hasImage}
+              disabled={!state.hasImage || detectorDark}
               onLoad={() => void run("integration_image_background")}
               onRemove={() =>
                 void run("integration_image_background", { reset: true })
               }
             />
+            <ProcessingToggle
+              label="Subtract image background"
+              displayLabel="Subtract background"
+              checked={imageBackgroundEnabled}
+              disabled={!canEdit}
+              onCommit={(enabled) => editImage({ enabled })}
+            />
             <ProcessingNumberField
               label="Image background scale"
               displayLabel="Scale"
               value={source.imageBackground.scale}
-              disabled={!source.imageBackground.filename}
+              disabled={!canEdit}
               onCommit={(scale) => editImage({ scale })}
             />
             <ProcessingNumberField
               label="Image background offset"
               displayLabel="Offset"
               value={source.imageBackground.offset}
-              disabled={!source.imageBackground.filename}
+              disabled={!canEdit}
               onCommit={(offset) => editImage({ offset })}
             />
             <ProcessingToggle
               label="Include background counting noise"
               checked={source.imageBackground.poisson ?? true}
-              disabled={!source.imageBackground.filename}
+              disabled={!canEdit}
               onCommit={(poisson) => editImage({ poisson })}
             />
             <p className="integration-note">

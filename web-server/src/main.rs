@@ -102,10 +102,11 @@ struct SessionPool {
     sessions: Mutex<HashMap<String, Arc<LiveSession>>>,
     checkpoint_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     checkpoint_dir: Option<PathBuf>,
+    initial_project: Option<PathBuf>,
 }
 
 impl SessionPool {
-    fn new(checkpoint_dir: Option<PathBuf>) -> Self {
+    fn new(checkpoint_dir: Option<PathBuf>, initial_project: Option<PathBuf>) -> Self {
         if let Some(dir) = &checkpoint_dir {
             Self::prune_checkpoints(dir);
         }
@@ -113,6 +114,7 @@ impl SessionPool {
             sessions: Mutex::new(HashMap::new()),
             checkpoint_locks: Mutex::new(HashMap::new()),
             checkpoint_dir,
+            initial_project,
         }
     }
 
@@ -270,77 +272,140 @@ impl SessionPool {
             .map_err(|e| e.to_string())??;
         let processor = Arc::new(processor);
 
-        // Restore persisted recovery checkpoint if present, serialized against any
-        // in-flight eviction or disconnect checkpoint for the same session key.
-        // If restore fails, protect the existing file from being overwritten by an
-        // empty workspace on disconnect.
+        let euxfel = Arc::new(euxfel::EuxfelSessionBridge::new(euxfel_cfg.clone(), root));
+
+        // Restore persisted recovery checkpoint first if present, serialized against
+        // any in-flight eviction or disconnect checkpoint for the same session key.
+        // Only preload `--project` when no checkpoint file exists on disk, OR when
+        // `--project` points to a newer or different base `.dio` than the one that
+        // seeded the checkpoint (so beamtime users automatically pick up updated calibrations).
         let mut recovery_failed = false;
+        let mut checkpoint_present = false;
         let mut recovered_euxfel_ui: Option<Value> = None;
         let mut recovered_state: Option<Value> = None;
-        if let Some(path) = &checkpoint_path {
+        {
             let _guard = checkpoint_lock.lock().await;
-            if path.is_file() {
-                let restored = processor
-                    .call(
-                        "recovery_restore",
-                        json!({ "path": path.to_string_lossy() }),
-                        Vec::new(),
-                        None,
-                    )
-                    .await;
-                let parsed_hdr = restored.ok().and_then(|pkt| {
-                    if pkt.len() < 4 {
-                        return None;
-                    }
-                    let len = u32::from_le_bytes(pkt[..4].try_into().ok()?) as usize;
-                    serde_json::from_slice::<Value>(pkt.get(4..4 + len)?).ok()
-                });
-                let ok = parsed_hdr
-                    .as_ref()
-                    .and_then(|hdr| hdr["result"]["ok"].as_bool())
-                    .unwrap_or(false);
-                if ok {
-                    if let Some(hdr) = parsed_hdr {
-                        let eu = &hdr["result"]["recoveryUi"]["euxfel"];
-                        if eu.is_object() {
-                            recovered_euxfel_ui = Some(eu.clone());
+            if let Some(path) = &checkpoint_path
+                && path.is_file()
+            {
+                let prefer_project = self
+                    .initial_project
+                    .as_deref()
+                    .is_some_and(|proj| should_prefer_initial_project(proj, path));
+                if !prefer_project {
+                    checkpoint_present = true;
+                    let restored = processor
+                        .call(
+                            "recovery_restore",
+                            json!({ "path": path.to_string_lossy() }),
+                            Vec::new(),
+                            None,
+                        )
+                        .await;
+                    let parsed_hdr = restored.ok().and_then(|pkt| {
+                        if pkt.len() < 4 {
+                            return None;
                         }
-                        if hdr["result"]["state"].is_object() {
-                            recovered_state = Some(hdr["result"]["state"].clone());
+                        let len = u32::from_le_bytes(pkt[..4].try_into().ok()?) as usize;
+                        serde_json::from_slice::<Value>(pkt.get(4..4 + len)?).ok()
+                    });
+                    let ok = parsed_hdr
+                        .as_ref()
+                        .and_then(|hdr| hdr["result"]["ok"].as_bool())
+                        .unwrap_or(false);
+                    if ok {
+                        if let Some(hdr) = parsed_hdr {
+                            let eu = &hdr["result"]["recoveryUi"]["euxfel"];
+                            if eu.is_object() {
+                                recovered_euxfel_ui = Some(eu.clone());
+                            }
+                            if hdr["result"]["state"].is_object() {
+                                recovered_state = Some(hdr["result"]["state"].clone());
+                            }
                         }
+                    } else {
+                        recovery_failed = true;
                     }
-                } else {
-                    recovery_failed = true;
                 }
             }
         }
 
-        let euxfel = Arc::new(euxfel::EuxfelSessionBridge::new(euxfel_cfg.clone(), root));
-        if euxfel.enabled() {
-            let restored_from_ui = recovered_euxfel_ui
-                .as_ref()
-                .is_some_and(|snap| euxfel.restore_recovery_snapshot(snap));
-            if restored_from_ui {
-                if let Some(st) = recovered_state.as_ref()
-                    && let (Some(idx), Some(count)) = (
-                        st.get("configurationIndex")
-                            .and_then(Value::as_u64)
-                            .and_then(|v| usize::try_from(v).ok()),
-                        st.get("configurationCount")
-                            .and_then(Value::as_u64)
-                            .and_then(|v| usize::try_from(v).ok()),
-                    )
-                {
-                    euxfel.sync_configuration_state(idx, count);
+        if checkpoint_present {
+            if euxfel.enabled() {
+                let restored_from_ui = recovered_euxfel_ui
+                    .as_ref()
+                    .is_some_and(|snap| euxfel.restore_recovery_snapshot(snap));
+                if restored_from_ui {
+                    if let Some(st) = recovered_state.as_ref()
+                        && let (Some(idx), Some(count)) = (
+                            st.get("configurationIndex")
+                                .and_then(Value::as_u64)
+                                .and_then(|v| usize::try_from(v).ok()),
+                            st.get("configurationCount")
+                                .and_then(Value::as_u64)
+                                .and_then(|v| usize::try_from(v).ok()),
+                        )
+                    {
+                        euxfel.sync_configuration_state(idx, count);
+                    }
+                } else if let Some(st) = recovered_state.as_ref() {
+                    let _ = euxfel.restore_from_processor_state(st);
                 }
-            } else if let Some(st) = recovered_state.as_ref() {
-                let _ = euxfel.restore_from_processor_state(st);
+                if euxfel.has_any_config() {
+                    let b = euxfel.clone();
+                    let _ = tokio::task::spawn_blocking(move || {
+                        b.prune_inaccessible_restored_configs()
+                    })
+                    .await;
+                }
             }
-            if euxfel.has_any_config() {
-                let b = euxfel.clone();
-                let _ =
-                    tokio::task::spawn_blocking(move || b.prune_inaccessible_restored_configs())
+        } else if let Some(proj_path) = &self.initial_project {
+            if let Some(ckpt) = &checkpoint_path {
+                record_initial_project_marker(proj_path, ckpt);
+            }
+            let mut open_payload = json!({ "path": proj_path.to_string_lossy() });
+            if euxfel.enabled() {
+                open_payload["include_euxfel"] = json!(true);
+            }
+            match processor
+                .call("open_project", open_payload, Vec::new(), None)
+                .await
+            {
+                Ok(pkt) if euxfel::packet_committed_replacement(&pkt) => {
+                    if euxfel.enabled() {
+                        let (proj_eu, cleaned_pkt) = euxfel::take_project_euxfel(&pkt);
+                        let proc_state = euxfel::packet_state(&cleaned_pkt);
+                        let (active_after, count_after) =
+                            euxfel::packet_configuration_state(&cleaned_pkt).unwrap_or((0, 1));
+                        euxfel.sync_configuration_state(active_after, count_after);
+                        let gen0 = euxfel.generation();
+                        let b = euxfel.clone();
+                        let _ = tokio::task::spawn_blocking(move || {
+                            b.restore_project_checked(
+                                gen0,
+                                proj_eu.as_ref(),
+                                proc_state.as_ref(),
+                                active_after,
+                                count_after,
+                            )
+                        })
                         .await;
+                    }
+                }
+                Ok(pkt) => {
+                    let detail = packet_error_message(&pkt)
+                        .unwrap_or_else(|| "startup project was rejected".to_owned());
+                    eprintln!(
+                        "dioptas-web: failed to preload --project {}: {detail}",
+                        proj_path.display()
+                    );
+                }
+                Err(err) => {
+                    eprintln!(
+                        "dioptas-web: failed to preload --project {}: {err}",
+                        proj_path.display()
+                    );
+                }
             }
         }
         let live = Arc::new(LiveSession {
@@ -479,6 +544,7 @@ struct AppState {
     euxfel: euxfel::EuxfelConfig,
     euxfel_meta: Arc<euxfel::EuxfelMetaWorker>,
     glassure_url: Option<String>,
+    initial_project_name: Option<String>,
     sessions: Arc<SessionPool>,
     auth: AuthConfig,
     allow_custom_commands: bool,
@@ -513,6 +579,17 @@ struct WsRequest {
     cached_buffers: Vec<String>,
     #[serde(default)]
     cached_products: Option<Value>,
+    #[serde(default)]
+    skip_raw_image: bool,
+    #[serde(default)]
+    progressive: Option<bool>,
+}
+
+/// Strip the redundant `rawImage` field and its trailing binary buffer when the
+/// client is displaying the processed `image` and both have distinct buffer IDs.
+#[cfg(test)]
+fn strip_unused_raw_image(packet: Vec<u8>) -> Vec<u8> {
+    euxfel::rewrite_packet(packet, None, None, true)
 }
 
 const FLAG_RAW: u8 = 0;
@@ -599,9 +676,9 @@ fn collect_f32_rasters(
 
 /// Convert large `f32` display raster buffers in a `dioptas-processor` packet to
 /// BFloat16 (`bf16`, top 16 bits of IEEE-754 float32) on the web wire.
-/// When `progressive` is true, large 2D rasters emit only Pass 1 (stride 4x4, 1/16
-/// of pixels) inline and return `ProgressiveRasterSpec` entries for Passes 2 & 3
-/// (3/16 and 12/16 of pixels, zero duplicates). Desktop Tauri IPC never runs this path.
+/// When `progressive` is true, large 2D rasters emit Pass 1 inline as a 2x2
+/// block-mean preview (`bf16-p2m`, 1/4 of pixels) and return `ProgressiveRasterSpec`
+/// entries for Pass 2 (full 1x1 `bf16`). Desktop Tauri IPC never runs this path.
 fn encode_bf16_packet_with_mode(
     packet: &[u8],
     progressive: bool,
@@ -619,7 +696,7 @@ fn encode_bf16_packet_with_mode(
     let mut primary_image_id: Option<String> = None;
     if let Some(result) = header.get("result") {
         collect_f32_rasters(result, &mut f32_rasters);
-        // Restrict 3-pass progressive streaming to primary detector images
+        // Restrict 2-pass progressive streaming to primary detector images
         // rendered by RasterView (which observes progressive updates). Batch
         // matrices, shifted cakes, and small previews stay single-shot bf16.
         for key in ["image", "rawImage"] {
@@ -643,7 +720,7 @@ fn encode_bf16_packet_with_mode(
     let mut progressive_specs = Vec::new();
     let mut src_offset = 4 + header_len;
     let mut out_payload = Vec::with_capacity(if progressive {
-        (packet.len() - src_offset) / 16 + 4096
+        (packet.len() - src_offset) / 8 + 4096
     } else {
         (packet.len() - src_offset) / 2 + 1024
     });
@@ -670,19 +747,47 @@ fn encode_bf16_packet_with_mode(
             any_encoded = true;
             let p1_start = out_payload.len();
             let row_bytes = w * 4;
-            for r in (0..h).step_by(4) {
-                let row = &slice[r * row_bytes..(r + 1) * row_bytes];
-                for c in (0..w).step_by(4) {
-                    let off = c * 4;
-                    let bits =
-                        u32::from_le_bytes([row[off], row[off + 1], row[off + 2], row[off + 3]]);
-                    out_payload.extend_from_slice(&f32_bits_to_bf16(bits).to_le_bytes());
+            for r in (0..h).step_by(2) {
+                let r_end = (r + 2).min(h);
+                for c in (0..w).step_by(2) {
+                    let c_end = (c + 2).min(w);
+                    let mut sum = 0.0f32;
+                    let mut finite_count = 0u32;
+                    let mut first_bits = 0u32;
+                    let mut have_first = false;
+                    for rr in r..r_end {
+                        let row = &slice[rr * row_bytes..(rr + 1) * row_bytes];
+                        for cc in c..c_end {
+                            let off = cc * 4;
+                            let bits = u32::from_le_bytes([
+                                row[off],
+                                row[off + 1],
+                                row[off + 2],
+                                row[off + 3],
+                            ]);
+                            if !have_first {
+                                first_bits = bits;
+                                have_first = true;
+                            }
+                            let val = f32::from_bits(bits);
+                            if val.is_finite() {
+                                sum += val;
+                                finite_count += 1;
+                            }
+                        }
+                    }
+                    let out_bits = if finite_count > 0 {
+                        (sum / (finite_count as f32)).to_bits()
+                    } else {
+                        first_bits
+                    };
+                    out_payload.extend_from_slice(&f32_bits_to_bf16(out_bits).to_le_bytes());
                 }
             }
             let p1_len = out_payload.len() - p1_start;
             if let Some(obj) = entry.as_object_mut() {
                 obj.insert("length".into(), json!(p1_len));
-                obj.insert("wireEncoding".into(), json!("bf16-p1"));
+                obj.insert("wireEncoding".into(), json!("bf16-p2m"));
                 obj.insert("width".into(), json!(w));
                 obj.insert("height".into(), json!(h));
             }
@@ -737,44 +842,16 @@ fn encode_progressive_pass(spec: &ProgressiveRasterSpec, packet: &[u8], pass: u8
     let slice = &packet[spec.offset..spec.offset + spec.length];
     let w = spec.width;
     let h = spec.height;
-    let row_bytes = w * 4;
     let id_bytes = spec.buffer_id.as_bytes();
-    let est_pixels = match pass {
-        2 => (w.div_ceil(2) * h.div_ceil(2)).saturating_sub(w.div_ceil(4) * h.div_ceil(4)),
-        _ => (w * h).saturating_sub(w.div_ceil(2) * h.div_ceil(2)),
-    };
-    let mut out = Vec::with_capacity(11 + id_bytes.len() + est_pixels * 2);
+    let mut out = Vec::with_capacity(11 + id_bytes.len() + w * h * 2);
     out.push(pass);
     out.extend_from_slice(&(w as u32).to_le_bytes());
     out.extend_from_slice(&(h as u32).to_le_bytes());
     out.extend_from_slice(&(id_bytes.len() as u16).to_le_bytes());
     out.extend_from_slice(id_bytes);
-    if pass == 2 {
-        for r in (0..h).step_by(2) {
-            let row = &slice[r * row_bytes..(r + 1) * row_bytes];
-            let r_mod4 = r & 3;
-            for c in (0..w).step_by(2) {
-                if r_mod4 == 0 && (c & 3) == 0 {
-                    continue;
-                }
-                let off = c * 4;
-                let bits = u32::from_le_bytes([row[off], row[off + 1], row[off + 2], row[off + 3]]);
-                out.extend_from_slice(&f32_bits_to_bf16(bits).to_le_bytes());
-            }
-        }
-    } else {
-        for r in 0..h {
-            let row = &slice[r * row_bytes..(r + 1) * row_bytes];
-            let even_row = (r & 1) == 0;
-            for c in 0..w {
-                if even_row && (c & 1) == 0 {
-                    continue;
-                }
-                let off = c * 4;
-                let bits = u32::from_le_bytes([row[off], row[off + 1], row[off + 2], row[off + 3]]);
-                out.extend_from_slice(&f32_bits_to_bf16(bits).to_le_bytes());
-            }
-        }
+    for chunk in slice.as_chunks::<4>().0 {
+        let bits = u32::from_le_bytes(*chunk);
+        out.extend_from_slice(&f32_bits_to_bf16(bits).to_le_bytes());
     }
     out
 }
@@ -929,6 +1006,7 @@ fn action_supersedes_progressive(action: &str) -> bool {
             | "integration_correction_preview"
             | "integration_correction_preload"
             | "integration_glassure_patterns"
+            | "integration_overlay"
             | "batch_glassure_profiles"
             | "display_products"
             | "save_project"
@@ -939,6 +1017,30 @@ fn action_supersedes_progressive(action: &str) -> bool {
             | "mask_save"
             | "calibration_save_poni"
             | "euxfel_clear_cache"
+            | "live_stream_poll"
+    )
+}
+
+// A failed, cancelled or metadata-only command leaves the same preview on
+// screen. Revoke its second pass only for a successful detector replacement.
+fn refinement_generation(
+    generation: &std::sync::atomic::AtomicU64,
+    action: &str,
+    packet: &[u8],
+) -> u64 {
+    if (action_supersedes_progressive(action) || action == "live_stream_poll")
+        && euxfel::packet_replaced_detector(packet)
+    {
+        generation.fetch_add(1, Ordering::AcqRel) + 1
+    } else {
+        generation.load(Ordering::Acquire)
+    }
+}
+
+fn action_replaces_image(action: &str) -> bool {
+    matches!(
+        action,
+        "open_image" | "live_stream_connect" | "live_stream_poll" | "live_stream_control"
     )
 }
 
@@ -960,7 +1062,7 @@ fn non_euxfel_lock_mode(
     if always_step_lock {
         return NonEuxfelLockMode::StepLock;
     }
-    let is_read_only_query = matches!(
+    let is_non_blocking_query = matches!(
         action,
         "pixel"
             | "scxrd_pixel"
@@ -969,8 +1071,11 @@ fn non_euxfel_lock_mode(
             | "integration_phase_guides"
             | "integration_correction_preview"
             | "integration_correction_preload"
+            | "integration_overlay"
+            | "integration_glassure_patterns"
+            | "integration_save_pattern"
     );
-    if euxfel_active && !is_read_only_query {
+    if euxfel_active && !is_non_blocking_query {
         NonEuxfelLockMode::StepLock
     } else {
         NonEuxfelLockMode::ConfigReadLock
@@ -1425,6 +1530,7 @@ async fn index_html(State(state): State<AppState>) -> Result<Html<String>, (Stat
         "rootDir": state.fs.root.as_ref().map(|r| r.to_string_lossy().into_owned()),
         "euxfel": state.euxfel.enabled,
         "glassureUrl": state.glassure_url,
+        "initialProject": state.initial_project_name,
     });
     let snippet = format!(
         "<script>window.__DIOPTAS_WEB__={};</script>",
@@ -1598,19 +1704,18 @@ async fn send_encoded_reply(
         // Serialize progressive sends per socket so chunked passes
         // from concurrent replies can never interleave on `out_tx`.
         let _send_guard = progressive_send_lock.lock().await;
-        'passes: for pass in [2u8, 3u8] {
-            if progressive_gen.load(std::sync::atomic::Ordering::Acquire) != pass_gen {
-                if trace {
-                    eprintln!(
-                        "[dioptas-web] progressive pass={} cancelled (superseded)",
-                        pass
-                    );
-                }
-                break;
+        let pass = 2u8;
+        if progressive_gen.load(std::sync::atomic::Ordering::Acquire) != pass_gen {
+            if trace {
+                eprintln!(
+                    "[dioptas-web] progressive pass={} cancelled (superseded)",
+                    pass
+                );
             }
+        } else {
             for spec in &progressive_specs {
                 if progressive_gen.load(std::sync::atomic::Ordering::Acquire) != pass_gen {
-                    break 'passes;
+                    break;
                 }
                 let spec_c = spec.clone();
                 let pkt_c = packet.clone();
@@ -1622,12 +1727,12 @@ async fn send_encoded_reply(
                 })
                 .await
                 else {
-                    break 'passes;
+                    break;
                 };
                 let p_chunks = p_frames.len();
                 if !send_reply_frames_cancellable(out_tx, p_frames, progressive_gen, pass_gen).await
                 {
-                    break 'passes;
+                    break;
                 }
                 if trace {
                     eprintln!(
@@ -1680,6 +1785,18 @@ fn merge_companion_warnings(meta: &mut Value, extra: &[String]) {
     obj.insert("companionWarnings".to_owned(), json!(merged));
 }
 
+// Forward only the metadata needed to identify the saved exposure and
+// apply a per-pulse dark. Never serialize the entire run browser into a frame.
+fn run_frame_meta(meta: &Value) -> Value {
+    json!({
+        "proposal": meta["proposal"], "run": meta["run"], "trainId": meta["trainId"],
+        "averageRun": meta["averageRun"], "averageShots": meta["averageShots"],
+        "averageTrains": meta["averageTrains"], "darkScale": meta["darkScale"],
+        "pulseMode": meta["pulseMode"], "darkFrames": meta["autoDark"]["usedFrames"],
+        "darkBasis": meta["autoDark"]["basis"]
+    })
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run_euxfel_step(
     euxfel_bridge: Arc<euxfel::EuxfelSessionBridge>,
@@ -1691,6 +1808,7 @@ async fn run_euxfel_step(
     requested_products: Option<Value>,
     cached_buffers: Vec<String>,
     cached_products: Option<Value>,
+    skip_raw_image: bool,
 ) -> (Vec<u8>, Option<u64>) {
     // Hold per-session lock across (worker temp write -> processor open_external_frame)
     // so rapid clicks compute from the latest frame and never unlink an unread temp file.
@@ -1747,6 +1865,25 @@ async fn run_euxfel_step(
         obj.insert("activeConfig".to_owned(), json!(active_cfg));
     }
 
+    let copy_dark = worker_req["copyAutoDark"] == true;
+    if copy_dark
+        && (worker_req["op"] != "configure"
+            || worker_req["configIndex"] != json!(active_cfg)
+            || euxfel_bridge.meta_for(active_cfg).is_none_or(|meta| {
+                meta["autoDark"]["enabled"] != true
+                    || meta["averageRun"] == true
+                    || meta["autoDark"]["usedFrames"].as_u64().unwrap_or(0) == 0
+                    || meta["selectedSource"] != worker_req["source"]
+                    || meta["frame"] != worker_req["frame"]
+                    || meta["run"] != worker_req["run"]
+                    || meta["proposal"] != worker_req["proposal"]
+            }))
+    {
+        return (
+            metadata_packet(json!({"ok":false,"error":"The selected run or Auto dark changed."})),
+            None,
+        );
+    }
     let bridge_clone = euxfel_bridge.clone();
     let reply = match tokio::task::spawn_blocking(move || bridge_clone.call(worker_req)).await {
         Ok(Ok(val)) => val,
@@ -1775,8 +1912,35 @@ async fn run_euxfel_step(
             None,
         );
     }
-    // Only cancel in-flight progressive passes once we actually have a new frame to load.
-    let my_gen = progressive_gen.fetch_add(1, std::sync::atomic::Ordering::AcqRel) + 1;
+
+    if copy_dark {
+        let Some(active) = euxfel_bridge.active() else {
+            return (
+                metadata_packet(json!({"ok":false,"error":"Select a run first."})),
+                None,
+            );
+        };
+        // Only the worker supplies the temporary path. Store the reference
+        // without replacing the displayed shot or re-integrating it.
+        let payload = json!({
+            "data_path": reply["darkReference"]["path"],
+            "dark_reference": reply["darkReference"]["label"],
+            "configuration_index": active_cfg,
+            "display_path": active.display_path,
+            "selected_source": active.selected_source,
+            "frame": active.frame,
+        });
+        let packet = session
+            .call(
+                "open_external_frame",
+                payload,
+                cached_buffers,
+                cached_products,
+            )
+            .await
+            .unwrap_or_else(|error| metadata_packet(json!({"ok":false,"error":error})));
+        return (packet, None);
+    }
 
     let keep_active_image = reply["keepActiveImage"].as_bool() == Some(true);
     let mut companion_errors: Vec<String> = Vec::new();
@@ -1784,20 +1948,18 @@ async fn run_euxfel_step(
 
     // Update companion configurations FIRST so the active configuration's final
     // `open_external_frame` (or restored snapshot) immediately computes up-to-date
-    // Combine Patterns / Cakes.
+    // Combine Patterns / Cakes once without serializing discarded intermediate rasters.
     if let Some(companions) = reply["companionFrames"].as_array()
         && !companions.is_empty()
     {
-        // Hold write guard across the temporary companion configuration switch so
-        // concurrent read-only queries (`pixel`, `validation_position`, etc.) wait
-        // until the user's active configuration is restored instead of hitting a
-        // companion detector with a different shape or geometry.
+        // Hold write guard across companion updates so concurrent read-only queries
+        // (`pixel`, `validation_position`, etc.) wait until companion updates finish.
         let _swap_guard = euxfel_bridge.config_swap_lock.write().await;
         for comp in companions {
             let Some(comp_idx) = comp["configIndex"].as_u64().map(|v| v as usize) else {
                 continue;
             };
-            if comp_idx == active_cfg {
+            if comp_idx == active_cfg || euxfel_bridge.is_config_suspended(comp_idx) {
                 continue;
             }
             let comp_label = comp["euxfel"]["lockedLabel"]
@@ -1805,31 +1967,6 @@ async fn run_euxfel_step(
                 .filter(|s| !s.is_empty())
                 .or_else(|| comp["selectedSource"].as_str().filter(|s| !s.is_empty()))
                 .unwrap_or("detector");
-            let sel_pkt = match session
-                .call(
-                    "configuration",
-                    json!({ "operation": "select", "index": comp_idx }),
-                    Vec::new(),
-                    None,
-                )
-                .await
-            {
-                Ok(pkt) => pkt,
-                Err(err) => {
-                    companion_errors.push(format!(
-                        "Config {} ({comp_label}): failed to select configuration ({err})",
-                        comp_idx + 1
-                    ));
-                    continue;
-                }
-            };
-            if euxfel::packet_configuration_state(&sel_pkt).map(|(idx, _)| idx) != Some(comp_idx) {
-                companion_errors.push(format!(
-                    "Config {} ({comp_label}): configuration unavailable during sync",
-                    comp_idx + 1
-                ));
-                continue;
-            }
             let c_data_path = comp["dataPath"].as_str().unwrap_or("").to_owned();
             let c_display_path = comp["displayPath"].as_str().unwrap_or("").to_owned();
             let c_selected_source = comp["selectedSource"].as_str().unwrap_or("").to_owned();
@@ -1843,7 +1980,11 @@ async fn run_euxfel_step(
                 "sources": comp["sources"],
                 "selected_source": c_selected_source,
                 "file_info": comp["fileInfo"],
+                "run_frame": run_frame_meta(&comp["euxfel"]),
+                "auto_dark": comp["euxfel"]["autoDark"]["enabled"] == true,
                 "defer_integration": false,
+                "configuration_index": comp_idx,
+                "silent": true,
             });
             match session
                 .call("open_external_frame", c_ext_payload, Vec::new(), None)
@@ -1873,53 +2014,50 @@ async fn run_euxfel_step(
                 }
             }
         }
-        let mut restore_payload = json!({ "operation": "select", "index": active_cfg });
-        let (restore_bufs, restore_prods) = if keep_active_image {
+        if keep_active_image {
+            let mut restore_payload = json!({ "operation": "select", "index": active_cfg });
             if let Some(products) = requested_products.clone() {
                 restore_payload["requested_products"] = products;
             }
-            (cached_buffers.clone(), cached_products.clone())
-        } else {
-            (Vec::new(), None)
-        };
-        let restore_res = session
-            .call(
-                "configuration",
-                restore_payload,
-                restore_bufs,
-                restore_prods,
-            )
-            .await;
-        let restore_pkt = match restore_res {
-            Ok(pkt)
-                if euxfel::packet_configuration_state(&pkt)
-                    .is_some_and(|(idx, _)| idx == active_cfg) =>
-            {
-                pkt
-            }
-            Ok(pkt) => {
-                let detail = packet_error_message(&pkt)
-                    .map(|e| format!(" ({e})"))
-                    .unwrap_or_default();
-                return (
-                    metadata_packet(json!({
-                        "ok": false,
-                        "error": format!("Failed to restore active configuration {} after companion sync{detail}.", active_cfg + 1)
-                    })),
-                    None,
-                );
-            }
-            Err(err) => {
-                return (
-                    metadata_packet(json!({
-                        "ok": false,
-                        "error": format!("Failed to restore active configuration {} after companion sync: {err}", active_cfg + 1)
-                    })),
-                    None,
-                );
-            }
-        };
-        restored_active_packet = Some(restore_pkt);
+            let restore_res = session
+                .call(
+                    "configuration",
+                    restore_payload,
+                    cached_buffers.clone(),
+                    cached_products.clone(),
+                )
+                .await;
+            let restore_pkt = match restore_res {
+                Ok(pkt)
+                    if euxfel::packet_configuration_state(&pkt)
+                        .is_some_and(|(idx, _)| idx == active_cfg) =>
+                {
+                    pkt
+                }
+                Ok(pkt) => {
+                    let detail = packet_error_message(&pkt)
+                        .map(|e| format!(" ({e})"))
+                        .unwrap_or_default();
+                    return (
+                        metadata_packet(json!({
+                            "ok": false,
+                            "error": format!("Failed to refresh active configuration {} after companion sync{detail}.", active_cfg + 1)
+                        })),
+                        None,
+                    );
+                }
+                Err(err) => {
+                    return (
+                        metadata_packet(json!({
+                            "ok": false,
+                            "error": format!("Failed to refresh active configuration {} after companion sync: {err}", active_cfg + 1)
+                        })),
+                        None,
+                    );
+                }
+            };
+            restored_active_packet = Some(restore_pkt);
+        }
     }
 
     if keep_active_image {
@@ -1968,8 +2106,10 @@ async fn run_euxfel_step(
             }
         }
         merge_companion_warnings(&mut active_meta, &warnings);
-        let out = euxfel::inject_euxfel_metadata(&packet, active_meta).unwrap_or(packet);
-        return (out, Some(my_gen));
+        let remembered = euxfel_bridge.remembered_summary();
+        let out =
+            euxfel::rewrite_packet(packet, Some(active_meta), Some(remembered), skip_raw_image);
+        return (out, Some(progressive_gen.load(Ordering::Acquire)));
     }
 
     let data_path = reply["dataPath"].as_str().unwrap_or("").to_owned();
@@ -1986,6 +2126,8 @@ async fn run_euxfel_step(
         "sources": reply["sources"],
         "selected_source": selected_source,
         "file_info": reply["fileInfo"],
+        "run_frame": run_frame_meta(&reply["euxfel"]),
+        "auto_dark": reply["euxfel"]["autoDark"]["enabled"] == true,
     });
     if defer_integration {
         ext_payload["defer_integration"] = json!(true);
@@ -2045,8 +2187,202 @@ async fn run_euxfel_step(
     {
         obj.insert("cache".into(), latest_cache);
     }
-    let out = euxfel::inject_euxfel_metadata(&packet, final_euxfel).unwrap_or(packet);
-    (out, Some(my_gen))
+    let remembered = euxfel_bridge.remembered_summary();
+    let out = euxfel::rewrite_packet(packet, Some(final_euxfel), Some(remembered), skip_raw_image);
+    (
+        out,
+        Some(progressive_gen.fetch_add(1, Ordering::AcqRel) + 1),
+    )
+}
+
+/// Pick up to 5 sibling run indices to prefetch based on browse direction:
+/// - `dir > 0` (browsing up): 4 ahead (`pos+1..=pos+4`) + 1 behind (`pos-1`),
+///   filling remaining slots from further neighbors when near a boundary.
+/// - `dir < 0` (browsing down): 4 ahead (`pos-1..=pos-4`) + 1 behind (`pos+1`).
+/// - `dir == 0` (initial/direct jump): interleaved `pos-1, pos+1, pos-2, pos+2, pos-3`
+///   (or 5 below when starting at the latest run).
+fn select_prefetch_run_indices(pos: usize, total: usize, dir: i8) -> Vec<usize> {
+    const MAX_RUNS: usize = 5;
+    if total <= 1 || pos >= total {
+        return Vec::new();
+    }
+    let mut out = Vec::with_capacity(MAX_RUNS);
+    let mut push_if = |idx: Option<usize>| {
+        if let Some(i) = idx
+            && i < total
+            && i != pos
+            && !out.contains(&i)
+            && out.len() < MAX_RUNS
+        {
+            out.push(i);
+        }
+    };
+    if dir < 0 {
+        for d in 1..=4 {
+            push_if(pos.checked_sub(d));
+        }
+        for d in 1..=MAX_RUNS {
+            push_if(pos.checked_add(d));
+        }
+    } else if dir > 0 {
+        for d in 1..=4 {
+            push_if(pos.checked_add(d));
+        }
+        for d in 1..=MAX_RUNS {
+            push_if(pos.checked_sub(d));
+        }
+    } else {
+        for d in 1..=MAX_RUNS {
+            push_if(pos.checked_sub(d));
+            push_if(pos.checked_add(d));
+        }
+    }
+    out
+}
+
+/// Pick up to 4 frame indices to prefetch based on browse direction (`+1`, `-1`, or `0`).
+fn select_prefetch_frame_targets(cur_frame: usize, total_frames: usize, dir: i8) -> Vec<usize> {
+    const MAX_FRAMES: usize = 4;
+    if total_frames <= 1 || cur_frame >= total_frames {
+        return Vec::new();
+    }
+    let mut out = Vec::with_capacity(MAX_FRAMES);
+    let mut push_if = |idx: Option<usize>| {
+        if let Some(i) = idx
+            && i < total_frames
+            && i != cur_frame
+            && !out.contains(&i)
+            && out.len() < MAX_FRAMES
+        {
+            out.push(i);
+        }
+    };
+    if dir < 0 {
+        for d in 1..=MAX_FRAMES {
+            push_if(cur_frame.checked_sub(d));
+        }
+    } else if dir > 0 {
+        for d in 1..=MAX_FRAMES {
+            push_if(cur_frame.checked_add(d));
+        }
+    } else {
+        for d in 1..=MAX_FRAMES {
+            push_if(cur_frame.checked_add(d));
+            push_if(cur_frame.checked_sub(d));
+        }
+    }
+    out
+}
+
+fn spawn_euxfel_prefetch(
+    euxfel_bridge: Arc<euxfel::EuxfelSessionBridge>,
+    expected_gen: u64,
+    prev_run: Option<u64>,
+    prev_frame: Option<usize>,
+) {
+    if !euxfel_bridge.has_worker() || euxfel_bridge.prefetch_gen() != expected_gen {
+        return;
+    }
+    let active_cfg = euxfel_bridge.selected_config();
+    let Some(active) = euxfel_bridge.active() else {
+        return;
+    };
+    let Some(meta) = euxfel_bridge.meta_for(active_cfg) else {
+        return;
+    };
+    let average_run = meta["averageRun"].as_bool().unwrap_or(false);
+    let proposal = meta["proposal"].as_u64();
+    let cur_run = meta["run"].as_u64();
+    let data_type = meta["data"].as_str().unwrap_or("all").to_owned();
+    let run_dir: i8 = match (prev_run, cur_run) {
+        (Some(pr), Some(cr)) if cr < pr => -1,
+        (Some(pr), Some(cr)) if cr > pr => 1,
+        _ => 0,
+    };
+    let frame_dir: i8 = if prev_run == cur_run {
+        match prev_frame {
+            Some(pf) if active.frame < pf => -1,
+            Some(pf) if active.frame > pf => 1,
+            _ => 0,
+        }
+    } else {
+        0
+    };
+    let frame_targets = if average_run {
+        Vec::new()
+    } else {
+        select_prefetch_frame_targets(active.frame, active.frames, frame_dir)
+    };
+    let mut next_runs: Vec<(u64, Option<String>)> = Vec::new();
+    if let (Some(cur), Some(siblings)) = (cur_run, meta["siblingRuns"].as_array())
+        && let Some(pos) = siblings.iter().position(|r| r["run"].as_u64() == Some(cur))
+    {
+        for idx in select_prefetch_run_indices(pos, siblings.len(), run_dir) {
+            if let Some(entry) = siblings.get(idx)
+                && let Some(rnum) = entry["run"].as_u64()
+            {
+                let rpath = entry["path"].as_str().map(str::to_owned);
+                next_runs.push((rnum, rpath));
+            }
+        }
+    }
+    let run_ctx = euxfel_bridge.prefetch_run_context(active_cfg);
+    tokio::spawn(async move {
+        for target_frame in frame_targets {
+            if euxfel_bridge.prefetch_gen() != expected_gen {
+                break;
+            }
+            let b = euxfel_bridge.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                b.call_prefetch(
+                    expected_gen,
+                    json!({
+                        "op": "prefetch_frame",
+                        "activeConfig": active_cfg,
+                        "frame": target_frame,
+                    }),
+                )
+            })
+            .await;
+        }
+        if next_runs.is_empty() || euxfel_bridge.prefetch_gen() != expected_gen {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        for (next_run, next_path) in next_runs {
+            if euxfel_bridge.prefetch_gen() != expected_gen {
+                break;
+            }
+            let b = euxfel_bridge.clone();
+            let dt = data_type.clone();
+            let ctx = run_ctx.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                let mut req = json!({
+                    "op": "prefetch_run",
+                    "standalone": true,
+                    "activeConfig": active_cfg,
+                    "run": next_run,
+                    "data": dt,
+                });
+                if let Some(prop) = proposal {
+                    req["proposal"] = json!(prop);
+                } else if let Some(p) = next_path {
+                    req["path"] = json!(p);
+                }
+                if let Some(ctx_obj) = ctx.as_ref().and_then(Value::as_object)
+                    && let Some(req_obj) = req.as_object_mut()
+                {
+                    for (k, v) in ctx_obj {
+                        if k != "data" {
+                            req_obj.insert(k.clone(), v.clone());
+                        }
+                    }
+                }
+                b.call_prefetch_run(expected_gen, req)
+            })
+            .await;
+        }
+    });
 }
 
 async fn handle_socket(
@@ -2185,6 +2521,7 @@ async fn handle_socket(
                 let mut euxfel_action: Option<EuxfelAction> = None;
                 match req.action.as_str() {
                     "euxfel_clear_cache" => {
+                        let _ = euxfel_bridge.bump_prefetch_gen();
                         if !euxfel_bridge.enabled() {
                             let packet = metadata_packet(json!({
                                 "ok": false,
@@ -2247,6 +2584,242 @@ async fn handle_socket(
                             drop(step_guard);
                             send_reply_frames(&out_tx, frame_reply(req.id, &packet, false, false))
                                 .await;
+                        });
+                        continue;
+                    }
+                    "euxfel_live_dark" => {
+                        let operation = payload["operation"]
+                            .as_str()
+                            .unwrap_or("load_latest")
+                            .to_owned();
+                        if !matches!(operation.as_str(), "load_latest" | "toggle" | "clear") {
+                            let packet = metadata_packet(json!({
+                                "ok": false,
+                                "error": format!("Unsupported euxfel_live_dark operation '{operation}'.")
+                            }));
+                            send_reply_frames(&out_tx, frame_reply(req.id, &packet, false, false))
+                                .await;
+                            continue;
+                        }
+                        if operation == "load_latest" && !euxfel_bridge.enabled() {
+                            let packet = metadata_packet(json!({
+                                "ok": false,
+                                "error": "EXtra-data integration is not enabled on this server."
+                            }));
+                            send_reply_frames(&out_tx, frame_reply(req.id, &packet, false, false))
+                                .await;
+                            continue;
+                        }
+                        let cfg_idx_override =
+                            payload["configuration_index"].as_u64().map(|v| v as usize);
+                        let euxfel_bridge = euxfel_bridge.clone();
+                        let session = session.clone();
+                        let out_tx = out_tx.clone();
+                        let progressive_gen = progressive_gen.clone();
+                        let progressive_msg_id = progressive_msg_id.clone();
+                        let progressive_send_lock = progressive_send_lock.clone();
+                        let payload_owned = payload.clone();
+                        let cached_buffers = req.cached_buffers;
+                        let cached_products = req.cached_products;
+                        let skip_raw_image = req.skip_raw_image;
+                        let use_progressive =
+                            allow_bf16 && req.progressive.unwrap_or(allow_progressive);
+                        let req_id = req.id;
+                        let trace = std::env::var_os("DIOPTAS_WEB_TRACE").is_some();
+                        let Ok(permit) = inflight_permits.clone().acquire_owned().await else {
+                            break;
+                        };
+                        tokio::spawn(async move {
+                            let _permit = permit;
+                            let t_start = std::time::Instant::now();
+                            let start_topo = euxfel_bridge.topology_generation();
+                            let cfg_idx =
+                                cfg_idx_override.unwrap_or_else(|| euxfel_bridge.selected_config());
+                            let ctrl_result: Result<Value, String> = if operation == "load_latest" {
+                                let mut worker_req = json!({
+                                    "op": "get_latest_dark",
+                                    "activeConfig": cfg_idx,
+                                    "data": payload_owned.get("data").and_then(Value::as_str).unwrap_or("all"),
+                                });
+                                if let Some(p) =
+                                    payload_owned.get("proposal").filter(|v| !v.is_null())
+                                {
+                                    worker_req["proposal"] = p.clone();
+                                }
+                                if let Some(r) = payload_owned.get("run").filter(|v| !v.is_null()) {
+                                    worker_req["run"] = r.clone();
+                                }
+                                if let Some(s) =
+                                    payload_owned.get("source").filter(|v| !v.is_null())
+                                {
+                                    worker_req["source"] = s.clone();
+                                }
+                                if let Some(f) =
+                                    payload_owned.get("frames").filter(|v| !v.is_null())
+                                {
+                                    worker_req["frames"] = f.clone();
+                                }
+                                if let Some(l) =
+                                    payload_owned.get("latest").filter(|v| !v.is_null())
+                                {
+                                    worker_req["latest"] = l.clone();
+                                }
+                                let bridge_for_call = euxfel_bridge.clone();
+                                match tokio::task::spawn_blocking(move || {
+                                    bridge_for_call.call(worker_req)
+                                })
+                                .await
+                                {
+                                    Ok(Ok(reply)) if reply["ok"].as_bool().unwrap_or(false) => {
+                                        let mut ctrl = json!({
+                                            "operation": "set_live_dark",
+                                            "configuration_index": cfg_idx,
+                                            "data_path": reply["dataPath"],
+                                            "enabled": payload_owned.get("enabled").and_then(Value::as_bool).unwrap_or(true),
+                                            "label": reply["label"],
+                                            "run": reply["run"],
+                                            "proposal": reply["proposal"],
+                                            "used_frames": reply["usedFrames"],
+                                            "basis": reply["basis"],
+                                            "source": payload_owned
+                                                .get("source")
+                                                .and_then(Value::as_str)
+                                                .map(str::trim)
+                                                .filter(|s| !s.is_empty())
+                                                .map(|s| json!(s))
+                                                .unwrap_or_else(|| reply["source"].clone()),
+                                        });
+                                        if payload_owned.get("defer_integration").is_some() {
+                                            ctrl["defer_integration"] =
+                                                payload_owned["defer_integration"].clone();
+                                        }
+                                        if let Some(rp) = requested_products.clone() {
+                                            ctrl["requested_products"] = rp;
+                                        }
+                                        Ok(ctrl)
+                                    }
+                                    Ok(Ok(reply)) => Err(reply["error"]
+                                        .as_str()
+                                        .unwrap_or("Failed to extract latest EuXFEL dark frame.")
+                                        .to_owned()),
+                                    Ok(Err(err)) => Err(err),
+                                    Err(err) => Err(format!("EuXFEL live dark task failed: {err}")),
+                                }
+                            } else {
+                                let mut ctrl = json!({
+                                    "operation": "set_live_dark",
+                                    "configuration_index": cfg_idx,
+                                });
+                                if operation == "toggle" {
+                                    ctrl["enabled"] = payload_owned
+                                        .get("enabled")
+                                        .cloned()
+                                        .unwrap_or(Value::Bool(true));
+                                }
+                                if payload_owned.get("defer_integration").is_some() {
+                                    ctrl["defer_integration"] =
+                                        payload_owned["defer_integration"].clone();
+                                }
+                                if let Some(rp) = requested_products.clone() {
+                                    ctrl["requested_products"] = rp;
+                                }
+                                Ok(ctrl)
+                            };
+                            let (packet, updated_cfgs, prev_cfg) = match ctrl_result {
+                                Ok(ctrl) => {
+                                    let _step_guard = euxfel_bridge.step_lock.lock().await;
+                                    let prev_cfg = euxfel_bridge.selected_config();
+                                    if euxfel_bridge.topology_generation() != start_topo {
+                                        drop(_step_guard);
+                                        (
+                                            metadata_packet(
+                                                json!({ "ok": true, "cancelled": true }),
+                                            ),
+                                            None,
+                                            prev_cfg,
+                                        )
+                                    } else {
+                                        let packet = match session
+                                            .call(
+                                                "live_stream_control",
+                                                ctrl,
+                                                cached_buffers,
+                                                cached_products,
+                                            )
+                                            .await
+                                        {
+                                            Ok(bytes) => bytes,
+                                            Err(err) => metadata_packet(
+                                                json!({ "ok": false, "error": err }),
+                                            ),
+                                        };
+                                        let updated_cfgs =
+                                            euxfel::packet_live_stream_updated_configs(&packet);
+                                        let mut inject_euxfel = None;
+                                        let mut inject_remembered = None;
+                                        if let Some(ref cfgs) = updated_cfgs {
+                                            let mut suspended_any = false;
+                                            let mut suspended_active = false;
+                                            for &idx in cfgs {
+                                                if euxfel_bridge.suspend_config(idx) {
+                                                    suspended_any = true;
+                                                    if idx == prev_cfg {
+                                                        suspended_active = true;
+                                                    }
+                                                }
+                                            }
+                                            if suspended_any {
+                                                let _ = euxfel_bridge.bump_prefetch_gen();
+                                                inject_remembered =
+                                                    Some(euxfel_bridge.remembered_summary());
+                                            }
+                                            if suspended_active {
+                                                inject_euxfel = Some(Value::Null);
+                                            }
+                                        }
+                                        let packet = euxfel::rewrite_packet(
+                                            packet,
+                                            inject_euxfel,
+                                            inject_remembered,
+                                            skip_raw_image,
+                                        );
+                                        drop(_step_guard);
+                                        (packet, updated_cfgs, prev_cfg)
+                                    }
+                                }
+                                Err(err) => (
+                                    metadata_packet(json!({ "ok": false, "error": err })),
+                                    None,
+                                    euxfel_bridge.selected_config(),
+                                ),
+                            };
+                            let proc_ms = t_start.elapsed().as_secs_f64() * 1000.0;
+                            let my_gen = if euxfel::packet_committed_replacement(&packet)
+                                && updated_cfgs
+                                    .as_ref()
+                                    .is_some_and(|cfgs| cfgs.contains(&prev_cfg))
+                            {
+                                progressive_gen.fetch_add(1, std::sync::atomic::Ordering::AcqRel)
+                                    + 1
+                            } else {
+                                progressive_gen.load(std::sync::atomic::Ordering::Acquire)
+                            };
+                            send_encoded_reply(
+                                req_id,
+                                "euxfel_live_dark",
+                                packet,
+                                proc_ms,
+                                allow_deflate,
+                                allow_bf16,
+                                use_progressive,
+                                my_gen,
+                                &out_tx,
+                                &progressive_gen,
+                                &progressive_msg_id,
+                                &progressive_send_lock,
+                                trace,
+                            )
+                            .await;
                         });
                         continue;
                     }
@@ -2364,7 +2937,19 @@ async fn handle_socket(
                 }
 
                 if let Some(action) = euxfel_action {
-                    let expected_gen = euxfel_bridge.generation();
+                    let is_live_poll = req.action == "euxfel_poll_latest";
+                    // Cancel stale navigation immediately, but retain refinement of
+                    // the visible image until a replacement has committed.
+                    let expected_gen = if is_live_poll {
+                        euxfel_bridge.generation()
+                    } else {
+                        euxfel_bridge.bump_generation()
+                    };
+                    let my_prefetch_gen = if is_live_poll {
+                        euxfel_bridge.prefetch_gen()
+                    } else {
+                        euxfel_bridge.bump_prefetch_gen()
+                    };
                     let euxfel_bridge = euxfel_bridge.clone();
                     let live_for_task = live.clone();
                     let session = session.clone();
@@ -2380,8 +2965,13 @@ async fn handle_socket(
                     tokio::spawn(async move {
                         let _permit = permit;
                         let t_start = std::time::Instant::now();
+                        let prev_cfg = euxfel_bridge.selected_config();
+                        let prev_run = euxfel_bridge
+                            .meta_for(prev_cfg)
+                            .and_then(|m| m["run"].as_u64());
+                        let prev_frame = euxfel_bridge.active().map(|a| a.frame);
                         let (packet, pass_gen) = run_euxfel_step(
-                            euxfel_bridge,
+                            euxfel_bridge.clone(),
                             session,
                             progressive_gen.clone(),
                             action,
@@ -2390,15 +2980,19 @@ async fn handle_socket(
                             requested_products,
                             req.cached_buffers,
                             req.cached_products,
+                            req.skip_raw_image,
                         )
                         .await;
                         let proc_ms = t_start.elapsed().as_secs_f64() * 1000.0;
-                        if euxfel::packet_committed_replacement(&packet) {
+                        let committed = euxfel::packet_committed_replacement(&packet);
+                        if committed {
                             live_for_task
                                 .recovery_protected
                                 .store(false, Ordering::Release);
                         }
-                        let use_progressive = allow_progressive && pass_gen.is_some();
+                        let use_progressive = allow_bf16
+                            && req.progressive.unwrap_or(allow_progressive)
+                            && pass_gen.is_some();
                         send_encoded_reply(
                             req.id,
                             &action_name,
@@ -2415,6 +3009,19 @@ async fn handle_socket(
                             trace,
                         )
                         .await;
+                        if committed && pass_gen.is_some() {
+                            let target_prefetch_gen = if is_live_poll {
+                                euxfel_bridge.bump_prefetch_gen()
+                            } else {
+                                my_prefetch_gen
+                            };
+                            spawn_euxfel_prefetch(
+                                euxfel_bridge,
+                                target_prefetch_gen,
+                                prev_run,
+                                prev_frame,
+                            );
+                        }
                     });
                     continue;
                 }
@@ -2443,9 +3050,15 @@ async fn handle_socket(
                 } else {
                     None
                 };
-                let replaces_image = req.action == "open_image";
+                let replaces_image = action_replaces_image(&req.action);
                 let replaces_project =
                     matches!(req.action.as_str(), "new_project" | "open_project");
+                if (replaces_image && req.action != "live_stream_poll")
+                    || replaces_project
+                    || is_config_cmd
+                {
+                    let _ = euxfel_bridge.bump_prefetch_gen();
+                }
                 // Whenever an EuXFEL worker is active, serialize all non-read-only
                 // processor calls with `step_lock` so edits (masks, calibration,
                 // integration settings, etc.) cannot interleave while `run_euxfel_step`
@@ -2470,12 +3083,8 @@ async fn handle_socket(
                 let progressive_msg_id = progressive_msg_id.clone();
                 let progressive_send_lock = progressive_send_lock.clone();
                 let supersedes = action_supersedes_progressive(&req.action);
-                let my_gen = if supersedes {
-                    progressive_gen.fetch_add(1, std::sync::atomic::Ordering::AcqRel) + 1
-                } else {
-                    progressive_gen.load(std::sync::atomic::Ordering::Acquire)
-                };
-                let use_progressive = allow_progressive
+                let use_progressive = allow_bf16
+                    && req.progressive.unwrap_or(allow_progressive)
                     && !matches!(
                         req.action.as_str(),
                         "progress" | "integrate" | "display_products"
@@ -2525,6 +3134,11 @@ async fn handle_socket(
                         } else {
                             obj.remove("include_euxfel");
                         }
+                    } else if req.action == "live_stream_poll"
+                        && req.skip_raw_image
+                        && let Some(obj) = payload.as_object_mut()
+                    {
+                        obj.insert("skip_raw_image".into(), json!(true));
                     }
                     let mut packet = match session
                         .call(
@@ -2539,6 +3153,7 @@ async fn handle_socket(
                         Err(error) => metadata_packet(json!({ "ok": false, "error": error })),
                     };
                     let proc_ms = t_start.elapsed().as_secs_f64() * 1000.0;
+                    let my_gen = refinement_generation(&progressive_gen, &req.action, &packet);
                     if supersedes
                         && req.action != "state"
                         && euxfel::packet_committed_replacement(&packet)
@@ -2547,6 +3162,8 @@ async fn handle_socket(
                             .recovery_protected
                             .store(false, Ordering::Release);
                     }
+                    let mut inject_euxfel: Option<Value> = None;
+                    let mut inject_remembered: Option<Value> = None;
                     if replaces_project && euxfel::packet_committed_replacement(&packet) {
                         let (project_euxfel, cleaned_packet) = euxfel::take_project_euxfel(&packet);
                         packet = cleaned_packet;
@@ -2586,47 +3203,93 @@ async fn handle_socket(
                             } else {
                                 Value::Null
                             };
-                        packet = euxfel::inject_euxfel_metadata(&packet, restored_meta)
-                            .unwrap_or(packet);
-                    } else if replaces_image && euxfel::packet_committed_replacement(&packet) {
-                        euxfel_bridge_for_task.clear_active_config();
-                        if euxfel_bridge_for_task.has_worker() {
-                            let b = euxfel_bridge_for_task.clone();
-                            let _ = tokio::task::spawn_blocking(move || {
-                                b.call(json!({
-                                    "op": "sync_config",
-                                    "action": "clear_config",
-                                    "index": prev_cfg,
-                                }))
-                            })
-                            .await;
+                        inject_euxfel = Some(restored_meta);
+                        if euxfel_bridge_for_task.enabled() {
+                            inject_remembered = Some(euxfel_bridge_for_task.remembered_summary());
                         }
-                        packet =
-                            euxfel::inject_euxfel_metadata(&packet, Value::Null).unwrap_or(packet);
+                    } else if matches!(
+                        req.action.as_str(),
+                        "live_stream_connect" | "live_stream_poll" | "live_stream_control"
+                    ) || (matches!(
+                        req.action.as_str(),
+                        "next_image" | "integration_navigation" | "select_image_source"
+                    ) && euxfel::packet_live_stream_updated_configs(&packet)
+                        .is_some())
+                    {
+                        if let Some(updated_cfgs) =
+                            euxfel::packet_live_stream_updated_configs(&packet)
+                        {
+                            let mut suspended_any = false;
+                            let mut suspended_active = false;
+                            for &cfg_idx in &updated_cfgs {
+                                if euxfel_bridge_for_task.suspend_config(cfg_idx) {
+                                    suspended_any = true;
+                                    if cfg_idx == prev_cfg {
+                                        suspended_active = true;
+                                    }
+                                }
+                            }
+                            if suspended_any {
+                                let _ = euxfel_bridge_for_task.bump_prefetch_gen();
+                                inject_remembered =
+                                    Some(euxfel_bridge_for_task.remembered_summary());
+                            }
+                            if suspended_active {
+                                inject_euxfel = Some(Value::Null);
+                            }
+                        }
+                    } else if replaces_image && euxfel::packet_committed_replacement(&packet) {
+                        if euxfel_bridge_for_task.has_config(prev_cfg) {
+                            euxfel_bridge_for_task.clear_active_config();
+                            if euxfel_bridge_for_task.has_worker() {
+                                let b = euxfel_bridge_for_task.clone();
+                                let _ = tokio::task::spawn_blocking(move || {
+                                    b.call(json!({
+                                        "op": "sync_config",
+                                        "action": "clear_config",
+                                        "index": prev_cfg,
+                                    }))
+                                })
+                                .await;
+                            }
+                            inject_euxfel = Some(Value::Null);
+                            if euxfel_bridge_for_task.enabled() {
+                                inject_remembered =
+                                    Some(euxfel_bridge_for_task.remembered_summary());
+                            }
+                        }
                     } else if let Some(op) = config_op
                         && let Some((new_cfg, new_count)) =
                             euxfel::packet_configuration_state(&packet)
                     {
                         let prev_count = euxfel_bridge_for_task.config_count();
+                        let from_suspended = euxfel_bridge_for_task.is_config_suspended(prev_cfg);
                         let (meta, sync_req) = match op.as_str() {
+                            // `euxfel_worker.py` lazily syncs `activeConfig` on the next EuXFEL
+                            // request via `req["activeConfig"]`, so `select` does not need to
+                            // block the UI waiting on a synchronous Python worker round-trip.
                             "select" => (
                                 euxfel_bridge_for_task.on_config_selected(new_cfg, new_count),
-                                Some(json!({
-                                    "op": "sync_config",
-                                    "action": "select",
-                                    "index": new_cfg,
-                                })),
+                                None,
                             ),
                             "add" | "duplicate" => {
                                 let meta = euxfel_bridge_for_task
                                     .on_config_added(prev_cfg, new_cfg, new_count);
                                 let sync = (new_count > prev_count).then(|| {
-                                    json!({
-                                        "op": "sync_config",
-                                        "action": op,
-                                        "fromIndex": prev_cfg,
-                                        "newIndex": new_cfg,
-                                    })
+                                    if from_suspended {
+                                        json!({
+                                            "op": "sync_config",
+                                            "action": "select",
+                                            "index": new_cfg,
+                                        })
+                                    } else {
+                                        json!({
+                                            "op": "sync_config",
+                                            "action": op,
+                                            "fromIndex": prev_cfg,
+                                            "newIndex": new_cfg,
+                                        })
+                                    }
                                 });
                                 (meta, sync)
                             }
@@ -2651,9 +3314,10 @@ async fn handle_socket(
                             let b = euxfel_bridge_for_task.clone();
                             let _ = tokio::task::spawn_blocking(move || b.call(sync_payload)).await;
                         }
-                        packet =
-                            euxfel::inject_euxfel_metadata(&packet, meta.unwrap_or(Value::Null))
-                                .unwrap_or(packet);
+                        inject_euxfel = Some(meta.unwrap_or(Value::Null));
+                        if euxfel_bridge_for_task.enabled() {
+                            inject_remembered = Some(euxfel_bridge_for_task.remembered_summary());
+                        }
                     } else if req.action == "state" {
                         let parsed_cfg = euxfel::packet_configuration_state(&packet);
                         let cfg_idx = if let Some((idx, count)) = parsed_cfg {
@@ -2663,15 +3327,22 @@ async fn handle_socket(
                             euxfel_bridge_for_task.selected_config()
                         };
                         if let Some(meta) = euxfel_bridge_for_task.meta_for(cfg_idx) {
-                            packet =
-                                euxfel::inject_euxfel_metadata(&packet, meta).unwrap_or(packet);
+                            inject_euxfel = Some(meta);
                         } else if euxfel_bridge_for_task.enabled() && parsed_cfg.is_some() {
-                            packet = euxfel::inject_euxfel_metadata(&packet, Value::Null)
-                                .unwrap_or(packet);
+                            inject_euxfel = Some(Value::Null);
+                        }
+                        if euxfel_bridge_for_task.enabled() {
+                            inject_remembered = Some(euxfel_bridge_for_task.remembered_summary());
                         }
                     }
                     drop(_config_read_guard);
                     drop(_step_guard);
+                    let packet = euxfel::rewrite_packet(
+                        packet,
+                        inject_euxfel,
+                        inject_remembered,
+                        req.skip_raw_image,
+                    );
                     send_encoded_reply(
                         req.id,
                         &req.action,
@@ -2728,6 +3399,7 @@ struct CliArgs {
     euxfel_python: Option<PathBuf>,
     euxfel_worker: Option<PathBuf>,
     glassure_url: Option<String>,
+    project: Option<PathBuf>,
 }
 
 fn parse_args() -> Result<CliArgs, String> {
@@ -2749,6 +3421,7 @@ fn parse_args() -> Result<CliArgs, String> {
         euxfel_python: None,
         euxfel_worker: None,
         glassure_url: None,
+        project: None,
     };
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -2812,6 +3485,11 @@ fn parse_args() -> Result<CliArgs, String> {
             "--glassure-url" => {
                 cli.glassure_url = Some(args.next().ok_or("--glassure-url requires a value")?);
             }
+            "--project" => {
+                cli.project = Some(PathBuf::from(
+                    args.next().ok_or("--project requires a value")?,
+                ));
+            }
             "-h" | "--help" => {
                 println!(
                     "dioptas-web [OPTIONS]\n\
@@ -2825,6 +3503,7 @@ fn parse_args() -> Result<CliArgs, String> {
                      \x20 --resource-dir <DIR>           Packaged resource directory for dioptas-processor (or DIOPTAS_RESOURCE_DIR)\n\
                      \x20 --root <DIR>                   Optional root jail for /api/fs and WS command paths (or DIOPTAS_WEB_ROOT)\n\
                      \x20 --start-dir <DIR>              Initial directory for the server file browser\n\
+                     \x20 --project <PATH>               Optional .dio project preloaded on fresh sessions (or DIOPTAS_PROJECT)\n\
                      \x20 --token <SECRET>               Explicit access token for TCP mode (or DIOPTAS_WEB_TOKEN)\n\
                      \x20 --allow-unauthenticated-local  Disable token auth in TCP mode (local dev only)\n\
                      \x20 --allowed-host <HOST>          Additional allowed Host/Origin hostname in TCP mode\n\
@@ -2863,6 +3542,74 @@ fn resolve_env_path(
             .filter(|v| !v.to_string_lossy().trim().is_empty())
             .map(PathBuf::from)
     })
+}
+
+fn initial_project_marker_path(checkpoint_path: &Path) -> PathBuf {
+    let mut os = checkpoint_path.as_os_str().to_os_string();
+    os.push(".project");
+    PathBuf::from(os)
+}
+
+fn record_initial_project_marker(proj_path: &Path, checkpoint_path: &Path) {
+    let marker = initial_project_marker_path(checkpoint_path);
+    if let Some(parent) = marker.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let _ = std::fs::write(marker, proj_path.to_string_lossy().as_bytes());
+}
+
+/// Returns `true` when `--project <proj_path>` should supersede an existing
+/// recovery checkpoint: either `<proj_path>` was modified more recently than
+/// the checkpoint, or `--project` now points to a different base `.dio` than
+/// the one that originally seeded this checkpoint.
+fn should_prefer_initial_project(proj_path: &Path, checkpoint_path: &Path) -> bool {
+    if !proj_path.is_file() {
+        return false;
+    }
+    if let (Ok(proj_meta), Ok(ckpt_meta)) = (
+        std::fs::metadata(proj_path),
+        std::fs::metadata(checkpoint_path),
+    ) && let (Ok(proj_mtime), Ok(ckpt_mtime)) = (proj_meta.modified(), ckpt_meta.modified())
+        && proj_mtime > ckpt_mtime
+    {
+        return true;
+    }
+    let marker = initial_project_marker_path(checkpoint_path);
+    if let Ok(saved) = std::fs::read_to_string(marker)
+        && saved.trim() != proj_path.to_string_lossy().trim()
+    {
+        return true;
+    }
+    false
+}
+
+fn resolve_initial_project(
+    explicit: Option<PathBuf>,
+    web_root: Option<&Path>,
+    env_get: impl Fn(&str) -> Option<std::ffi::OsString>,
+) -> Result<Option<PathBuf>, String> {
+    let Some(p) = resolve_env_path(explicit, "DIOPTAS_PROJECT", env_get) else {
+        return Ok(None);
+    };
+    let canonical = std::fs::canonicalize(&p)
+        .map_err(|e| format!("cannot resolve --project {}: {e}", p.display()))?;
+    if !canonical.is_file() {
+        return Err(format!(
+            "--project is not a regular file: {}",
+            canonical.display()
+        ));
+    }
+    if let Some(root) = web_root {
+        let canon_root = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+        if !canonical.starts_with(&canon_root) {
+            return Err(format!(
+                "--project {} lies outside --root {}",
+                canonical.display(),
+                canon_root.display()
+            ));
+        }
+    }
+    Ok(Some(canonical))
 }
 
 fn resolve_dist(explicit: Option<PathBuf>, source_root: &Path) -> PathBuf {
@@ -2936,9 +3683,24 @@ async fn main() {
     let euxfel =
         euxfel::EuxfelConfig::detect(cli.euxfel_python, cli.euxfel_worker, cli.euxfel, &root_dir);
 
+    let initial_project =
+        match resolve_initial_project(cli.project, web_root.as_deref(), |k| std::env::var_os(k)) {
+            Ok(p) => p,
+            Err(err) => {
+                eprintln!("dioptas-web: {err}");
+                std::process::exit(2);
+            }
+        };
+    let initial_project_name = initial_project.as_ref().map(|p| {
+        p.file_name()
+            .unwrap_or(p.as_os_str())
+            .to_string_lossy()
+            .into_owned()
+    });
+
     // Namespace checkpoints by a deterministic FNV-1a 64-bit hash of deployment
-    // scope (root/start_dir + transport) so independent servers under the same
-    // OS account do not collide and the path stays stable across Rust upgrades.
+    // scope (root/start_dir + project + transport) so independent servers under the
+    // same OS account do not collide and the path stays stable across Rust upgrades.
     let scope_id = {
         let mut h: u64 = 0xcbf29ce484222325;
         let mut mix = |bytes: &[u8]| {
@@ -2952,6 +3714,10 @@ async fn main() {
             .unwrap_or(&start_dir)
             .to_string_lossy()
             .as_bytes());
+        if let Some(proj) = &initial_project {
+            mix(b"\0project:");
+            mix(proj.to_string_lossy().as_bytes());
+        }
         #[cfg(unix)]
         mix(if cli.unix_socket.is_some() {
             b"\0unix"
@@ -2966,7 +3732,7 @@ async fn main() {
         .map(PathBuf::from)
         .or_else(|| home_dir.as_ref().map(|h| h.join(".cache")))
         .map(|base| base.join("dioptas-web").join(scope_id));
-    let sessions = Arc::new(SessionPool::new(checkpoint_dir));
+    let sessions = Arc::new(SessionPool::new(checkpoint_dir, initial_project));
     let sweeper_sessions = sessions.clone();
     tokio::spawn(async move {
         let mut interval = tokio::time::interval(SESSION_SWEEP_INTERVAL);
@@ -3040,6 +3806,7 @@ async fn main() {
         euxfel,
         euxfel_meta,
         glassure_url,
+        initial_project_name,
         sessions,
         auth,
         allow_custom_commands: cli.allow_custom_commands,
@@ -3116,6 +3883,28 @@ async fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn refinement_survives_failed_cancelled_and_metadata_only_navigation() {
+        let generation = std::sync::atomic::AtomicU64::new(7);
+        for result in [
+            json!({"ok":false,"error":"file unavailable"}),
+            json!({"ok":true,"cancelled":true}),
+            json!({"ok":true,"unchanged":true}),
+            json!({"ok":true,"needsDecision":true}),
+            json!({"ok":true,"state":{}}),
+        ] {
+            assert_eq!(
+                refinement_generation(&generation, "open_image", &metadata_packet(result)),
+                7
+            );
+        }
+        let replaced = metadata_packet(json!({"ok":true,"image":{"bufferId":"replacement"}}));
+        assert_eq!(
+            refinement_generation(&generation, "open_image", &replaced),
+            8
+        );
+    }
 
     #[test]
     fn inline_json_escapes_script_breakout() {
@@ -3392,6 +4181,41 @@ mod tests {
     }
 
     #[test]
+    fn resolve_initial_project_validates_file_env_and_root_jail() {
+        let tmp =
+            std::env::temp_dir().join(format!("dioptas_web_project_test_{}", std::process::id()));
+        let root_dir = tmp.join("root");
+        let outside_dir = tmp.join("outside");
+        std::fs::create_dir_all(&root_dir).unwrap();
+        std::fs::create_dir_all(&outside_dir).unwrap();
+        let inside_proj = root_dir.join("calib.dio");
+        let outside_proj = outside_dir.join("other.dio");
+        std::fs::write(&inside_proj, b"stub").unwrap();
+        std::fs::write(&outside_proj, b"stub").unwrap();
+
+        let no_env = |_: &str| -> Option<std::ffi::OsString> { None };
+        let env_inside = |k: &str| -> Option<std::ffi::OsString> {
+            (k == "DIOPTAS_PROJECT").then(|| inside_proj.as_os_str().to_owned())
+        };
+
+        assert_eq!(resolve_initial_project(None, None, no_env).unwrap(), None);
+        assert_eq!(
+            resolve_initial_project(None, Some(&root_dir), env_inside).unwrap(),
+            Some(std::fs::canonicalize(&inside_proj).unwrap())
+        );
+        assert_eq!(
+            resolve_initial_project(Some(inside_proj.clone()), Some(&root_dir), no_env).unwrap(),
+            Some(std::fs::canonicalize(&inside_proj).unwrap())
+        );
+        assert!(resolve_initial_project(Some(root_dir.clone()), None, no_env).is_err());
+        assert!(
+            resolve_initial_project(Some(outside_proj.clone()), Some(&root_dir), no_env).is_err()
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
     fn frame_reply_chunks_large_payloads_under_two_mib() {
         let payload = vec![42u8; 5 * 1024 * 1024];
         let frames = frame_reply(7, &payload, false, false);
@@ -3453,13 +4277,23 @@ mod tests {
     }
 
     #[test]
-    fn progressive_interleaved_passes_cover_every_pixel_once() {
+    fn progressive_two_pass_block_mean_and_full_refinement() {
         let w = 263usize;
         let h = 259usize;
         let count = w * h; // 272,468 bytes > PROGRESSIVE_MIN_BYTES
-        let mut raw = Vec::with_capacity(count * 4);
+        let mut values = Vec::with_capacity(count);
         for i in 0..count {
-            raw.extend_from_slice(&((i as f32) * 0.5 - 100.0).to_le_bytes());
+            values.push((i as f32) * 0.5 - 100.0);
+        }
+        // Inject one NaN in the first 2x2 block and an all-NaN second 2x2 block to verify NaN handling.
+        values[0] = f32::NAN;
+        values[2] = f32::NAN;
+        values[3] = f32::NAN;
+        values[w + 2] = f32::NAN;
+        values[w + 3] = f32::NAN;
+        let mut raw = Vec::with_capacity(count * 4);
+        for v in &values {
+            raw.extend_from_slice(&v.to_le_bytes());
         }
         let header = json!({
             "result": { "ok": true, "image": { "bufferId": "img-prog", "dtype": "f32le", "width": w, "height": h } },
@@ -3476,58 +4310,47 @@ mod tests {
         assert_eq!(specs.len(), 1);
         let p1_hdr_len = u32::from_le_bytes(p1_pkt[..4].try_into().unwrap()) as usize;
         let p1_hdr: Value = serde_json::from_slice(&p1_pkt[4..4 + p1_hdr_len]).unwrap();
-        assert_eq!(p1_hdr["buffers"][0]["wireEncoding"], "bf16-p1");
+        assert_eq!(p1_hdr["buffers"][0]["wireEncoding"], "bf16-p2m");
         let p1_bytes = &p1_pkt[4 + p1_hdr_len..];
+        let pw = w.div_ceil(2);
+        let ph = h.div_ceil(2);
+        assert_eq!(p1_bytes.len(), pw * ph * 2);
+
+        // First 2x2 block had 1 NaN + 3 finite pixels: mean ignores the NaN.
+        let expected_b0 = (values[1] + values[w] + values[w + 1]) / 3.0;
+        let actual_b0 = u16::from_le_bytes([p1_bytes[0], p1_bytes[1]]);
+        assert_eq!(actual_b0, f32_bits_to_bf16(expected_b0.to_bits()));
+
+        // Second 2x2 block was all-NaN: stays canonical quiet NaN.
+        let actual_b1 = u16::from_le_bytes([p1_bytes[2], p1_bytes[3]]);
+        assert!(f32::from_bits((actual_b1 as u32) << 16).is_nan());
+
+        // Bottom-right odd edge 1x1 block equals that single pixel.
+        let last_off = (pw * ph - 1) * 2;
+        let actual_last = u16::from_le_bytes([p1_bytes[last_off], p1_bytes[last_off + 1]]);
+        assert_eq!(actual_last, f32_bits_to_bf16(values[count - 1].to_bits()));
+
+        // Pass 2 must equal contiguous 1x1 bf16 bit-for-bit.
         let p2_pkt = encode_progressive_pass(&specs[0], &packet, 2);
-        let p3_pkt = encode_progressive_pass(&specs[0], &packet, 3);
+        assert_eq!(p2_pkt[0], 2);
         let p2_id_len = u16::from_le_bytes([p2_pkt[9], p2_pkt[10]]) as usize;
         let p2_bytes = &p2_pkt[11 + p2_id_len..];
-        let p3_id_len = u16::from_le_bytes([p3_pkt[9], p3_pkt[10]]) as usize;
-        let p3_bytes = &p3_pkt[11 + p3_id_len..];
-
-        // Total pixel count across all 3 passes must equal w * h with zero duplicates.
-        assert_eq!(
-            (p1_bytes.len() + p2_bytes.len() + p3_bytes.len()) / 2,
-            count
-        );
-
-        // Reconstruct and verify bit-for-bit equality with contiguous bf16.
-        let mut recon = vec![0u16; count];
-        let mut hits = vec![0u8; count];
-        let mut i1 = 0;
-        for r in (0..h).step_by(4) {
-            for c in (0..w).step_by(4) {
-                recon[r * w + c] = u16::from_le_bytes([p1_bytes[i1], p1_bytes[i1 + 1]]);
-                hits[r * w + c] += 1;
-                i1 += 2;
-            }
-        }
-        let mut i2 = 0;
-        for r in (0..h).step_by(2) {
-            for c in (0..w).step_by(2) {
-                if (r & 3) == 0 && (c & 3) == 0 {
-                    continue;
-                }
-                recon[r * w + c] = u16::from_le_bytes([p2_bytes[i2], p2_bytes[i2 + 1]]);
-                hits[r * w + c] += 1;
-                i2 += 2;
-            }
-        }
-        let mut i3 = 0;
-        for r in 0..h {
-            for c in 0..w {
-                if (r & 1) == 0 && (c & 1) == 0 {
-                    continue;
-                }
-                recon[r * w + c] = u16::from_le_bytes([p3_bytes[i3], p3_bytes[i3 + 1]]);
-                hits[r * w + c] += 1;
-                i3 += 2;
-            }
-        }
-        assert!(hits.iter().all(|&h| h == 1));
+        assert_eq!(p2_bytes.len(), count * 2);
         for (idx, chunk) in raw.as_chunks::<4>().0.iter().enumerate() {
-            assert_eq!(recon[idx], f32_bits_to_bf16(u32::from_le_bytes(*chunk)));
+            let got = u16::from_le_bytes([p2_bytes[idx * 2], p2_bytes[idx * 2 + 1]]);
+            assert_eq!(got, f32_bits_to_bf16(u32::from_le_bytes(*chunk)));
         }
+
+        // Per-request progressive flag deserializes cleanly.
+        let req_default: WsRequest =
+            serde_json::from_str(r#"{"id":1,"action":"open_image"}"#).unwrap();
+        assert_eq!(req_default.progressive, None);
+        let req_on: WsRequest =
+            serde_json::from_str(r#"{"id":2,"action":"open_image","progressive":true}"#).unwrap();
+        assert_eq!(req_on.progressive, Some(true));
+        let req_off: WsRequest =
+            serde_json::from_str(r#"{"id":3,"action":"open_image","progressive":false}"#).unwrap();
+        assert_eq!(req_off.progressive, Some(false));
     }
 
     #[test]
@@ -3692,6 +4515,18 @@ mod tests {
             NonEuxfelLockMode::ConfigReadLock
         );
         assert_eq!(
+            non_euxfel_lock_mode("integration_overlay", false, true),
+            NonEuxfelLockMode::ConfigReadLock
+        );
+        assert_eq!(
+            non_euxfel_lock_mode("integration_glassure_patterns", false, true),
+            NonEuxfelLockMode::ConfigReadLock
+        );
+        assert_eq!(
+            non_euxfel_lock_mode("integration_save_pattern", false, true),
+            NonEuxfelLockMode::ConfigReadLock
+        );
+        assert_eq!(
             non_euxfel_lock_mode("integration_settings", false, true),
             NonEuxfelLockMode::StepLock
         );
@@ -3738,6 +4573,251 @@ mod tests {
         assert!(
             bridge.config_swap_lock.try_read().is_ok(),
             "config_swap_lock read must proceed once active config is restored"
+        );
+    }
+
+    #[test]
+    fn strip_unused_raw_image_removes_distinct_raw_buffer_and_keeps_shared_buffer() {
+        let raw_bytes = vec![1u8; 32];
+        let proc_bytes = vec![2u8; 32];
+        let hdr = serde_json::to_vec(&json!({
+            "id": 7,
+            "result": {
+                "ok": true,
+                "rawImage": { "bufferId": "raw-id", "dtype": "f32le", "width": 2, "height": 4 },
+                "image": { "bufferId": "proc-id", "dtype": "f32le", "width": 2, "height": 4 }
+            },
+            "buffers": [
+                { "id": "raw-id", "length": raw_bytes.len() },
+                { "id": "proc-id", "length": proc_bytes.len() }
+            ]
+        }))
+        .unwrap();
+        let mut pkt = (hdr.len() as u32).to_le_bytes().to_vec();
+        pkt.extend_from_slice(&hdr);
+        pkt.extend_from_slice(&raw_bytes);
+        pkt.extend_from_slice(&proc_bytes);
+
+        let stripped = strip_unused_raw_image(pkt);
+        let hlen = u32::from_le_bytes(stripped[..4].try_into().unwrap()) as usize;
+        let parsed: Value = serde_json::from_slice(&stripped[4..4 + hlen]).unwrap();
+        assert!(parsed["result"].get("rawImage").is_none());
+        assert_eq!(parsed["result"]["image"]["bufferId"], "proc-id");
+        assert_eq!(parsed["buffers"].as_array().unwrap().len(), 1);
+        assert_eq!(parsed["buffers"][0]["id"], "proc-id");
+        assert_eq!(&stripped[4 + hlen..], proc_bytes.as_slice());
+
+        // When rawImage and image share the same bufferId, packet is untouched.
+        let shared_hdr = serde_json::to_vec(&json!({
+            "id": 8,
+            "result": {
+                "ok": true,
+                "rawImage": { "bufferId": "same-id", "dtype": "f32le", "width": 2, "height": 4 },
+                "image": { "bufferId": "same-id", "dtype": "f32le", "width": 2, "height": 4 }
+            },
+            "buffers": [
+                { "id": "same-id", "length": raw_bytes.len() }
+            ]
+        }))
+        .unwrap();
+        let mut shared_pkt = (shared_hdr.len() as u32).to_le_bytes().to_vec();
+        shared_pkt.extend_from_slice(&shared_hdr);
+        shared_pkt.extend_from_slice(&raw_bytes);
+        let kept = strip_unused_raw_image(shared_pkt.clone());
+        assert_eq!(kept, shared_pkt);
+    }
+
+    #[test]
+    fn rewrite_packet_injects_metadata_and_strips_raw_image_in_one_pass() {
+        let raw_bytes = vec![1u8; 32];
+        let proc_bytes = vec![2u8; 32];
+        let hdr = serde_json::to_vec(&json!({
+            "id": 9,
+            "result": {
+                "ok": true,
+                "rawImage": { "bufferId": "raw-id", "dtype": "f32le", "width": 2, "height": 4 },
+                "image": { "bufferId": "proc-id", "dtype": "f32le", "width": 2, "height": 4 }
+            },
+            "buffers": [
+                { "id": "raw-id", "length": raw_bytes.len() },
+                { "id": "proc-id", "length": proc_bytes.len() }
+            ]
+        }))
+        .unwrap();
+        let mut pkt = (hdr.len() as u32).to_le_bytes().to_vec();
+        pkt.extend_from_slice(&hdr);
+        pkt.extend_from_slice(&raw_bytes);
+        pkt.extend_from_slice(&proc_bytes);
+
+        let rewritten = euxfel::rewrite_packet(
+            pkt,
+            Some(json!({ "run": 100 })),
+            Some(json!([{ "configIndex": 0 }])),
+            true,
+        );
+        let hlen = u32::from_le_bytes(rewritten[..4].try_into().unwrap()) as usize;
+        assert_eq!(hlen % 4, 0);
+        let parsed: Value = serde_json::from_slice(&rewritten[4..4 + hlen]).unwrap();
+        assert!(parsed["result"].get("rawImage").is_none());
+        assert_eq!(parsed["result"]["euxfel"]["run"], json!(100));
+        assert_eq!(
+            parsed["result"]["euxfelRemembered"],
+            json!([{ "configIndex": 0 }])
+        );
+        assert_eq!(parsed["buffers"].as_array().unwrap().len(), 1);
+        assert_eq!(parsed["buffers"][0]["id"], "proc-id");
+        assert_eq!(&rewritten[4 + hlen..], proc_bytes.as_slice());
+
+        // Shared buffer retains rawImage and its buffer alongside injected metadata.
+        let shared_hdr = serde_json::to_vec(&json!({
+            "id": 10,
+            "result": {
+                "ok": true,
+                "rawImage": { "bufferId": "same-id", "dtype": "f32le", "width": 2, "height": 4 },
+                "image": { "bufferId": "same-id", "dtype": "f32le", "width": 2, "height": 4 }
+            },
+            "buffers": [{ "id": "same-id", "length": raw_bytes.len() }]
+        }))
+        .unwrap();
+        let mut shared_pkt = (shared_hdr.len() as u32).to_le_bytes().to_vec();
+        shared_pkt.extend_from_slice(&shared_hdr);
+        shared_pkt.extend_from_slice(&raw_bytes);
+        let shared_rewritten =
+            euxfel::rewrite_packet(shared_pkt, Some(Value::Null), Some(json!([])), true);
+        let shlen = u32::from_le_bytes(shared_rewritten[..4].try_into().unwrap()) as usize;
+        let sp: Value = serde_json::from_slice(&shared_rewritten[4..4 + shlen]).unwrap();
+        assert_eq!(sp["result"]["rawImage"]["bufferId"], "same-id");
+        assert_eq!(sp["result"]["euxfel"], Value::Null);
+        assert_eq!(sp["result"]["euxfelRemembered"], json!([]));
+        assert_eq!(sp["buffers"].as_array().unwrap().len(), 1);
+        assert_eq!(&shared_rewritten[4 + shlen..], raw_bytes.as_slice());
+    }
+
+    #[test]
+    fn directional_prefetch_selects_up_down_and_bidirectional_neighbors() {
+        // Browsing down prefetches 4 lower runs + 1 above; near oldest falls back upward.
+        assert_eq!(select_prefetch_run_indices(5, 10, -1), vec![4, 3, 2, 1, 6]);
+        assert_eq!(select_prefetch_run_indices(1, 10, -1), vec![0, 2, 3, 4, 5]);
+        assert_eq!(select_prefetch_run_indices(0, 10, -1), vec![1, 2, 3, 4, 5]);
+
+        // Browsing up prefetches 4 higher runs + 1 below; at latest falls back downward.
+        assert_eq!(select_prefetch_run_indices(4, 10, 1), vec![5, 6, 7, 8, 3]);
+        assert_eq!(select_prefetch_run_indices(9, 10, 1), vec![8, 7, 6, 5, 4]);
+
+        // Direct open / neutral direction interleaves down & up (or 5 below when at latest).
+        assert_eq!(select_prefetch_run_indices(5, 10, 0), vec![4, 6, 3, 7, 2]);
+        assert_eq!(select_prefetch_run_indices(9, 10, 0), vec![8, 7, 6, 5, 4]);
+        assert_eq!(select_prefetch_run_indices(0, 10, 0), vec![1, 2, 3, 4, 5]);
+
+        // Frames prefetch up to 4 in the active browse direction.
+        assert_eq!(select_prefetch_frame_targets(5, 10, -1), vec![4, 3, 2, 1]);
+        assert_eq!(select_prefetch_frame_targets(4, 10, 1), vec![5, 6, 7, 8]);
+        assert_eq!(select_prefetch_frame_targets(4, 10, 0), vec![5, 3, 6, 2]);
+        assert_eq!(select_prefetch_frame_targets(0, 10, 0), vec![1, 2, 3, 4]);
+        assert_eq!(select_prefetch_frame_targets(9, 10, 0), vec![8, 7, 6, 5]);
+    }
+
+    #[test]
+    fn initial_project_supersedes_older_or_different_checkpoint() {
+        let dir = std::env::temp_dir().join(format!(
+            "dioptas-web-ckpt-project-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let proj_a = dir.join("base_a.dio");
+        let proj_b = dir.join("base_b.dio");
+        let ckpt = dir.join("default.dio");
+        std::fs::write(&proj_a, b"a").unwrap();
+        std::fs::write(&proj_b, b"b").unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        std::fs::write(&ckpt, b"checkpoint").unwrap();
+        record_initial_project_marker(&proj_a, &ckpt);
+
+        // Same base project older than checkpoint -> keep checkpoint.
+        assert!(!should_prefer_initial_project(&proj_a, &ckpt));
+        // Different base project -> supersede checkpoint.
+        assert!(should_prefer_initial_project(&proj_b, &ckpt));
+        // Same base project updated after checkpoint -> supersede checkpoint.
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        std::fs::write(&proj_a, b"a-updated").unwrap();
+        assert!(should_prefer_initial_project(&proj_a, &ckpt));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn live_stream_routing_clears_euxfel_only_on_committed_replacement() {
+        for action in [
+            "open_image",
+            "live_stream_connect",
+            "live_stream_poll",
+            "live_stream_control",
+        ] {
+            assert!(
+                action_replaces_image(action),
+                "{action} should replace image"
+            );
+        }
+        assert!(!action_replaces_image("state"));
+        assert!(!action_replaces_image("pixel"));
+        assert!(!action_supersedes_progressive("live_stream_poll"));
+
+        let packet_for = |val: Value| {
+            let hdr = serde_json::to_vec(&json!({ "id": 1, "result": val })).unwrap();
+            let mut pkt = (hdr.len() as u32).to_le_bytes().to_vec();
+            pkt.extend_from_slice(&hdr);
+            pkt
+        };
+        assert!(!euxfel::packet_committed_replacement(&packet_for(json!({
+            "ok": true,
+            "unchanged": true,
+            "liveStream": { "status": "live" }
+        }))));
+        assert!(euxfel::packet_committed_replacement(&packet_for(json!({
+            "ok": true,
+            "state": { "hasImage": true }
+        }))));
+
+        // Background-only stream updates identify updated configs so web-server clears only
+        // those configs' EuXFEL slots while keeping the active EuXFEL config intact.
+        assert_eq!(
+            euxfel::packet_live_stream_updated_configs(&packet_for(json!({
+                "ok": true,
+                "unchanged": true,
+                "liveStreamUpdatedConfigs": [2, 3],
+                "liveStream": { "status": "live" }
+            }))),
+            Some(vec![2, 3])
+        );
+        let bridge = euxfel::EuxfelSessionBridge::new(
+            euxfel::EuxfelConfig {
+                python: None,
+                worker_script: None,
+                enabled: true,
+            },
+            None,
+        );
+        assert!(bridge.restore_recovery_snapshot(&json!({
+            "selectedConfig": 0,
+            "configCount": 3,
+            "configs": {
+                "0": {
+                    "active": { "displayPath": "/r100", "selectedSource": "DET/0", "frame": 0, "frames": 1 },
+                    "meta": { "run": 100 }
+                },
+                "2": {
+                    "active": { "displayPath": "/r100", "selectedSource": "DET/2", "frame": 0, "frames": 1 },
+                    "meta": { "run": 100 }
+                }
+            }
+        })));
+        assert!(bridge.suspend_config(2));
+        assert!(!bridge.suspend_config(2));
+        assert_eq!(bridge.remembered_summary()["2"]["run"], json!(100));
+        assert!(
+            bridge.active().is_some(),
+            "config 0 EuXFEL state must remain"
         );
     }
 }

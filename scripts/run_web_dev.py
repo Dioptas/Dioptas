@@ -67,8 +67,13 @@ def _default_target_dir() -> Path:
     # private user cache directory tied to this specific checkout.
     repo_target = REPO_ROOT / "target"
     try:
-        st = REPO_ROOT.stat()
-        if (st.st_mode & 0o200) == 0:
+        probe_dirs = (
+            REPO_ROOT,
+            repo_target,
+            repo_target / "release",
+            repo_target / "release" / "build",
+        )
+        if any(p.exists() and (p.stat().st_mode & 0o200) == 0 for p in probe_dirs):
             cache_base = Path(
                 os.environ.get("XDG_CACHE_HOME") or (Path.home() / ".cache")
             )
@@ -623,6 +628,11 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--build-server", action="store_true", help="Rebuild dioptas-web before starting")
     parser.add_argument("--build-processor", action="store_true", help="Rebuild dioptas-processor before starting")
     parser.add_argument("--start-dir", default=os.getcwd(), help="Initial server directory (default: cwd)")
+    parser.add_argument(
+        "--project",
+        default=None,
+        help="Optional .dio project file to preload automatically on fresh sessions",
+    )
     parser.add_argument("--allowed-host", action="append", default=[], help="Extra allowed Host/Origin hostname")
     parser.add_argument(
         "--hub-url",
@@ -651,6 +661,25 @@ def main(argv: list[str] | None = None) -> int:
         help="Python interpreter for running glassure_jupyter.server (default: current python)",
     )
     args = parser.parse_args(argv)
+
+    resolved_project: str | None = None
+    if not args.build_only and args.project is not None:
+        raw_project = args.project.strip()
+        if not raw_project:
+            print("Error: --project requires a non-empty file path.", file=sys.stderr)
+            return 1
+        try:
+            proj_path = Path(raw_project).expanduser().resolve()
+        except OSError as exc:
+            print(f"Error: cannot resolve --project {raw_project!r}: {exc}", file=sys.stderr)
+            return 1
+        if not proj_path.exists():
+            print(f"Error: --project file not found: {proj_path}", file=sys.stderr)
+            return 1
+        if not proj_path.is_file():
+            print(f"Error: --project is not a regular file: {proj_path}", file=sys.stderr)
+            return 1
+        resolved_project = str(proj_path)
 
     build_all = args.build or args.build_only
     target_dir = REPO_ROOT / "target" if args.no_build else _default_target_dir()
@@ -862,6 +891,8 @@ def main(argv: list[str] | None = None) -> int:
         resources = REPO_ROOT / "resources"
         if resources.is_dir():
             cmd.extend(["--resource-dir", str(resources)])
+        if resolved_project is not None:
+            cmd.extend(["--project", resolved_project])
         for h in allowed_hosts:
             cmd.extend(["--allowed-host", h])
 
@@ -889,6 +920,8 @@ def main(argv: list[str] | None = None) -> int:
                     f"  Glassure JupyterHub: {origin}{prefix}/proxy/{glassure_port}/?token={glassure_token}",
                     flush=True,
                 )
+            if resolved_project is not None:
+                print(f"  Preloaded Project:   {resolved_project}", flush=True)
             print(
                 "  Tip: Open Dioptas and click 'Send to Glassure' (auto-opens Glassure), or open both tabs in any order.",
                 flush=True,
@@ -901,6 +934,8 @@ def main(argv: list[str] | None = None) -> int:
                     f"  JupyterHub URL: {origin}{prefix}/proxy/{port}/?token={token}",
                     flush=True,
                 )
+            if resolved_project is not None:
+                print(f"  Preloaded:      {resolved_project}", flush=True)
         print("  Press Ctrl+C to stop.\n", flush=True)
 
         dioptas_proc = subprocess.Popen(cmd, cwd=REPO_ROOT, env=dioptas_env)

@@ -93,6 +93,8 @@ export function ProcessingWorkerSettings({
         </Select>
       </label>
       <Button
+        variant="secondary"
+        className="settings-worker-reset"
         disabled={!ready || workers.requested === null}
         onClick={() => choose(null)}
       >

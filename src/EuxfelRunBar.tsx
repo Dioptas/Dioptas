@@ -1,25 +1,47 @@
+import {
+  appliedDark,
+  darkLabel,
+  BothLive,
+  BufferedShot,
+  ReceiptAge,
+  PairedDetector,
+  UnpairedShot,
+} from "./LiveShotStatus";
+import { LivePlaybackLink } from "./LivePlaybackLink";
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
   AlertTriangle,
+  Camera,
   ChevronLeft,
   ChevronRight,
   FolderOpen,
   Lock,
+  RefreshCw,
   SkipForward,
   SlidersHorizontal,
   Unlock,
 } from "lucide-react";
 import { Button, Input, Popover, Portal, Select } from "./ui";
 import {
+  getLiveViewContext,
   isEuxfelEnabled,
   openEuxfelRunBrowser,
   reportEuxfelError,
   resolveWebUrl,
   runEuxfelAction,
   subscribeEuxfelState,
+  subscribeLiveViewContext,
   type EuxfelRunState,
   type EuxfelSiblingRun,
+  type LiveViewContext,
 } from "./webTransport";
+import {
+  liveDetectorLabel,
+  receiptAge,
+  unpairedTrains,
+  liveStreamStatusLabel,
+  streamForConfiguration,
+} from "./liveStreamState";
 import "./euxfelRunBar.css";
 
 function formatStorageMb(mb: number): string {
@@ -48,7 +70,9 @@ function compactKaraboChannel(channel: string): string {
 }
 
 function compactDetectorBarLabel(label: string): string {
-  return label.replace(/\s+\(JNGFR\d+\)/i, "");
+  return label
+    .replace(/\s+\(JNGFR\d+\)/i, "")
+    .replace(/^Jungfrau (?=JF\d|JNGFR\d)/i, "");
 }
 
 /**
@@ -57,6 +81,18 @@ function compactDetectorBarLabel(label: string): string {
  */
 export function EuxfelRunBar() {
   const [state, setState] = useState<EuxfelRunState | null>(null);
+  const [liveCtx, setLiveCtx] = useState<LiveViewContext>(() =>
+    getLiveViewContext(),
+  );
+  const lastEuxfelByConfigRef = useRef<Map<number, EuxfelRunState>>(new Map());
+  const lastProjectKeyRef = useRef<string>(liveCtx.projectKey);
+  const autoDarkAttemptedRef = useRef<Set<number>>(new Set());
+  const darkLoadsInFlightRef = useRef<Set<number>>(new Set());
+  const [darkLoadingConfigs, setDarkLoadingConfigs] = useState<Set<number>>(
+    () => new Set(),
+  );
+  const prevStreamConnectedRef = useRef<boolean>(false);
+  const lastStreamSourceByCfgRef = useRef<Map<number, string>>(new Map());
   const [busy, setBusy] = useState(false);
   const [busyLabel, setBusyLabel] = useState("Loading…");
   const [offsetDraft, setOffsetDraft] = useState("0");
@@ -65,10 +101,15 @@ export function EuxfelRunBar() {
   const [frameDraft, setFrameDraft] = useState("1");
   const [autoLatest, setAutoLatest] = useState(false);
   const [pendingRun, setPendingRun] = useState<number | null>(null);
-  const [settingsOpen, setSettingsOpen] = useState(false);
-  const [popoverPos, setPopoverPos] = useState<{ top: number; left: number } | null>(
+  const [pendingTargetRun, setPendingTargetRun] = useState<number | null>(null);
+  const [pendingTargetFrame, setPendingTargetFrame] = useState<number | null>(
     null,
   );
+  const [settingsOpen, setSettingsOpen] = useState(false);
+  const [popoverPos, setPopoverPos] = useState<{
+    top: number;
+    left: number;
+  } | null>(null);
   const [runSelectWidth, setRunSelectWidth] = useState<number | null>(null);
   const [detectorSelectWidth, setDetectorSelectWidth] = useState<number | null>(
     null,
@@ -83,8 +124,12 @@ export function EuxfelRunBar() {
   const detectorMeasureRef = useRef<HTMLSpanElement | null>(null);
   const settingsBtnRef = useRef<HTMLButtonElement | null>(null);
   const popoverRef = useRef<HTMLDivElement | null>(null);
-  const pollInFlight = useRef(false);
+  const pollInFlight = useRef<ReturnType<typeof runEuxfelAction> | null>(null);
   const busyRef = useRef(false);
+  const inFlightCountRef = useRef(0);
+  const navSeqRef = useRef(0);
+  const pendingTargetRunRef = useRef<number | null>(null);
+  const pendingTargetFrameRef = useRef<number | null>(null);
   const latestFrameRef = useRef(0);
   const lastRunStateKeyRef = useRef<string | null>(null);
   const lastNonAvgNavRef = useRef<{
@@ -116,7 +161,7 @@ export function EuxfelRunBar() {
 
   useEffect(() => {
     if (!isEuxfelEnabled() || isCompanionWindow) return;
-    return subscribeEuxfelState((next) => {
+    const unsubEuxfel = subscribeEuxfelState((next) => {
       setState(next);
       if (next) {
         const runIdentity = `${next.proposal ?? ""}|${next.run ?? ""}|${next.selectedSource ?? ""}|${next.pulsePicker.enabled}`;
@@ -134,7 +179,9 @@ export function EuxfelRunBar() {
           lastNonAvgNavRef.current = {
             runKey: runIdentity,
             shotIndex:
-              next.pulsePicker.enabled && !next.pulsePickerNoShots && avgShots > 0
+              next.pulsePicker.enabled &&
+              !next.pulsePickerNoShots &&
+              avgShots > 0
                 ? 1
                 : null,
             totalShots: avgShots,
@@ -164,7 +211,9 @@ export function EuxfelRunBar() {
           setOffsetDraft(String(next.pulsePicker.offset));
           setWindowDraft(String(next.pulsePicker.window));
           setDarkFramesDraft(String(next.autoDark?.frames ?? 5));
-          setFrameDraft(String(displayFrame + 1));
+          if (pendingTargetFrameRef.current === null) {
+            setFrameDraft(String(displayFrame + 1));
+          }
           setPendingRun(null);
         }
       } else {
@@ -172,11 +221,43 @@ export function EuxfelRunBar() {
         lastNonAvgNavRef.current.runKey = "";
         reportEuxfelError(null);
         setPendingRun(null);
+        pendingTargetRunRef.current = null;
+        setPendingTargetRun(null);
+        pendingTargetFrameRef.current = null;
+        setPendingTargetFrame(null);
         setAutoLatest(false);
         setSettingsOpen(false);
       }
     });
+    const unsubLive = subscribeLiveViewContext(setLiveCtx);
+    return () => {
+      unsubEuxfel();
+      unsubLive();
+    };
   }, [isCompanionWindow]);
+
+  useEffect(() => {
+    const projectChanged =
+      liveCtx.projectKey !== lastProjectKeyRef.current &&
+      (lastProjectKeyRef.current !== "" || liveCtx.projectKey !== "");
+    const serverClearedAll =
+      state === null && Object.keys(liveCtx.rememberedRuns).length === 0;
+    if (projectChanged || (serverClearedAll && !liveCtx.isLiveImage)) {
+      lastEuxfelByConfigRef.current.clear();
+      autoDarkAttemptedRef.current.clear();
+      lastStreamSourceByCfgRef.current.clear();
+    }
+    lastProjectKeyRef.current = liveCtx.projectKey;
+    if (state !== null) {
+      lastEuxfelByConfigRef.current.set(liveCtx.configContext, state);
+    }
+  }, [
+    state,
+    liveCtx.configContext,
+    liveCtx.projectKey,
+    liveCtx.rememberedRuns,
+    liveCtx.isLiveImage,
+  ]);
 
   useEffect(() => {
     if (!settingsOpen) return;
@@ -249,9 +330,9 @@ export function EuxfelRunBar() {
     let cancelled = false;
     const poll = async () => {
       if (cancelled || pollInFlight.current || busyRef.current) return;
-      pollInFlight.current = true;
+      pollInFlight.current = runEuxfelAction("euxfel_poll_latest", {});
       try {
-        const res = await runEuxfelAction("euxfel_poll_latest", {});
+        const res = await pollInFlight.current;
         if (cancelled) return;
         if (!res.ok && res.error) {
           reportEuxfelError(res.error);
@@ -262,7 +343,7 @@ export function EuxfelRunBar() {
       } catch {
         // Transient poll errors retry on the next tick.
       } finally {
-        pollInFlight.current = false;
+        pollInFlight.current = null;
       }
     };
     void poll();
@@ -329,10 +410,7 @@ export function EuxfelRunBar() {
           ? hydratedSiblings.runs
           : [];
     const list = [...base];
-    if (
-      state?.run != null &&
-      !list.some((entry) => entry.run === state.run)
-    ) {
+    if (state?.run != null && !list.some((entry) => entry.run === state.run)) {
       list.push({
         run: state.run,
         name: `r${String(state.run).padStart(4, "0")}`,
@@ -340,7 +418,13 @@ export function EuxfelRunBar() {
       list.sort((a, b) => a.run - b.run);
     }
     return list.reverse();
-  }, [state?.siblingRuns, state?.proposal, state?.data, state?.run, hydratedSiblings]);
+  }, [
+    state?.siblingRuns,
+    state?.proposal,
+    state?.data,
+    state?.run,
+    hydratedSiblings,
+  ]);
   const xrdSources = useMemo(
     () => (state?.sources ?? []).filter((s) => s.category === "xrd"),
     [state?.sources],
@@ -350,13 +434,16 @@ export function EuxfelRunBar() {
     [state?.sources],
   );
 
+  const displayedRun = pendingTargetRun ?? state?.run ?? null;
+
   const activeRunLabel = useMemo(() => {
     if (!state) return "";
-    const found = reversedRuns.find((r) => r.run === state.run);
+    const found = reversedRuns.find((r) => r.run === displayedRun);
     if (found?.name) return found.name;
-    if (state.run != null) return `r${String(state.run).padStart(4, "0")}`;
+    if (displayedRun != null)
+      return `r${String(displayedRun).padStart(4, "0")}`;
     return state.label ?? "";
-  }, [reversedRuns, state?.run, state?.label]);
+  }, [reversedRuns, displayedRun, state?.label]);
 
   const activeDetectorFullLabel = useMemo(() => {
     if (!state) return "";
@@ -379,14 +466,17 @@ export function EuxfelRunBar() {
       const barW = barEl.clientWidth || window.innerWidth;
       const maxDetW = barW >= 1260 ? 280 : barW >= 1100 ? 232 : 196;
       if (runMeasureRef.current) {
-        const w = Math.ceil(runMeasureRef.current.getBoundingClientRect().width);
+        const w = Math.ceil(
+          runMeasureRef.current.getBoundingClientRect().width,
+        );
         if (w > 0) setRunSelectWidth(Math.min(140, Math.max(82, w + 38)));
       }
       if (detectorMeasureRef.current) {
         const w = Math.ceil(
           detectorMeasureRef.current.getBoundingClientRect().width,
         );
-        if (w > 0) setDetectorSelectWidth(Math.min(maxDetW, Math.max(96, w + 38)));
+        if (w > 0)
+          setDetectorSelectWidth(Math.min(maxDetW, Math.max(96, w + 38)));
       }
     };
     measure();
@@ -408,15 +498,836 @@ export function EuxfelRunBar() {
     };
   }, [hasState, activeRunLabel, activeDetectorLabel]);
 
-  if (!isEuxfelEnabled() || isCompanionWindow || !state) return null;
+  const live = liveCtx.liveStream;
+  const binding = streamForConfiguration(live, liveCtx.configIndex);
+  const configOwnsStream = Boolean(binding);
+  const ownRememberedFromRef =
+    lastEuxfelByConfigRef.current.get(liveCtx.configContext) ?? null;
+  const ownRememberedFromServer =
+    liveCtx.rememberedRuns[String(liveCtx.configIndex)] ?? null;
+  const rememberedRun = ownRememberedFromServer ?? ownRememberedFromRef;
+  const showLiveSwitcherBar =
+    state === null && liveCtx.isLiveImage && configOwnsStream;
+  const activeDark = live?.configDarks?.[String(liveCtx.configIndex)] ?? null;
+  const isConfigDarkLoading = darkLoadingConfigs.has(liveCtx.configContext);
+  const activeStreamSource = binding?.source;
+
+  const darkProposal = rememberedRun?.proposal ?? undefined;
+  const darkRun =
+    darkProposal != null ? (rememberedRun?.run ?? undefined) : undefined;
+  const darkRunLabel =
+    darkRun != null ? "r" + String(darkRun).padStart(4, "0") : null;
+  const darkFrames = rememberedRun?.autoDark?.frames ?? 5;
+  const darkRequest = useMemo(
+    () => ({
+      operation: "load_latest",
+      enabled: true,
+      configuration_index: liveCtx.configIndex,
+      proposal: darkProposal,
+      data: "all",
+      source: activeStreamSource,
+      frames: darkFrames,
+      ...(darkRun != null ? { run: darkRun, latest: false } : { latest: true }),
+    }),
+    [
+      liveCtx.configIndex,
+      darkProposal,
+      darkRun,
+      activeStreamSource,
+      darkFrames,
+    ],
+  );
+  const [failedDarks, setFailedDarks] = useState<
+    Record<number, { key: string; latest: boolean; message?: string }>
+  >({});
+  const darkKey = JSON.stringify([
+    liveCtx.projectKey,
+    live?.endpoint,
+    darkRequest,
+  ]);
+  const failure = failedDarks[liveCtx.configContext];
+  const failedDark = failure?.key === darkKey ? failure : undefined;
+  const recordDarkResult = (
+    failed: boolean,
+    latest = false,
+    message?: string,
+  ) => {
+    setFailedDarks((previous) => {
+      const next = { ...previous };
+      if (failed)
+        next[liveCtx.configContext] = { key: darkKey, latest, message };
+      else delete next[liveCtx.configContext];
+      return next;
+    });
+  };
+  const differentRun =
+    darkRun != null &&
+    activeDark?.run != null &&
+    (activeDark.run !== darkRun || activeDark.proposal !== darkProposal);
+
+  useEffect(() => {
+    const connected = Boolean(live?.connected);
+    const active = Boolean(live?.active);
+    if ((prevStreamConnectedRef.current && !connected) || !active) {
+      autoDarkAttemptedRef.current.clear();
+    }
+    prevStreamConnectedRef.current = connected;
+  }, [live?.connected, live?.active]);
+
+  useEffect(() => {
+    const key = JSON.stringify([live?.connected, darkRequest]);
+    const prev = lastStreamSourceByCfgRef.current.get(liveCtx.configContext);
+    if (prev !== undefined && prev !== key) {
+      autoDarkAttemptedRef.current.delete(liveCtx.configContext);
+    }
+    lastStreamSourceByCfgRef.current.set(liveCtx.configContext, key);
+  }, [live?.connected, darkRequest, liveCtx.configContext]);
+
+  useEffect(() => {
+    const cfgCtx = liveCtx.configContext;
+    if (
+      !isEuxfelEnabled() ||
+      isCompanionWindow ||
+      !showLiveSwitcherBar ||
+      darkProposal == null ||
+      !live?.connected ||
+      (activeStreamSource && live.sourceViews?.[activeStreamSource]?.evicted) ||
+      isConfigDarkLoading ||
+      darkLoadsInFlightRef.current.has(cfgCtx) ||
+      autoDarkAttemptedRef.current.has(cfgCtx)
+    ) {
+      return;
+    }
+    const upperSrc = (activeStreamSource ?? "").toUpperCase();
+    const isExplicitVarex = upperSrc.includes("VAREX");
+    const isExplicitJungfrau =
+      upperSrc.includes("JNGFR") ||
+      upperSrc.includes("JUNGFRAU") ||
+      /(?:^|[^A-Z0-9])JF\d/.test(upperSrc);
+    const shouldAutoLoad = isExplicitJungfrau
+      ? false
+      : isExplicitVarex || Boolean(rememberedRun?.autoDark?.enabled);
+    if (!shouldAutoLoad) return;
+    autoDarkAttemptedRef.current.add(cfgCtx);
+    // Keep an explicit off choice or a user-captured buffer dark. A run
+    // dark follows Runs only when the remembered proposal or run changes.
+    // A selected manual reference is the fallback for raw Live frames.
+    if (
+      liveCtx.manualBackground ||
+      (activeDark && (!activeDark.enabled || !differentRun))
+    )
+      return;
+    darkLoadsInFlightRef.current.add(cfgCtx);
+    setDarkLoadingConfigs(new Set(darkLoadsInFlightRef.current));
+    const reportFailure = (message?: string) =>
+      recordDarkResult(true, darkRun == null, message);
+    void runEuxfelAction("euxfel_live_dark", { ...darkRequest, silent: true })
+      .then((result) => {
+        if (!result.ok) reportFailure(result.error);
+        else recordDarkResult(false);
+      })
+      .catch((error) => reportFailure(String(error)))
+      .finally(() => {
+        darkLoadsInFlightRef.current.delete(cfgCtx);
+        setDarkLoadingConfigs(new Set(darkLoadsInFlightRef.current));
+      });
+  }, [
+    isCompanionWindow,
+    showLiveSwitcherBar,
+    live,
+    activeDark,
+    differentRun,
+    liveCtx.manualBackground,
+    darkRequest,
+    darkProposal,
+    darkRun,
+    isConfigDarkLoading,
+    liveCtx.projectKey,
+    liveCtx.configContext,
+    liveCtx.configIndex,
+    rememberedRun,
+    activeStreamSource,
+  ]);
+
+  if (
+    !isEuxfelEnabled() ||
+    isCompanionWindow ||
+    (!state && !showLiveSwitcherBar)
+  )
+    return null;
+
+  const beginNavAction = (label: string): number => {
+    const seq = ++navSeqRef.current;
+    inFlightCountRef.current += 1;
+    busyRef.current = true;
+    setBusyLabel(label);
+    setBusy(true);
+    reportEuxfelError(null);
+    return seq;
+  };
+
+  const endNavAction = (seq: number) => {
+    inFlightCountRef.current = Math.max(0, inFlightCountRef.current - 1);
+    if (inFlightCountRef.current === 0) {
+      busyRef.current = false;
+      setBusy(false);
+      setBusyLabel("Loading…");
+    }
+    if (seq === navSeqRef.current) {
+      pendingTargetRunRef.current = null;
+      setPendingTargetRun(null);
+      pendingTargetFrameRef.current = null;
+      setPendingTargetFrame(null);
+    }
+  };
+
+  const view = activeStreamSource
+    ? live?.sourceViews?.[activeStreamSource]
+    : undefined;
+  const waiting =
+    state &&
+    configOwnsStream &&
+    live?.connected &&
+    !live.paused &&
+    (live.playbackView?.count ?? view?.count ?? live.bufferCount) === 0;
+  const unpaired =
+    live && liveCtx.isLiveImage ? unpairedTrains(live) : undefined;
+  const liveDotClass = !live?.connected
+    ? ""
+    : live?.status === "error" || Boolean(live?.error)
+      ? "is-error"
+      : unpaired || (live.paused && liveCtx.isLiveImage)
+        ? "is-paused"
+        : live?.status === "live"
+          ? "is-live"
+          : live?.status === "connecting" || live?.status === "reconnecting"
+            ? "is-connecting"
+            : "";
+  const liveLabel = liveStreamStatusLabel(
+    live ? { ...live, paused: false } : undefined,
+  );
+
+  const liveTitle = () => {
+    const status = live?.connected ? liveLabel : "Offline";
+    const source = activeStreamSource ?? live?.endpoint ?? "Stream";
+    if (!view?.count) return [source, status, "No buffered frames"].join(" · ");
+    const latest =
+      view.latestTrainId != null
+        ? "Latest train " + view.latestTrainId
+        : "Latest frame";
+    const age = view.latestReceivedMs
+      ? "received " + receiptAge(view.latestReceivedMs) + " ago"
+      : "";
+    return [source, status, latest, age].filter(Boolean).join(" · ");
+  };
+
+  const switchToLive = async (both = false) => {
+    if (busyRef.current || !live) return;
+    const seq = beginNavAction("Switching to live…");
+    try {
+      setAutoLatest(false);
+      setSettingsOpen(false);
+      // An Auto request can still commit a saved image after its timer stops.
+      // Let that request settle before asking the processor to follow live.
+      if (pollInFlight.current) {
+        await pollInFlight.current.catch(() => undefined);
+        const current = getLiveViewContext();
+        if (
+          current.configContext !== liveCtx.configContext ||
+          current.projectKey !== liveCtx.projectKey ||
+          seq !== navSeqRef.current
+        )
+          return;
+      }
+      const res = await runEuxfelAction("live_stream_control", {
+        operation: "resume",
+        ...(both ? {} : { configuration_index: liveCtx.configIndex }),
+      });
+      if (seq === navSeqRef.current) {
+        if (!res.ok) {
+          reportEuxfelError(
+            res.error ?? "Could not switch to live ZMQ stream.",
+          );
+        }
+      }
+    } catch (err) {
+      if (seq === navSeqRef.current) {
+        reportEuxfelError(err instanceof Error ? err.message : String(err));
+      }
+    } finally {
+      endNavAction(seq);
+    }
+  };
+
+  const switchToRuns = async () => {
+    if (busyRef.current) return;
+    if (
+      !rememberedRun ||
+      rememberedRun.proposal == null ||
+      rememberedRun.run == null
+    ) {
+      const seq = beginNavAction("Loading…");
+      try {
+        const res = await openEuxfelRunBrowser();
+        if (seq === navSeqRef.current && !res.ok && res.error) {
+          reportEuxfelError(res.error);
+        }
+      } catch (err) {
+        if (seq === navSeqRef.current) {
+          reportEuxfelError(err instanceof Error ? err.message : String(err));
+        }
+      } finally {
+        endNavAction(seq);
+      }
+      return;
+    }
+    const seq = beginNavAction("Loading run…");
+    try {
+      const upperSrc = (activeStreamSource ?? "").toUpperCase();
+      const inferredDetector = upperSrc.includes("VAREX")
+        ? "varex"
+        : upperSrc.includes("JNGFR") ||
+            upperSrc.includes("JUNGFRAU") ||
+            /(?:^|[^A-Z0-9])JF\d/.test(upperSrc)
+          ? "jungfrau"
+          : undefined;
+      const payload = {
+        proposal: rememberedRun.proposal,
+        run: rememberedRun.run,
+        data: rememberedRun.data,
+        frame: rememberedRun.frame ?? 0,
+        averageRun: rememberedRun.averageRun ?? false,
+        pulseMode: rememberedRun.pulseMode ?? undefined,
+        pulsePicker: rememberedRun.pulsePicker ?? undefined,
+        detectorLock: rememberedRun.detectorLock ?? undefined,
+        autoDark: rememberedRun.autoDark ?? undefined,
+        ...(rememberedRun?.selectedSource
+          ? { source: rememberedRun.selectedSource }
+          : inferredDetector
+            ? {
+                detector: inferredDetector,
+                ...(activeStreamSource
+                  ? { sourceHint: activeStreamSource }
+                  : {}),
+              }
+            : activeStreamSource
+              ? { sourceHint: activeStreamSource }
+              : {}),
+      };
+      const res = await runEuxfelAction("euxfel_open_run", payload);
+      if (seq === navSeqRef.current && !res.ok) {
+        reportEuxfelError(res.error ?? "Could not switch back to EuXFEL run.");
+      }
+    } catch (err) {
+      if (seq === navSeqRef.current) {
+        reportEuxfelError(err instanceof Error ? err.message : String(err));
+      }
+    } finally {
+      endNavAction(seq);
+    }
+  };
+
+  const toggleLivePause = async (link?: boolean) => {
+    if (busyRef.current || !live) return;
+    const seq = beginNavAction(
+      link != null
+        ? "Updating playback…"
+        : live.paused
+          ? "Resuming…"
+          : "Pausing…",
+    );
+    try {
+      const res = await runEuxfelAction("live_stream_control", {
+        configuration_index: liveCtx.configIndex,
+        ...(link == null
+          ? { operation: live.paused ? "resume" : "pause" }
+          : { operation: "set_playback_linked", enabled: link }),
+      });
+      if (seq === navSeqRef.current && !res.ok) {
+        reportEuxfelError(
+          res.error ?? "Could not update live stream playback.",
+        );
+      }
+    } catch (err) {
+      if (seq === navSeqRef.current) {
+        reportEuxfelError(err instanceof Error ? err.message : String(err));
+      }
+    } finally {
+      endNavAction(seq);
+    }
+  };
+
+  const stepLiveBuffer = async (direction: -1 | 1) => {
+    if (busyRef.current || !live) return;
+    const seq = beginNavAction("Stepping frame…");
+    try {
+      const res = await runEuxfelAction("live_stream_control", {
+        operation: "step_frame",
+        direction,
+        configuration_index: liveCtx.configIndex,
+      });
+      if (seq === navSeqRef.current && !res.ok) {
+        reportEuxfelError(res.error ?? "Could not step live stream frame.");
+      }
+    } catch (err) {
+      if (seq === navSeqRef.current) {
+        reportEuxfelError(err instanceof Error ? err.message : String(err));
+      }
+    } finally {
+      endNavAction(seq);
+    }
+  };
+
+  const toggleOrLoadLiveDark = async (choice: "toggle" | "run" | "latest") => {
+    const cfgCtx = liveCtx.configContext;
+    if (busyRef.current || !live || darkLoadsInFlightRef.current.has(cfgCtx))
+      return;
+    const isToggle =
+      choice === "toggle" &&
+      activeDark !== null &&
+      (activeDark.enabled || !differentRun);
+    if (!isToggle && darkProposal == null) {
+      setSettingsOpen(true);
+      return;
+    }
+    const latest = choice === "latest" || darkRun == null;
+    const origin = latest ? "latest run" : darkRunLabel;
+    darkLoadsInFlightRef.current.add(cfgCtx);
+    setDarkLoadingConfigs(new Set(darkLoadsInFlightRef.current));
+    const seq = beginNavAction(
+      isToggle
+        ? activeDark?.enabled
+          ? "Disabling dark…"
+          : "Enabling dark…"
+        : "Loading dark from " + origin + "…",
+    );
+    try {
+      const payload = isToggle
+        ? {
+            operation: "toggle",
+            enabled: !activeDark.enabled,
+            configuration_index: liveCtx.configIndex,
+          }
+        : latest
+          ? { ...darkRequest, latest: true, run: undefined }
+          : darkRequest;
+      const res = await runEuxfelAction(
+        "euxfel_live_dark",
+        isToggle ? payload : { ...payload, silent: true },
+      );
+      if (!isToggle || res.ok) recordDarkResult(!res.ok, latest, res.error);
+      if (isToggle && seq === navSeqRef.current && !res.ok) {
+        reportEuxfelError(res.error ?? "Could not update live dark.");
+      }
+    } catch (err) {
+      if (!isToggle) recordDarkResult(true, latest, String(err));
+      else if (seq === navSeqRef.current) {
+        reportEuxfelError(err instanceof Error ? err.message : String(err));
+      }
+    } finally {
+      darkLoadsInFlightRef.current.delete(cfgCtx);
+      setDarkLoadingConfigs(new Set(darkLoadsInFlightRef.current));
+      endNavAction(seq);
+    }
+  };
+
+  const captureLiveDarkFromBuffer = async () => {
+    const cfgCtx = liveCtx.configContext;
+    if (
+      busyRef.current ||
+      !live ||
+      live.bufferCount === 0 ||
+      darkLoadsInFlightRef.current.has(cfgCtx)
+    ) {
+      return;
+    }
+    darkLoadsInFlightRef.current.add(cfgCtx);
+    setDarkLoadingConfigs(new Set(darkLoadsInFlightRef.current));
+    const seq = beginNavAction("Capturing dark…");
+    try {
+      const res = await runEuxfelAction("live_stream_control", {
+        operation: "capture_live_dark",
+        configuration_index: liveCtx.configIndex,
+        frames: Math.max(1, Math.min(50, rememberedRun?.autoDark?.frames ?? 5)),
+      });
+      if (res.ok) recordDarkResult(false);
+      if (seq === navSeqRef.current && !res.ok) {
+        reportEuxfelError(
+          res.error ?? "Could not capture live dark from buffered trains.",
+        );
+      }
+    } catch (err) {
+      if (seq === navSeqRef.current) {
+        reportEuxfelError(err instanceof Error ? err.message : String(err));
+      }
+    } finally {
+      darkLoadsInFlightRef.current.delete(cfgCtx);
+      setDarkLoadingConfigs(new Set(darkLoadsInFlightRef.current));
+      endNavAction(seq);
+    }
+  };
+
+  const renderModeSwitcher = (activeMode: "runs" | "live") => {
+    const runTitle = rememberedRun
+      ? rememberedRun.proposal != null && rememberedRun.run != null
+        ? `Switch back to EuXFEL p${String(rememberedRun.proposal).padStart(6, "0")} r${String(rememberedRun.run).padStart(4, "0")} (incoming frames continue buffering)`
+        : `Switch back to EuXFEL run ${rememberedRun.label} (incoming frames continue buffering)`
+      : activeMode === "live"
+        ? "Browse EuXFEL runs"
+        : "Showing EuXFEL runs";
+    return (
+      <div
+        className="euxfel-seg-group euxfel-switch"
+        role="group"
+        aria-label="Source mode"
+      >
+        <Button
+          type="button"
+          className="euxfel-mode-btn"
+          aria-pressed={activeMode === "runs"}
+          title={
+            waiting
+              ? "Stop waiting and keep this run"
+              : activeMode === "runs"
+                ? "Viewing EuXFEL runs"
+                : runTitle
+          }
+          disabled={busy}
+          onClick={() => {
+            if (waiting) void toggleLivePause();
+            else if (activeMode !== "runs") {
+              setSettingsOpen(false);
+              void switchToRuns();
+            }
+          }}
+        >
+          Runs
+        </Button>
+        <Button
+          type="button"
+          className="euxfel-mode-btn"
+          aria-label="Live"
+          aria-pressed={activeMode === "live"}
+          title={liveTitle()}
+          onMouseEnter={(event) => {
+            event.currentTarget.title = liveTitle();
+          }}
+          onFocus={(event) => {
+            event.currentTarget.title = liveTitle();
+          }}
+          disabled={
+            busy ||
+            !live ||
+            Boolean(waiting) ||
+            (!live.connected && !view?.count)
+          }
+          onClick={() => {
+            if (activeMode !== "live") void switchToLive();
+          }}
+        >
+          <span
+            className={`euxfel-status-dot ${liveDotClass}`}
+            aria-hidden="true"
+          />
+          Live
+          {!!view?.unseen && (
+            <span
+              className="euxfel-unseen"
+              title={`${view.unseen} new buffered frames for ${activeStreamSource}`}
+            >
+              {view.unseen > 99 ? "99+" : view.unseen}
+            </span>
+          )}
+        </Button>
+      </div>
+    );
+  };
+
+  if (!state && showLiveSwitcherBar && live) {
+    const playback = live.playbackView ?? view;
+    const count = playback?.count ?? live.bufferCount;
+    const index = playback?.index ?? live.bufferIndex;
+    const missing = live.playbackView?.waitingFor ?? [];
+    const train = view ? view.trainId : live.trainId;
+    const received = view ? view.receivedMs : live.receivedMs;
+    const correction = appliedDark(
+      live,
+      liveCtx.configIndex,
+      liveCtx.manualBackground,
+    );
+    const darkDisabled = busy || isConfigDarkLoading || Boolean(view?.evicted);
+    return (
+      <Portal>
+        <div
+          ref={barRef}
+          className="euxfel-run-bar has-stream"
+          role="region"
+          aria-label="EuXFEL run controls"
+        >
+          {renderModeSwitcher("live")}
+          <span className="euxfel-source" title={activeStreamSource}>
+            {activeStreamSource
+              ? compactKaraboChannel(
+                  compactDetectorBarLabel(
+                    liveDetectorLabel(activeStreamSource),
+                  ),
+                )
+              : "Detector"}
+          </span>
+          <div className="euxfel-middle">
+            {live.connected && (
+              <Button
+                className="euxfel-toggle-pill"
+                disabled={busy}
+                title={
+                  live.paused
+                    ? "Show the latest buffered train and follow new arrivals"
+                    : "Freeze the display while incoming frames continue buffering"
+                }
+                onClick={() => void toggleLivePause()}
+              >
+                {live.paused ? "Play" : "Pause"}
+              </Button>
+            )}
+            <LivePlaybackLink
+              live={live}
+              disabled={busy}
+              onChange={(enabled) => void toggleLivePause(enabled)}
+            />
+            <div
+              className="euxfel-shot-stepper euxfel-live-stepper"
+              role="group"
+              aria-label="Live buffer frame navigation"
+            >
+              <Button
+                className="euxfel-run-icon-btn"
+                aria-label="Previous buffered frame"
+                disabled={busy || index <= 1}
+                onClick={() => void stepLiveBuffer(-1)}
+              >
+                <ChevronLeft size={14} />
+              </Button>
+              <span className="euxfel-live-stepper-count">
+                {index || "–"}/{count}
+              </span>
+              <Button
+                className="euxfel-run-icon-btn"
+                aria-label="Next buffered frame"
+                disabled={busy || !index || index >= count}
+                onClick={() => void stepLiveBuffer(1)}
+              >
+                <ChevronRight size={14} />
+              </Button>
+            </div>
+            <Button
+              disabled={busy || !count || index === count}
+              title={
+                live.connected
+                  ? "Jump to latest and follow incoming shots"
+                  : "Show latest buffered shot"
+              }
+              onClick={() => void switchToLive()}
+            >
+              Latest
+            </Button>
+            <BothLive
+              live={live}
+              disabled={busy}
+              onResume={() => void switchToLive(true)}
+            />
+          </div>
+          <div className="euxfel-live-summary">
+            {!live.connected ? (
+              <strong>Offline · buffered</strong>
+            ) : live.status !== "live" ? (
+              <strong>{liveLabel}</strong>
+            ) : live.error ? (
+              <strong title={live.error}>Stream error</strong>
+            ) : unpaired ? null : missing.length && !live.paused ? (
+              <strong title={missing.join(", ")}>
+                {index ? "Next shot · waiting for " : "Waiting for "}
+                {missing
+                  .map(liveDetectorLabel)
+                  .map(compactKaraboChannel)
+                  .join(", ")}
+              </strong>
+            ) : !live.paused ? (
+              <strong>Following</strong>
+            ) : null}
+            {live.connected && live.paused && <strong>Paused</strong>}
+            {view?.evicted && <strong>Outside buffer</strong>}
+            <UnpairedShot ids={unpaired} />
+            {!unpaired && (
+              <span>
+                {train != null
+                  ? `Train ${train}`
+                  : received
+                    ? "Buffered frame"
+                    : "Waiting for first shot"}
+              </span>
+            )}
+            {!!received && <ReceiptAge receivedMs={received} />}
+            <span
+              className={
+                correction === "Dark off" &&
+                /VAREX/i.test(activeStreamSource ?? "")
+                  ? "euxfel-dark-warning"
+                  : undefined
+              }
+            >
+              {correction}
+            </span>
+            <PairedDetector live={live} index={liveCtx.configIndex} />
+            {isConfigDarkLoading ? (
+              <span role="status">Loading dark…</span>
+            ) : failedDark ? (
+              <>
+                <strong
+                  className="euxfel-dark-warning"
+                  title={failedDark.message}
+                  role="alert"
+                >
+                  Dark load failed ·{" "}
+                  {failedDark.latest
+                    ? "latest run"
+                    : (darkRunLabel ?? "latest run")}
+                </strong>
+                <Button
+                  disabled={darkDisabled}
+                  onClick={() =>
+                    void toggleOrLoadLiveDark(
+                      failedDark.latest ? "latest" : "run",
+                    )
+                  }
+                >
+                  Retry
+                </Button>
+                {activeDark?.enabled && (
+                  <Button
+                    disabled={darkDisabled}
+                    onClick={() => void toggleOrLoadLiveDark("toggle")}
+                  >
+                    Disable dark
+                  </Button>
+                )}
+              </>
+            ) : differentRun && activeDark?.enabled ? (
+              <strong className="euxfel-dark-warning">
+                Run differs · {darkRunLabel}
+              </strong>
+            ) : null}
+            {busy && <span role="status">{busyLabel}</span>}
+          </div>
+          <div className="euxfel-cluster euxfel-actions">
+            <Button
+              className="euxfel-toggle-pill"
+              aria-pressed={Boolean(activeDark?.enabled)}
+              disabled={darkDisabled}
+              title={
+                activeDark
+                  ? `Live dark from ${activeDark.label} (${activeDark.usedFrames} ${activeDark.basis} frames)`
+                  : darkProposal == null
+                    ? "Open Live settings to capture a dark"
+                    : "Load live dark from " + (darkRunLabel ?? "latest run")
+              }
+              onClick={() => void toggleOrLoadLiveDark("toggle")}
+            >
+              <span className="euxfel-status-dot" aria-hidden="true" />
+              Dark
+            </Button>
+            <Button
+              ref={settingsBtnRef}
+              className="euxfel-run-icon-btn euxfel-settings-btn"
+              aria-label="Live settings"
+              aria-expanded={settingsOpen}
+              onClick={() => setSettingsOpen((prev) => !prev)}
+            >
+              <SlidersHorizontal size={14} />
+            </Button>
+          </div>
+        </div>
+        {settingsOpen && popoverPos && (
+          <Popover
+            ref={popoverRef}
+            className="euxfel-settings-popover euxfel-live-settings"
+            role="dialog"
+            aria-label="Live settings"
+            style={popoverPos}
+          >
+            <strong>
+              {liveLabel} · {activeStreamSource}
+            </strong>
+            <div>{live.endpoints?.join(", ") || live.endpoint}</div>
+            <div>
+              Buffer {live.bufferCount}/{live.maxFrames} ·{" "}
+              {formatStorageMb(live.bufferMb)} /{" "}
+              {formatStorageMb(live.maxMemoryMb)} · {live.droppedCount} dropped
+            </div>
+            {live.error && <div role="alert">{live.error}</div>}
+            {activeDark && (
+              <div>
+                {activeDark.enabled ? "Subtracting" : "Off ·"}{" "}
+                {activeDark.label} · {activeDark.usedFrames} {activeDark.basis}{" "}
+                frames
+              </div>
+            )}
+            {darkProposal == null && (
+              <span>Open a run in Runs to use a run dark.</span>
+            )}
+            <div className="euxfel-cluster">
+              <Button
+                disabled={darkDisabled || !darkRunLabel}
+                title={
+                  darkRunLabel
+                    ? "Use the run selected in Runs for this detector"
+                    : "Select a run in Runs first"
+                }
+                onClick={() => void toggleOrLoadLiveDark("run")}
+              >
+                <RefreshCw size={13} />
+                {darkRunLabel
+                  ? "Use " + darkRunLabel + " dark"
+                  : "Use selected run"}
+              </Button>
+              <Button
+                disabled={darkDisabled || darkProposal == null}
+                onClick={() => void toggleOrLoadLiveDark("latest")}
+              >
+                Use latest run
+              </Button>
+            </div>
+            <div className="euxfel-cluster euxfel-buffer-capture">
+              <Button
+                disabled={darkDisabled || !count}
+                onClick={() => void captureLiveDarkFromBuffer()}
+              >
+                <Camera size={13} />
+                Capture from buffer
+              </Button>
+              <span>
+                Average up to {darkFrames} frames ending with the displayed
+                frame. Use beam-off frames only.
+              </span>
+            </div>
+          </Popover>
+        )}
+      </Portal>
+    );
+  }
+
+  if (!state) return null;
 
   const detectorLocked = state.detectorLock !== false;
   const lockedName =
     state.lockedLabel ||
-    (state.sources ?? []).find((s) => s.dataset === state.selectedSource)?.label ||
+    (state.sources ?? []).find((s) => s.dataset === state.selectedSource)
+      ?.label ||
     "detector";
 
   const averageRun = Boolean(state.averageRun);
+  const darkUnavailable = Boolean(
+    state.autoDark?.enabled && !state.autoDark.usedFrames,
+  );
   const averageFrames = state.averageFrames ?? state.frames;
   const averageTrains = state.averageTrains ?? averageFrames;
   const averageShots = state.averageShots ?? state.totalShots;
@@ -437,48 +1348,50 @@ export function EuxfelRunBar() {
     }>,
   ) => {
     if (busyRef.current) return;
-    busyRef.current = true;
     const willAverage =
       patch.averageRun === true ||
       (averageRun &&
         patch.averageRun !== false &&
         (patch.pulsePicker !== undefined || patch.pulseMode !== undefined));
-    setBusyLabel(willAverage ? "Averaging…" : "Loading…");
-    setBusy(true);
-    reportEuxfelError(null);
+    const seq = beginNavAction(willAverage ? "Averaging…" : "Loading…");
     try {
       const payload: Record<string, unknown> = {};
       if (patch.pulseMode !== undefined) payload.pulseMode = patch.pulseMode;
-      if (patch.pulsePicker !== undefined) payload.pulsePicker = patch.pulsePicker;
+      if (patch.pulsePicker !== undefined)
+        payload.pulsePicker = patch.pulsePicker;
       if (patch.autoDark !== undefined) payload.autoDark = patch.autoDark;
-      if (patch.detectorLock !== undefined) payload.detectorLock = patch.detectorLock;
+      if (patch.detectorLock !== undefined)
+        payload.detectorLock = patch.detectorLock;
       if (patch.averageRun !== undefined) payload.averageRun = patch.averageRun;
+      if (patch.averageRun) payload.autoDark = { enabled: false };
+      else if (patch.autoDark?.enabled) payload.averageRun = false;
       const res = await runEuxfelAction("euxfel_configure", payload);
-      if (!res.ok) reportEuxfelError(res.error ?? "Could not update EuXFEL settings.");
+      if (seq === navSeqRef.current && !res.ok) {
+        reportEuxfelError(res.error ?? "Could not update EuXFEL settings.");
+      }
     } catch (err) {
-      reportEuxfelError(err instanceof Error ? err.message : String(err));
+      if (seq === navSeqRef.current) {
+        reportEuxfelError(err instanceof Error ? err.message : String(err));
+      }
     } finally {
-      busyRef.current = false;
-      setBusy(false);
-      setBusyLabel("Loading…");
+      endNavAction(seq);
     }
   };
 
   const handleClearCache = async () => {
     if (busyRef.current) return;
-    busyRef.current = true;
-    setBusyLabel("Clearing…");
-    setBusy(true);
-    reportEuxfelError(null);
+    const seq = beginNavAction("Clearing…");
     try {
       const res = await runEuxfelAction("euxfel_clear_cache", {});
-      if (!res.ok) reportEuxfelError(res.error ?? "Could not clear EuXFEL cache.");
+      if (seq === navSeqRef.current && !res.ok) {
+        reportEuxfelError(res.error ?? "Could not clear EuXFEL cache.");
+      }
     } catch (err) {
-      reportEuxfelError(err instanceof Error ? err.message : String(err));
+      if (seq === navSeqRef.current) {
+        reportEuxfelError(err instanceof Error ? err.message : String(err));
+      }
     } finally {
-      busyRef.current = false;
-      setBusy(false);
-      setBusyLabel("Loading…");
+      endNavAction(seq);
     }
   };
 
@@ -516,36 +1429,18 @@ export function EuxfelRunBar() {
     }
   };
 
-  const stepRun = async (direction: -1 | 1) => {
-    if (busyRef.current) return;
-    busyRef.current = true;
-    if (direction < 0) setAutoLatest(false);
-    setBusyLabel(averageRun ? "Averaging…" : "Loading…");
-    setBusy(true);
-    reportEuxfelError(null);
-    try {
-      const res = await runEuxfelAction("euxfel_step_run", { direction });
-      if (!res.ok) reportEuxfelError(res.error ?? "Could not switch EuXFEL run.");
-    } catch (err) {
-      reportEuxfelError(err instanceof Error ? err.message : String(err));
-    } finally {
-      busyRef.current = false;
-      setBusy(false);
-      setBusyLabel("Loading…");
-    }
-  };
-
   const jumpToRun = async (
     runNumber: number,
     dataType?: string,
     strictSource?: boolean,
   ) => {
-    if (busyRef.current) return;
-    busyRef.current = true;
-    if (state.run !== null && runNumber < state.run) setAutoLatest(false);
-    setBusyLabel(averageRun ? "Averaging…" : "Loading…");
-    setBusy(true);
-    reportEuxfelError(null);
+    const currentRun = pendingTargetRunRef.current ?? state.run;
+    if (currentRun !== null && runNumber < currentRun) setAutoLatest(false);
+    pendingTargetRunRef.current = runNumber;
+    setPendingTargetRun(runNumber);
+    pendingTargetFrameRef.current = null;
+    setPendingTargetFrame(null);
+    const seq = beginNavAction(averageRun ? "Averaging…" : "Loading…");
     try {
       const res = await runEuxfelAction("euxfel_open_run", {
         proposal: state.proposal ?? undefined,
@@ -554,68 +1449,106 @@ export function EuxfelRunBar() {
         source: state.selectedSource || undefined,
         ...(strictSource !== undefined ? { strictSource } : {}),
       });
-      if (!res.ok) reportEuxfelError(res.error ?? "Could not switch EuXFEL run.");
+      if (seq === navSeqRef.current && !res.ok) {
+        reportEuxfelError(res.error ?? "Could not switch EuXFEL run.");
+      }
     } catch (err) {
-      reportEuxfelError(err instanceof Error ? err.message : String(err));
+      if (seq === navSeqRef.current) {
+        reportEuxfelError(err instanceof Error ? err.message : String(err));
+      }
     } finally {
-      busyRef.current = false;
-      setBusy(false);
-      setBusyLabel("Loading…");
+      endNavAction(seq);
+    }
+  };
+
+  const stepRun = async (direction: -1 | 1) => {
+    const currentRun = pendingTargetRunRef.current ?? state.run;
+    if (currentRun !== null && reversedRuns.length > 0) {
+      const curIdx = reversedRuns.findIndex((r) => r.run === currentRun);
+      const neighbor =
+        direction < 0
+          ? curIdx >= 0 && curIdx + 1 < reversedRuns.length
+            ? reversedRuns[curIdx + 1]
+            : null
+          : curIdx > 0
+            ? reversedRuns[curIdx - 1]
+            : null;
+      if (neighbor) {
+        await jumpToRun(neighbor.run);
+        return;
+      }
+    }
+    if (direction < 0) setAutoLatest(false);
+    const seq = beginNavAction(averageRun ? "Averaging…" : "Loading…");
+    try {
+      const res = await runEuxfelAction("euxfel_step_run", { direction });
+      if (seq === navSeqRef.current && !res.ok) {
+        reportEuxfelError(res.error ?? "Could not switch EuXFEL run.");
+      }
+    } catch (err) {
+      if (seq === navSeqRef.current) {
+        reportEuxfelError(err instanceof Error ? err.message : String(err));
+      }
+    } finally {
+      endNavAction(seq);
     }
   };
 
   const switchDetector = async (dataset: string) => {
-    if (busyRef.current) return;
-    busyRef.current = true;
-    setBusyLabel(averageRun ? "Averaging…" : "Loading…");
-    setBusy(true);
-    reportEuxfelError(null);
+    const seq = beginNavAction(averageRun ? "Averaging…" : "Loading…");
     try {
       const res = await runEuxfelAction("select_image_source", { dataset });
-      if (!res.ok) reportEuxfelError(res.error ?? "Could not switch detector.");
+      if (seq === navSeqRef.current && !res.ok) {
+        reportEuxfelError(res.error ?? "Could not switch detector.");
+      }
     } catch (err) {
-      reportEuxfelError(err instanceof Error ? err.message : String(err));
+      if (seq === navSeqRef.current) {
+        reportEuxfelError(err instanceof Error ? err.message : String(err));
+      }
     } finally {
-      busyRef.current = false;
-      setBusy(false);
-      setBusyLabel("Loading…");
+      endNavAction(seq);
     }
   };
 
   const jumpToFrame = async (targetFrame: number) => {
-    if (busyRef.current) return;
-    busyRef.current = true;
-    setBusy(true);
-    reportEuxfelError(null);
+    const maxFrames = Math.max(1, state.frames);
+    const clamped = Math.max(0, Math.min(maxFrames - 1, targetFrame));
+    pendingTargetFrameRef.current = clamped;
+    setPendingTargetFrame(clamped);
+    setFrameDraft(String(clamped + 1));
+    const seq = beginNavAction("Loading…");
     try {
-      const res = await runEuxfelAction("open_image", { frame: targetFrame });
-      if (!res.ok) {
-        reportEuxfelError(res.error ?? "Could not switch frame.");
-        setFrameDraft(String(latestFrameRef.current + 1));
-      } else if (res.unchanged) {
-        setFrameDraft(String(latestFrameRef.current + 1));
+      const res = await runEuxfelAction("open_image", { frame: clamped });
+      if (seq === navSeqRef.current) {
+        if (!res.ok) {
+          reportEuxfelError(res.error ?? "Could not switch frame.");
+          setFrameDraft(String(latestFrameRef.current + 1));
+        } else if (res.unchanged) {
+          setFrameDraft(String(latestFrameRef.current + 1));
+        }
       }
     } catch (err) {
-      reportEuxfelError(err instanceof Error ? err.message : String(err));
-      setFrameDraft(String(latestFrameRef.current + 1));
+      if (seq === navSeqRef.current) {
+        reportEuxfelError(err instanceof Error ? err.message : String(err));
+        setFrameDraft(String(latestFrameRef.current + 1));
+      }
     } finally {
-      busyRef.current = false;
-      setBusy(false);
+      endNavAction(seq);
     }
   };
 
   const commitFrameJump = (allowSameFrame = false) => {
-    if (busy || busyRef.current) return;
     const maxFrames = Math.max(1, state.frames);
     const trimmed = frameDraft.trim();
     if (!trimmed || !/^\d+$/.test(trimmed)) {
-      setFrameDraft(String(state.frame + 1));
+      setFrameDraft(String((pendingTargetFrameRef.current ?? state.frame) + 1));
       return;
     }
     const parsed = Number(trimmed);
     const clamped = Math.max(1, Math.min(maxFrames, parsed));
     setFrameDraft(String(clamped));
-    if (clamped - 1 !== state.frame || (allowSameFrame && averageRun)) {
+    const currentFrame = pendingTargetFrameRef.current ?? state.frame;
+    if (clamped - 1 !== currentFrame || (allowSameFrame && averageRun)) {
       void jumpToFrame(clamped - 1);
     }
   };
@@ -623,10 +1556,10 @@ export function EuxfelRunBar() {
   const navSnapshot = lastNonAvgNavRef.current;
   const effTotalFrames = Math.max(
     1,
-    averageRun ? (averageFrames || navSnapshot.frames) : state.frames,
+    averageRun ? averageFrames || navSnapshot.frames : state.frames,
   );
   const effTotalShots = averageRun
-    ? (averageShots || navSnapshot.totalShots)
+    ? averageShots || navSnapshot.totalShots
     : state.totalShots;
   const effShotIndex = averageRun
     ? shotsFiltered
@@ -634,6 +1567,16 @@ export function EuxfelRunBar() {
       : null
     : state.shotIndex;
   const effFrame = averageRun ? navSnapshot.frame : state.frame;
+  const displayedFrame = pendingTargetFrame ?? effFrame;
+  const displayedRunIdx =
+    displayedRun !== null
+      ? reversedRuns.findIndex((r) => r.run === displayedRun)
+      : -1;
+  const canStepPrevRun =
+    (displayedRunIdx >= 0 && displayedRunIdx + 1 < reversedRuns.length) ||
+    (pendingTargetRun === null && state.hasPrevRun);
+  const canStepNextRun =
+    displayedRunIdx > 0 || (pendingTargetRun === null && state.hasNextRun);
   const showShotStepper =
     (averageRun
       ? shotsFiltered
@@ -649,7 +1592,7 @@ export function EuxfelRunBar() {
       aria-label={ariaLabel}
       className="euxfel-frame-input"
       style={{ width: frameInputWidth }}
-      disabled={busy || averageRun}
+      disabled={averageRun}
       value={frameDraft}
       onChange={(e) => setFrameDraft(e.target.value)}
       onFocus={(e) => {
@@ -689,41 +1632,45 @@ export function EuxfelRunBar() {
   );
 
   const browseRuns = async () => {
-    if (busyRef.current) return;
-    busyRef.current = true;
-    setBusy(true);
-    reportEuxfelError(null);
+    const seq = beginNavAction("Loading…");
     try {
       const res = await openEuxfelRunBrowser();
-      if (!res.ok && res.error) reportEuxfelError(res.error);
+      if (seq === navSeqRef.current && !res.ok && res.error) {
+        reportEuxfelError(res.error);
+      }
     } catch (err) {
-      reportEuxfelError(err instanceof Error ? err.message : String(err));
+      if (seq === navSeqRef.current) {
+        reportEuxfelError(err instanceof Error ? err.message : String(err));
+      }
     } finally {
-      busyRef.current = false;
-      setBusy(false);
+      endNavAction(seq);
     }
   };
 
   const openLatestRun = async () => {
-    if (busyRef.current) return;
-    busyRef.current = true;
-    setBusyLabel(averageRun ? "Averaging…" : "Loading…");
-    setBusy(true);
-    reportEuxfelError(null);
+    pendingTargetRunRef.current = null;
+    setPendingTargetRun(null);
+    pendingTargetFrameRef.current = null;
+    setPendingTargetFrame(null);
+    const seq = beginNavAction(averageRun ? "Averaging…" : "Loading…");
     try {
       const res = await runEuxfelAction("euxfel_open_latest", {});
-      if (!res.ok) reportEuxfelError(res.error ?? "Could not load latest EuXFEL run.");
+      if (seq === navSeqRef.current && !res.ok) {
+        reportEuxfelError(res.error ?? "Could not load latest EuXFEL run.");
+      }
     } catch (err) {
-      reportEuxfelError(err instanceof Error ? err.message : String(err));
+      if (seq === navSeqRef.current) {
+        reportEuxfelError(err instanceof Error ? err.message : String(err));
+      }
     } finally {
-      busyRef.current = false;
-      setBusy(false);
-      setBusyLabel("Loading…");
+      endNavAction(seq);
     }
   };
 
   const proposalLabel =
-    state.proposal != null ? `p${String(state.proposal).padStart(6, "0")}` : state.label;
+    state.proposal != null
+      ? `p${String(state.proposal).padStart(6, "0")}`
+      : state.label;
   const companionWarnings = state.companionWarnings ?? [];
   const shotCheckTone =
     state.pulsePicker.enabled && state.pulsePickerNoShots
@@ -736,11 +1683,130 @@ export function EuxfelRunBar() {
             : "warning"
         : null;
 
+  const runTelemetry = (
+    <div className="euxfel-telemetry">
+      <span className="euxfel-run-meta euxfel-telemetry-readout">
+        {averageRun ? (
+          shotsFiltered ? (
+            sumMultipulse ? (
+              averageTrains === averageShots ? (
+                `Avg ${averageShots} ${averageShots === 1 ? "shot" : "shots"} (sum)`
+              ) : (
+                `Avg ${averageTrains} ${averageTrains === 1 ? "train" : "trains"} (${averageShots} ${averageShots === 1 ? "shot" : "shots"}, sum)`
+              )
+            ) : averageFrames === averageShots ? (
+              `Avg ${averageShots} ${averageShots === 1 ? "shot" : "shots"}`
+            ) : (
+              `Avg ${averageFrames} ${averageFrames === 1 ? "frame" : "frames"} (${averageShots} ${averageShots === 1 ? "shot" : "shots"})`
+            )
+          ) : sumMultipulse ? (
+            `Avg ${averageTrains} ${averageTrains === 1 ? "train" : "trains"} (sum)`
+          ) : (
+            `Avg ${averageFrames} ${averageFrames === 1 ? "frame" : "frames"}`
+          )
+        ) : (
+          <>
+            {state.trainId != null ? (
+              <>
+                <span className="euxfel-telemetry-key">
+                  {configOwnsStream ? "Saved train" : "Train"}
+                </span>{" "}
+                <span className="euxfel-telemetry-val">{state.trainId}</span>
+              </>
+            ) : null}
+            {state.pulsesInTrain > 1 && state.pulseIndex !== null
+              ? `${state.trainId != null ? " · " : ""}Pulse ${state.pulseIndex}/${state.pulsesInTrain}`
+              : ""}
+          </>
+        )}
+      </span>
+
+      {!showShotStepper &&
+        !averageRun &&
+        state.shotIndex !== null &&
+        state.totalShots >= 1 && (
+          <span
+            className="euxfel-shot-check-badge is-inferred"
+            title={`Current train corresponds to PPU Shot ${state.shotIndex} of ${state.totalShots}`}
+          >
+            Shot {state.shotIndex}/{state.totalShots}
+          </span>
+        )}
+
+      {state.pulsePicker.enabled && state.pulsePickerNoShots ? (
+        <span
+          className="euxfel-shot-check-badge is-warning"
+          title={
+            averageRun
+              ? "No XFEL PPU shot transitions in this run (likely a dark/pedestal run); averaging all frames"
+              : effTotalFrames > 1
+                ? "No XFEL PPU shot transitions in this run (likely a dark/pedestal run); browsing all frames"
+                : "No XFEL PPU shot transitions in this run (likely a dark/pedestal run)"
+          }
+        >
+          {averageRun
+            ? "No XFEL PPU shot · averaging all frames"
+            : effTotalFrames > 1
+              ? "No XFEL PPU shot · browsing all frames"
+              : "No XFEL PPU shot"}
+        </span>
+      ) : !averageRun &&
+        state.pulsePicker.enabled &&
+        state.shotCheck &&
+        shotCheckTone ? (
+        <span
+          className={`euxfel-shot-check-badge is-${shotCheckTone}`}
+          title={
+            state.shotCheck.verified
+              ? `Shot verified against pre-shot dark (${state.shotCheck.snr ?? 0}× noise, train shift ${state.shotCheck.shift >= 0 ? "+" : ""}${state.shotCheck.shift}${state.shotCheck.spanFrames && state.shotCheck.spanFrames > 1 ? `, ${state.shotCheck.spanFrames} exposed frames` : ""})`
+              : state.shotCheck.inferred
+                ? `Timing inferred from earlier verified shot in this run (train shift ${state.shotCheck.shift >= 0 ? "+" : ""}${state.shotCheck.shift}${state.shotCheck.spanFrames && state.shotCheck.spanFrames > 1 ? `, ${state.shotCheck.spanFrames} exposed frames` : ""})`
+                : `No detector signal above dark noise at this PPU transition${state.shotCheck.snr != null ? ` (${state.shotCheck.snr}× noise)` : ""}`
+          }
+        >
+          {state.shotCheck.verified
+            ? `✓ dt${state.shotCheck.shift >= 0 ? "+" : ""}${state.shotCheck.shift}`
+            : state.shotCheck.inferred
+              ? `~dt${state.shotCheck.shift >= 0 ? "+" : ""}${state.shotCheck.shift}`
+              : "⚠ dark"}
+        </span>
+      ) : null}
+
+      {companionWarnings.length > 0 && (
+        <span
+          className="euxfel-shot-check-badge is-warning"
+          title={companionWarnings.join("\n")}
+        >
+          <AlertTriangle size={11} aria-hidden="true" />
+          Sync
+        </span>
+      )}
+
+      {busy && (
+        <span
+          className="euxfel-status-chip is-busy"
+          role="status"
+          aria-live="polite"
+        >
+          {busyLabel}
+        </span>
+      )}
+
+      {pendingRun !== null && !busy && (
+        <span className="euxfel-status-chip is-pending">
+          Waiting for r{String(pendingRun).padStart(4, "0")}…
+        </span>
+      )}
+    </div>
+  );
+
   return (
     <Portal>
       <div
         ref={barRef}
-        className="euxfel-run-bar"
+        className={
+          configOwnsStream ? "euxfel-run-bar has-stream" : "euxfel-run-bar"
+        }
         role="region"
         aria-label="EuXFEL run controls"
       >
@@ -759,96 +1825,44 @@ export function EuxfelRunBar() {
           {activeDetectorLabel}
         </span>
 
-        <div className="euxfel-cluster">
-          <Button
-            type="button"
-            className="euxfel-run-browse"
-            disabled={busy}
-            title="Browse EuXFEL proposals, runs, and detectors"
-            onClick={() => void browseRuns()}
-          >
-            <FolderOpen size={14} />
-            <span className="euxfel-run-badge">{proposalLabel}</span>
-          </Button>
-
-          <div className="euxfel-seg-group" role="group" aria-label="Run transport">
-            <Button
-              type="button"
-              className="euxfel-run-icon-btn"
-              aria-label="Previous EuXFEL run"
-              title="Previous EuXFEL run"
-              disabled={busy || !state.hasPrevRun}
-              onClick={() => void stepRun(-1)}
-            >
-              <ChevronLeft size={14} />
-            </Button>
-            {state.run !== null && state.proposal !== null ? (
-              <Select
-                aria-label="Select EuXFEL run"
-                className="euxfel-run-select"
-                style={
-                  runSelectWidth ? { width: `${runSelectWidth}px` } : undefined
-                }
-                disabled={busy}
-                value={String(state.run)}
-                onChange={(e) => {
-                  const nextRun = Number(e.target.value);
-                  if (Number.isInteger(nextRun) && nextRun !== state.run) {
-                    void jumpToRun(nextRun);
-                  }
-                }}
+        {configOwnsStream && renderModeSwitcher("runs")}
+        {configOwnsStream && live && (
+          <div className="euxfel-live-summary">
+            {runTelemetry}
+            <strong>
+              {live.connected
+                ? live.status === "live"
+                  ? "Buffering"
+                  : liveLabel
+                : "Offline"}
+            </strong>
+            <BufferedShot view={view} />
+            {state.autoDark?.enabled ? (
+              <span
+                className={darkUnavailable ? "euxfel-dark-warning" : undefined}
               >
-                {reversedRuns.map((r) => (
-                  <option key={r.run} value={String(r.run)}>
-                    {r.name}
-                  </option>
-                ))}
-              </Select>
+                {darkUnavailable ? "Dark unavailable" : "Dark · Auto"}
+              </span>
             ) : (
-              <span className="euxfel-run-current-label">{activeRunLabel}</span>
+              liveCtx.manualBackground && (
+                <span>
+                  {liveCtx.backgroundRun != null
+                    ? darkLabel(
+                        "r" + String(liveCtx.backgroundRun).padStart(4, "0"),
+                      )
+                    : "Manual bkg"}
+                </span>
+              )
             )}
-            <Button
-              type="button"
-              className="euxfel-run-icon-btn"
-              aria-label="Next EuXFEL run"
-              title="Next EuXFEL run"
-              disabled={busy || !state.hasNextRun}
-              onClick={() => void stepRun(1)}
-            >
-              <ChevronRight size={14} />
-            </Button>
-            <Button
-              type="button"
-              className="euxfel-run-icon-btn euxfel-seg-end"
-              aria-label="Jump to latest EuXFEL run"
-              title="Jump to latest EuXFEL run"
+            <BothLive
+              live={live}
               disabled={busy}
-              onClick={() => void openLatestRun()}
-            >
-              <SkipForward size={13} />
-            </Button>
+              onResume={() => void switchToLive(true)}
+            />
           </div>
-
-          <Button
-            type="button"
-            className={`euxfel-toggle-pill euxfel-auto-pill${pendingRun !== null ? " is-pending" : ""}`}
-            aria-pressed={autoLatest}
-            title={
-              pendingRun !== null
-                ? `Auto-follow active — waiting for r${String(pendingRun).padStart(4, "0")}`
-                : "Automatically load new runs as they appear in this proposal"
-            }
-            disabled={busy}
-            onClick={() => setAutoLatest((prev) => !prev)}
-          >
-            <span className="euxfel-status-dot" aria-hidden="true" />
-            Auto
-          </Button>
-        </div>
-
+        )}
         {(state.sources?.length ?? 0) > 0 && (
           <>
-            <span className="euxfel-run-divider" aria-hidden="true" />
             <div
               className="euxfel-seg-group euxfel-detector-group"
               role="group"
@@ -863,10 +1877,13 @@ export function EuxfelRunBar() {
                     : undefined
                 }
                 title={activeDetectorFullLabel}
-                disabled={busy || (state.sources?.length ?? 0) <= 1}
+                disabled={(state.sources?.length ?? 0) <= 1}
                 value={state.selectedSource ?? ""}
                 onChange={(e) => {
-                  if (e.target.value && e.target.value !== state.selectedSource) {
+                  if (
+                    e.target.value &&
+                    e.target.value !== state.selectedSource
+                  ) {
                     void switchDetector(e.target.value);
                   }
                 }}
@@ -906,7 +1923,9 @@ export function EuxfelRunBar() {
                     : "Unlocked: runs without this detector may auto-switch"
                 }
                 disabled={busy}
-                onClick={() => void applyConfig({ detectorLock: !detectorLocked })}
+                onClick={() =>
+                  void applyConfig({ detectorLock: !detectorLocked })
+                }
               >
                 {detectorLocked ? <Lock size={13} /> : <Unlock size={13} />}
               </Button>
@@ -914,192 +1933,304 @@ export function EuxfelRunBar() {
           </>
         )}
 
-        <span className="euxfel-run-divider" aria-hidden="true" />
+        {waiting && (
+          <div className="euxfel-cluster">
+            <span className="euxfel-wait" role="status">
+              Waiting for first shot
+            </span>
+            <Button
+              type="button"
+              disabled={busy}
+              onClick={() => void toggleLivePause()}
+              title="Keep this run on screen and continue buffering"
+            >
+              Cancel
+            </Button>
+          </div>
+        )}
+        <div className="euxfel-middle">
+          <div className="euxfel-cluster">
+            <Button
+              type="button"
+              className="euxfel-run-browse"
+              aria-label={`Browse EuXFEL proposals, runs, and detectors (${proposalLabel})`}
+              title={`Browse EuXFEL proposals, runs, and detectors (${proposalLabel})`}
+              onClick={() => void browseRuns()}
+            >
+              <FolderOpen size={14} />
+              <span className="euxfel-run-badge">{proposalLabel}</span>
+            </Button>
 
-        <div className="euxfel-cluster">
-          <Button
-            type="button"
-            className="euxfel-toggle-pill"
-            aria-pressed={state.pulsePicker.enabled}
-            disabled={busy || state.pulsePickerChannels.length === 0}
-            title={
-              state.pulsePicker.enabled
-                ? "Filtering frames to pulse-picker (PPU) shot exposures — click to show all trains"
-                : "Showing all trains — click to filter frames to pulse-picker (PPU) shot exposures"
-            }
-            onClick={() =>
-              void applyConfig({
-                pulsePicker: { enabled: !state.pulsePicker.enabled },
-              })
-            }
-          >
-            <span className="euxfel-status-dot" aria-hidden="true" />
-            Shots
-          </Button>
-
-          {showShotStepper ? (
-            <span
-              className={`euxfel-shot-stepper${averageRun ? " euxfel-shot-stepper-inactive" : ""}`}
+            <div
+              className="euxfel-seg-group"
               role="group"
-              aria-label="Shot navigation"
+              aria-label="Run transport"
             >
               <Button
                 type="button"
                 className="euxfel-run-icon-btn"
-                aria-label="Previous shot"
-                title="Previous shot"
-                disabled={busy || averageRun || state.prevShotFrame == null}
-                onClick={() =>
-                  state.prevShotFrame != null &&
-                  void jumpToFrame(state.prevShotFrame)
-                }
+                aria-label="Previous EuXFEL run"
+                title="Previous EuXFEL run"
+                disabled={!canStepPrevRun}
+                onClick={() => void stepRun(-1)}
               >
                 <ChevronLeft size={14} />
               </Button>
-              {effTotalShots === 1 && effTotalFrames === 1 ? (
-                <span
-                  className="euxfel-shot-stepper-label"
-                  title={
-                    averageRun
-                      ? "Averaging 1 shot"
-                      : "Shot 1 of 1 in this run"
+              {displayedRun !== null && state.proposal !== null ? (
+                <Select
+                  aria-label="Select EuXFEL run"
+                  className="euxfel-run-select"
+                  style={
+                    runSelectWidth
+                      ? { width: `${runSelectWidth}px` }
+                      : undefined
                   }
+                  value={String(displayedRun)}
+                  onChange={(e) => {
+                    const nextRun = Number(e.target.value);
+                    if (Number.isInteger(nextRun) && nextRun !== displayedRun) {
+                      void jumpToRun(nextRun);
+                    }
+                  }}
                 >
-                  Shot 1 / 1
-                </span>
-              ) : effTotalFrames === effTotalShots &&
-                effShotIndex === effFrame + 1 ? (
-                <span
-                  className="euxfel-frame-jump"
-                  title={
-                    averageRun
-                      ? `Averaging ${effTotalShots} ${effTotalShots === 1 ? "shot" : "shots"}`
-                      : `Shot ${effShotIndex} of ${effTotalShots} — enter number to jump`
-                  }
-                >
-                  <span className="euxfel-frame-prefix">Shot</span>
-                  {renderFrameJumpInput("Jump to shot number")}
-                  <span className="euxfel-frame-total">/{effTotalShots}</span>
-                </span>
+                  {reversedRuns.map((r) => (
+                    <option key={r.run} value={String(r.run)}>
+                      {r.name}
+                    </option>
+                  ))}
+                </Select>
               ) : (
-                <>
-                  <span
-                    className="euxfel-shot-stepper-label"
-                    title={`Shot ${effShotIndex} of ${effTotalShots} (frame ${effFrame + 1}/${effTotalFrames})`}
-                  >
-                    Shot {effShotIndex}/{effTotalShots}
-                  </span>
-                  {effTotalFrames > 1 && (
-                    <span
-                      className="euxfel-frame-jump euxfel-frame-jump-secondary"
-                      title={`Frame ${effFrame + 1} of ${effTotalFrames} — enter number to jump`}
-                    >
-                      <span className="euxfel-frame-prefix">Frm</span>
-                      {renderFrameJumpInput("Jump to frame number")}
-                      <span className="euxfel-frame-total">
-                        /{effTotalFrames}
-                      </span>
-                    </span>
-                  )}
-                </>
+                <span className="euxfel-run-current-label">
+                  {activeRunLabel}
+                </span>
               )}
               <Button
                 type="button"
                 className="euxfel-run-icon-btn"
-                aria-label="Next shot"
-                title="Next shot"
-                disabled={busy || averageRun || state.nextShotFrame == null}
-                onClick={() =>
-                  state.nextShotFrame != null &&
-                  void jumpToFrame(state.nextShotFrame)
-                }
+                aria-label="Next EuXFEL run"
+                title="Next EuXFEL run"
+                disabled={!canStepNextRun}
+                onClick={() => void stepRun(1)}
               >
                 <ChevronRight size={14} />
               </Button>
-            </span>
-          ) : effTotalFrames >= 1 ? (
-            <span
-              className={`euxfel-shot-stepper${averageRun ? " euxfel-shot-stepper-inactive" : ""}`}
-              role="group"
-              aria-label="Frame navigation"
-            >
               <Button
                 type="button"
-                className="euxfel-run-icon-btn"
-                aria-label="Previous frame"
-                title="Previous frame"
-                disabled={busy || averageRun || effFrame <= 0}
-                onClick={() => void jumpToFrame(state.frame - 1)}
+                className="euxfel-run-icon-btn euxfel-seg-end"
+                aria-label="Jump to latest EuXFEL run"
+                title="Jump to latest EuXFEL run"
+                onClick={() => void openLatestRun()}
               >
-                <ChevronLeft size={14} />
+                <SkipForward size={13} />
               </Button>
-              {effTotalFrames === 1 ? (
+            </div>
+
+            <Button
+              type="button"
+              className={`euxfel-toggle-pill euxfel-auto-pill${pendingRun !== null ? " is-pending" : ""}`}
+              aria-pressed={autoLatest}
+              title={
+                pendingRun !== null
+                  ? `Auto-follow active — waiting for r${String(pendingRun).padStart(4, "0")}`
+                  : "Automatically load new runs as they appear in this proposal"
+              }
+              disabled={busy}
+              onClick={() => setAutoLatest((prev) => !prev)}
+            >
+              <span className="euxfel-status-dot" aria-hidden="true" />
+              Auto
+            </Button>
+          </div>
+
+          <span className="euxfel-run-divider" aria-hidden="true" />
+
+          <div className="euxfel-cluster">
+            <Button
+              type="button"
+              className="euxfel-toggle-pill"
+              aria-pressed={state.pulsePicker.enabled}
+              disabled={busy || state.pulsePickerChannels.length === 0}
+              title={
+                state.pulsePicker.enabled
+                  ? "Filtering frames to pulse-picker (PPU) shot exposures — click to show all trains"
+                  : "Showing all trains — click to filter frames to pulse-picker (PPU) shot exposures"
+              }
+              onClick={() =>
+                void applyConfig({
+                  pulsePicker: { enabled: !state.pulsePicker.enabled },
+                })
+              }
+            >
+              <span className="euxfel-status-dot" aria-hidden="true" />
+              Shots
+            </Button>
+
+            {showShotStepper ? (
+              effTotalShots === 1 ? (
                 <span
-                  className="euxfel-shot-stepper-label"
-                  title="Image 1 of 1 in this run"
+                  className="euxfel-shot-check-badge is-inferred"
+                  title={
+                    averageRun ? "Averaging 1 shot" : "Shot 1 of 1 in this run"
+                  }
                 >
-                  Frm 1 / 1
+                  Shot 1 / 1
                 </span>
               ) : (
+                <span
+                  className={`euxfel-shot-stepper${averageRun ? " euxfel-shot-stepper-inactive" : ""}`}
+                  role="group"
+                  aria-label="Shot navigation"
+                >
+                  <Button
+                    type="button"
+                    className="euxfel-run-icon-btn"
+                    aria-label="Previous shot"
+                    title="Previous shot"
+                    disabled={averageRun || state.prevShotFrame == null}
+                    onClick={() =>
+                      state.prevShotFrame != null &&
+                      void jumpToFrame(state.prevShotFrame)
+                    }
+                  >
+                    <ChevronLeft size={14} />
+                  </Button>
+                  {effTotalFrames === effTotalShots &&
+                  effShotIndex === effFrame + 1 ? (
+                    <span
+                      className="euxfel-frame-jump"
+                      title={
+                        averageRun
+                          ? `Averaging ${effTotalShots} ${effTotalShots === 1 ? "shot" : "shots"}`
+                          : `Shot ${effShotIndex} of ${effTotalShots} — enter number to jump`
+                      }
+                    >
+                      <span className="euxfel-frame-prefix">Shot</span>
+                      {renderFrameJumpInput("Jump to shot number")}
+                      <span className="euxfel-frame-total">
+                        /{effTotalShots}
+                      </span>
+                    </span>
+                  ) : (
+                    <>
+                      <span
+                        className="euxfel-shot-stepper-label"
+                        title={`Shot ${effShotIndex} of ${effTotalShots} (frame ${effFrame + 1}/${effTotalFrames})`}
+                      >
+                        Shot {effShotIndex}/{effTotalShots}
+                      </span>
+                      {effTotalFrames > 1 && (
+                        <span
+                          className="euxfel-frame-jump euxfel-frame-jump-secondary"
+                          title={`Frame ${effFrame + 1} of ${effTotalFrames} — enter number to jump`}
+                        >
+                          <span className="euxfel-frame-prefix">Frm</span>
+                          {renderFrameJumpInput("Jump to frame number")}
+                          <span className="euxfel-frame-total">
+                            /{effTotalFrames}
+                          </span>
+                        </span>
+                      )}
+                    </>
+                  )}
+                  <Button
+                    type="button"
+                    className="euxfel-run-icon-btn"
+                    aria-label="Next shot"
+                    title="Next shot"
+                    disabled={averageRun || state.nextShotFrame == null}
+                    onClick={() =>
+                      state.nextShotFrame != null &&
+                      void jumpToFrame(state.nextShotFrame)
+                    }
+                  >
+                    <ChevronRight size={14} />
+                  </Button>
+                </span>
+              )
+            ) : effTotalFrames > 1 ? (
+              <span
+                className={`euxfel-shot-stepper${averageRun ? " euxfel-shot-stepper-inactive" : ""}`}
+                role="group"
+                aria-label="Frame navigation"
+              >
+                <Button
+                  type="button"
+                  className="euxfel-run-icon-btn"
+                  aria-label="Previous frame"
+                  title="Previous frame"
+                  disabled={averageRun || displayedFrame <= 0}
+                  onClick={() => void jumpToFrame(displayedFrame - 1)}
+                >
+                  <ChevronLeft size={14} />
+                </Button>
                 <span
                   className="euxfel-frame-jump"
                   title={
                     averageRun
-                      ? `Averaging ${effTotalFrames} ${effTotalFrames === 1 ? "frame" : "frames"}`
-                      : `Image ${effFrame + 1} of ${effTotalFrames} — enter number to jump`
+                      ? `Averaging ${effTotalFrames} frames`
+                      : `Image ${displayedFrame + 1} of ${effTotalFrames} — enter number to jump`
                   }
                 >
                   <span className="euxfel-frame-prefix">Frm</span>
                   {renderFrameJumpInput("Jump to image number")}
                   <span className="euxfel-frame-total">/{effTotalFrames}</span>
                 </span>
-              )}
-              <Button
-                type="button"
-                className="euxfel-run-icon-btn"
-                aria-label="Next frame"
-                title="Next frame"
-                disabled={busy || averageRun || effFrame + 1 >= effTotalFrames}
-                onClick={() => void jumpToFrame(state.frame + 1)}
-              >
-                <ChevronRight size={14} />
-              </Button>
-            </span>
-          ) : null}
+                <Button
+                  type="button"
+                  className="euxfel-run-icon-btn"
+                  aria-label="Next frame"
+                  title="Next frame"
+                  disabled={averageRun || displayedFrame + 1 >= effTotalFrames}
+                  onClick={() => void jumpToFrame(displayedFrame + 1)}
+                >
+                  <ChevronRight size={14} />
+                </Button>
+              </span>
+            ) : null}
+          </div>
+
+          <div className="euxfel-cluster">
+            <Button
+              type="button"
+              className="euxfel-toggle-pill"
+              aria-pressed={averageRun}
+              disabled={busy}
+              title={
+                averageRun
+                  ? `Showing average of ${averageFrames} ${shotsFiltered ? "shot " : ""}${averageFrames === 1 ? "frame" : "frames"} in this run (click to return to single frame)`
+                  : `Average all ${shotsFiltered ? "shot " : ""}frames in this run. Turns off Auto dark.`
+              }
+              onClick={() =>
+                void applyConfig({
+                  averageRun: !averageRun,
+                })
+              }
+            >
+              <span className="euxfel-status-dot" aria-hidden="true" />
+              Average
+            </Button>
+          </div>
         </div>
-
-        <div className="euxfel-cluster">
-          <Button
-            type="button"
-            className="euxfel-toggle-pill"
-            aria-pressed={averageRun}
-            disabled={busy}
-            title={
-              averageRun
-                ? `Showing average of ${averageFrames} ${shotsFiltered ? "shot " : ""}${averageFrames === 1 ? "frame" : "frames"} in this run (click to return to single frame)`
-                : shotsFiltered
-                  ? "Average all shot frames in this run"
-                  : "Average all frames in this run"
-            }
-            onClick={() =>
-              void applyConfig({
-                averageRun: !averageRun,
-              })
-            }
-          >
-            <span className="euxfel-status-dot" aria-hidden="true" />
-            Average
-          </Button>
-
+        {!configOwnsStream && runTelemetry}
+        <div className="euxfel-cluster euxfel-actions">
           <Button
             type="button"
             className="euxfel-toggle-pill"
             aria-pressed={Boolean(state.autoDark?.enabled)}
+            aria-label="Dark"
+            aria-description={
+              darkUnavailable ? "No usable dark frames" : undefined
+            }
+            data-warning={darkUnavailable}
             disabled={busy}
             title={
               state.autoDark?.enabled && state.autoDark.usedFrames
                 ? `Subtracting average of ${state.autoDark.usedFrames} ${state.autoDark.basis || "pre-shot"} frames`
-                : "Subtract average of pre-shot dark frames"
+                : state.autoDark?.enabled
+                  ? "No usable dark frames. Manual image background is inactive."
+                  : averageRun
+                    ? "Return to the selected frame and subtract the pre-shot dark"
+                    : "Subtract average of pre-shot dark frames"
             }
             onClick={() =>
               void applyConfig({
@@ -1107,7 +2238,11 @@ export function EuxfelRunBar() {
               })
             }
           >
-            <span className="euxfel-status-dot" aria-hidden="true" />
+            {darkUnavailable ? (
+              <AlertTriangle size={13} aria-hidden="true" />
+            ) : (
+              <span className="euxfel-status-dot" aria-hidden="true" />
+            )}
             Dark
           </Button>
 
@@ -1122,115 +2257,6 @@ export function EuxfelRunBar() {
           >
             <SlidersHorizontal size={14} />
           </Button>
-        </div>
-
-        <div className="euxfel-telemetry">
-          <span className="euxfel-run-meta euxfel-telemetry-readout">
-            {averageRun ? (
-              shotsFiltered ? (
-                sumMultipulse ? (
-                  averageTrains === averageShots ? (
-                    `Avg ${averageShots} ${averageShots === 1 ? "shot" : "shots"} (sum)`
-                  ) : (
-                    `Avg ${averageTrains} ${averageTrains === 1 ? "train" : "trains"} (${averageShots} ${averageShots === 1 ? "shot" : "shots"}, sum)`
-                  )
-                ) : averageFrames === averageShots ? (
-                  `Avg ${averageShots} ${averageShots === 1 ? "shot" : "shots"}`
-                ) : (
-                  `Avg ${averageFrames} ${averageFrames === 1 ? "frame" : "frames"} (${averageShots} ${averageShots === 1 ? "shot" : "shots"})`
-                )
-              ) : sumMultipulse ? (
-                `Avg ${averageTrains} ${averageTrains === 1 ? "train" : "trains"} (sum)`
-              ) : (
-                `Avg ${averageFrames} ${averageFrames === 1 ? "frame" : "frames"}`
-              )
-            ) : (
-              <>
-                {state.trainId != null ? (
-                  <>
-                    <span className="euxfel-telemetry-key">Train</span>{" "}
-                    <span className="euxfel-telemetry-val">
-                      {state.trainId}
-                    </span>
-                  </>
-                ) : null}
-                {state.pulsesInTrain > 1 && state.pulseIndex !== null
-                  ? `${state.trainId != null ? " · " : ""}Pulse ${state.pulseIndex}/${state.pulsesInTrain}`
-                  : ""}
-              </>
-            )}
-          </span>
-
-          {!showShotStepper &&
-            !averageRun &&
-            state.shotIndex !== null &&
-            state.totalShots >= 1 && (
-              <span
-                className="euxfel-shot-check-badge is-inferred"
-                title={`Current train corresponds to PPU Shot ${state.shotIndex} of ${state.totalShots}`}
-              >
-                Shot {state.shotIndex}/{state.totalShots}
-              </span>
-            )}
-
-          {state.pulsePicker.enabled && state.pulsePickerNoShots ? (
-            <span
-              className="euxfel-shot-check-badge is-warning"
-              title={
-                averageRun
-                  ? "No PPU shot transitions in this run (likely a dark/pedestal run); averaging all frames"
-                  : "No PPU shot transitions in this run (likely a dark/pedestal run); showing all frames"
-              }
-            >
-              No PPU shots
-            </span>
-          ) : !averageRun &&
-            state.pulsePicker.enabled &&
-            state.shotCheck &&
-            shotCheckTone ? (
-            <span
-              className={`euxfel-shot-check-badge is-${shotCheckTone}`}
-              title={
-                state.shotCheck.verified
-                  ? `Shot verified against pre-shot dark (${state.shotCheck.snr ?? 0}× noise, train shift ${state.shotCheck.shift >= 0 ? "+" : ""}${state.shotCheck.shift}${state.shotCheck.spanFrames && state.shotCheck.spanFrames > 1 ? `, ${state.shotCheck.spanFrames} exposed frames` : ""})`
-                  : state.shotCheck.inferred
-                    ? `Timing inferred from earlier verified shot in this run (train shift ${state.shotCheck.shift >= 0 ? "+" : ""}${state.shotCheck.shift}${state.shotCheck.spanFrames && state.shotCheck.spanFrames > 1 ? `, ${state.shotCheck.spanFrames} exposed frames` : ""})`
-                    : `No detector signal above dark noise at this PPU transition${state.shotCheck.snr != null ? ` (${state.shotCheck.snr}× noise)` : ""}`
-              }
-            >
-              {state.shotCheck.verified
-                ? `✓ dt${state.shotCheck.shift >= 0 ? "+" : ""}${state.shotCheck.shift}`
-                : state.shotCheck.inferred
-                  ? `~dt${state.shotCheck.shift >= 0 ? "+" : ""}${state.shotCheck.shift}`
-                  : "⚠ dark"}
-            </span>
-          ) : null}
-
-          {companionWarnings.length > 0 && (
-            <span
-              className="euxfel-shot-check-badge is-warning"
-              title={companionWarnings.join("\n")}
-            >
-              <AlertTriangle size={11} aria-hidden="true" />
-              Sync
-            </span>
-          )}
-
-          {busy && (
-            <span
-              className="euxfel-status-chip is-busy"
-              role="status"
-              aria-live="polite"
-            >
-              {busyLabel}
-            </span>
-          )}
-
-          {pendingRun !== null && !busy && (
-            <span className="euxfel-status-chip is-pending">
-              Waiting for r{String(pendingRun).padStart(4, "0")}…
-            </span>
-          )}
         </div>
       </div>
 
@@ -1443,7 +2469,7 @@ export function EuxfelRunBar() {
                   className="euxfel-cache-clear-btn"
                   aria-label="Clear EuXFEL run cache"
                   disabled={busy}
-                  title="Release cached runs, metadata, darks, averages, and rolling disk cache entries"
+                  title="Clear personal memory and disk caches. Shared proposal entries remain available."
                   onClick={() => void handleClearCache()}
                 >
                   {busy && busyLabel === "Clearing…" ? "Clearing…" : "Clear"}

@@ -22,11 +22,20 @@
 .sc-angles .integration-number-field select {
   width: 100%;
   min-width: 0;
-  height: 28px;
-  min-height: 28px;
+  height: var(--ui-control-height);
+  min-height: var(--ui-control-height);
   margin: 0;
   padding: 3px 5px;
   text-align: right;
+}
+.settings-integration .field-label.integration-number-field {
+  grid-template-columns: 165px 96px;
+  width: auto;
+  text-align: left;
+  justify-self: start;
+}
+.settings-integration .field-label.integration-number-field.integration-number-with-unit {
+  grid-template-columns: 165px 96px 28px;
 }
 .integration-number-unit {
   color: var(--muted);

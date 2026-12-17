@@ -21,6 +21,8 @@ mod custom_actions;
 mod detector_absorption;
 mod detector_mask;
 pub mod display;
+#[cfg(feature = "dioptrin")]
+mod fluorescence;
 mod frame_trace;
 mod geometry;
 pub mod gpu;
@@ -31,6 +33,7 @@ pub mod image;
 #[cfg(feature = "dioptrin")]
 mod integration;
 mod lacosmic;
+mod live_stream;
 mod map_math;
 mod map_preview;
 mod mask_plugins;

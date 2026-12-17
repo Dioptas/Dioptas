@@ -102,10 +102,13 @@ impl Session {
             }
             if let Some(staging) = &staging {
                 image.orient(&self.settings.transformations, &self.control)?;
+                let proc_mask = self.processing_mask(&image)?;
                 let values = processing.values(
                     &image,
                     self.image_generation + i as u64 + 1,
                     &self.settings.geometry,
+                    self.settings.polarization,
+                    proc_mask.as_ref(),
                     &self.control,
                 )?;
                 let invalid = self.physical_mask_for(image.shape, Some(&image))?;

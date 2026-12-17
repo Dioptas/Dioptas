@@ -56,7 +56,13 @@ export function CorrectionPreviewDetector({
       data-kind={map.kind}
     >
       <div className="correction-preview-heading">
-        <span title="The scientific image is divided by this map">
+        <span
+          title={
+            map.convention === "subtrahend"
+              ? "Flux-normalized fluorescence template subtracted from the scientific image"
+              : "The scientific image is divided by this map"
+          }
+        >
           {map.label} · {map.units}
         </span>
         <Button onClick={onBack}>Back</Button>
@@ -65,7 +71,7 @@ export function CorrectionPreviewDetector({
         priority={1}
         showUndock={false}
         interactionKey={`correction-${map.kind}`}
-        label={`${map.label} · ${map.units} · divisor`}
+        label={`${map.label} · ${map.units} · ${map.convention}`}
         onBack={onBack}
       >
         <RasterView

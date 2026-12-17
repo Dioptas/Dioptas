@@ -12,7 +12,6 @@ macro_rules! checkpoint {
     }
 }
 checkpoint! {
-    combination:combination::State,
     settings:Settings,image:Option<Image>,image_raster:Option<Raster>,mask:Arc<Vec<u8>>,
     mask_filename:Option<String>, mask_mode:bool,
     processed_raster:Option<Raster>,processed_values:Option<Arc<Vec<f64>>>,scientific_generation:u64,processing:crate::processing::Processing,
@@ -23,6 +22,7 @@ checkpoint! {
     files:file_workflow::Files,
     integration_history:integration_history::IntegrationHistory,
     inspection:Option<linked::Inspection>,
+    last_external_file_hash:Option<(u64,[u8;32])>,
     effective_mask:Arc<Vec<u8>>,plugins:Plugins,image_generation:u64,mask_raster:Option<Raster>,
     undo:Vec<MaskSnapshot>,redo:Vec<MaskSnapshot>,revision:u64,elapsed_ms:Option<f64>,
     pattern:Option<Arc<Value>>,cake:Option<Raster>,cake_values:Option<Arc<Vec<f64>>>,

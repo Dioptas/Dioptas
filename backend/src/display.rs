@@ -86,19 +86,43 @@ impl Raster {
             .map(Arc::new);
         trace.mark("shared count distribution");
         let mut metadata = base(shape, "f32le", &buffer);
+        let full_dist = statistics
+            .is_none()
+            .then(|| distribution_filtered(values, None));
         metadata["limits"] = json!(
             statistics
                 .as_ref()
                 .and_then(|s| s.levels(mode, percentile, filter_gaps))
-                .or_else(|| levels(values, shape, mode, percentile, filter_gaps))
+                .or_else(|| {
+                    if mode == "mean3std" {
+                        levels(values, shape, mode, percentile, filter_gaps)
+                    } else {
+                        let gap = filter_gaps.then(|| gap_value(values, shape)).flatten();
+                        if gap.is_none() {
+                            full_dist
+                                .as_ref()
+                                .and_then(|d| d.levels_filtered(values, None, mode, percentile))
+                        } else if values.len() >= 4096 {
+                            distribution_filtered(values, gap)
+                                .levels_filtered(values, gap, mode, percentile)
+                        } else {
+                            levels(values, shape, mode, percentile, filter_gaps)
+                        }
+                    }
+                })
                 .unwrap_or([0.0, 1.0])
         );
         trace.mark("exact auto levels");
         metadata["autoLevels"] =
             json!({"mode":mode,"percentile":percentile,"filter_gaps":filter_gaps});
-        metadata["histogram"] = statistics
-            .as_ref()
-            .map_or_else(|| histogram(values), |s| s.histogram());
+        metadata["histogram"] = statistics.as_ref().map_or_else(
+            || {
+                full_dist
+                    .map(|d| d.metadata())
+                    .unwrap_or_else(|| histogram(values))
+            },
+            |s| s.histogram(),
+        );
         trace.mark("full pixel histogram");
         Self {
             metadata,
@@ -470,6 +494,12 @@ pub fn levels(
             (min.max(mean - 3.0 * std), max.min(mean + 3.0 * std))
         }
         _ => integer_percentiles(selected(), count, min, max, clipping).unwrap_or_else(|| {
+            if count >= 4096 {
+                let dist = distribution_filtered(values, gap);
+                if let Some(pair) = dist.levels_filtered_unpadded(values, gap, mode, clipping) {
+                    return pair;
+                }
+            }
             let mut finite: Vec<_> = selected().collect();
             (
                 percentile(&mut finite, clipping),
@@ -505,11 +535,30 @@ impl Distribution {
         histogram_metadata(self.low, self.high, self.counts.clone(), self.count)
     }
     fn levels(&self, values: &[f64], mode: &str, clipping: f64) -> Option<[f64; 2]> {
+        self.levels_filtered(values, None, mode, clipping)
+    }
+    fn levels_filtered(
+        &self,
+        values: &[f64],
+        gap: Option<f64>,
+        mode: &str,
+        clipping: f64,
+    ) -> Option<[f64; 2]> {
+        self.levels_filtered_unpadded(values, gap, mode, clipping)
+            .map(|(low, high)| padded_levels(low, high))
+    }
+    fn levels_filtered_unpadded(
+        &self,
+        values: &[f64],
+        gap: Option<f64>,
+        mode: &str,
+        clipping: f64,
+    ) -> Option<(f64, f64)> {
         if self.count == 0 {
             return None;
         }
         if mode == "minmax" || self.min == self.max {
-            return Some(padded_levels(self.min, self.max));
+            return Some((self.min, self.max));
         }
         let quantile = |p: f64| {
             let rank = (self.count - 1) as f64 * p / 100.;
@@ -547,7 +596,7 @@ impl Distribution {
             let mut candidates: Vec<_> = values
                 .iter()
                 .copied()
-                .filter(|v| v.is_finite() && *v >= low && *v <= high)
+                .filter(|v| v.is_finite() && gap != Some(*v) && *v >= low && *v <= high)
                 .filter(|v| {
                     let bucket = (((v.asinh() - self.low) / (self.high - self.low) * 256.)
                         as usize)
@@ -565,23 +614,34 @@ impl Distribution {
             let fraction = rank - index as f64;
             *value * (1. - fraction) + next * fraction
         };
-        Some(padded_levels(quantile(clipping), quantile(100. - clipping)))
+        Some((quantile(clipping), quantile(100. - clipping)))
     }
 }
 fn distribution(values: &[f64]) -> Distribution {
+    distribution_filtered(values, None)
+}
+fn distribution_filtered(values: &[f64], gap: Option<f64>) -> Distribution {
     let mut low = f64::INFINITY;
     let mut high = f64::NEG_INFINITY;
     let mut count = 0u64;
-    for value in values.iter().filter(|v| v.is_finite()) {
-        low = low.min(*value);
-        high = high.max(*value);
+    for value in values
+        .iter()
+        .copied()
+        .filter(|v| v.is_finite() && gap != Some(*v))
+    {
+        low = low.min(value);
+        high = high.max(value);
         count += 1;
     }
     let (min, max) = (low, high);
     let (low, high) = histogram_range(low, high, count);
     let buckets = |values: &[f64]| {
         let mut counts = vec![0_u64; 256];
-        for value in values.iter().filter(|v| v.is_finite()) {
+        for value in values
+            .iter()
+            .copied()
+            .filter(|v| v.is_finite() && gap != Some(*v))
+        {
             let index = (((value.asinh() - low) / (high - low) * 256.0) as usize).min(255);
             counts[index] += 1;
         }
@@ -834,5 +894,37 @@ mod statistics_tests {
         let result = levels(&values, [100, 10], "mean3std", 2.5, false).unwrap();
         assert!((result[0] + 3. * 20f64.sqrt()).abs() < 1e-12);
         assert!((result[1] - 3. * 20f64.sqrt()).abs() < 1e-12);
+    }
+    #[test]
+    fn filtered_distribution_quantiles_match_direct_sort_with_fractional_floats_and_gaps() {
+        let mut values = vec![0.0_f64; 100 * 100];
+        for (i, v) in values.iter_mut().enumerate() {
+            *v = if i % 50 == 17 {
+                -999.0 // simulated constant gap column/value
+            } else {
+                ((i % 251) as f64) * 0.37 + ((i / 251) as f64) * 1.13
+            };
+        }
+        // Make one full column -999.0 so gap_value detects it
+        for r in 0..100 {
+            values[r * 100 + 5] = -999.0;
+        }
+        let gap = gap_value(&values, [100, 100]);
+        let mut expected_samples: Vec<f64> = values
+            .iter()
+            .copied()
+            .filter(|v| v.is_finite() && gap != Some(*v))
+            .collect();
+        let expected = padded_levels(
+            percentile(&mut expected_samples, 2.5),
+            percentile(&mut expected_samples, 97.5),
+        );
+        let fast = levels(&values, [100, 100], "percentile", 2.5, true).unwrap();
+        assert!((fast[0] - expected[0]).abs() < 1e-12);
+        assert!((fast[1] - expected[1]).abs() < 1e-12);
+        let raster = Raster::image(&values, [100, 100]);
+        let raster_limits = raster.metadata["limits"].as_array().unwrap();
+        assert!((raster_limits[0].as_f64().unwrap() - expected[0]).abs() < 1e-12);
+        assert!((raster_limits[1].as_f64().unwrap() - expected[1]).abs() < 1e-12);
     }
 }

@@ -895,7 +895,7 @@ function ServerFileDialogModal({
       (inspectedMatchesRun && selectedSource ? selectedSource : undefined);
     const chosenDetector =
       explicitDetectorOverride ??
-      (sourceDataset
+      (chosenSource
         ? undefined
         : euxfelDetectorPref !== "auto"
           ? euxfelDetectorPref

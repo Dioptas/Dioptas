@@ -377,6 +377,7 @@ pub(super) fn validate_sample_budget(file: &hdf5::File, doc: &Value) -> Result<(
             reference("cache", &c[name])?;
         }
         reference("cache", &c["native_desktop"]["flat_response"])?;
+        reference("cache", &c["native_desktop"]["background_data"])?;
         for name in ["x", "y"] {
             reference("payloads", &c["anonymous_background"][name])?;
         }

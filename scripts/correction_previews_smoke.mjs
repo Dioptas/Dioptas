@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 import { chromium, webkit } from "playwright";
+import { expect } from "playwright/test";
 import { withWebkit } from "./ui_browsers.mjs";
 import { nativeClient, root } from "./native_backend_client.mjs";
 const temp = await mkdtemp(path.join(tmpdir(), "dioptas-correction-preview-"));
@@ -35,11 +36,16 @@ try {
   ]) {
     const native = nativeClient(),
       browser = await engine.launch({ headless: true });
+    let page;
+    const responses = [];
+    const errors = [];
     try {
       let failPreview = false,
         delayPreview = false;
-      const commands = [],
-        errors = [];
+      let replacementGate,
+        releaseReplacement,
+        replacementHeld = false;
+      const commands = [];
       let latestRevision = -1,
         preparedRevision = -2,
         preloadExpected = false;
@@ -76,7 +82,7 @@ try {
         cake_bins: 12,
         poisson_errors: true,
       });
-      const page = await browser.newPage({
+      page = await browser.newPage({
         viewport: { width: 1440, height: 900 },
       });
       page.on("pageerror", (e) => errors.push(e.message));
@@ -116,6 +122,20 @@ try {
               "Ready Plot must use background-preloaded pixels",
             );
         } else rawResult = await native.invoke(a, p);
+        if (a.startsWith("integration_") || !rawResult.ok) {
+          responses.push({
+            action: a,
+            kind: p.kind,
+            requestedRevision: p.revision,
+            revision: rawResult.state?.revision ?? rawResult.revision,
+            ok: rawResult.ok,
+            error: rawResult.error,
+            pending: rawResult.correctionPreviewPending,
+            discarded: rawResult.discarded,
+            preview: rawResult.correctionPreview?.kind,
+          });
+          if (responses.length > 20) responses.shift();
+        }
         if (rawResult.state) {
           latestRevision = rawResult.state.revision;
           const integration = rawResult.state.integration;
@@ -139,22 +159,16 @@ try {
           heldApplyAcks++;
           await applyAckGate;
         }
+        if (a === "integration_correction_preview" && replacementGate) {
+          replacementHeld = true;
+          await replacementGate;
+        }
         if (a === "integration_correction_preview" && delayPreview) {
           delayPreview = false;
           await new Promise((resolve) => setTimeout(resolve, 450));
         }
         return result;
       });
-      await page.exposeFunction("__heldPreloads", () => heldPreloads);
-      await page.exposeFunction("__heldApplyAcks", () => heldApplyAcks);
-      await page.exposeFunction(
-        "__latestCorrectionRevision",
-        () => latestRevision,
-      );
-      await page.exposeFunction(
-        "__correctionPreloadReady",
-        () => !preloadExpected || latestRevision === preparedRevision,
-      );
       await page.addInitScript(() => {
         window.pywebview = {
           api: { invoke: (a, p) => window.__nativeInvoke(a, p) },
@@ -174,10 +188,14 @@ try {
         const action = document.querySelector(".correction-plot-button");
         return action instanceof HTMLButtonElement && !action.disabled;
       };
+      // These counters live in Node. An async waitForFunction predicate can
+      // return a truthy Promise before the bridge resolves it to false.
+      const poll = (read) =>
+        expect.poll(read, { timeout: 10000, intervals: [10, 25, 50] });
       const preloadReady = () =>
-        page.waitForFunction(
-          async () => await window.__correctionPreloadReady(),
-        );
+        poll(
+          () => !preloadExpected || latestRevision === preparedRevision,
+        ).toBe(true);
       const compactAction = async () => {
         const row = page.locator(".correction-apply-row");
         const label = await row.locator(".check-row").boundingBox();
@@ -293,9 +311,7 @@ try {
           exact: true,
         })
         .check();
-      await page.waitForFunction(
-        async () => (await window.__heldApplyAcks()) > 0,
-      );
+      await poll(() => heldApplyAcks).toBeGreaterThan(0);
       // A quiet queued edit has no workflow spinner. Prove that the old idle
       // check can pass before its acknowledgement and local switching cleanup.
       await ready();
@@ -313,7 +329,7 @@ try {
       // Leave background loading held: if Apply waits on it, this bounded
       // observable completion check must fail instead of releasing that gate.
       await Promise.all([
-        page.waitForFunction(async () => (await window.__heldPreloads()) > 0),
+        poll(() => heldPreloads).toBeGreaterThan(0),
         applyFinished,
       ]);
       assert.notEqual(preloadGate, null);
@@ -331,18 +347,14 @@ try {
       await thickness.fill("44");
       await thickness.press("Enter");
       await ready();
-      await page.waitForFunction(
-        async (revision) =>
-          (await window.__latestCorrectionRevision()) > revision,
-        previousRevision,
-      );
+      await poll(() => latestRevision).toBeGreaterThan(previousRevision);
       preloadGate = null;
       releasePreload();
-      await preloadReady();
-      assert(
-        discardedPreloads > 0,
-        "Superseded background responses must be rejected quietly",
-      );
+      // The current preload may finish before the stale reply arrives.
+      await Promise.all([
+        preloadReady(),
+        poll(() => discardedPreloads).toBeGreaterThan(0),
+      ]);
       for (const large of [false, true]) {
         await button("Settings").click();
         await button(large ? "Larger" : "Standard").click();
@@ -510,23 +522,47 @@ try {
       await type("Transfer").click();
       await compactAction();
       assert.equal(await plot().isEnabled(), false);
-      await button("Load transfer original…").click();
-      await ready();
+      const loadTransfer = async (label) => {
+        const beforeLoad = latestRevision;
+        await button(label).click();
+        await poll(() => latestRevision).toBeGreaterThan(beforeLoad);
+        await ready();
+      };
+      await loadTransfer("Load transfer original…");
       assert.equal(await plot().isEnabled(), false);
-      await button("Load transfer response…").click();
-      await ready();
+      await loadTransfer("Load transfer response…");
       await preloadReady();
-      await plot().click();
-      await preview.waitFor();
-      assert.match(await preview.innerText(), /response \/ original/);
-      await type("Flat field").click();
-      await preloadReady();
-      await plot().click();
-      await page.waitForFunction(
-        () =>
-          document.querySelector(".correction-preview")?.dataset.kind ===
-          "flat",
-      );
+      // Exercise replacement in both directions. A stale map or a modal
+      // error must fail here, before the next click can time out.
+      for (let cycle = 0; cycle < 3; cycle++) {
+        if (cycle) await type("Transfer").click();
+        await plot().click();
+        await expect(preview).toHaveAttribute("data-kind", "transfer");
+        assert.match(await preview.innerText(), /response \/ original/);
+        await type("Flat field").click();
+        if (!cycle)
+          replacementGate = new Promise((resolve) => {
+            releaseReplacement = resolve;
+          });
+        await plot().click();
+        if (!cycle) {
+          await poll(() => replacementHeld).toBe(true);
+          // Keep the labelled map mounted while the replacement is in flight.
+          // Restoring Cake here flips both observed plot layouts twice.
+          assert.equal(
+            await cake.isVisible(),
+            false,
+            "Cake flashed during replacement",
+          );
+          assert.equal(await preview.getAttribute("data-kind"), "transfer");
+          replacementGate = undefined;
+          releaseReplacement();
+        }
+        await expect(preview).toHaveAttribute("data-kind", "flat");
+        await expect(page.locator(".operation-error-dialog")).toHaveCount(0, {
+          timeout: 1000,
+        });
+      }
       await button("Remove flat field").click();
       await preview.waitFor({ state: "detached" });
       await ready();
@@ -636,6 +672,34 @@ try {
           ([a]) => a === "integration_correction_preview",
         ).length,
       });
+    } catch (error) {
+      // Preserve the actual dialog and native replies behind a Playwright timeout.
+      // Avoid dumping binary buffers or entire session snapshots.
+      const dialog = await page
+        ?.evaluate(() => ({
+          message: document.querySelector(".operation-error-dialog")?.innerText,
+          report: document.querySelector(".operation-error-dialog textarea")
+            ?.value,
+        }))
+        .catch(() => null);
+      const details = {
+        dialog,
+        errors,
+        responses,
+        stderr: native.diagnostics.slice(-10),
+      };
+      console.error("Correction preview failure", details);
+      await Promise.allSettled([
+        writeFile(
+          path.join(out, `${name}-failure.json`),
+          JSON.stringify(details, null, 2),
+        ),
+        page?.screenshot({
+          path: path.join(out, `${name}-failure.png`),
+          timeout: 5000,
+        }),
+      ]);
+      throw error;
     } finally {
       await browser.close();
       await native.close();

@@ -48,12 +48,66 @@ export function initialResponseSnapshot(): ResponseSnapshot {
   };
 }
 
+export function sameLiveStreamState(
+  a: State["liveStream"],
+  b: State["liveStream"],
+) {
+  if (a === b) return true;
+  if (!a || !b) return false;
+  return (
+    a.active === b.active &&
+    a.connected === b.connected &&
+    a.status === b.status &&
+    a.paused === b.paused &&
+    a.awaitingSources === b.awaitingSources &&
+    a.checkingPreset === b.checkingPreset &&
+    JSON.stringify(a.presetSources) === JSON.stringify(b.presetSources) &&
+    JSON.stringify(a.sourceShapes) === JSON.stringify(b.sourceShapes) &&
+    a.playbackLinked === b.playbackLinked &&
+    JSON.stringify(a.playbackView) === JSON.stringify(b.playbackView) &&
+    a.endpoint === b.endpoint &&
+    JSON.stringify(a.endpoints ?? []) === JSON.stringify(b.endpoints ?? []) &&
+    a.protocol === b.protocol &&
+    a.socketType === b.socketType &&
+    a.topic === b.topic &&
+    a.pulseMode === b.pulseMode &&
+    a.maxFrames === b.maxFrames &&
+    a.maxMemoryMb === b.maxMemoryMb &&
+    a.bufferCount === b.bufferCount &&
+    a.bufferIndex === b.bufferIndex &&
+    a.bufferMb === b.bufferMb &&
+    a.seq === b.seq &&
+    a.trainId === b.trainId &&
+    a.receivedMs === b.receivedMs &&
+    a.rateHz === b.rateHz &&
+    a.receivedCount === b.receivedCount &&
+    JSON.stringify(a.sourceViews) === JSON.stringify(b.sourceViews) &&
+    a.droppedCount === b.droppedCount &&
+    a.selectedSource === b.selectedSource &&
+    a.primaryConfig === b.primaryConfig &&
+    a.error === b.error &&
+    a.sources.length === b.sources.length &&
+    a.sources.every((s, idx) => s === b.sources[idx]) &&
+    JSON.stringify(a.missingConfigs) === JSON.stringify(b.missingConfigs) &&
+    JSON.stringify(a.configSources) === JSON.stringify(b.configSources) &&
+    JSON.stringify(a.appliedDarks) === JSON.stringify(b.appliedDarks) &&
+    JSON.stringify(a.configDarks ?? {}) === JSON.stringify(b.configDarks ?? {})
+  );
+}
+
 export function responseState(
   previous: State | null,
   result: Response,
 ): State | null {
   const next = result.state;
-  if (!next) return previous;
+  if (!next) {
+    if (previous && result.liveStream) {
+      if (sameLiveStreamState(previous.liveStream, result.liveStream))
+        return previous;
+      return { ...previous, liveStream: result.liveStream };
+    }
+    return previous;
+  }
   if (!previous || !result.patternOnly) return next;
   // A pattern-only reply carries current undo state but must not replace
   // detector inputs/drafts or reconstruct the existing plot geometry.
@@ -115,6 +169,8 @@ export function reduceResponseSnapshot(
     next.mask = null;
   }
   if (result.rawImage) next.rawImage = result.rawImage;
+  else if (result.image && result.image.bufferId !== previous.image?.bufferId)
+    next.rawImage = null;
   if (result.image) next.image = result.image;
   if ("linked" in result) next.linked = result.linked;
   if (result.mask)

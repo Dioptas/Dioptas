@@ -261,7 +261,8 @@
   color: var(--bar-warning-text);
 }
 
-.euxfel-run-bar .euxfel-auto-pill.is-pending[aria-pressed="true"]:not(:disabled):hover {
+.euxfel-run-bar
+  .euxfel-auto-pill.is-pending[aria-pressed="true"]:not(:disabled):hover {
   --button-fill: var(--bar-warning-tint-hover);
   --button-edge: var(--bar-warning-border);
 }
@@ -386,7 +387,9 @@
 }
 
 .euxfel-run-bar .euxfel-frame-input,
-.euxfel-run-bar .euxfel-shot-stepper input.euxfel-frame-input.ui-input:disabled:not([type="checkbox"]) {
+.euxfel-run-bar
+  .euxfel-shot-stepper
+  input.euxfel-frame-input.ui-input:disabled:not([type="checkbox"]) {
   min-width: 24px;
   height: 20px;
   min-height: 20px;
@@ -403,7 +406,9 @@
   font-variant-numeric: tabular-nums;
 }
 
-.euxfel-run-bar .euxfel-shot-stepper input.euxfel-frame-input.ui-input:disabled:not([type="checkbox"]) {
+.euxfel-run-bar
+  .euxfel-shot-stepper
+  input.euxfel-frame-input.ui-input:disabled:not([type="checkbox"]) {
   background: transparent;
   border-color: transparent;
   color: var(--ui-muted);
@@ -411,7 +416,11 @@
   cursor: default;
 }
 
-.euxfel-run-bar .euxfel-shot-stepper input.euxfel-frame-input:not([type="checkbox"]):not([type="radio"]):focus-visible {
+.euxfel-run-bar
+  .euxfel-shot-stepper
+  input.euxfel-frame-input:not([type="checkbox"]):not(
+    [type="radio"]
+  ):focus-visible {
   background: rgb(255 255 255 / 8%);
   border-color: var(--ui-focus);
   outline: 1px solid var(--ui-focus);
@@ -438,7 +447,9 @@
   align-items: center;
   flex-wrap: wrap;
   gap: 5px;
+  min-width: 0;
   max-width: 100%;
+  flex-shrink: 1;
   padding-left: 2px;
 }
 
@@ -473,12 +484,7 @@
 
 .euxfel-telemetry-val {
   font-family:
-    ui-monospace,
-    "SFMono-Regular",
-    Menlo,
-    Monaco,
-    Consolas,
-    monospace;
+    ui-monospace, "SFMono-Regular", Menlo, Monaco, Consolas, monospace;
   color: var(--bar-text-strong);
 }
 
@@ -515,6 +521,15 @@
   color: var(--ui-warning);
   background: var(--bar-warning-tint);
   border: 1px solid var(--bar-warning-border);
+}
+
+.euxfel-status-chip.is-error {
+  color: #f38b82;
+  background: rgb(229 72 77 / 14%);
+  border: 1px solid rgb(229 72 77 / 36%);
+  max-width: 240px;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 @media (max-width: 1180px) {
@@ -681,4 +696,249 @@
   --button-fill: var(--bar-pill-hover);
   --button-edge: var(--bar-pill-active-edge);
   color: var(--bar-text-strong);
+}
+
+/* Runs | Live source mode switcher when a live ZMQ stream is configured */
+.euxfel-seg-group .euxfel-mode-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 0 9px;
+  font-weight: 500;
+}
+
+.euxfel-seg-group .euxfel-mode-btn[aria-pressed="true"] {
+  --button-fill: var(--bar-teal-tint);
+  color: var(--bar-teal-text);
+}
+
+.euxfel-seg-group .euxfel-mode-btn[aria-pressed="true"]:not(:disabled):hover {
+  --button-fill: var(--bar-teal-tint-hover);
+  color: var(--bar-teal-text);
+}
+
+.euxfel-status-dot.is-live {
+  background: #4cc38a;
+  box-shadow: 0 0 5px rgb(76 195 138 / 55%);
+}
+
+.euxfel-status-dot.is-paused {
+  background: var(--accent);
+}
+
+.euxfel-status-dot.is-connecting {
+  background: #e5a93b;
+}
+
+.euxfel-status-dot.is-error {
+  background: #e5484d;
+  box-shadow: 0 0 5px rgb(229 72 77 / 55%);
+}
+
+.euxfel-live-stepper {
+  height: 24px;
+}
+
+.euxfel-shot-stepper.euxfel-live-stepper .euxfel-run-icon-btn {
+  width: 20px;
+  min-width: 20px;
+  height: 22px;
+  min-height: 22px;
+}
+
+.euxfel-live-stepper-count {
+  padding: 0 6px;
+  color: var(--ui-text);
+  font-size: var(--text-meta);
+  white-space: nowrap;
+}
+
+.euxfel-live-summary {
+  order: 1;
+  flex: 0 0 100%;
+  display: flex;
+  flex-wrap: wrap;
+  min-height: 32px;
+  border-top: 1px solid var(--border);
+  padding-top: 3px;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+  color: var(--ui-muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.euxfel-live-summary-status {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--bar-text-strong);
+  font-weight: 500;
+}
+
+.euxfel-live-summary-endpoint {
+  max-width: 240px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.euxfel-middle {
+  display: contents;
+}
+
+/* Keep navigation and dark controls anchored when switching data sources. */
+.euxfel-run-bar.has-stream {
+  flex-wrap: wrap;
+  white-space: nowrap;
+}
+.has-stream .euxfel-middle {
+  display: flex;
+  flex: 1;
+  min-width: 0;
+  align-items: center;
+  gap: 6px;
+  overflow-x: auto;
+  scrollbar-width: thin;
+}
+.has-stream .euxfel-middle > * {
+  flex-shrink: 0;
+  flex-wrap: nowrap;
+  max-width: none;
+}
+.euxfel-switch {
+  display: inline-grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  flex: 0 0 166px;
+}
+.euxfel-run-bar .euxfel-switch .ui-button {
+  min-width: 0;
+  padding-inline: 0;
+  justify-content: center;
+  gap: 3px;
+}
+.euxfel-buffer-capture {
+  white-space: normal;
+  color: var(--ui-muted);
+}
+.euxfel-buffer-capture .ui-button {
+  flex-shrink: 0;
+}
+.euxfel-unseen {
+  font-size: var(--text-meta);
+  color: var(--ui-text);
+  border-radius: 9px;
+  background: var(--bar-pill-hover);
+  padding: 2px 4px;
+  font-variant-numeric: tabular-nums;
+}
+.has-stream .euxfel-detector-group,
+.euxfel-source {
+  flex: 0 0 clamp(120px, 13vw, 205px);
+  min-width: 0;
+}
+.has-stream .euxfel-run-detector {
+  flex: 1;
+  min-width: 0;
+  width: 0 !important;
+}
+.euxfel-source {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  text-align: center;
+}
+.euxfel-live-settings {
+  overflow-wrap: anywhere;
+}
+.euxfel-wait,
+.euxfel-live-summary strong {
+  color: var(--bar-text-strong);
+}
+
+@media (max-width: 1399px) {
+  .euxfel-run-bar {
+    padding-inline: 6px;
+    column-gap: 4px;
+  }
+  .euxfel-run-bar .euxfel-toggle-pill,
+  .euxfel-run-bar .euxfel-mode-btn,
+  .euxfel-run-bar .euxfel-run-browse {
+    padding-inline: 5px;
+    gap: 4px;
+  }
+  .euxfel-run-bar .euxfel-middle,
+  .euxfel-run-bar .euxfel-cluster {
+    gap: 3px;
+  }
+  .euxfel-run-bar .euxfel-detector-group,
+  .euxfel-run-bar .euxfel-source {
+    flex-basis: 122px;
+  }
+  .euxfel-run-bar .euxfel-run-divider {
+    display: none;
+  }
+}
+
+@media (max-width: 1200px) {
+  .euxfel-run-bar .euxfel-source {
+    flex-basis: 114px;
+  }
+  .euxfel-run-bar .euxfel-detector-group {
+    flex: 0 0 114px;
+    min-width: 0;
+  }
+  .euxfel-run-bar .euxfel-run-detector {
+    flex: 1;
+    min-width: 0;
+    width: 0 !important;
+  }
+  .euxfel-run-bar
+    .euxfel-detector-group
+    .ui-select:not([multiple]):not([size]) {
+    padding-inline: 3px 17px;
+    background-position: right 2px center;
+  }
+  .euxfel-run-bar .euxfel-middle .euxfel-run-icon-btn {
+    width: 22px;
+    min-width: 22px;
+  }
+  .euxfel-run-bar .euxfel-middle .euxfel-toggle-pill {
+    padding-inline: 3px;
+  }
+  .euxfel-run-bar .euxfel-middle .euxfel-cluster {
+    gap: 2px;
+  }
+  .has-stream .euxfel-run-badge,
+  .euxfel-run-bar .euxfel-middle .euxfel-toggle-pill .euxfel-status-dot {
+    display: none;
+  }
+  .euxfel-run-bar .euxfel-shot-stepper-label,
+  .euxfel-run-bar .euxfel-frame-jump {
+    padding-inline: 3px;
+  }
+}
+
+.euxfel-live-summary .euxfel-telemetry {
+  margin-left: 0;
+  padding-left: 0;
+}
+
+@media (max-width: 1100px) {
+  .euxfel-run-bar:has(.euxfel-shot-stepper-label) .euxfel-run-badge {
+    display: none;
+  }
+}
+
+.euxfel-live-summary .euxfel-dark-warning,
+.euxfel-live-summary .live-unpaired {
+  color: var(--ui-warning);
+}
+
+.euxfel-run-bar .euxfel-toggle-pill[aria-pressed="true"][data-warning="true"] {
+  --button-fill: var(--bar-pill-idle);
+  --button-edge: var(--ui-warning);
+  color: var(--ui-warning);
+}
+.euxfel-actions .euxfel-toggle-pill {
+  min-width: 4.5em;
 }

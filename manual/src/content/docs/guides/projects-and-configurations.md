@@ -28,7 +28,7 @@ The checkpoint never touches your saved `.dio` files. It is a safety net; save a
 
 ## Configurations
 
-A configuration is one detector's complete setup: its image, calibration, mask and processing. With several configurations you can work on several detectors of one experiment in the same session, and combine their patterns.
+A configuration is one detector's complete setup: its image, calibration, mask and processing. With several configurations you can work on several detectors of one experiment in the same session and combine their patterns—or hold multiple calibration exposures of the same detector at different beam-center positions or detector distances for joint [detector distortion correction](/Dioptas/manual/guides/distortion-correction/).
 
 Configurations are switched off by default. Tick **Settings → Configurations → Enable configurations**, or press **Shift + C** in the workspace.
 

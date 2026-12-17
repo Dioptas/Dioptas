@@ -649,7 +649,7 @@ impl Session {
             .transpose()?
             .unwrap_or(true);
 
-        if self.combination.patterns {
+        if self.combination_patterns_active() {
             #[cfg(not(feature = "dioptrin"))]
             return Err("Detector combination requires the native Dioptrin engine.".into());
             #[cfg(feature = "dioptrin")]
@@ -810,20 +810,25 @@ impl Session {
             .glassure_engine
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let has_2d_bg = self.processing.has_background(image.source_shape);
+        let has_2d_bg = self.processing.uses_background(&image);
         let bg_2d_name = self
             .processing
             .project_background()
-            .filter(|(_, shape, _)| *shape == image.source_shape)
-            .map(|(p, _, _)| display_file_name(p));
+            .filter(|_| has_2d_bg)
+            .map(|(p, _, _, _)| display_file_name(p));
 
         if !has_2d_bg {
             let pixels: Cow<'_, [f64]> = if !self.processing.active() {
                 Cow::Borrowed(image.values.as_slice())
             } else {
-                let snapshot = self
-                    .processing
-                    .series_snapshot(&image, &geometry, &self.control)?;
+                let proc_mask = self.processing_mask(&image)?;
+                let snapshot = self.processing.series_snapshot(
+                    &image,
+                    &geometry,
+                    self.settings.polarization,
+                    proc_mask.as_deref().map(Vec::as_slice),
+                    &self.control,
+                )?;
                 let mut processed = image.values.as_ref().clone();
                 snapshot.apply(&mut processed, None, &self.control)?;
                 Cow::Owned(processed)
@@ -868,9 +873,14 @@ impl Session {
             );
         }
 
-        let snapshot = self
-            .processing
-            .series_snapshot(&image, &geometry, &self.control)?;
+        let proc_mask = self.processing_mask(&image)?;
+        let snapshot = self.processing.series_snapshot(
+            &image,
+            &geometry,
+            self.settings.polarization,
+            proc_mask.as_deref().map(Vec::as_slice),
+            &self.control,
+        )?;
         let without_bg = snapshot.without_background();
 
         let mut unsub_pixels = image.values.as_ref().clone();
@@ -879,7 +889,7 @@ impl Session {
         let mut sub_2d_pixels = image.values.as_ref().clone();
         snapshot.apply(&mut sub_2d_pixels, None, &self.control)?;
 
-        let bg_scale = self.processing.scale;
+        let bg_scale = self.processing.background_scale(&image);
         let bg_offset = self.processing.offset;
         let preapply_bg = bg_offset != 0.0;
         let bkg_pixels = if include_background {
@@ -970,11 +980,7 @@ impl Session {
         });
         let image_2d_info = Some((
             bg_2d_name.unwrap_or_else(|| "Background".into()),
-            if preapply_bg {
-                1.0
-            } else {
-                self.processing.scale
-            },
+            if preapply_bg { 1.0 } else { bg_scale },
             bkg_trimmed,
         ));
         self.finish_single_image_reply(
@@ -1058,21 +1064,20 @@ impl Session {
                 .into());
         }
 
-        let (key, states) = self.collect_combination_inputs("q_A^-1", false)?;
+        let (key, states) = self.collect_combination_inputs("q_A^-1", false, true)?;
         let masks: Vec<&[u8]> = states.iter().map(|s| s.mask.as_slice()).collect();
         let mut wavelengths = Vec::with_capacity(states.len());
         for state in &states {
             let w = validate_wavelength(
-                state.checkpoint.settings.geometry.wavelength,
-                state.checkpoint.settings.calibrated,
+                state.settings.geometry.wavelength,
+                state.settings.calibrated,
                 CALIBRATION_REQUIRED_ERROR,
             )?;
             wavelengths.push(w);
         }
         let reused_plan = self
             .combination_plans
-            .as_ref()
-            .filter(|p| p.can_reuse_for_pattern(&key, &masks));
+            .find_reusable_for_pattern(&key, &masks);
         let owned_plan = if reused_plan.is_none() {
             Some(combination::Plans::build(key, &masks)?)
         } else {
@@ -1089,20 +1094,17 @@ impl Session {
         for state in &states {
             self.control.check()?;
             let image = state
-                .checkpoint
                 .image
                 .as_ref()
                 .ok_or("Load all detector images first.")?;
             sub_images.push((state.sub_values.clone(), state.shape, empty_var.clone()));
 
-            if state
-                .checkpoint
-                .processing
-                .has_background(image.source_shape)
-            {
-                let snapshot = state.checkpoint.processing.series_snapshot(
+            if state.processing.uses_background(image) {
+                let snapshot = state.processing.series_snapshot(
                     image,
-                    &state.checkpoint.settings.geometry,
+                    &state.settings.geometry,
+                    state.settings.polarization,
+                    state.proc_mask.as_deref().map(Vec::as_slice),
                     &self.control,
                 )?;
                 let without_bg = snapshot.without_background();
@@ -1112,13 +1114,12 @@ impl Session {
                 unsub_images.push((Arc::new(unsub), state.shape, empty_var.clone()));
 
                 let bg_name = state
-                    .checkpoint
                     .processing
                     .project_background()
-                    .map(|(p, _, _)| display_file_name(p))
+                    .map(|(p, _, _, _)| display_file_name(p))
                     .unwrap_or_else(|| "Background".into());
-                let bg_scale = state.checkpoint.processing.scale;
-                let bg_offset = state.checkpoint.processing.offset;
+                let bg_scale = state.processing.background_scale(image);
+                let bg_offset = state.processing.offset;
                 bkg_entries.push((bg_name, bg_scale, bg_offset));
 
                 if include_background {
@@ -1236,7 +1237,7 @@ impl Session {
         let (_, _, frame_index) = self.glassure_image_metadata(image);
         let detector_paths: Vec<&Path> = states
             .iter()
-            .filter_map(|s| s.checkpoint.image.as_ref())
+            .filter_map(|s| s.image.as_ref())
             .map(|img| img.path.as_path())
             .collect();
         let name = if detector_paths.len() == states.len() {

@@ -538,11 +538,11 @@ impl Patterns {
         }
         Ok(())
     }
-    pub fn build(&mut self, control: &Control) -> Result<Option<Value>, String> {
+    pub(crate) fn overlay_curves(&self, unit: &str) -> Result<Vec<Value>, String> {
         let mut curves = vec![];
         for o in &self.overlays {
             if o.visible {
-                let curve = o.curve(&self.unit)?;
+                let curve = o.curve(unit)?;
                 let mut v = curve.json();
                 v["sigma"] = json!(curve.sigma);
                 v["azimuthalStd"] = json!(curve.spread);
@@ -551,6 +551,10 @@ impl Patterns {
                 curves.push(v);
             }
         }
+        Ok(curves)
+    }
+    pub fn build(&mut self, control: &Control) -> Result<Option<Value>, String> {
+        let curves = self.overlay_curves(&self.unit)?;
         let Some(raw) = self.raw.clone() else {
             return Ok((!curves.is_empty())
                 .then(|| json!({"x":[],"y":[],"unit":self.unit,"curves":curves,"phaseLines":[]})));

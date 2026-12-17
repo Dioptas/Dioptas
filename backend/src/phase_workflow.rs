@@ -490,7 +490,8 @@ impl Session {
 
     fn phase_reflection_wavelength_a(&self) -> f64 {
         let mut wavelength = self.settings.geometry.wavelength;
-        let displayed_unit = if self.combination.patterns {
+        let combination_active = self.combination_patterns_active();
+        let displayed_unit = if combination_active {
             self.combination
                 .pattern
                 .as_ref()
@@ -499,9 +500,9 @@ impl Session {
         } else {
             &self.patterns.unit
         };
-        if self.combination.patterns && matches!(displayed_unit, "q_A^-1" | "q_nm^-1" | "d_A") {
-            for config in self.project.configurations.iter().flatten() {
-                let w = config.state.settings.geometry.wavelength;
+        if combination_active && matches!(displayed_unit, "q_A^-1" | "q_nm^-1" | "d_A") {
+            for config in self.combination_configurations() {
+                let w = config.settings.geometry.wavelength;
                 if w.is_finite()
                     && w > 0.0
                     && (!wavelength.is_finite() || wavelength <= 0.0 || w < wavelength)
@@ -517,7 +518,7 @@ impl Session {
         let mut max_q = self.patterns.raw.as_ref().and_then(|p| {
             Self::max_q_for_x(&p.x, &self.patterns.unit, self.settings.geometry.wavelength)
         });
-        if self.combination.patterns {
+        if self.combination_patterns_active() {
             if let Some(combined) = self.combination.pattern.as_ref()
                 && let Some(xs) = combined["x"].as_array()
             {
@@ -539,12 +540,12 @@ impl Session {
                     max_q = Some(max_q.map_or(q, |cur| cur.max(q)));
                 }
             }
-            for config in self.project.configurations.iter().flatten() {
-                if let Some(raw) = config.state.patterns.raw.as_ref()
+            for config in self.combination_configurations() {
+                if let Some(raw) = config.patterns.raw.as_ref()
                     && let Some(q) = Self::max_q_for_x(
                         &raw.x,
-                        &config.state.patterns.unit,
-                        config.state.settings.geometry.wavelength,
+                        &config.patterns.unit,
+                        config.settings.geometry.wavelength,
                     )
                 {
                     max_q = Some(max_q.map_or(q, |cur| cur.max(q)));

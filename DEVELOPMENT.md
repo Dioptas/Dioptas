@@ -58,8 +58,8 @@ For signed installer candidates, see [native release packaging](docs/release/NAT
 `npm run release:macos` uses the shared release configuration and Developer ID
 credentials; the artifact-only workflow also notarizes and tests Apple Silicon
 and Intel DMGs. It does not publish a release. The application version comes
-from `package.json`; the current release is `0.14.0`. See the
-[release notes](docs/release/RELEASE_0.14.0.md) for downloads and testing.
+from `package.json`; the current release is `0.15.0`. See the
+[release notes](docs/release/RELEASE_0.15.0.md) for downloads and testing.
 
 The [native Windows installer pipeline](docs/release/NATIVE_WINDOWS_RELEASE.md) adds an x64
 NSIS candidate with offline WebView2, bundled Visual C++ runtime, and automated
@@ -112,9 +112,9 @@ npm run test:native-map-progress
 `node scripts/check_native_desktop.mjs --host` without opening an app window.
 On a machine with at least eight cores the UI gate runs several checks at a
 time (half the cores); `DIOPTAS_GATE_UI_JOBS=1` runs them one after another, which is easier to read when one fails. Pull requests set
-`DIOPTAS_GATE_CORE_CLIPPY=0` and `DIOPTAS_GATE_CORE_TESTS=0` to downgrade
-no-features Clippy to a fast library `cargo check` and skip no-features library
-tests; local runs and `develop` keep both.
+`DIOPTAS_GATE_CORE_CLIPPY=0` to replace no-features Clippy with a library
+`cargo check`. Both pull requests and `develop` run the diagnostic library
+tests without default features and the full processor tests with Dioptrin.
 CI builds the processor, fixture helpers, frontend bundle and HTML test
 harnesses once in a dedicated `ui-build` job on Linux (reusing `processor`'s
 Rust cache) and spreads the UI checks over parallel jobs

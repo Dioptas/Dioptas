@@ -158,7 +158,8 @@ pub fn file_choice(action: &str, payload: &Value) -> Option<FileChoice> {
         return None;
     }
     if action == "integration_image_background"
-        && (!payload["scale"].is_null()
+        && (!payload["enabled"].is_null()
+            || !payload["scale"].is_null()
             || !payload["offset"].is_null()
             || !payload["poisson"].is_null())
     {
@@ -601,5 +602,12 @@ mod tests {
             response,
             json!({"ok": true, "chosenPath": "/data/master.h5"})
         );
+    }
+
+    #[test]
+    fn image_background_enable_toggle_skips_file_chooser() {
+        assert!(file_choice("integration_image_background", &json!({"enabled": true})).is_none());
+        assert!(file_choice("integration_image_background", &json!({"enabled": false})).is_none());
+        assert!(file_choice("integration_image_background", &json!({})).is_some());
     }
 }

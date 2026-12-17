@@ -26,7 +26,7 @@ export default defineConfig({
       sidebar: [
         { slug: 'index', label: 'About this manual' },
         { label: 'Start here', items: ['getting-started/installation', 'guides/jupyterlab', 'getting-started/workspace', 'getting-started/first-pattern'] },
-        { label: 'Prepare the detector', items: ['guides/calibration', 'guides/mask'] },
+        { label: 'Prepare the detector', items: ['guides/calibration', 'guides/distortion-correction', 'guides/mask'] },
         { label: 'Integration', items: ['integration/image', 'integration/pattern', 'integration/background', 'integration/corrections', 'integration/overlays', 'integration/phases'] },
         { label: 'Series and maps', items: ['guides/batch', 'guides/map'] },
         { label: 'Single crystals', items: ['guides/single-crystal'] },

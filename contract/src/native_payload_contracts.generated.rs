@@ -120,6 +120,7 @@ pub struct FlatFieldPayloadFields {
 #[derive(Debug, Deserialize)]
 #[allow(dead_code)]
 pub struct ImageBackgroundPayloadFields {
+    pub enabled: Option<bool>,
     pub reset: Option<bool>,
     pub scale: Option<f64>,
     pub offset: Option<f64>,
@@ -137,6 +138,9 @@ pub struct CombinationPayloadFields<'a> {
     pub match_method: Option<&'a str>,
     pub match_reference: Option<f64>,
     pub auto_match: Option<bool>,
+    pub combine_group: Option<f64>,
+    pub fixed_reference: Option<bool>,
+    pub combine_group_index: Option<f64>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -202,6 +206,52 @@ pub struct IntegrationGlassurePatternsPayloadFields {
 
 #[derive(Debug, Deserialize)]
 #[allow(dead_code)]
+pub struct LiveStreamConnectPayloadFields<'a> {
+    pub endpoint: Option<&'a str>,
+    pub protocol: Option<&'a str>,
+    pub socket_type: Option<&'a str>,
+    pub topic: Option<&'a str>,
+    pub pulse_mode: Option<&'a str>,
+    pub max_frames: Option<f64>,
+    pub max_memory_mb: Option<f64>,
+    pub selected_source: Option<&'a str>,
+    pub discover_only: Option<bool>,
+}
+
+#[derive(Debug, Deserialize)]
+#[allow(dead_code)]
+pub struct LiveStreamDisconnectPayloadFields {
+    pub clear_buffer: Option<bool>,
+}
+
+#[derive(Debug, Deserialize)]
+#[allow(dead_code)]
+pub struct LiveStreamControlPayloadFields<'a> {
+    pub operation: Option<&'a str>,
+    pub source: Option<&'a str>,
+    pub frame: Option<f64>,
+    pub direction: Option<f64>,
+    pub step: Option<f64>,
+    pub frames: Option<f64>,
+    pub configuration_index: Option<f64>,
+    pub data_path: Option<&'a str>,
+    pub enabled: Option<bool>,
+    pub label: Option<&'a str>,
+    pub run: Option<f64>,
+    pub proposal: Option<f64>,
+    pub used_frames: Option<f64>,
+    pub basis: Option<&'a str>,
+    pub requested_products: Option<RequestedProducts>,
+}
+
+#[derive(Debug, Deserialize)]
+#[allow(dead_code)]
+pub struct LiveStreamPollPayloadFields {
+    pub requested_products: Option<RequestedProducts>,
+}
+
+#[derive(Debug, Deserialize)]
+#[allow(dead_code)]
 pub struct BatchGlassureProfilesPayloadFields {
     pub start_index: Option<f64>,
     pub count: Option<f64>,
@@ -235,6 +285,10 @@ pub fn validate_fields(action: &str, payload: &Value) -> Result<PayloadCoverage,
             fields::<IntegrationGlassurePatternsPayloadFields>(payload)?
         }
         "batch_glassure_profiles" => fields::<BatchGlassureProfilesPayloadFields>(payload)?,
+        "live_stream_connect" => fields::<LiveStreamConnectPayloadFields<'_>>(payload)?,
+        "live_stream_disconnect" => fields::<LiveStreamDisconnectPayloadFields>(payload)?,
+        "live_stream_control" => fields::<LiveStreamControlPayloadFields<'_>>(payload)?,
+        "live_stream_poll" => fields::<LiveStreamPollPayloadFields>(payload)?,
         "configuration" => {
             match payload["operation"].as_str().unwrap_or("select") {
                 "select" => fields::<ConfigurationSelectPayloadFields>(payload)?,

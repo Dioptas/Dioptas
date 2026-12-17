@@ -1674,3 +1674,77 @@ fn auto_mask_detector_gaps_runs_once_on_first_load_and_supports_undo() {
     assert!(loaded_known["autoMaskNotice"].is_null(), "{loaded_known}");
     assert_eq!(state(&mut s_known)["canUndoMask"], false);
 }
+
+#[cfg(feature = "dioptrin")]
+#[test]
+fn estimate_distortion_per_module_handles_fit_rotation_flag_and_validation() {
+    let mut s = Session::new(root());
+    load_ceo2_sample(&mut s);
+    call(&mut s, "auto_calibrate", json!({}));
+
+    let bad = s
+        .invoke(&request(
+            "estimate_distortion",
+            json!({
+                "model": "per_module",
+                "fit_rotation": "yes",
+            }),
+        ))
+        .result;
+    assert_eq!(
+        bad["ok"], false,
+        "non-boolean fit_rotation should be rejected: {bad}"
+    );
+
+    let no_rot = call(
+        &mut s,
+        "estimate_distortion",
+        json!({
+            "model": "per_module",
+            "module_height": 195,
+            "module_width": 487,
+            "gap_height": 17,
+            "gap_width": 7,
+            "fit_rotation": false,
+            "fit_z": false,
+            "n_passes": 1,
+            "cv_folds": 0,
+        }),
+    );
+    assert_eq!(no_rot["distortionPreview"]["model"], "per_module");
+    assert!(
+        no_rot["distortionPreview"]["rmsAfterPx"]
+            .as_f64()
+            .unwrap()
+            .is_finite()
+    );
+
+    let with_rot = call(
+        &mut s,
+        "estimate_distortion",
+        json!({
+            "model": "per_module",
+            "module_height": 195,
+            "module_width": 487,
+            "gap_height": 17,
+            "gap_width": 7,
+            "fit_rotation": true,
+            "fit_z": false,
+            "n_passes": 1,
+            "cv_folds": 0,
+        }),
+    );
+    assert_eq!(with_rot["distortionPreview"]["model"], "per_module");
+    assert!(
+        with_rot["distortionPreview"]["rmsAfterPx"]
+            .as_f64()
+            .unwrap()
+            .is_finite()
+    );
+
+    let applied = call(&mut s, "apply_distortion", json!({}));
+    assert_eq!(
+        applied["state"]["calibration"]["distortionFile"],
+        "Estimated (Per-module (195×487, rot))"
+    );
+}

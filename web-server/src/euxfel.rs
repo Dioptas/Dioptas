@@ -14,7 +14,7 @@ use std::{
     process::{Child, ChildStdin, ChildStdout, Command, Stdio},
     sync::{
         Mutex,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc,
     },
     thread,
@@ -209,10 +209,12 @@ pub struct ActiveEuxfel {
 struct ConfigEuxfel {
     active: ActiveEuxfel,
     meta: Value,
+    suspended: bool,
 }
 
 struct BridgeState {
     generation: u64,
+    topology_generation: u64,
     selected_config: usize,
     config_count: usize,
     configs: HashMap<usize, ConfigEuxfel>,
@@ -225,7 +227,9 @@ pub struct EuxfelSessionBridge {
     config: EuxfelConfig,
     root: Option<PathBuf>,
     worker: Mutex<Option<EuxfelWorker>>,
+    prefetch_worker: Mutex<Option<EuxfelWorker>>,
     worker_alive: AtomicBool,
+    prefetch_gen: AtomicU64,
     state: Mutex<BridgeState>,
     /// Serializes (worker frame write -> processor open_external_frame) and local file opens per WS session.
     pub step_lock: tokio::sync::Mutex<()>,
@@ -242,9 +246,12 @@ impl EuxfelSessionBridge {
             config,
             root,
             worker: Mutex::new(None),
+            prefetch_worker: Mutex::new(None),
             worker_alive: AtomicBool::new(false),
+            prefetch_gen: AtomicU64::new(1),
             state: Mutex::new(BridgeState {
                 generation: 1,
+                topology_generation: 1,
                 selected_config: 0,
                 config_count: 1,
                 configs: HashMap::new(),
@@ -267,6 +274,133 @@ impl EuxfelSessionBridge {
 
     pub fn has_any_config(&self) -> bool {
         !self.state.lock().unwrap().configs.is_empty()
+    }
+
+    pub fn bump_prefetch_gen(&self) -> u64 {
+        self.prefetch_gen.fetch_add(1, Ordering::AcqRel) + 1
+    }
+
+    pub fn prefetch_gen(&self) -> u64 {
+        self.prefetch_gen.load(Ordering::Acquire)
+    }
+
+    /// Build a compact settings snapshot of the active configuration and any
+    /// companion configurations so a dedicated background prefetch worker can
+    /// warm the shared disk cache for upcoming runs without locking `self.worker`.
+    pub fn prefetch_run_context(&self, active_cfg: usize) -> Option<Value> {
+        let guard = self.state.lock().unwrap();
+        let active = guard.configs.get(&active_cfg).filter(|c| !c.suspended)?;
+        let extract = |cfg: &ConfigEuxfel| -> Value {
+            json!({
+                "source": cfg.active.selected_source,
+                "data": cfg.meta.get("data").and_then(Value::as_str).unwrap_or("all"),
+                "detectorLock": cfg.meta.get("detectorLock").and_then(Value::as_bool).unwrap_or(true),
+                "pulsePicker": cfg.meta.get("pulsePicker").cloned().unwrap_or(Value::Null),
+                "autoDark": cfg.meta.get("autoDark").cloned().unwrap_or(Value::Null),
+                "pulseMode": cfg.meta.get("pulseMode").and_then(Value::as_str).unwrap_or("step"),
+                "averageRun": cfg.meta.get("averageRun").and_then(Value::as_bool).unwrap_or(false),
+                "lockedLabel": cfg.meta.get("lockedLabel").and_then(Value::as_str).unwrap_or(""),
+                "lockedCalibrated": cfg.meta.get("lockedCalibrated").and_then(Value::as_bool).unwrap_or(false),
+            })
+        };
+        let mut companions = Vec::new();
+        let mut indices: Vec<usize> = guard
+            .configs
+            .keys()
+            .copied()
+            .filter(|&i| i != active_cfg)
+            .collect();
+        indices.sort_unstable();
+        for idx in indices {
+            if let Some(cfg) = guard.configs.get(&idx).filter(|c| !c.suspended) {
+                let mut entry = extract(cfg);
+                if let Some(obj) = entry.as_object_mut() {
+                    obj.insert("configIndex".into(), json!(idx));
+                }
+                companions.push(entry);
+            }
+        }
+        let mut ctx = extract(active);
+        if let Some(obj) = ctx.as_object_mut() {
+            obj.insert("companions".into(), Value::Array(companions));
+        }
+        Some(ctx)
+    }
+
+    /// Execute a low-priority in-run frame prefetch on the main worker only when
+    /// it is idle (`try_lock`), so user clicks are never delayed.
+    pub fn call_prefetch(&self, expected_prefetch_gen: u64, mut request: Value) -> Option<Value> {
+        if self.prefetch_gen.load(Ordering::Acquire) != expected_prefetch_gen || !self.has_worker()
+        {
+            return None;
+        }
+        if let Some(root) = &self.root
+            && let Some(obj) = request.as_object_mut()
+        {
+            obj.insert("root".into(), json!(root.to_string_lossy()));
+        }
+        let Ok(mut guard) = self.worker.try_lock() else {
+            return None;
+        };
+        if self.prefetch_gen.load(Ordering::Acquire) != expected_prefetch_gen {
+            return None;
+        }
+        let worker = guard.as_mut()?;
+        let reply = match worker.call(&request) {
+            Ok(v) => v,
+            Err(_) => {
+                *guard = None;
+                self.worker_alive.store(false, Ordering::Release);
+                let mut st = self.state.lock().unwrap();
+                if !st.configs.is_empty() {
+                    st.worker_hydrated = false;
+                }
+                return None;
+            }
+        };
+        drop(guard);
+        if let Some(cache) = reply.get("cache").filter(|v| v.is_object()).cloned() {
+            let _ = self.update_cache_stats(cache);
+        }
+        Some(reply)
+    }
+
+    /// Execute a run prefetch on a dedicated background worker process so slow
+    /// GPFS `extra_data.open_run()` calls never hold `self.worker` or `step_lock`
+    /// and never block user clicks (e.g. stepping back to a cached run).
+    pub fn call_prefetch_run(
+        &self,
+        expected_prefetch_gen: u64,
+        mut request: Value,
+    ) -> Option<Value> {
+        if !self.config.enabled
+            || self.prefetch_gen.load(Ordering::Acquire) != expected_prefetch_gen
+        {
+            return None;
+        }
+        if let Some(root) = &self.root
+            && let Some(obj) = request.as_object_mut()
+        {
+            obj.insert("root".into(), json!(root.to_string_lossy()));
+        }
+        let mut guard = self.prefetch_worker.lock().unwrap();
+        if self.prefetch_gen.load(Ordering::Acquire) != expected_prefetch_gen {
+            return None;
+        }
+        if guard.is_none() {
+            match EuxfelWorker::spawn(&self.config) {
+                Ok(w) => *guard = Some(w),
+                Err(_) => return None,
+            }
+        }
+        let worker = guard.as_mut()?;
+        match worker.call(&request) {
+            Ok(v) => Some(v),
+            Err(_) => {
+                *guard = None;
+                None
+            }
+        }
     }
 
     pub fn recovery_snapshot(&self) -> Option<Value> {
@@ -364,6 +498,7 @@ impl EuxfelSessionBridge {
             .min(config_count - 1);
         let mut guard = self.state.lock().unwrap();
         guard.generation = guard.generation.wrapping_add(1);
+        guard.topology_generation = guard.topology_generation.wrapping_add(1);
         guard.selected_config = selected_config;
         guard.config_count = config_count;
         guard.configs = parsed;
@@ -429,6 +564,7 @@ impl EuxfelSessionBridge {
             return None;
         }
         guard.generation = guard.generation.wrapping_add(1);
+        guard.topology_generation = guard.topology_generation.wrapping_add(1);
         guard.selected_config = clamped_active;
         guard.config_count = clamped_count;
         guard.configs = verified;
@@ -486,6 +622,7 @@ impl EuxfelSessionBridge {
         };
         let mut guard = self.state.lock().unwrap();
         guard.generation = guard.generation.wrapping_add(1);
+        guard.topology_generation = guard.topology_generation.wrapping_add(1);
         guard.selected_config = cfg_idx;
         guard.config_count = cfg_count.max(cfg_idx.saturating_add(1));
         guard.configs.clear();
@@ -496,6 +633,18 @@ impl EuxfelSessionBridge {
 
     pub fn generation(&self) -> u64 {
         self.state.lock().unwrap().generation
+    }
+
+    pub fn topology_generation(&self) -> u64 {
+        self.state.lock().unwrap().topology_generation
+    }
+
+    /// Advance the session generation so any in-flight or queued EuXFEL navigation
+    /// steps are cancelled before mutating the processor or transferring images.
+    pub fn bump_generation(&self) -> u64 {
+        let mut guard = self.state.lock().unwrap();
+        guard.generation = guard.generation.wrapping_add(1);
+        guard.generation
     }
 
     pub fn selected_config(&self) -> usize {
@@ -509,6 +658,9 @@ impl EuxfelSessionBridge {
     pub fn sync_configuration_state(&self, selected_config: usize, config_count: usize) {
         let clamped_count = config_count.clamp(1, MAX_CONFIG_INDEX);
         let mut guard = self.state.lock().unwrap();
+        if guard.config_count != clamped_count {
+            guard.topology_generation = guard.topology_generation.wrapping_add(1);
+        }
         guard.config_count = clamped_count;
         guard.selected_config = selected_config.min(clamped_count - 1);
         guard.configs.retain(|&idx, _| idx < clamped_count);
@@ -522,6 +674,7 @@ impl EuxfelSessionBridge {
         guard
             .configs
             .get(&guard.selected_config)
+            .filter(|c| !c.suspended)
             .map(|c| c.active.clone())
     }
 
@@ -539,6 +692,7 @@ impl EuxfelSessionBridge {
         guard
             .configs
             .get(&guard.selected_config)
+            .filter(|c| !c.suspended)
             .map(|c| Self::meta_with_latest_cache(&guard, c.meta.clone()))
     }
 
@@ -547,6 +701,7 @@ impl EuxfelSessionBridge {
         guard
             .configs
             .get(&config_index)
+            .filter(|c| !c.suspended)
             .map(|c| Self::meta_with_latest_cache(&guard, c.meta.clone()))
     }
 
@@ -569,6 +724,7 @@ impl EuxfelSessionBridge {
         guard
             .configs
             .get(&guard.selected_config)
+            .filter(|c| !c.suspended)
             .map(|c| Self::meta_with_latest_cache(&guard, c.meta.clone()))
     }
 
@@ -602,9 +758,14 @@ impl EuxfelSessionBridge {
         {
             obj.insert("cache".into(), cache.clone());
         }
-        guard
-            .configs
-            .insert(config_index, ConfigEuxfel { active, meta });
+        guard.configs.insert(
+            config_index,
+            ConfigEuxfel {
+                active,
+                meta,
+                suspended: false,
+            },
+        );
         true
     }
 
@@ -618,6 +779,7 @@ impl EuxfelSessionBridge {
         guard
             .configs
             .get(&new_index)
+            .filter(|c| !c.suspended)
             .map(|c| Self::meta_with_latest_cache(&guard, c.meta.clone()))
     }
 
@@ -629,8 +791,13 @@ impl EuxfelSessionBridge {
     ) -> Option<Value> {
         let mut guard = self.state.lock().unwrap();
         guard.generation = guard.generation.wrapping_add(1);
+        guard.topology_generation = guard.topology_generation.wrapping_add(1);
         if new_count > guard.config_count
-            && let Some(cloned) = guard.configs.get(&from_index).cloned()
+            && let Some(cloned) = guard
+                .configs
+                .get(&from_index)
+                .filter(|c| !c.suspended)
+                .cloned()
         {
             guard.configs.insert(new_index, cloned);
         }
@@ -639,6 +806,7 @@ impl EuxfelSessionBridge {
         guard
             .configs
             .get(&new_index)
+            .filter(|c| !c.suspended)
             .map(|c| Self::meta_with_latest_cache(&guard, c.meta.clone()))
     }
 
@@ -652,6 +820,7 @@ impl EuxfelSessionBridge {
         guard.generation = guard.generation.wrapping_add(1);
         let actually_removed = new_count < guard.config_count;
         if actually_removed {
+            guard.topology_generation = guard.topology_generation.wrapping_add(1);
             guard.configs.remove(&removed_index);
             let old = std::mem::take(&mut guard.configs);
             for (k, v) in old {
@@ -668,9 +837,84 @@ impl EuxfelSessionBridge {
             guard
                 .configs
                 .get(&new_index)
+                .filter(|c| !c.suspended)
                 .map(|c| Self::meta_with_latest_cache(&guard, c.meta.clone())),
             actually_removed,
         )
+    }
+
+    pub fn suspend_config(&self, idx: usize) -> bool {
+        let mut guard = self.state.lock().unwrap();
+        if let Some(cfg) = guard.configs.get_mut(&idx)
+            && !cfg.suspended
+        {
+            cfg.suspended = true;
+            guard.generation = guard.generation.wrapping_add(1);
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn remembered_summary(&self) -> Value {
+        let guard = self.state.lock().unwrap();
+        let mut map = serde_json::Map::new();
+        for (&idx, cfg) in &guard.configs {
+            let meta = &cfg.meta;
+            let run = meta.get("run").and_then(Value::as_u64);
+            let label = meta
+                .get("label")
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+                .unwrap_or_else(|| {
+                    run.map_or_else(|| cfg.active.display_path.clone(), |r| format!("r{r:04}"))
+                });
+            map.insert(
+                idx.to_string(),
+                json!({
+                    "proposal": meta.get("proposal").and_then(Value::as_u64),
+                    "run": run,
+                    "data": meta.get("data").and_then(Value::as_str).unwrap_or("all"),
+                    "label": label,
+                    "selectedSource": if cfg.active.selected_source.is_empty() {
+                        Value::Null
+                    } else {
+                        json!(cfg.active.selected_source)
+                    },
+                    "frame": cfg.active.frame,
+                    "pulseMode": meta.get("pulseMode"),
+                    "pulsePicker": meta.get("pulsePicker"),
+                    "averageRun": meta.get("averageRun"),
+                    "detectorLock": meta.get("detectorLock"),
+                    "autoDark": meta.get("autoDark").cloned().unwrap_or(Value::Null),
+                }),
+            );
+        }
+        Value::Object(map)
+    }
+
+    pub fn has_config(&self, idx: usize) -> bool {
+        self.state.lock().unwrap().configs.contains_key(&idx)
+    }
+
+    pub fn is_config_suspended(&self, idx: usize) -> bool {
+        self.state
+            .lock()
+            .unwrap()
+            .configs
+            .get(&idx)
+            .is_some_and(|c| c.suspended)
+    }
+
+    pub fn suspended_configs(&self) -> Vec<usize> {
+        let guard = self.state.lock().unwrap();
+        let mut out: Vec<usize> = guard
+            .configs
+            .iter()
+            .filter_map(|(&idx, cfg)| cfg.suspended.then_some(idx))
+            .collect();
+        out.sort_unstable();
+        out
     }
 
     pub fn clear_active_config(&self) {
@@ -686,6 +930,7 @@ impl EuxfelSessionBridge {
     pub fn clear_active(&self) {
         let mut guard = self.state.lock().unwrap();
         guard.generation = guard.generation.wrapping_add(1);
+        guard.topology_generation = guard.topology_generation.wrapping_add(1);
         guard.selected_config = 0;
         guard.config_count = 1;
         guard.configs.clear();
@@ -792,10 +1037,14 @@ impl EuxfelSessionBridge {
     }
 
     pub fn call(&self, mut request: Value) -> Result<Value, String> {
-        if let Some(root) = &self.root
-            && let Some(obj) = request.as_object_mut()
-        {
-            obj.insert("root".into(), json!(root.to_string_lossy()));
+        let suspended = self.suspended_configs();
+        if let Some(obj) = request.as_object_mut() {
+            if let Some(root) = &self.root {
+                obj.insert("root".into(), json!(root.to_string_lossy()));
+            }
+            if !obj.contains_key("suspendedConfigs") {
+                obj.insert("suspendedConfigs".into(), json!(suspended));
+            }
         }
         let op = request
             .get("op")
@@ -814,8 +1063,11 @@ impl EuxfelSessionBridge {
         }
         let mut pending_open_run_gen: Option<u64> = None;
         if !skip_hydrate
-            && let Some((restore_gen, active_has_entry, restore_req)) =
-                self.build_worker_restore_request(op != "open_run")
+            && let Some((restore_gen, active_has_entry, restore_req)) = self
+                .build_worker_restore_request(!matches!(
+                    op.as_str(),
+                    "open_run" | "get_latest_dark"
+                ))
         {
             match guard.as_mut().unwrap().call(&restore_req) {
                 Ok(restore_reply) => {
@@ -924,6 +1176,7 @@ fn parse_snapshot_configs(snapshot: &Value, max_configs: usize) -> HashMap<usize
                     frames,
                 },
                 meta,
+                suspended: false,
             },
         );
     }
@@ -1039,6 +1292,7 @@ fn parse_processor_state_config(
                 frames,
             },
             meta,
+            suspended: false,
         },
     ))
 }
@@ -1098,6 +1352,15 @@ fn normalize_restored_meta(meta: &mut Value) {
             }),
         );
     }
+    // Older projects allowed both modes. Keep the saved average and the
+    // requested frame count, matching the worker's restore policy.
+    if obj.get("averageRun") == Some(&Value::Bool(true))
+        && let Some(dark) = obj.get_mut("autoDark").and_then(Value::as_object_mut)
+    {
+        dark.insert("enabled".into(), json!(false));
+        dark.insert("usedFrames".into(), json!(0));
+        dark.insert("basis".into(), json!("none"));
+    }
     if !obj.get("autoDark").is_some_and(Value::is_object) {
         obj.insert(
             "autoDark".into(),
@@ -1151,28 +1414,158 @@ pub(crate) fn parse_euxfel_display_path(path: &str) -> Option<(u64, u64, String,
     Some((proposal, run, data, is_avg))
 }
 
-/// Inject `result["euxfel"] = euxfel_meta` into a `dioptas-processor` binary packet
-/// without touching the trailing raw pixel buffers.
-pub fn inject_euxfel_metadata(packet: &[u8], euxfel_meta: Value) -> Result<Vec<u8>, String> {
+fn json_references_buffer_id(value: &Value, target_id: &str) -> bool {
+    match value {
+        Value::Object(map) => {
+            if map.get("bufferId").and_then(Value::as_str) == Some(target_id) {
+                return true;
+            }
+            map.values()
+                .any(|v| json_references_buffer_id(v, target_id))
+        }
+        Value::Array(items) => items
+            .iter()
+            .any(|v| json_references_buffer_id(v, target_id)),
+        _ => false,
+    }
+}
+
+/// Rewrite a `dioptas-processor` binary packet header in a single pass:
+/// optionally inject `result["euxfel"]` / `result["euxfelRemembered"]` and/or
+/// strip an unreferenced `rawImage` buffer distinct from `image`.
+pub fn rewrite_packet(
+    packet: Vec<u8>,
+    euxfel: Option<Value>,
+    remembered: Option<Value>,
+    strip_raw_image: bool,
+) -> Vec<u8> {
+    if euxfel.is_none() && remembered.is_none() && !strip_raw_image {
+        return packet;
+    }
     if packet.len() < 4 {
-        return Err("Truncated processor packet".into());
+        return packet;
     }
     let header_len = u32::from_le_bytes(packet[..4].try_into().unwrap()) as usize;
-    if 4 + header_len > packet.len() {
-        return Err("Truncated processor packet header".into());
+    let Some(header_end) = 4usize.checked_add(header_len) else {
+        return packet;
+    };
+    if header_end > packet.len() {
+        return packet;
     }
-    let mut header: Value =
-        serde_json::from_slice(&packet[4..4 + header_len]).map_err(|e| e.to_string())?;
+    let Ok(mut header) = serde_json::from_slice::<Value>(&packet[4..header_end]) else {
+        return packet;
+    };
+
+    let strip_raw_id = if strip_raw_image {
+        let raw_id = header["result"]["rawImage"]["bufferId"]
+            .as_str()
+            .map(str::to_owned);
+        let img_id = header["result"]["image"]["bufferId"].as_str();
+        match (raw_id, img_id) {
+            (Some(raw), Some(img)) if raw != img => Some(raw),
+            _ => None,
+        }
+    } else {
+        None
+    };
+
+    if euxfel.is_none() && remembered.is_none() && strip_raw_id.is_none() {
+        return packet;
+    }
+
+    let mut removed_raw = None;
     if let Some(result) = header.get_mut("result").and_then(Value::as_object_mut) {
-        result.insert("euxfel".into(), euxfel_meta);
+        if let Some(val) = euxfel {
+            result.insert("euxfel".into(), val);
+        }
+        if let Some(val) = remembered {
+            result.insert("euxfelRemembered".into(), val);
+        }
+        if let Some(raw_id) = strip_raw_id
+            && let Some(raw_val) = result.remove("rawImage")
+        {
+            removed_raw = Some((raw_id, raw_val));
+        }
     }
-    let new_header = serde_json::to_vec(&header).map_err(|e| e.to_string())?;
-    let trailing = &packet[4 + header_len..];
-    let mut out = Vec::with_capacity(4 + new_header.len() + trailing.len());
-    out.extend_from_slice(&(new_header.len() as u32).to_le_bytes());
+
+    let mut kept_slices: Vec<(usize, usize)> = Vec::new();
+    let mut stripped_bytes = 0usize;
+    let mut filtered_buffers = false;
+    let mut restore_raw_val = None;
+    if let Some((raw_id, raw_val)) = removed_raw {
+        let still_referenced = json_references_buffer_id(&header["result"], &raw_id);
+        if !still_referenced {
+            if let Some(buf_entries) = header["buffers"].as_array().cloned() {
+                let mut kept_entries = Vec::with_capacity(buf_entries.len());
+                let mut offset = header_end;
+                let mut valid = true;
+                for entry in buf_entries {
+                    let Some(len) = entry["length"].as_u64().map(|v| v as usize) else {
+                        valid = false;
+                        break;
+                    };
+                    let Some(end) = offset.checked_add(len) else {
+                        valid = false;
+                        break;
+                    };
+                    if end > packet.len() {
+                        valid = false;
+                        break;
+                    }
+                    if entry["id"].as_str() == Some(raw_id.as_str()) {
+                        stripped_bytes += len;
+                    } else {
+                        kept_entries.push(entry);
+                        kept_slices.push((offset, end));
+                    }
+                    offset = end;
+                }
+                if valid && offset == packet.len() {
+                    header["buffers"] = Value::Array(kept_entries);
+                    filtered_buffers = true;
+                } else {
+                    kept_slices.clear();
+                    stripped_bytes = 0;
+                    restore_raw_val = Some(raw_val);
+                }
+            } else {
+                restore_raw_val = Some(raw_val);
+            }
+        }
+    }
+    if let Some(raw_val) = restore_raw_val
+        && let Some(result) = header.get_mut("result").and_then(Value::as_object_mut)
+    {
+        result.insert("rawImage".into(), raw_val);
+    }
+
+    let Ok(mut new_header) = serde_json::to_vec(&header) else {
+        return packet;
+    };
+    new_header.resize(new_header.len().next_multiple_of(4), b' ');
+    let Ok(new_header_len) = u32::try_from(new_header.len()) else {
+        return packet;
+    };
+
+    let trailing_total = if filtered_buffers {
+        packet
+            .len()
+            .saturating_sub(header_end)
+            .saturating_sub(stripped_bytes)
+    } else {
+        packet.len().saturating_sub(header_end)
+    };
+    let mut out = Vec::with_capacity(4 + new_header.len() + trailing_total);
+    out.extend_from_slice(&new_header_len.to_le_bytes());
     out.extend_from_slice(&new_header);
-    out.extend_from_slice(trailing);
-    Ok(out)
+    if filtered_buffers {
+        for (start, end) in kept_slices {
+            out.extend_from_slice(&packet[start..end]);
+        }
+    } else {
+        out.extend_from_slice(&packet[header_end..]);
+    }
+    out
 }
 
 fn is_safe_absolute_path(path: &Path) -> bool {
@@ -1431,21 +1824,25 @@ pub fn packet_state(packet: &[u8]) -> Option<Value> {
 /// Inspect a processor packet to check whether an `open_image` / `open_project` / `new_project`
 /// call actually committed a replacement (not an error, cancellation, or deferred modal prompt).
 pub fn packet_committed_replacement(packet: &[u8]) -> bool {
+    committed_result(packet).is_some()
+}
+
+pub fn packet_replaced_detector(packet: &[u8]) -> bool {
+    committed_result(packet).is_some_and(|result| result["image"].is_object())
+}
+
+fn committed_result(packet: &[u8]) -> Option<Value> {
     if packet.len() < 4 {
-        return false;
+        return None;
     }
     let header_len = u32::from_le_bytes(packet[..4].try_into().unwrap()) as usize;
     if 4 + header_len > packet.len() {
-        return false;
+        return None;
     }
-    let Ok(header) = serde_json::from_slice::<Value>(&packet[4..4 + header_len]) else {
-        return false;
-    };
-    let Some(result) = header.get("result") else {
-        return false;
-    };
+    let mut header = serde_json::from_slice::<Value>(&packet[4..4 + header_len]).ok()?;
+    let result = header.get_mut("result")?.take();
     if result["ok"].as_bool() != Some(true) {
-        return false;
+        return None;
     }
     if result["cancelled"].as_bool() == Some(true)
         || result["unchanged"].as_bool() == Some(true)
@@ -1453,9 +1850,29 @@ pub fn packet_committed_replacement(packet: &[u8]) -> bool {
         || result["confirmCalibrationReset"].as_bool() == Some(true)
         || result["needsDecision"].as_bool() == Some(true)
     {
-        return false;
+        return None;
     }
-    true
+    Some(result)
+}
+
+pub fn packet_live_stream_updated_configs(packet: &[u8]) -> Option<Vec<usize>> {
+    if packet.len() < 4 {
+        return None;
+    }
+    let header_len = u32::from_le_bytes(packet[..4].try_into().unwrap()) as usize;
+    if 4 + header_len > packet.len() {
+        return None;
+    }
+    let header = serde_json::from_slice::<Value>(&packet[4..4 + header_len]).ok()?;
+    let arr = header
+        .get("result")?
+        .get("liveStreamUpdatedConfigs")?
+        .as_array()?;
+    let list: Vec<usize> = arr
+        .iter()
+        .filter_map(|v| v.as_u64().and_then(|n| usize::try_from(n).ok()))
+        .collect();
+    (!list.is_empty()).then_some(list)
 }
 
 /// Extract `(configurationIndex, configurationCount)` from a successful `dioptas-processor` reply packet.
@@ -1707,11 +2124,70 @@ mod tests {
         packet.extend_from_slice(&header);
         packet.extend_from_slice(&[1, 2, 3, 4]);
 
-        let out = inject_euxfel_metadata(&packet, json!({ "run": 42 })).unwrap();
+        let out = rewrite_packet(packet, Some(json!({ "run": 42 })), None, false);
         let hlen = u32::from_le_bytes(out[..4].try_into().unwrap()) as usize;
         let parsed: Value = serde_json::from_slice(&out[4..4 + hlen]).unwrap();
         assert_eq!(parsed["result"]["euxfel"]["run"], json!(42));
         assert_eq!(&out[4 + hlen..], &[1, 2, 3, 4]);
+    }
+
+    #[test]
+    fn suspend_config_preserves_recovery_and_remembered_summary_while_hiding_active_bar() {
+        let bridge = EuxfelSessionBridge::new(
+            EuxfelConfig {
+                python: None,
+                worker_script: None,
+                enabled: false,
+            },
+            None,
+        );
+        bridge.sync_configuration_state(0, 2);
+        let gen0 = bridge.generation();
+        assert!(bridge.set_config_if_generation(
+            gen0,
+            1,
+            ActiveEuxfel {
+                display_path: "/gpfs/exfel/exp/HED/202601/p011658/proc/r1352".into(),
+                selected_source: "HED_IA1_JF500K2/DET/JNGFR02:daqOutput::data.adc".into(),
+                frame: 7,
+                frames: 10,
+            },
+            json!({ "proposal": 11658, "run": 1352, "data": "all", "label": "r1352", "pulseMode":"sum","pulsePicker":{"enabled":true,"offset":2}, "averageRun":true,"autoDark":{"enabled":true,"frames":6} }),
+        ));
+        assert!(bridge.meta_for(1).is_some());
+
+        // Suspending config 1 while streaming hides its active bar without losing recovery/remembered info
+        assert!(bridge.suspend_config(1));
+        assert!(!bridge.suspend_config(1));
+        assert!(bridge.meta_for(1).is_none());
+        let remembered = bridge.remembered_summary();
+        assert_eq!(remembered["1"]["frame"], json!(7));
+        assert_eq!(remembered["1"]["pulseMode"], "sum");
+        assert_eq!(remembered["1"]["pulsePicker"]["offset"], 2);
+        assert_eq!(remembered["1"]["averageRun"], true);
+        assert_eq!(remembered["1"]["autoDark"]["frames"], 6);
+        assert_eq!(remembered["1"]["run"], json!(1352));
+        assert_eq!(
+            remembered["1"]["selectedSource"],
+            json!("HED_IA1_JF500K2/DET/JNGFR02:daqOutput::data.adc")
+        );
+
+        let snap = bridge
+            .recovery_snapshot()
+            .expect("suspended config must persist");
+        let restored = EuxfelSessionBridge::new(
+            EuxfelConfig {
+                python: None,
+                worker_script: None,
+                enabled: false,
+            },
+            None,
+        );
+        assert!(restored.restore_recovery_snapshot(&snap));
+        let meta = restored.meta_for(1).unwrap();
+        assert_eq!(meta["averageRun"], true);
+        assert_eq!(meta["autoDark"]["enabled"], false);
+        assert_eq!(meta["autoDark"]["frames"], 6);
     }
 
     #[test]
@@ -2392,6 +2868,38 @@ mod tests {
         assert_eq!(
             bridge.meta_for(1).unwrap()["cache"]["seq"],
             json!(seq_after)
+        );
+    }
+
+    #[test]
+    fn bump_generation_supersedes_older_euxfel_steps() {
+        let bridge = EuxfelSessionBridge::new(
+            EuxfelConfig {
+                python: None,
+                worker_script: None,
+                enabled: false,
+            },
+            None,
+        );
+        let gen0 = bridge.generation();
+        let gen1 = bridge.bump_generation();
+        let gen2 = bridge.bump_generation();
+        assert_ne!(gen0, gen1);
+        assert_ne!(gen1, gen2);
+        assert_eq!(bridge.generation(), gen2);
+        assert!(
+            !bridge.set_config_if_generation(
+                gen1,
+                0,
+                ActiveEuxfel {
+                    selected_source: "varex".into(),
+                    frame: 0,
+                    frames: 1,
+                    display_path: "euxfel://p011658/r0894".into(),
+                },
+                json!({}),
+            ),
+            "superseded generation must be rejected"
         );
     }
 }

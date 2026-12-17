@@ -144,7 +144,10 @@ pub(super) fn save_overlays(
     Ok(())
 }
 pub(super) fn desktop_metadata(s: &Session) -> Value {
-    json!({"version":1,"combination":{"patterns":s.combination.patterns,"cakes":s.combination.cakes,"outer_edge_trim":s.combination.outer_edge_trim,"auto_match":s.combination.auto_match,"match_method":s.combination.match_method.as_str(),"match_reference":s.combination.match_reference,"cake_source_unit":s.combination.cake.as_ref().and_then(|c|c.metadata["unit"].as_str()).or(s.combination.cake_source_unit.as_deref())},"calibrant":s.calibration.reference.name,"fit_dirty":s.calibration.dirty,"rms_degrees":s.calibration.rms,
+    let combination_groups: Vec<Option<u8>> = (0..s.project.configurations.len())
+        .map(|i| s.combine_group_of(i))
+        .collect();
+    json!({"version":1,"combination":{"patterns":s.combination.patterns,"cakes":s.combination.cakes,"outer_edge_trim":s.combination.outer_edge_trim,"auto_match":s.combination.auto_match,"match_method":s.combination.match_method.as_str(),"match_reference":s.combination.match_reference,"groups":combination_groups,"cake_source_unit":s.combination.cake.as_ref().and_then(|c|c.metadata["unit"].as_str()).or(s.combination.cake_source_unit.as_deref())},"calibrant":s.calibration.reference.name,"fit_dirty":s.calibration.dirty,"rms_degrees":s.calibration.rms,
         "custom_calibrant":s.calibration.custom.as_ref().map(|r|json!({"name":r.name,"content":r.content,"format":if r.is_cif { "cif" } else { "d" }})),"setup_confirmed":s.calibration.confirmed,"calibrant_chosen":s.calibration.reference_chosen,
         "workflow":s.workflow,"geometry_source":s.calibration.source})
 }
@@ -458,7 +461,14 @@ pub(super) fn load(
         let det_z_mm = s.settings.geometry.dist * 1000.0;
         if let Some(drafts) = doc["native_desktop"]["correction_drafts"].as_object() {
             for kind in [
-                "cbn", "oiadac", "plate", "window", "slab", "cylinder", "sphere",
+                "cbn",
+                "oiadac",
+                "plate",
+                "window",
+                "slab",
+                "cylinder",
+                "sphere",
+                "fluorescence",
             ] {
                 if let Some(draft) = drafts.get(kind) {
                     let mut parameters = draft["parameters"].clone();
@@ -501,6 +511,9 @@ pub(super) fn load(
             let im = s.image.as_ref().unwrap();
             (im.source_shape, im.source_orientation.clone())
         };
+        let saved_background_enabled = doc["native_desktop"]
+            .get("background_enabled")
+            .and_then(Value::as_bool);
         if let Some((dims, values)) = array(file, "cache", &doc["background_data"])? {
             if dims != source_shape {
                 return Err("Project background dimensions differ from the image.".into());
@@ -509,15 +522,43 @@ pub(super) fn load(
                 text(&img["background_filename"]),
                 source_shape,
                 values,
+                saved_background_enabled.unwrap_or(true),
             );
         } else if !text(&img["background_filename"]).is_empty() {
             s.processing.background(
-                &json!({"path":img["background_filename"]}),
+                &json!({"path":img["background_filename"],"enabled":saved_background_enabled.unwrap_or(true)}),
                 source_shape,
                 &primary_orientation,
                 &s.settings.transformations,
                 &s.control,
             )?;
+        } else if let Some((dims, values)) =
+            array(file, "cache", &doc["native_desktop"]["background_data"])?
+        {
+            if dims != source_shape {
+                return Err("Project background dimensions differ from the image.".into());
+            }
+            s.processing.restore_background(
+                text(&doc["native_desktop"]["background_filename"]),
+                source_shape,
+                values,
+                saved_background_enabled.unwrap_or(false),
+            );
+        } else if let Some(path) = doc["native_desktop"]["background_filename"]
+            .as_str()
+            .filter(|p| !p.is_empty())
+        {
+            s.processing.background(
+                &json!({"path":path,"enabled":saved_background_enabled.unwrap_or(false)}),
+                source_shape,
+                &primary_orientation,
+                &s.settings.transformations,
+                &s.control,
+            )?;
+        }
+        if let Some(meta) = doc["native_desktop"].get("run_dark") {
+            s.processing.run_dark = serde_json::from_value(meta.clone())
+                .map_err(|e| format!("Invalid run dark: {e}"))?;
         }
         s.processing.scale = finite(&img["background_scaling"], "Background scale", -1e12, 1e12)?;
         s.processing.offset = finite(&img["background_offset"], "Background offset", -1e12, 1e12)?;
@@ -577,7 +618,8 @@ pub(super) fn load(
         if let Some(corrections) = img["corrections"].as_object() {
             for (name, parameters) in corrections {
                 match name.as_str() {
-                    "cbn" | "oiadac" | "plate" | "window" | "slab" | "cylinder" | "sphere" => {
+                    "cbn" | "oiadac" | "plate" | "window" | "slab" | "cylinder" | "sphere"
+                    | "fluorescence" => {
                         let mut parameters = parameters.clone();
                         if name == "cbn"
                             && let Some(value) = parameters
@@ -607,6 +649,13 @@ pub(super) fn load(
                                 .is_none()
                         {
                             args["container"] = json!({"enabled":parameters["container_absorption_coefficient"].as_f64().unwrap_or(0.)>0. && parameters["wall_thickness"].as_f64().unwrap_or(0.)>0.});
+                        }
+                        if name == "fluorescence"
+                            && doc["native_desktop"]["correction_drafts"]["fluorescence"]
+                                .get("material")
+                                .is_none()
+                        {
+                            args["material"] = json!({"mode": "manual"});
                         }
                         s.processing.correction(&args, s.settings.calibrated)?;
                     }
@@ -960,20 +1009,45 @@ pub(super) fn save(
         p["working_directories"][key] = json!(value);
     }
     let image = s.image.as_ref();
+    let is_live = image.is_some_and(|i| i.options.get("live_stream") == Some(&json!(true)));
+    let serialized_options = image.map(|i| {
+        if !is_live {
+            return i.options.clone();
+        }
+        let mut opts = i.options.clone();
+        if let Some(obj) = opts.as_object_mut() {
+            obj.remove("live_stream");
+            obj.remove("live_train_id");
+            obj.remove("live_arrival_ms");
+            obj.remove("live_seq");
+            obj.remove("dataset");
+        }
+        opts
+    });
     merge(
         &mut doc["img"],
-        &json!({"filename":image.map(|i|&i.path).unwrap_or(&PathBuf::new()),"series_pos":image.map_or(1,|i|i.frame+1),
+        &json!({"filename":image.map(|i|&i.path).unwrap_or(&PathBuf::new()),"series_pos":if is_live { 1 } else { image.map_or(1,|i|i.frame+1) },
         "autoprocess":s.files.auto_process,"file_iteration_mode":s.files.image_mode,"factor":s.processing.factor,"transformations":settings.transformations,
         "background_scaling":s.processing.scale,"background_offset":s.processing.offset}),
     );
-    doc["series_max"] = json!(image.map_or(1, |i| i.frames));
+    doc["series_max"] = json!(if is_live {
+        1
+    } else {
+        image.map_or(1, |i| i.frames)
+    });
     doc["image_data"] = if let Some(image) = image {
         put(cache, &image.source_shape, &image.source_values)?
     } else {
         Value::Null
     };
-    if let Some((path, shape, values)) = s.processing.project_background() {
-        doc["background_data"] = put(cache, &shape, values)?;
+    let saved_background =
+        if let Some((path, shape, values, enabled)) = s.processing.project_background() {
+            Some((path.to_owned(), put(cache, &shape, values)?, enabled))
+        } else {
+            None
+        };
+    if let Some((ref path, ref key, true)) = saved_background {
+        doc["background_data"] = key.clone();
         doc["img"]["background_filename"] = json!(path);
     } else {
         doc["background_data"] = Value::Null;
@@ -1011,7 +1085,14 @@ pub(super) fn save(
     let processing = s.processing.details();
     let mut corrections = json!({});
     for kind in [
-        "cbn", "oiadac", "plate", "window", "slab", "cylinder", "sphere",
+        "cbn",
+        "oiadac",
+        "plate",
+        "window",
+        "slab",
+        "cylinder",
+        "sphere",
+        "fluorescence",
     ] {
         if processing["corrections"][kind]["enabled"] == true {
             let mut parameters = processing["corrections"][kind]["parameters"].clone();
@@ -1041,7 +1122,7 @@ pub(super) fn save(
     }
     merge(
         &mut native,
-        &json!({"version":1,"sparse_layout":if settings.auto_layout {"auto"}else if settings.csc {"csc"}else{"csr"},"compute_backend":settings.compute_backend.as_str(),"gpu_precision":settings.gpu_precision.as_str(),"integration_method":if settings.pyfai_splitting {"pyfai_full"} else if settings.supersampling>1 {"subpixel"} else {"polygon"},"original_pixel_sizes":settings.original_pixels,"pattern_name":s.patterns.name,"correction_drafts":processing["corrections"],"label":c.label,"reader_options":image.map(|i|&i.options),"image_sources":image.map(|i|&i.sources).cloned().unwrap_or_default(),"automatic_image_source":image.is_some_and(|i|i.automatic_source),"image_source_error":image.and_then(|i|i.source_discovery_error.as_ref()),"mask_filename":s.mask_filename,"image_batch_mode":s.image_batch_mode,
+        &json!({"version":1,"sparse_layout":if settings.auto_layout {"auto"}else if settings.csc {"csc"}else{"csr"},"compute_backend":settings.compute_backend.as_str(),"gpu_precision":settings.gpu_precision.as_str(),"integration_method":if settings.pyfai_splitting {"pyfai_full"} else if settings.supersampling>1 {"subpixel"} else {"polygon"},"original_pixel_sizes":settings.original_pixels,"pattern_name":s.patterns.name,"correction_drafts":processing["corrections"],"label":c.label,"reader_options":serialized_options,"image_sources":if is_live { Vec::new() } else { image.map(|i|&i.sources).cloned().unwrap_or_default() },"automatic_image_source":!is_live && image.is_some_and(|i|i.automatic_source),"image_source_error":if is_live { None } else { image.and_then(|i|i.source_discovery_error.as_ref()) },"mask_filename":s.mask_filename,"image_batch_mode":s.image_batch_mode,
         "calibration":{"version":1,"calibrant":s.calibration.reference.name,"fit_dirty":s.calibration.dirty,"rms_degrees":s.calibration.rms,
         "custom_calibrant":s.calibration.custom.as_ref().map(|r|json!({"name":r.name,"content":r.content})),"setup_confirmed":s.calibration.confirmed,"calibrant_chosen":s.calibration.reference_chosen,
         "workflow":s.workflow,"geometry_source":s.calibration.source}}),
@@ -1056,11 +1137,26 @@ pub(super) fn save(
         native["sample_absorption"] = crate::sample_absorption::provenance();
         native["detector_absorption"] = json!({"model":"calibrated-pixel-incidence-v1"});
         native["window_absorption"] = json!({"model":"detector-mounted-v1"});
+        native["fluorescence_correction"] = crate::fluorescence::provenance();
     }
     native["attenuation_data"] = serde_json::from_str(include_str!("../data/attenuation.json"))
         .map_err(|e| e.to_string())?;
     native["original_detector"] = encode_detector(settings.original_detector.as_deref(), payloads)?;
     doc["native_desktop"] = native;
+    if let Some((path, key, enabled)) = saved_background {
+        doc["native_desktop"]["background_enabled"] = json!(enabled);
+        if enabled {
+            doc["native_desktop"]["background_data"] = Value::Null;
+            doc["native_desktop"]["background_filename"] = Value::Null;
+        } else {
+            doc["native_desktop"]["background_data"] = key;
+            doc["native_desktop"]["background_filename"] = json!(path);
+        }
+    } else {
+        doc["native_desktop"]["background_enabled"] = json!(false);
+        doc["native_desktop"]["background_data"] = Value::Null;
+        doc["native_desktop"]["background_filename"] = Value::Null;
+    }
     if let Some((path, shape, values, enabled)) = s.processing.project_flat() {
         doc["native_desktop"]["flat_response"] = put(cache, &shape, values)?;
         doc["native_desktop"]["flat_filename"] = json!(path);
@@ -1084,6 +1180,9 @@ pub(super) fn save(
     } else {
         Value::Null
     };
+    if let Some(meta) = &s.processing.run_dark {
+        doc["native_desktop"]["run_dark"] = json!(meta);
+    }
     doc["native_desktop"]["background_poisson"] = json!(s.processing.background_poisson);
     let mut transfer = json!({"enabled":processing["transfer"]["enabled"]});
     for source in ["original", "response"] {

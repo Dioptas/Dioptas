@@ -120,6 +120,15 @@ pub struct Image {
     file_identity: Option<FileIdentity>,
 }
 impl Image {
+    /// The run reader or live receiver owns dark subtraction for these pixels.
+    /// Keep this on the image so switching sources cannot leak correction state.
+    pub(crate) fn manages_dark(&self) -> bool {
+        self.options
+            .get("detector_dark")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+    }
+
     pub(crate) fn orient(
         &mut self,
         ops: &[crate::transform::Transform],
@@ -173,6 +182,73 @@ impl Image {
         let mut image = Self::prepare(path, options)?;
         image.read(image.frame)?;
         Ok(image)
+    }
+
+    /// Construct an `Image` directly from an in-memory row-major `f32` detector plane
+    /// (top-to-bottom stored order, flipped once to Dioptas's bottom-left convention)
+    /// without touching disk or writing temporary `.npy` files.
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_in_memory(
+        display_path: PathBuf,
+        shape: [usize; 2],
+        pixels_f32: Vec<f32>,
+        source_dtype: String,
+        frame: usize,
+        frames: usize,
+        selected_source: &str,
+        sources: Vec<crate::hdf5_sources::Source>,
+        file_info: String,
+    ) -> Result<Self, String> {
+        let count = shape[0]
+            .checked_mul(shape[1])
+            .ok_or("Detector plane dimensions overflowed.")?;
+        if shape[0] == 0 || shape[1] == 0 || count > 64 * 1024 * 1024 {
+            return Err(
+                "Detector plane exceeds the native session's 64-million-pixel bound.".into(),
+            );
+        }
+        if pixels_f32.len() != count {
+            return Err(format!(
+                "Live detector plane has {} samples, expected {} ({}x{}).",
+                pixels_f32.len(),
+                count,
+                shape[0],
+                shape[1]
+            ));
+        }
+        let pixels = PixelBuffer::F32(pixels_f32);
+        let values = Arc::new(oriented_values(&pixels, shape)?);
+        let frames = frames.max(1);
+        Ok(Self {
+            reader: None,
+            buffer: Arc::new(FrameBuffer::default()),
+            combined_pixels: Some(Arc::new(pixels)),
+            path: display_path,
+            frame: frame.min(frames - 1),
+            frames,
+            shape,
+            source_shape: shape,
+            source_values: values.clone(),
+            source_orientation: vec![],
+            transformations: vec![],
+            values,
+            source_dtype,
+            derived: false,
+            source_variance: None,
+            ordinary_decodes: 1,
+            combined: false,
+            parallel_pixels: false,
+            file_info: Arc::new(file_info),
+            options: serde_json::json!({
+                "dataset": selected_source,
+                "external": true,
+                "live_stream": true,
+            }),
+            sources,
+            source_discovery_error: None,
+            automatic_source: false,
+            file_identity: None,
+        })
     }
     /// Fast path for stepping or selecting another frame within an already-open
     /// multi-frame container (e.g. Eiger/HDF5) without re-running HDF5 link discovery.
@@ -377,6 +453,18 @@ impl Image {
             }
         }
         let mut options = options.clone();
+        // A newly decoded file cannot inherit a previous frame's dark state.
+        if let Some(fields) = options.as_object_mut() {
+            for key in [
+                "detector_dark",
+                "run_frame",
+                "live_source",
+                "live_dark_scale",
+                "live_dark_label",
+            ] {
+                fields.remove(key);
+            }
+        }
         if codec == dioptrin_io::discovery::Codec::Hdf5 && options.get("dataset").is_none() {
             let first = sources.first().ok_or_else(|| {
                 source_discovery_error.clone().unwrap_or_else(|| {

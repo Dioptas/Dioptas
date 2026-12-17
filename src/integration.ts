@@ -35,7 +35,18 @@ export interface IntegrationState {
   formats: string[];
   outputDirectory: string;
   imageBackground: {
+    detectorDark?: boolean;
+    sourceMismatch?: boolean;
+    runDark?: {
+      source: string;
+      run: number | null;
+      proposal: number | null;
+      frames: number | null;
+      basis: string | null;
+      pulseMode: string | null;
+    };
     filename: string | null;
+    enabled?: boolean;
     scale: number;
     offset: number;
     poisson?: boolean;

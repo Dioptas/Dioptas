@@ -603,7 +603,31 @@ impl Plan {
         }
     }
 }
+pub(crate) fn lut_bytes(lut: &dioptrin::lut::Lut1d) -> usize {
+    (lut.row_ptr.capacity() + lut.col_idx.capacity()) * size_of::<usize>()
+        + lut
+            .values
+            .as_ref()
+            .map_or(0, |v| v.capacity() * size_of::<f64>())
+}
+
 impl Engine {
+    // Only storage exposed by the engine can be counted. GPU allocations
+    // and Dioptrin's private native plans are deliberately excluded.
+    pub(crate) fn plan_array_bytes(&self) -> usize {
+        self.pattern
+            .iter()
+            .chain(&self.cake)
+            .map(|p| {
+                p.key.mask.capacity()
+                    + p.normalization
+                        .as_ref()
+                        .map_or(0, |v| v.capacity() * size_of::<f64>())
+                    + p.general_1d.as_deref().map_or(0, lut_bytes)
+            })
+            .sum()
+    }
+
     /// One interactive frame loader for file opens, frame arrows, Batch and Map
     /// selections. Keep admission, parallel pixels and the ordinary reader in
     /// the same order so new input optimizations reach every view.

@@ -94,13 +94,15 @@ impl Session {
         // The normal project loader leaves file watchers and automatic exports
         // disarmed. Restoring a checkpoint must not replay old acquisitions.
         self.control.check()?;
+        std::mem::swap(&mut self.live_stream, &mut candidate.live_stream);
         std::mem::swap(&mut self.project, &mut candidate.project);
+        std::mem::swap(&mut self.combination, &mut candidate.combination);
         self.restore_checkpoint(candidate.checkpoint());
         #[cfg(feature = "dioptrin")]
         {
             self.pending_distortion = None;
             std::mem::swap(&mut self.engine, &mut candidate.engine);
-            self.combination_plans = None;
+            self.combination_plans.clear();
         }
         self.scxrd_undo.clear();
         self.scxrd_redo.clear();

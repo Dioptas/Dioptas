@@ -779,6 +779,44 @@ impl Session {
                 }
                 if args.get("frame").is_some() || args.get("direction").is_some() {
                     let image = self.image.as_ref().ok_or("Open an image first.")?;
+                    if image.options.get("live_stream") == Some(&json!(true)) {
+                        let defer = args["defer_integration"].as_bool().unwrap_or(false);
+                        if let Some(frame) = args.get("frame") {
+                            if args.get("direction").is_some() || args.get("step").is_some() {
+                                return Err(
+                                    "Choose a frame position or a relative frame step.".into()
+                                );
+                            }
+                            let max_frames = self.live_stream.buffer_count().max(1);
+                            let target = integer(frame, "Frame", 1, max_frames)?;
+                            return Ok(Some(self.dispatch(
+                                "live_stream_control",
+                                &json!({
+                                    "operation": "select_frame",
+                                    "frame": target,
+                                    "defer_integration": defer,
+                                }),
+                            )?));
+                        }
+                        let direction = args["direction"]
+                            .as_i64()
+                            .filter(|v| [-1, 1].contains(v))
+                            .ok_or("Frame direction must be -1 or 1.")?;
+                        let step = args
+                            .get("step")
+                            .map(|v| integer(v, "Frame step", 1, 100_000))
+                            .transpose()?
+                            .unwrap_or(1);
+                        return Ok(Some(self.dispatch(
+                            "live_stream_control",
+                            &json!({
+                                "operation": "step_frame",
+                                "direction": direction,
+                                "step": step,
+                                "defer_integration": defer,
+                            }),
+                        )?));
+                    }
                     let frame = if let Some(frame) = args.get("frame") {
                         if args.get("direction").is_some() || args.get("step").is_some() {
                             return Err("Choose a frame position or a relative frame step.".into());
@@ -810,7 +848,7 @@ impl Session {
                 }
             }
             "integration_save_spottiness" => {
-                if self.combination.patterns {
+                if self.combination_patterns_active() {
                     return Err("Azimuthal std is unavailable for combined patterns; disable Combine patterns first.".into());
                 }
                 let mut file = path(args)?.to_path_buf();
@@ -882,7 +920,7 @@ impl Session {
                         .clone()
                         .filter(|_| self.patterns.background.enabled)
                         .ok_or("Enable pattern background first.")?
-                } else if self.combination.patterns {
+                } else if self.combination_patterns_active() {
                     Arc::new(Curve::from_json(
                         self.combination.pattern.as_deref().ok_or(
                             "Integrate the combined detectors before saving their pattern.",
@@ -918,7 +956,8 @@ impl Session {
                 export_curve(
                     &file,
                     &curve,
-                    if self.combination.patterns && action != "integration_save_background" {
+                    if self.combination_patterns_active() && action != "integration_save_background"
+                    {
                         &self.settings.unit
                     } else {
                         &self.patterns.unit
@@ -1089,7 +1128,14 @@ impl Session {
     }
     #[cfg(feature = "dioptrin")]
     pub(super) fn auto_save(&mut self) -> Result<(), String> {
-        if !self.settings.auto_save || self.patterns.imported {
+        if !self.settings.auto_save
+            || self.patterns.imported
+            || (self.files.output_directory.is_empty()
+                && self
+                    .image
+                    .as_ref()
+                    .is_some_and(|i| i.options.get("live_stream") == Some(&json!(true))))
+        {
             return Ok(());
         }
         let Some(raw) = &self.patterns.raw else {

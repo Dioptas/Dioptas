@@ -1,13 +1,13 @@
 /* Preserve Qt's action rail and immediately accessible step controls. */
 .integration-tab-phase {
   container: phase-panel / inline-size;
-  padding: 6px;
+  padding: 8px 10px;
   display: flex;
   overflow: auto;
 }
 .phase-controls {
   display: grid;
-  grid-template-columns: 28px minmax(0, 1fr) 110px;
+  grid-template-columns: 28px minmax(0, 1fr) 114px;
   grid-template-rows: minmax(min-content, 1fr) auto;
   gap: 6px;
   min-width: 0;
@@ -23,16 +23,16 @@
   grid-row: 1 / 3;
   flex-direction: column;
   align-items: center;
-  gap: 2px;
+  gap: 3px;
   /* Scroll the panel before compressing the action groups into each other. */
   min-height: max-content;
 }
 .integration-controls .phase-toolbar button {
   width: 28px;
-  height: 25px;
-  min-height: 25px;
+  height: 26px;
+  min-height: 26px;
   flex-shrink: 0;
-  padding: 4px;
+  padding: 3px;
 }
 .phase-toolbar svg {
   width: 16px;
@@ -70,7 +70,7 @@
 .phase-move-actions {
   display: flex;
   flex-direction: column;
-  gap: 2px;
+  gap: 3px;
   flex-shrink: 0;
 }
 .phase-list-actions {
@@ -80,9 +80,9 @@
 }
 .integration-controls .phase-list-actions button {
   width: 28px;
-  height: 25px;
-  min-height: 25px;
-  padding: 4px;
+  height: 26px;
+  min-height: 26px;
+  padding: 3px;
 }
 .phase-list-actions svg {
   width: 16px;
@@ -167,23 +167,24 @@
   min-width: 0;
 }
 /* Use the table's compact field height for step sizes and selected references. */
-.app .integration-controls .phase-condition-step input,
-.app .integration-controls .phase-selected-reference select {
+.app .integration-controls .phase-condition-step input {
   height: var(--table-control-height);
   min-height: var(--table-control-height);
   padding: 1px 3px;
   font-size: inherit;
   line-height: 1.1;
-}
-.app .integration-controls .phase-condition-step input {
   width: 64px;
   text-align: right;
 }
 .phase-selected-reference {
-  font-size: var(--text-meta);
+  font-size: var(--text-small);
 }
 .app .integration-controls .phase-selected-reference select {
-  padding-right: 26px;
+  height: var(--ui-control-height);
+  min-height: var(--ui-control-height);
+  padding: 2px 26px 2px 7px;
+  font-size: var(--text-small);
+  line-height: 1.2;
 }
 @container phase-panel (max-width: 840px) {
   .phase-reference-col,

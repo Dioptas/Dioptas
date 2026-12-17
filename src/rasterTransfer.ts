@@ -113,7 +113,7 @@ export class RasterTransfer {
       cached: string[],
       cachedProducts: Record<string, string>,
     ) => Promise<ArrayBuffer>,
-    maxBytes = 128 * 1024 * 1024,
+    maxBytes = 512 * 1024 * 1024,
     maxEntries = 64,
     maxProductBytes = 64 * 1024 * 1024,
   ) {

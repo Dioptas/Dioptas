@@ -70,14 +70,37 @@ impl MatchSummary {
 
 pub(super) const DEFAULT_OUTER_EDGE_TRIM: f64 = 0.05;
 
+// Session-only consent covers these exact file frames and live channels.
+// Weak references distinguish even a reload of the same path without retaining pixels.
+#[derive(Clone, Default)]
+struct FixedReference {
+    files: Vec<(usize, std::sync::Weak<Vec<f64>>)>,
+    sources: Vec<(usize, String)>,
+}
+
+impl PartialEq for FixedReference {
+    fn eq(&self, other: &Self) -> bool {
+        self.sources == other.sources
+            && self.files.len() == other.files.len()
+            && self
+                .files
+                .iter()
+                .zip(&other.files)
+                .all(|((i, a), (j, b))| i == j && a.ptr_eq(b))
+    }
+}
+
 #[derive(Clone)]
 pub(super) struct State {
+    fixed_reference: Option<FixedReference>,
     pub patterns: bool,
     pub cakes: bool,
     pub outer_edge_trim: f64,
     pub auto_match: bool,
     pub match_method: FactorMatchMethod,
     pub match_reference: usize,
+    pub groups: std::collections::BTreeMap<usize, Option<u8>>,
+    pub active_indices: Vec<usize>,
     pub last_match: Option<MatchSummary>,
     pub last_match_error: Option<String>,
     pub pattern: Option<Arc<Value>>,
@@ -93,12 +116,15 @@ pub(super) struct State {
 impl Default for State {
     fn default() -> Self {
         Self {
+            fixed_reference: None,
             patterns: false,
             cakes: false,
             outer_edge_trim: DEFAULT_OUTER_EDGE_TRIM,
             auto_match: false,
             match_method: FactorMatchMethod::default(),
             match_reference: 0,
+            groups: std::collections::BTreeMap::new(),
+            active_indices: Vec::new(),
             last_match: None,
             last_match_error: None,
             pattern: None,
@@ -118,7 +144,7 @@ impl Default for State {
 struct PatternInputs {
     key: Key,
     images: Vec<Arc<Vec<f64>>>,
-    masks: Vec<Vec<u8>>,
+    masks: Vec<Arc<Vec<u8>>>,
     detector_meta: Vec<(Option<String>, u64)>,
     errors: bool,
     trim_zeros: bool,
@@ -143,7 +169,7 @@ impl PatternInputs {
             && self.errors == errors
             && self.trim_zeros == trim_zeros
             && self.outer_edge_trim.to_bits() == outer_edge_trim.to_bits()
-            && self.wavelength.to_bits() == wavelength.to_bits()
+            && (self.key.unit != "d_A" || self.wavelength.to_bits() == wavelength.to_bits())
             && self.detector_meta == detector_meta
             && self.images.len() == images.len()
             && self
@@ -167,7 +193,7 @@ impl PatternInputs {
 struct CakeInputs {
     key: Key,
     images: Vec<Arc<Vec<f64>>>,
-    masks: Vec<Vec<u8>>,
+    masks: Vec<Arc<Vec<u8>>>,
 }
 #[cfg(feature = "dioptrin")]
 impl CakeInputs {
@@ -234,6 +260,87 @@ pub(super) struct DetectorPatternRaw {
 }
 
 #[cfg(feature = "dioptrin")]
+const COMBINATION_PLAN_CACHE_MAX: usize = 8;
+
+#[cfg(feature = "dioptrin")]
+#[derive(Default)]
+pub(super) struct PlanCache {
+    entries: std::collections::VecDeque<Plans>,
+}
+
+#[cfg(feature = "dioptrin")]
+impl PlanCache {
+    pub(super) fn plan_array_bytes(&self) -> usize {
+        self.entries
+            .iter()
+            .map(|plan| {
+                plan.native_masks.iter().map(Vec::capacity).sum::<usize>()
+                    + plan
+                        .compatible
+                        .iter()
+                        .flatten()
+                        .map(|d| {
+                            d.last_cake_mask.capacity()
+                                + d.normalization.capacity() * size_of::<f64>()
+                                + crate::integration::lut_bytes(&d.pattern)
+                        })
+                        .sum::<usize>()
+            })
+            .sum()
+    }
+
+    pub(super) fn clear(&mut self) {
+        self.entries.clear();
+    }
+
+    #[cfg(test)]
+    pub(super) fn has_coverage(&self, unit_name: &str) -> bool {
+        self.entries.iter().any(|p| p.key.unit == unit_name)
+    }
+
+    pub(super) fn find_coverage(
+        &self,
+        unit_name: &str,
+        detectors: &[DetectorKey],
+    ) -> Option<([f64; 2], [f64; 2])> {
+        self.entries
+            .iter()
+            .rev()
+            .find(|p| {
+                p.key.unit == unit_name
+                    && p.key.detectors.len() == detectors.len()
+                    && p.key
+                        .detectors
+                        .iter()
+                        .zip(detectors)
+                        .all(|(a, b)| a.geometry == b.geometry && a.shape == b.shape)
+            })
+            .map(|p| (p.key.radial, p.key.union_azimuth))
+    }
+
+    pub(super) fn find_reusable_for_pattern(&self, key: &Key, masks: &[&[u8]]) -> Option<&Plans> {
+        self.entries
+            .iter()
+            .rev()
+            .find(|p| p.can_reuse_for_pattern(key, masks))
+    }
+
+    pub(super) fn get_or_build(&mut self, key: Key, masks: &[&[u8]]) -> Result<&mut Plans, String> {
+        if let Some(pos) = self.entries.iter().position(|p| p.key == key) {
+            let entry = self.entries.remove(pos).unwrap();
+            self.entries.push_back(entry);
+            return Ok(self.entries.back_mut().unwrap());
+        }
+        let built = Plans::build(key, masks)?;
+        if self.entries.len() >= COMBINATION_PLAN_CACHE_MAX {
+            self.entries.pop_front();
+        }
+        self.entries.push_back(built);
+        Ok(self.entries.back_mut().unwrap())
+    }
+}
+
+#[cfg(feature = "dioptrin")]
 pub(super) struct Plans {
     pub(super) key: Key,
     native_pattern: Option<Vec<NativeDetector>>,
@@ -264,11 +371,15 @@ fn radial_unit(unit: &str) -> dioptrin::integration::RadialUnit {
 
 #[cfg(feature = "dioptrin")]
 pub(super) struct CombinationDetectorState {
-    pub checkpoint: checkpoint::Checkpoint,
+    pub settings: Settings,
+    pub image: Option<Image>,
+    pub processing: crate::processing::Processing,
     pub sub_values: Arc<Vec<f64>>,
     pub variance: Arc<Vec<f64>>,
-    pub mask: Vec<u8>,
+    pub mask: Arc<Vec<u8>>,
+    pub proc_mask: Option<Arc<Vec<u8>>>,
     pub shape: [usize; 2],
+    pub refreshed_mask: Option<(Arc<Vec<u8>>, crate::mask_plugins::Plugins)>,
 }
 
 #[cfg(feature = "dioptrin")]
@@ -307,6 +418,7 @@ fn build_native_integrators(key: &Key, masks: &[&[u8]]) -> Result<Vec<NativeDete
                     } else {
                         IntegrationMethod::PixelSplit
                     })
+                    .with_fast_math(true)
                     .with_radial_unit(unit)
                     .with_radial_range(radial[0], radial[1])
                     .with_polarization_factor(key.polarization);
@@ -993,9 +1105,30 @@ impl Plans {
                 .zip(masks)
                 .any(|(a, b)| a.as_slice() != *b)
         {
-            self.native_pattern = Some(build_native_integrators(&self.key, masks)?);
+            if self.native_masks.len() == masks.len()
+                && let Some(detectors) = self.native_pattern.as_mut()
+                && detectors.len() == masks.len()
+            {
+                use dioptrin::mask::Mask;
+                for ((det, prev_mask), (det_key, new_mask)) in detectors
+                    .iter_mut()
+                    .zip(self.native_masks.iter_mut())
+                    .zip(self.key.detectors.iter().zip(masks.iter()))
+                {
+                    if prev_mask.as_slice() != *new_mask {
+                        det.integrator.set_mask(Mask {
+                            data: new_mask.to_vec(),
+                            dim1: det_key.shape[0],
+                            dim2: det_key.shape[1],
+                        });
+                        *prev_mask = new_mask.to_vec();
+                    }
+                }
+            } else {
+                self.native_pattern = Some(build_native_integrators(&self.key, masks)?);
+                self.native_masks = masks.iter().map(|m| m.to_vec()).collect();
+            }
             self.cake = None;
-            self.native_masks = masks.iter().map(|m| m.to_vec()).collect();
         }
         Ok(())
     }
@@ -1323,31 +1456,237 @@ impl Plans {
     }
 }
 
+/// Use the same rule for saved and live exposures. Comparing the full
+/// range prevents a chain of ±2 offsets from accepting a spread of four.
+#[derive(Default)]
+struct TrainRange {
+    bounds: Option<(u64, u64)>,
+    non_varex: Option<u64>,
+}
+
+impl TrainRange {
+    fn include(&mut self, image: &Image, id: u64) -> bool {
+        let (min, max) = self.bounds.get_or_insert((id, id));
+        *min = (*min).min(id);
+        *max = (*max).max(id);
+        *max - *min <= crate::live_stream::VAREX_TRAIN_OFFSET
+            && (crate::live_stream::is_varex(image.options["dataset"].as_str().unwrap_or_default())
+                || *self.non_varex.get_or_insert(id) == id)
+    }
+}
+
 impl Session {
+    // Check the actual frames, including a companion left on its previous
+    // exposure when the requested train or detector was absent.
+    fn saved_run_conflict(&self, indices: &[usize]) -> Option<&'static str> {
+        let mut first: Option<&Image> = None;
+        let mut trains = TrainRange::default();
+        let mut live = false;
+        for &idx in indices {
+            let Some((image, _)) = self.detector_view(idx) else {
+                continue;
+            };
+            live |= image.options["live_stream"] == true;
+            let meta = &image.options["run_frame"];
+            if !meta.is_object() {
+                continue;
+            }
+            let base_image = *first.get_or_insert(image);
+            let base = &base_image.options["run_frame"];
+            if base["proposal"] != meta["proposal"]
+                || base["run"] != meta["run"]
+                || (meta["run"].is_null() && image.path != base_image.path)
+            {
+                return Some("Different saved runs");
+            }
+            if base["averageRun"] != meta["averageRun"] {
+                return Some("Different averaging modes");
+            }
+            if meta["averageRun"] == true {
+                if base["averageShots"] != meta["averageShots"]
+                    || base["averageTrains"] != meta["averageTrains"]
+                {
+                    return Some("Different run averages");
+                }
+                continue;
+            }
+            let Some(id) = meta["trainId"].as_u64() else {
+                return Some("Missing saved train ID");
+            };
+            if !trains.include(image, id) {
+                return Some("Different saved trains (Varex tolerance ±2)");
+            }
+        }
+        (live && first.is_some()).then_some("Choose Runs or Live for both detectors")
+    }
+
+    fn live_trains_aligned(&self, indices: &[usize]) -> bool {
+        // A receiver buffering in the background does not constrain saved runs.
+        if !indices.iter().any(|&i| self.config_displays_live(i)) {
+            return true;
+        }
+        let mut trains = TrainRange::default();
+        let mut unknown_seq = None;
+        for &idx in indices {
+            let Some((image, _)) = self.detector_view(idx) else {
+                continue;
+            };
+            let live_source = image.options["dataset"]
+                .as_str()
+                .filter(|_| image.options["live_stream"] == true);
+            if (live_source.is_none()
+                && (image.options["live_stream"] == true || self.live_stream.owns_config(idx)))
+                || !self.live_stream.source_matches_config(idx, live_source)
+            {
+                return false;
+            }
+            let Some(seq) = image.options["live_seq"].as_u64() else {
+                continue;
+            };
+            let Some(id) = image.options["live_train_id"].as_u64() else {
+                if trains.bounds.is_some()
+                    || unknown_seq.replace(seq).is_some_and(|prev| prev != seq)
+                {
+                    return false;
+                }
+                continue;
+            };
+            if unknown_seq.is_some() || !trains.include(image, id) {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn fixed_reference_candidate(&self, indices: &[usize]) -> Option<FixedReference> {
+        if !indices.iter().any(|&i| self.config_displays_live(i))
+            || indices.iter().all(|&i| self.config_displays_live(i))
+        {
+            return None;
+        }
+        let mut candidate = FixedReference::default();
+        for &idx in indices {
+            let (image, _) = self.detector_view(idx)?;
+            if image.options["run_frame"].is_object() {
+                return None;
+            }
+            if image.options["live_stream"] == true {
+                candidate
+                    .sources
+                    .push((idx, image.options["dataset"].as_str()?.to_owned()));
+            } else if self.live_stream.owns_config(idx) {
+                return None;
+            } else {
+                candidate
+                    .files
+                    .push((idx, Arc::downgrade(&image.source_values)));
+            }
+        }
+        Some(candidate)
+    }
+
+    pub(super) fn reset_fixed_reference(&mut self) {
+        self.combination.fixed_reference = None;
+    }
+
+    pub(super) fn combination_ready(&self) -> bool {
+        let active_indices = self.active_combination_indices();
+        if self.project.configurations.len() < 2 || active_indices.len() < 2 {
+            return false;
+        }
+        self.saved_run_conflict(&active_indices).is_none()
+            && self.live_trains_aligned(&active_indices)
+            && self
+                .fixed_reference_candidate(&active_indices)
+                .as_ref()
+                .is_none_or(|key| self.combination.fixed_reference.as_ref() == Some(key))
+            && active_indices.iter().all(|&idx| {
+                if idx == self.project.selected {
+                    self.image.is_some() && self.settings.calibrated
+                } else {
+                    self.project.configurations[idx]
+                        .as_ref()
+                        .is_some_and(|c| c.state.image.is_some() && c.state.settings.calibrated)
+                }
+            })
+    }
+
+    pub(super) fn combination_patterns_active(&self) -> bool {
+        self.combination.patterns && self.combination_ready()
+    }
+
+    pub(super) fn combination_cakes_active(&self) -> bool {
+        self.combination.cakes && self.combination_ready()
+    }
+
     pub(super) fn displayed_cake(&self) -> Option<&Raster> {
-        if self.combination.cakes {
+        if self.combination_cakes_active() {
             self.combination.cake.as_ref()
         } else {
             self.cake.as_ref()
         }
     }
     pub(super) fn displayed_cake_values(&self) -> Option<&Arc<Vec<f64>>> {
-        if self.combination.cakes {
+        if self.combination_cakes_active() {
             self.combination.cake_values.as_ref()
         } else {
             self.cake_values.as_ref()
         }
     }
-    pub(super) fn combination_configurations(&self) -> Vec<checkpoint::Checkpoint> {
-        self.project
-            .configurations
+    pub(super) fn combine_group_of(&self, index: usize) -> Option<u8> {
+        self.combination
+            .groups
+            .get(&index)
+            .copied()
+            .unwrap_or(Some(1))
+    }
+
+    pub(super) fn active_combination_indices(&self) -> Vec<usize> {
+        let Some(group) = self.combine_group_of(self.project.selected) else {
+            return Vec::new();
+        };
+        (0..self.project.configurations.len())
+            .filter(|&i| self.combine_group_of(i) == Some(group))
+            .collect()
+    }
+
+    pub(super) fn on_combination_config_added(&mut self, index: usize, group: Option<u8>) {
+        self.combination.groups.insert(index, group);
+        self.combination.active_indices.clear();
+    }
+
+    pub(super) fn on_combination_config_removed(&mut self, removed: usize) {
+        self.combination.groups = self
+            .combination
+            .groups
             .iter()
-            .enumerate()
-            .map(|(index, c)| {
+            .filter_map(|(&idx, &group)| {
+                if idx == removed {
+                    None
+                } else if idx > removed {
+                    Some((idx - 1, group))
+                } else {
+                    Some((idx, group))
+                }
+            })
+            .collect();
+        if removed < self.combination.match_reference {
+            self.combination.match_reference -= 1;
+        } else if removed == self.combination.match_reference {
+            self.combination.match_reference = 0;
+        }
+        self.combination.active_indices.clear();
+    }
+
+    pub(super) fn combination_configurations(&self) -> Vec<checkpoint::Checkpoint> {
+        self.active_combination_indices()
+            .into_iter()
+            .map(|index| {
                 if index == self.project.selected {
                     self.checkpoint()
                 } else {
-                    c.as_ref()
+                    self.project.configurations[index]
+                        .as_ref()
                         .expect("owned inactive configuration")
                         .state
                         .clone()
@@ -1357,40 +1696,102 @@ impl Session {
     }
 
     pub(super) fn combination_state(&self) -> Value {
-        let configurations = self.combination_configurations();
-        let missing: Vec<_> = configurations
+        let count = self.project.configurations.len();
+        let active_group = self.combine_group_of(self.project.selected);
+        let active_indices = self.active_combination_indices();
+        let cfg_view = |idx: usize| -> (&Option<Image>, &Settings, &crate::processing::Processing) {
+            if idx == self.project.selected {
+                (&self.image, &self.settings, &self.processing)
+            } else {
+                let c = &self.project.configurations[idx]
+                    .as_ref()
+                    .expect("owned inactive configuration")
+                    .state;
+                (&c.image, &c.settings, &c.processing)
+            }
+        };
+        let missing: Vec<_> = active_indices
             .iter()
-            .enumerate()
-            .filter(|(_, c)| c.image.is_none() || !c.settings.calibrated)
-            .map(|(i, _)| (i + 1).to_string())
+            .filter(|&&idx| {
+                let (img, s, _) = cfg_view(idx);
+                img.is_none() || !s.calibrated
+            })
+            .map(|&idx| (idx + 1).to_string())
             .collect();
-        let reason = if configurations.len() < 2 {
+        let candidate = self.fixed_reference_candidate(&active_indices);
+        let allowed = candidate.is_some() && self.combination.fixed_reference == candidate;
+        let reason = if count < 2 {
             Some("Add another detector configuration to combine results.".to_string())
+        } else if active_group.is_none() {
+            Some(format!(
+                "Configuration {} is excluded from Combine (Group: Off).",
+                self.project.selected + 1
+            ))
+        } else if active_indices.len() < 2 {
+            Some(format!(
+                "Assign at least two configurations to Combine group {}.",
+                active_group.unwrap()
+            ))
         } else if !missing.is_empty() {
             Some(format!(
                 "Load an image and calibration for configuration {}.",
                 missing.join(", ")
             ))
+        } else if active_indices.iter().any(|&i| self.config_displays_live(i))
+            && active_indices
+                .iter()
+                .any(|&i| !self.config_displays_live(i) && self.live_stream.owns_config(i))
+        {
+            Some("Choose Runs or Live for both mapped detectors to combine them.".to_owned())
+        } else if let Some(reason) = self.saved_run_conflict(&active_indices) {
+            Some(reason.to_owned())
+        } else if !self.live_trains_aligned(&active_indices) {
+            Some("Waiting for matching live train IDs (Varex tolerance ±2).".to_owned())
         } else {
             None
         };
-        let any_image_background = configurations.iter().any(|c| {
-            c.image
-                .as_ref()
-                .is_some_and(|im| c.processing.has_background(im.source_shape))
+        let offer_reference = candidate.is_some() && reason.is_none();
+        let reason = reason.or_else(|| {
+            (offer_reference && !allowed).then(|| {
+                "Live and file frames are independent. Allow a fixed reference to combine them."
+                    .to_owned()
+            })
         });
+        let any_image_background = active_indices.iter().any(|&idx| {
+            let (img, _, proc) = cfg_view(idx);
+            img.as_ref().is_some_and(|im| proc.uses_background(im))
+        });
+        let effective_match_ref = if active_indices.contains(&self.combination.match_reference) {
+            self.combination.match_reference
+        } else {
+            active_indices.first().copied().unwrap_or(0)
+        };
         json!({"patterns":self.combination.patterns,"cakes":self.combination.cakes,
+            "fixedReferenceAvailable":offer_reference || allowed,
+            "fixedReference":allowed,
             "outerEdgeTrim":self.combination.outer_edge_trim,
             "autoMatch":self.combination.auto_match,
             "matchMethod":self.combination.match_method.as_str(),
-            "matchReference":self.combination.match_reference.min(configurations.len().saturating_sub(1)),
+            "matchReference":effective_match_ref,
+            "activeGroup":active_group,
+            "activeIndices":active_indices,
+            "excluded":active_group.is_none(),
             "lastMatch":self.combination.last_match.as_ref().map(MatchSummary::to_json),
             "lastMatchError":self.combination.last_match_error,
             "ready":reason.is_none(),"reason":reason,"factor":self.processing.factor,
             "anyImageBackground":any_image_background,
-            "configurations":configurations.iter().enumerate().map(|(i,c)| json!({
-                "index":i,"imageName":c.image.as_ref().and_then(|im|im.path.file_name()).map(|n|n.to_string_lossy()),
-                "calibrated":c.settings.calibrated,"factor":c.processing.factor})).collect::<Vec<_>>(),
+            "configurations":(0..count).map(|i| {
+                let (img, s, proc) = cfg_view(i);
+                json!({
+                    "index":i,"imageName":img.as_ref().and_then(|im|im.path.file_name()).map(|n|n.to_string_lossy()),
+                    "calibrated":s.calibrated,"factor":proc.factor,
+                    "liveTrainId":img.as_ref().and_then(|i|i.options["live_train_id"].as_u64()),
+                    "liveArrivalMs":img.as_ref().and_then(|i|i.options["live_arrival_ms"].as_u64()),
+                    "liveSource":img.as_ref().filter(|i|i.options["live_stream"]==true).and_then(|i|i.options["dataset"].as_str()),
+                    "combineGroup":self.combine_group_of(i),
+                    "inActiveGroup":active_indices.contains(&i)
+                })
+            }).collect::<Vec<_>>(),
             "backends":{"pattern":"Dioptrin · native Rust","cake":"Dioptrin · native Rust"}})
     }
 
@@ -1400,108 +1801,158 @@ impl Session {
         method: FactorMatchMethod,
         reference_index: usize,
     ) -> Result<String, String> {
-        if self.combination_state()["ready"] != true {
+        if !self.combination_ready() {
             return Err(self.combination_state()["reason"]
                 .as_str()
                 .unwrap_or("Detector setup is incomplete.")
                 .into());
         }
-        let all_have_wavelength = self.combination_configurations().iter().all(|c| {
-            c.settings.geometry.wavelength.is_finite() && c.settings.geometry.wavelength > 0.0
+        let active_indices = self.active_combination_indices();
+        let local_ref = active_indices
+            .iter()
+            .position(|&idx| idx == reference_index)
+            .ok_or_else(|| {
+                format!(
+                    "Reference configuration {} is not in the active combine group.",
+                    reference_index + 1
+                )
+            })?;
+        let all_have_wavelength = active_indices.iter().all(|&idx| {
+            let w = if idx == self.project.selected {
+                self.settings.geometry.wavelength
+            } else {
+                self.project.configurations[idx]
+                    .as_ref()
+                    .expect("owned inactive configuration")
+                    .state
+                    .settings
+                    .geometry
+                    .wavelength
+            };
+            w.is_finite() && w > 0.0
         });
         let unit_name = if all_have_wavelength {
             "q_A^-1"
         } else {
             "2th_deg"
         };
-        let (key, states) = self.collect_combination_inputs(unit_name, false)?;
-        if reference_index >= states.len() {
-            return Err(format!(
-                "Reference configuration {} is out of range (1..={}).",
-                reference_index + 1,
-                states.len()
-            ));
-        }
-        let reference_factor = states[reference_index].checkpoint.processing.factor;
+        let (key, states) = self.collect_combination_inputs(unit_name, false, false)?;
+        let reference_factor = states[local_ref].processing.factor;
         if !(reference_factor.is_finite() && reference_factor > 0.0) {
             return Err(
                 "Reference detector factor must be positive to match other detectors.".into(),
             );
         }
-        let mut masks_owned: Vec<Vec<u8>> = states.iter().map(|s| s.mask.clone()).collect();
-        // Build unscaled (factor = 1.0) pixel buffers so repeated matching is exact and
-        // even works when a non-reference detector previously had factor == 0.
+        let mut masks_owned: Vec<Arc<Vec<u8>>> = states.iter().map(|s| s.mask.clone()).collect();
+        // Integrate scaled values directly and normalize 1D `sum_signal` by 1/f
+        // so repeated matching avoids 2D pixel allocations and loops.
+        // Fall back to `factor = 1.0` only when a detector's prior factor is ~0.
         let mut unscaled_images: Vec<DetectorImage> = Vec::with_capacity(states.len());
+        let mut scale_inv: Vec<Option<f64>> = Vec::with_capacity(states.len());
         let empty_var = Arc::new(Vec::<f64>::new());
         for (idx, state) in states.iter().enumerate() {
-            let f = state.checkpoint.processing.factor;
+            let f = state.processing.factor;
             if f == 1.0 {
                 unscaled_images.push((state.sub_values.clone(), state.shape, empty_var.clone()));
+                scale_inv.push(None);
             } else if f.is_finite() && f.abs() > 1e-12 {
-                let inv = 1.0 / f;
-                let vals: Vec<f64> = state.sub_values.iter().map(|&v| v * inv).collect();
-                unscaled_images.push((Arc::new(vals), state.shape, empty_var.clone()));
+                unscaled_images.push((state.sub_values.clone(), state.shape, empty_var.clone()));
+                scale_inv.push(Some(1.0 / f));
             } else {
+                let Some(cfg_idx) = active_indices.get(idx).copied() else {
+                    return Err("Missing configuration index during factor matching.".into());
+                };
+                let cfg_cp = if cfg_idx == self.project.selected {
+                    self.checkpoint()
+                } else {
+                    self.project.configurations[cfg_idx]
+                        .as_ref()
+                        .expect("owned inactive configuration")
+                        .state
+                        .clone()
+                };
                 let mut owner = Session::new(self.root.clone());
-                owner.restore_checkpoint(state.checkpoint.clone());
+                owner.restore_checkpoint(cfg_cp);
                 owner.control = self.control.clone();
                 owner.processing.factor = 1.0;
                 owner.processed_values = None;
                 owner.prepare_processing()?;
                 owner.refresh_masks(&self.control.clone())?;
-                masks_owned[idx] = owner.integration_mask(state.shape);
+                masks_owned[idx] = Arc::new(owner.integration_mask(state.shape));
                 unscaled_images.push((owner.scientific_values(), state.shape, empty_var.clone()));
+                scale_inv.push(None);
             }
         }
-        let masks: Vec<&[u8]> = masks_owned.iter().map(Vec::as_slice).collect();
+        let masks: Vec<&[u8]> = masks_owned.iter().map(|m| m.as_slice()).collect();
 
-        let reused_plan = self
-            .combination_plans
-            .as_ref()
-            .filter(|p| p.can_reuse_for_pattern(&key, &masks));
-        let owned_plan = if reused_plan.is_none() {
-            Some(Plans::build(key, &masks)?)
-        } else {
-            None
+        let (radial, mut per_det) = {
+            let plans = self.combination_plans.get_or_build(key, &masks)?;
+            plans.ensure_masks(&masks)?;
+            let (radial, _, per_det) =
+                plans.integrate_pattern_per_detector(&unscaled_images, &masks, false)?;
+            (radial, per_det)
         };
-        let plans = reused_plan.or(owned_plan.as_ref()).unwrap();
-        let (radial, _, per_det) =
-            plans.integrate_pattern_per_detector(&unscaled_images, &masks, false)?;
+        for (det, inv_opt) in per_det.iter_mut().zip(scale_inv.iter()) {
+            if let Some(inv) = inv_opt {
+                for s in &mut det.sum_signal {
+                    *s *= *inv;
+                }
+            }
+        }
 
-        let summary = match_factors_from_detectors(
+        let mut summary = match_factors_from_detectors(
             &radial,
             &per_det,
             method,
-            reference_index,
+            local_ref,
             reference_factor,
             self.combination.outer_edge_trim,
             unit_name,
         )?;
+        summary.reference_index = reference_index;
 
         let mut selected_changed = false;
-        for (idx, &new_factor) in summary.factors.iter().enumerate() {
+        for (cfg_idx, &new_factor) in active_indices.iter().zip(summary.factors.iter()) {
+            let idx = *cfg_idx;
             if idx == self.project.selected {
                 if (self.processing.factor - new_factor).abs() > 0.0 {
                     self.processing.factor = new_factor;
                     self.processed_values = None;
+                    self.processed_raster = None;
                     selected_changed = true;
                 }
             } else if let Some(slot) = self.project.configurations.get_mut(idx)
                 && let Some(owned) = slot.as_mut()
                 && (owned.state.processing.factor - new_factor).abs() > 0.0
             {
-                let mut owner = Session::new(self.root.clone());
-                owner.restore_checkpoint(owned.state.clone());
-                owner.control = self.control.clone();
-                owner.processing.factor = new_factor;
-                owner.processed_values = None;
-                owner.prepare_processing()?;
-                owner.calculate(false)?;
-                std::rc::Rc::make_mut(owned).state = owner.checkpoint();
+                // Factor is linear; update scalar lazily instead of rebuilding an empty
+                // Engine and full 1D/2D LUTs on inactive configurations.
+                let st = &mut std::rc::Rc::make_mut(owned).state;
+                st.processing.factor = new_factor;
+                st.processed_values = None;
+                st.processed_raster = None;
+                st.pattern = None;
+                st.patterns.raw = None;
+                st.patterns.extracted = None;
+                st.cake = None;
+                st.cake_values = None;
+                st.scientific_generation += 1;
             }
         }
         if selected_changed {
-            self.calculate(false)?;
+            if self.combination_patterns_active()
+                && (!self.control.cake_requested() || self.combination_cakes_active())
+            {
+                self.prepare_processing()?;
+                self.refresh_masks(&self.control.clone())?;
+                self.pattern = None;
+                self.patterns.raw = None;
+                self.patterns.extracted = None;
+                self.cake = None;
+                self.cake_values = None;
+            } else {
+                self.calculate(false)?;
+            }
         }
         self.combination.pattern_inputs = None;
         self.combination.cake_inputs = None;
@@ -1514,12 +1965,11 @@ impl Session {
                 format!("{f:.3e}")
             }
         };
-        let factors_desc: Vec<String> = summary
-            .factors
+        let factors_desc: Vec<String> = active_indices
             .iter()
-            .enumerate()
-            .filter(|&(idx, _)| idx != reference_index)
-            .map(|(idx, &f)| format!("Config {} = {}", idx + 1, format_factor(f)))
+            .zip(summary.factors.iter())
+            .filter(|&(&idx, _)| idx != reference_index)
+            .map(|(&idx, &f)| format!("Config {} = {}", idx + 1, format_factor(f)))
             .collect();
         let range_desc = summary.overlap_range.map_or_else(String::new, |[lo, hi]| {
             let unit_label = if summary.unit == "q_A^-1" {
@@ -1573,8 +2023,31 @@ impl Session {
                         "match_method",
                         "match_reference",
                         "auto_match",
+                        "combine_group",
+                        "combine_group_index",
+                        "fixed_reference",
                     ],
                 )?;
+                if let Some(value) = args.get("fixed_reference") {
+                    if args.as_object().is_none_or(|args| args.len() != 1) {
+                        return Err(
+                            "Set fixed reference separately from other combination settings."
+                                .into(),
+                        );
+                    }
+                    let enable = boolean(value, "Fixed reference")?;
+                    self.combination.fixed_reference = if enable {
+                        let indices = self.active_combination_indices();
+                        let candidate = self.fixed_reference_candidate(&indices);
+                        Some(candidate.ok_or(
+                            "Select a group with live data and an independent file first.",
+                        )?)
+                    } else {
+                        None
+                    };
+                    self.revision += 1;
+                    return Ok(Some(self.snapshot(true)));
+                }
                 let next_factor = match args.get("factor") {
                     Some(value) => Some(finite(value, "Detector factor", -1e12, 1e12)?),
                     None => None,
@@ -1618,18 +2091,68 @@ impl Session {
                     }
                     None => None,
                 };
+                let next_combine_group: Option<Option<u8>> = match args.get("combine_group") {
+                    Some(Value::Null) => Some(None),
+                    Some(value) => {
+                        let g = finite(value, "Combine group", 1.0, 4.0)?;
+                        if g.fract() != 0.0 {
+                            return Err("Combine group must be 1–4 or null (Off).".into());
+                        }
+                        Some(Some(g as u8))
+                    }
+                    None => None,
+                };
                 let config_count = self.project.configurations.len();
+                let target_group_index = match args.get("combine_group_index") {
+                    Some(v) => {
+                        let idx = finite(v, "Configuration", 0.0, 1000.0)?;
+                        if idx.fract() != 0.0 || (idx as usize) >= config_count {
+                            return Err(format!(
+                                "Configuration index must be 0..={}.",
+                                config_count.saturating_sub(1)
+                            ));
+                        }
+                        idx as usize
+                    }
+                    None => self.project.selected,
+                };
+                let changing_group = next_combine_group
+                    .is_some_and(|group| self.combine_group_of(target_group_index) != group);
+                let prev_group = self.combination.groups.get(&target_group_index).copied();
+                if let Some(group) = next_combine_group
+                    && changing_group
+                {
+                    self.combination.groups.insert(target_group_index, group);
+                }
+                let active_indices = self.active_combination_indices();
                 let effective_ref = next_ref_index.unwrap_or_else(|| {
-                    self.combination
-                        .match_reference
-                        .min(config_count.saturating_sub(1))
+                    if active_indices.contains(&self.combination.match_reference) {
+                        self.combination.match_reference
+                    } else {
+                        active_indices.first().copied().unwrap_or_else(|| {
+                            self.combination
+                                .match_reference
+                                .min(config_count.saturating_sub(1))
+                        })
+                    }
                 });
                 let turning_auto_on = next_auto_match == Some(true) && !self.combination.auto_match;
+                let restore_group = |groups: &mut std::collections::BTreeMap<usize, Option<u8>>| {
+                    if changing_group {
+                        if let Some(old) = prev_group {
+                            groups.insert(target_group_index, old);
+                        } else {
+                            groups.remove(&target_group_index);
+                        }
+                    }
+                };
                 if (run_match || next_ref_index.is_some() || next_auto_match == Some(true))
-                    && effective_ref >= config_count
+                    && (effective_ref >= config_count
+                        || (!active_indices.is_empty() && !active_indices.contains(&effective_ref)))
                 {
+                    restore_group(&mut self.combination.groups);
                     return Err(format!(
-                        "Reference configuration {} is out of range (1..={config_count}).",
+                        "Reference configuration {} is not in the active combine group.",
                         effective_ref + 1,
                     ));
                 }
@@ -1641,10 +2164,27 @@ impl Session {
                     || turning_auto_on;
                 let ready = self.combination_state()["ready"] == true;
                 if enabling_or_matching && !ready {
-                    return Err(self.combination_state()["reason"]
+                    let reason = self.combination_state()["reason"]
                         .as_str()
                         .unwrap_or("Detector setup is incomplete.")
-                        .into());
+                        .to_owned();
+                    restore_group(&mut self.combination.groups);
+                    return Err(reason);
+                }
+                if changing_group {
+                    self.reset_fixed_reference();
+                    self.combination.pattern = None;
+                    self.combination.cake = None;
+                    self.combination.cake_values = None;
+                    self.combination.cake_source_unit = None;
+                    #[cfg(feature = "dioptrin")]
+                    {
+                        self.combination.pattern_inputs = None;
+                        self.combination.cake_inputs = None;
+                    }
+                    self.combination.last_match = None;
+                    self.combination.last_match_error = None;
+                    self.combination.active_indices.clear();
                 }
 
                 #[cfg_attr(not(feature = "dioptrin"), allow(unused_mut))]
@@ -1658,7 +2198,19 @@ impl Session {
                     factor_changed = true;
                 }
                 if factor_changed {
-                    self.calculate(false)?;
+                    self.processed_values = None;
+                    self.processed_raster = None;
+                    if want_patterns && ready {
+                        self.prepare_processing()?;
+                        self.refresh_masks(&self.control.clone())?;
+                        self.pattern = None;
+                        self.patterns.raw = None;
+                        self.patterns.extracted = None;
+                        self.cake = None;
+                        self.cake_values = None;
+                    } else {
+                        self.calculate(false)?;
+                    }
                 }
 
                 let mut effective_auto_match =
@@ -1732,7 +2284,7 @@ impl Session {
                     .combination
                     .pattern
                     .as_ref()
-                    .filter(|_| self.combination.patterns)
+                    .filter(|_| self.combination_patterns_active())
                     .ok_or("Enable combined patterns before saving.")?;
                 let mut curve = crate::pattern::Curve::from_json(displayed)?;
                 curve.sigma = displayed["sigma"]
@@ -1777,6 +2329,26 @@ impl Session {
                 | "save_calibration"
                 | "save_distortion"
         ) || (action == "mask_file" && args["save"] == true);
+        let current_indices = self.active_combination_indices();
+        if self.combination.fixed_reference.is_some()
+            && self.combination.fixed_reference != self.fixed_reference_candidate(&current_indices)
+        {
+            self.reset_fixed_reference();
+        }
+        if !skip_combination_update && self.combination.active_indices != current_indices {
+            self.combination.pattern = None;
+            self.combination.cake = None;
+            self.combination.cake_values = None;
+            self.combination.cake_source_unit = None;
+            #[cfg(feature = "dioptrin")]
+            {
+                self.combination.pattern_inputs = None;
+                self.combination.cake_inputs = None;
+            }
+            self.combination.last_match = None;
+            self.combination.last_match_error = None;
+            self.combination.active_indices = current_indices.clone();
+        }
         if !skip_combination_update {
             let preserves_match = matches!(
                 action,
@@ -1788,8 +2360,8 @@ impl Session {
                     | "integration_clear_background"
                     | "integration_settings"
             ) || (action == "configuration"
-                && matches!(args["operation"].as_str(), Some("select" | "rename")));
-            let ready_now = self.combination_state()["ready"] == true;
+                && matches!(args["operation"].as_str(), None | Some("select" | "rename")));
+            let ready_now = self.combination_ready();
             if !preserves_match || !ready_now {
                 self.combination.last_match = None;
                 self.combination.last_match_error = None;
@@ -1802,10 +2374,11 @@ impl Session {
             {
                 #[cfg(feature = "dioptrin")]
                 {
-                    let ref_idx = self
-                        .combination
-                        .match_reference
-                        .min(self.project.configurations.len().saturating_sub(1));
+                    let ref_idx = if current_indices.contains(&self.combination.match_reference) {
+                        self.combination.match_reference
+                    } else {
+                        current_indices.first().copied().unwrap_or(0)
+                    };
                     let prev_selected_factor = self.processing.factor;
                     match self.match_detector_factors(self.combination.match_method, ref_idx) {
                         Ok(_) => {
@@ -1845,7 +2418,7 @@ impl Session {
                 self.combination.pattern_inputs = None;
                 self.combination.cake_inputs = None;
             }
-        } else if self.combination_state()["ready"] == true {
+        } else if self.combination_ready() {
             #[cfg(feature = "dioptrin")]
             {
                 self.refresh_combination()?;
@@ -1877,25 +2450,70 @@ impl Session {
                 self.combination.cake_inputs = None;
             }
         }
+        #[cfg(feature = "dioptrin")]
+        if !skip_combination_update
+            && matches!(action, "combination_settings" | "configuration")
+            && !self.combination_patterns_active()
+            && self.patterns.raw.is_none()
+            && self.image.is_some()
+            && self.settings.calibrated
+            && args["defer_integration"] != true
+            && reply.result.get("pattern").is_some()
+        {
+            self.calculate_preserving_cake()?;
+            if let Some(p) = &self.pattern {
+                reply.result["pattern"] = json!(p);
+            }
+        }
+        #[cfg(feature = "dioptrin")]
+        if !skip_combination_update
+            && matches!(action, "combination_settings" | "configuration")
+            && !self.combination_cakes_active()
+            && self.control.cake_requested()
+            && self.cake.is_none()
+            && self.image.is_some()
+            && self.settings.calibrated
+            && args["defer_integration"] != true
+            && reply.result.get("cake").is_some_and(Value::is_null)
+        {
+            self.ensure_cake()?;
+            if let Some(raster) = &self.cake {
+                reply.result["cake"] = raster.metadata.clone();
+                reply.buffers.push(raster.buffer.clone());
+            }
+        }
         reply.result["state"]["combination"] = self.combination_state();
-        if self.combination.patterns && reply.result.get("pattern").is_some() {
-            let pattern = self.combination.pattern.as_ref().map(|combined| {
-                let mut p = combined.as_ref().clone();
-                if let Some(current) = self.pattern.as_ref() {
-                    p["curves"] = current["curves"].clone();
-                } else {
-                    p["curves"] = json!([]);
-                }
-                let unit = p["unit"].as_str().unwrap_or(&self.patterns.unit).to_owned();
-                p["phaseLines"] = self
-                    .phases
-                    .lines(&unit, self.settings.geometry.wavelength * 1e10);
-                p
-            });
-            reply.result["pattern"] = json!(pattern);
+        if reply.result["state"].is_object() {
+            reply.result["state"]["integrationDirty"] = json!(
+                self.image.is_some()
+                    && self.settings.calibrated
+                    && self.patterns.raw.is_none()
+                    && !(self.combination_patterns_active() && self.combination.pattern.is_some())
+            );
+        }
+        let live_inputs: Vec<_> = reply.result["state"]["combination"]["configurations"]
+            .as_array().into_iter().flatten()
+            .filter(|cfg| cfg["inActiveGroup"] == true && cfg["liveSource"].is_string())
+            .map(|cfg|json!({"index":cfg["index"],"source":cfg["liveSource"],"trainId":cfg["liveTrainId"]}))
+            .collect();
+        if self.combination.patterns
+            && let Some(combined) = self.combination.pattern.as_ref()
+            && reply.result.get("pattern").is_some()
+        {
+            let mut p = combined.as_ref().clone();
+            let unit = p["unit"].as_str().unwrap_or(&self.patterns.unit).to_owned();
+            p["curves"] = json!(self.patterns.overlay_curves(&unit)?);
+            p["phaseLines"] = self
+                .phases
+                .lines(&unit, self.settings.geometry.wavelength * 1e10);
+            if !live_inputs.is_empty() {
+                p["liveInputs"] = json!(live_inputs);
+            }
+            reply.result["pattern"] = json!(Some(p));
         }
         if self.combination.cakes
             && self.control.cake_requested()
+            && self.combination.cake.is_some()
             && reply.result.get("cake").is_some()
         {
             reply.result["cake"] = self
@@ -1904,6 +2522,9 @@ impl Session {
                 .as_ref()
                 .map(|r| r.metadata.clone())
                 .unwrap_or(Value::Null);
+            if !live_inputs.is_empty() {
+                reply.result["cake"]["liveInputs"] = json!(live_inputs);
+            }
             if let Some(raster) = &self.combination.cake {
                 reply.buffers.push(raster.buffer.clone());
             }
@@ -1935,98 +2556,251 @@ impl Session {
         &self,
         unit_name: &str,
         need_variance: bool,
+        need_proc_mask: bool,
     ) -> Result<(Key, Vec<CombinationDetectorState>), String> {
         let unit = radial_unit(unit_name);
         let mut detectors = vec![];
         let mut states = vec![];
         let empty_variance = Arc::new(Vec::<f64>::new());
-        for configuration in self.combination_configurations() {
+        for idx in self.active_combination_indices() {
             self.control.check()?;
-            let mut owner = Session::new(self.root.clone());
-            owner.restore_checkpoint(configuration);
-            owner.control = self.control.clone();
-            if !owner.settings.solid_angle {
+            let is_active = idx == self.project.selected;
+            let inactive = if is_active {
+                None
+            } else {
+                Some(
+                    &self.project.configurations[idx]
+                        .as_ref()
+                        .expect("owned inactive configuration")
+                        .state,
+                )
+            };
+            let (
+                settings,
+                image_opt,
+                processing,
+                user_mask,
+                mask_mode,
+                effective_mask,
+                processed_values,
+                plugins,
+                image_generation,
+                scientific_generation,
+            ) = if let Some(c) = inactive {
+                (
+                    &c.settings,
+                    &c.image,
+                    &c.processing,
+                    &c.mask,
+                    c.mask_mode,
+                    &c.effective_mask,
+                    &c.processed_values,
+                    &c.plugins,
+                    c.image_generation,
+                    c.scientific_generation,
+                )
+            } else {
+                (
+                    &self.settings,
+                    &self.image,
+                    &self.processing,
+                    &self.mask,
+                    self.mask_mode,
+                    &self.effective_mask,
+                    &self.processed_values,
+                    &self.plugins,
+                    self.image_generation,
+                    self.scientific_generation,
+                )
+            };
+            if !settings.solid_angle {
                 return Err("Combined detector results require solid-angle correction.".into());
             }
-            owner.prepare_processing()?;
-            owner.refresh_masks(&self.control.clone())?;
-            let image = owner
-                .image
+            let image = image_opt
                 .as_ref()
                 .ok_or("Load all detector images first.")?;
+            let proc_mask = if need_proc_mask || processing.fluorescence_enabled() {
+                self.processing_mask_for(processing, settings, image, user_mask)?
+            } else {
+                None
+            };
+            let mut local_proc = None;
+            let sub_values = if let Some(pv) = processed_values {
+                pv.clone()
+            } else if !processing.active() {
+                image.values.clone()
+            } else {
+                let mut proc = processing.clone();
+                let vals = proc.values(
+                    image,
+                    image_generation,
+                    &settings.geometry,
+                    settings.polarization,
+                    proc_mask.as_ref(),
+                    &self.control,
+                )?;
+                local_proc = Some(proc);
+                vals
+            };
+            let eff_proc = local_proc.as_ref().unwrap_or(processing);
             let variance = if need_variance {
-                owner
-                    .processing
+                eff_proc
                     .variance()
                     .or_else(|| image.input_variance())
                     .unwrap_or_else(|| Arc::new(image.values.iter().map(|v| v.max(0.0)).collect()))
             } else {
                 empty_variance.clone()
             };
-            let frozen_mask = owner.integration_mask(image.shape);
-            let sub_values = owner.scientific_values();
+            let has_enabled_plugin = plugins.states.iter().any(|p| p.enabled);
+            let n = image.shape[0] * image.shape[1];
+            let mut refreshed_mask = None;
+            let frozen_mask = if !has_enabled_plugin
+                && settings.use_mask
+                && settings.roi.is_none()
+                && effective_mask.len() == n
+            {
+                effective_mask.clone()
+            } else if has_enabled_plugin
+                && processed_values.is_some()
+                && settings.use_mask
+                && effective_mask.len() == n
+            {
+                let mut m = effective_mask.as_ref().clone();
+                if let Some([r0, r1, c0, c1]) = settings.roi {
+                    for row in 0..image.shape[0] {
+                        for col in 0..image.shape[1] {
+                            if row < r0 || row >= r1 || col < c0 || col >= c1 {
+                                m[row * image.shape[1] + col] = 1;
+                            }
+                        }
+                    }
+                }
+                Arc::new(m)
+            } else {
+                let mut m = if settings.use_mask {
+                    let mut local_plugins = plugins.clone();
+                    let sci_gen = if processed_values.is_some() {
+                        scientific_generation
+                    } else {
+                        scientific_generation + 1
+                    };
+                    let geometry = settings.calibrated.then_some(&settings.geometry);
+                    let mut combined = local_plugins.refresh(
+                        &sub_values,
+                        image.shape,
+                        sci_gen,
+                        geometry,
+                        user_mask,
+                        &self.control,
+                    )?;
+                    if let Some(built) =
+                        self.physical_mask_for_detector(settings, image.shape, Some(image))?
+                    {
+                        for (dst, &src) in combined.iter_mut().zip(built.iter()) {
+                            *dst |= src;
+                        }
+                    }
+                    if combined.len() == n {
+                        let mask_arc = Arc::new(combined.clone());
+                        refreshed_mask = Some((mask_arc, local_plugins));
+                        combined
+                    } else {
+                        let mut blank = vec![0; n];
+                        if let Some(built) =
+                            self.physical_mask_for_detector(settings, image.shape, Some(image))?
+                        {
+                            for (dst, &src) in blank.iter_mut().zip(built.iter()) {
+                                *dst |= src;
+                            }
+                        }
+                        blank
+                    }
+                } else {
+                    let mut blank = vec![0; n];
+                    if let Some(built) =
+                        self.physical_mask_for_detector(settings, image.shape, Some(image))?
+                    {
+                        for (dst, &src) in blank.iter_mut().zip(built.iter()) {
+                            *dst |= src;
+                        }
+                    }
+                    blank
+                };
+                if let Some([r0, r1, c0, c1]) = settings.roi {
+                    for row in 0..image.shape[0] {
+                        for col in 0..image.shape[1] {
+                            if row < r0 || row >= r1 || col < c0 || col >= c1 {
+                                m[row * image.shape[1] + col] = 1;
+                            }
+                        }
+                    }
+                }
+                let _ = mask_mode;
+                Arc::new(m)
+            };
             let shape = image.shape;
-            let checkpoint = owner.checkpoint();
             detectors.push(DetectorKey {
-                geometry: checkpoint.settings.geometry.clone(),
+                geometry: settings.geometry.clone(),
                 shape,
-                supersampling: checkpoint.settings.supersampling,
-                pyfai: checkpoint.settings.pyfai_splitting,
+                supersampling: settings.supersampling,
+                pyfai: settings.pyfai_splitting,
             });
             states.push(CombinationDetectorState {
-                checkpoint,
+                settings: settings.clone(),
+                image: image_opt.clone(),
+                processing: local_proc.unwrap_or_else(|| processing.clone()),
                 sub_values,
                 variance,
                 mask: frozen_mask,
+                proc_mask,
                 shape,
+                refreshed_mask,
             });
         }
         // Reuse cached radial/azimuth coverage when detector geometries, shapes, and unit match,
         // avoiding full-detector calc_tth_all/calc_azimuth_all scans on every frame or config switch.
-        let (radial, union) = if let Some(cached) = self.combination_plans.as_ref().filter(|p| {
-            p.key.unit == unit_name
-                && p.key.detectors.len() == detectors.len()
-                && p.key
-                    .detectors
-                    .iter()
-                    .zip(&detectors)
-                    .all(|(a, b)| a.geometry == b.geometry && a.shape == b.shape)
-        }) {
-            (cached.key.radial, cached.key.union_azimuth)
-        } else {
-            let (mut rmin, mut rmax, mut amin, mut amax) = (
-                f64::INFINITY,
-                f64::NEG_INFINITY,
-                f64::INFINITY,
-                f64::NEG_INFINITY,
-            );
-            for detector in &detectors {
-                self.control.check()?;
-                let g = detector.geometry.native_geometry(detector.shape)?;
-                for r in unit.convert_from_tth(&g.calc_tth_all(), g.poni.wavelength) {
-                    rmin = rmin.min(r);
-                    rmax = rmax.max(r);
+        let (radial, union) =
+            if let Some(cached) = self.combination_plans.find_coverage(unit_name, &detectors) {
+                cached
+            } else {
+                let (mut rmin, mut rmax, mut amin, mut amax) = (
+                    f64::INFINITY,
+                    f64::NEG_INFINITY,
+                    f64::INFINITY,
+                    f64::NEG_INFINITY,
+                );
+                for detector in &detectors {
+                    self.control.check()?;
+                    let g = self.native_geometry_for(&detector.geometry, detector.shape)?;
+                    for r in unit.convert_from_tth(&g.calc_tth_all(), g.poni.wavelength) {
+                        rmin = rmin.min(r);
+                        rmax = rmax.max(r);
+                    }
+                    for a in g.calc_azimuth_all() {
+                        amin = amin.min(a);
+                        amax = amax.max(a);
+                    }
                 }
-                for a in g.calc_azimuth_all() {
-                    amin = amin.min(a);
-                    amax = amax.max(a);
+                let radial = [rmin.max(0.), rmax * (1. + f32::EPSILON as f64)];
+                if !radial.iter().all(|v| v.is_finite()) || radial[0] >= radial[1] {
+                    return Err("Combined detector radial coverage is invalid.".into());
                 }
-            }
-            let radial = [rmin.max(0.), rmax * (1. + f32::EPSILON as f64)];
-            if !radial.iter().all(|v| v.is_finite()) || radial[0] >= radial[1] {
-                return Err("Combined detector radial coverage is invalid.".into());
-            }
-            let union = [
-                amin,
-                (amax + amax.abs() * f32::EPSILON as f64).min(std::f64::consts::PI),
-            ];
-            (radial, union)
-        };
+                let union = [
+                    amin,
+                    (amax + amax.abs() * f32::EPSILON as f64).min(std::f64::consts::PI),
+                ];
+                (radial, union)
+            };
+        let group_auto_bins = states
+            .iter()
+            .map(|s| s.settings.geometry.automatic_bins(s.shape))
+            .max()
+            .unwrap_or_else(|| self.automatic_bins());
         let key = Key {
             detectors,
             unit: unit_name.to_owned(),
             bins: if self.settings.automatic_binning {
-                self.automatic_bins()
+                group_auto_bins
             } else {
                 self.settings.bins
             },
@@ -2049,19 +2823,59 @@ impl Session {
     #[cfg(feature = "dioptrin")]
     fn refresh_combination_products(&mut self) -> Result<(), String> {
         let (key, states) =
-            self.collect_combination_inputs(&self.settings.unit, self.settings.errors)?;
-        let masks_owned: Vec<Vec<u8>> = states.iter().map(|s| s.mask.clone()).collect();
-        let masks: Vec<&[u8]> = masks_owned.iter().map(Vec::as_slice).collect();
+            self.collect_combination_inputs(&self.settings.unit, self.settings.errors, false)?;
+        let active_indices = self.active_combination_indices();
+        for (&idx, state) in active_indices.iter().zip(&states) {
+            if idx == self.project.selected {
+                let pv_changed = self
+                    .processed_values
+                    .as_ref()
+                    .is_none_or(|pv| !Arc::ptr_eq(pv, &state.sub_values));
+                if pv_changed {
+                    self.processing = state.processing.clone();
+                    self.processed_values = Some(state.sub_values.clone());
+                    self.processed_raster = None;
+                    self.scientific_generation += 1;
+                }
+                if let Some((mask_arc, plugins_updated)) = &state.refreshed_mask {
+                    self.effective_mask = mask_arc.clone();
+                    self.plugins = plugins_updated.clone();
+                    self.mask_raster = None;
+                }
+            } else if let Some(slot) = self.project.configurations.get_mut(idx)
+                && let Some(owned) = slot.as_mut()
+            {
+                let pv_changed = owned
+                    .state
+                    .processed_values
+                    .as_ref()
+                    .is_none_or(|pv| !Arc::ptr_eq(pv, &state.sub_values));
+                if pv_changed || state.refreshed_mask.is_some() {
+                    let st = &mut std::rc::Rc::make_mut(owned).state;
+                    if pv_changed {
+                        st.processing = state.processing.clone();
+                        st.processed_values = Some(state.sub_values.clone());
+                        st.processed_raster = None;
+                    }
+                    if let Some((mask_arc, plugins_updated)) = &state.refreshed_mask {
+                        st.effective_mask = mask_arc.clone();
+                        st.plugins = plugins_updated.clone();
+                        st.mask_raster = None;
+                    }
+                }
+            }
+        }
+        let masks_owned: Vec<Arc<Vec<u8>>> = states.iter().map(|s| s.mask.clone()).collect();
+        let masks: Vec<&[u8]> = masks_owned.iter().map(|m| m.as_slice()).collect();
         let detector_meta: Vec<(Option<String>, f64)> = states
             .iter()
             .map(|s| {
                 let image_name = s
-                    .checkpoint
                     .image
                     .as_ref()
                     .and_then(|im| im.path.file_stem())
                     .map(|n| n.to_string_lossy().into_owned());
-                (image_name, s.checkpoint.processing.factor)
+                (image_name, s.processing.factor)
             })
             .collect();
         let detector_meta_key: Vec<(Option<String>, u64)> = detector_meta
@@ -2072,10 +2886,7 @@ impl Session {
             .into_iter()
             .map(|state| (state.sub_values, state.shape, state.variance))
             .collect();
-        if self.combination_plans.as_ref().is_none_or(|p| p.key != key) {
-            self.combination_plans = Some(Plans::build(key, &masks)?);
-        }
-        let plans = self.combination_plans.as_mut().unwrap();
+        let plans = self.combination_plans.get_or_build(key, &masks)?;
         plans.ensure_masks(&masks)?;
         if self.combination.patterns {
             let cached_pattern = self.combination.pattern.is_some()
@@ -2139,6 +2950,7 @@ impl Session {
                         let last = det_slice.iter().rposition(Option::is_some)?;
                         let cx: Vec<f64> = trimmed_x[first..=last].to_vec();
                         let cy: Vec<Option<f64>> = det_slice[first..=last].to_vec();
+                        let config_idx = active_indices.get(idx).copied().unwrap_or(idx);
                         let (img_name, factor) = detector_meta
                             .get(idx)
                             .map(|(n, f)| (n.as_deref(), *f))
@@ -2155,13 +2967,13 @@ impl Session {
                         };
                         let name = match img_name {
                             Some(n) if !n.is_empty() => {
-                                format!("Config {} · {n}{factor_suffix}", idx + 1)
+                                format!("Config {} · {n}{factor_suffix}", config_idx + 1)
                             }
-                            _ => format!("Config {}{factor_suffix}", idx + 1),
+                            _ => format!("Config {}{factor_suffix}", config_idx + 1),
                         };
                         Some(json!({
                             "name": name,
-                            "color": palette[idx % palette.len()],
+                            "color": palette[config_idx % palette.len()],
                             "x": cx,
                             "y": cy,
                         }))
@@ -2585,5 +3397,34 @@ mod tests {
         .unwrap();
         assert!((narrow_res.factors[1] - 0.5).abs() < 1e-9);
         assert_eq!(narrow_res.overlap_bins, 6);
+    }
+
+    #[test]
+    fn removing_configuration_decrements_match_reference_once() {
+        let mut session = Session::new(std::env::temp_dir());
+        for i in 1..=2 {
+            session.invoke(&Request {
+                id: i,
+                action: "configuration".into(),
+                payload: json!({ "operation": "add" }),
+                cached_buffers: vec![],
+            });
+        }
+        session.combination.match_reference = 2;
+        let remove0 = session.invoke(&Request {
+            id: 3,
+            action: "configuration".into(),
+            payload: json!({ "operation": "select", "index": 0 }),
+            cached_buffers: vec![],
+        });
+        assert_eq!(remove0.result["ok"], true);
+        let removed = session.invoke(&Request {
+            id: 4,
+            action: "configuration".into(),
+            payload: json!({ "operation": "remove" }),
+            cached_buffers: vec![],
+        });
+        assert_eq!(removed.result["ok"], true);
+        assert_eq!(session.combination.match_reference, 1);
     }
 }

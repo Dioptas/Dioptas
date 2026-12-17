@@ -169,6 +169,10 @@
           "nullable": true,
           "validate": false
         },
+        "enabled": {
+          "type": "boolean",
+          "optional": true
+        },
         "reset": {
           "type": "boolean",
           "optional": true
@@ -219,6 +223,19 @@
         },
         "auto_match": {
           "type": "boolean",
+          "optional": true
+        },
+        "combine_group": {
+          "type": "number",
+          "nullable": true,
+          "optional": true
+        },
+        "fixed_reference": {
+          "type": "boolean",
+          "optional": true
+        },
+        "combine_group_index": {
+          "type": "number",
           "optional": true
         }
       }
@@ -343,6 +360,157 @@
         }
       }
     },
+    "LiveStreamConnectPayload": {
+      "fields": {
+        "endpoint": {
+          "type": "string"
+        },
+        "protocol": {
+          "type": "string",
+          "optional": true
+        },
+        "socket_type": {
+          "type": "string",
+          "optional": true
+        },
+        "topic": {
+          "type": "string",
+          "optional": true
+        },
+        "pulse_mode": {
+          "type": "string",
+          "optional": true
+        },
+        "max_frames": {
+          "type": "number",
+          "optional": true
+        },
+        "max_memory_mb": {
+          "type": "number",
+          "optional": true
+        },
+        "selected_source": {
+          "type": "string",
+          "optional": true,
+          "nullable": true
+        },
+        "discover_only": {
+          "type": "boolean",
+          "optional": true
+        },
+        "config_sources": {
+          "type": "Record<string, string>",
+          "optional": true,
+          "validate": false
+        }
+      }
+    },
+    "LiveStreamDisconnectPayload": {
+      "fields": {
+        "clear_buffer": {
+          "type": "boolean",
+          "optional": true
+        }
+      }
+    },
+    "LiveStreamControlPayload": {
+      "fields": {
+        "config_sources": {
+          "type": "Record<string, string>",
+          "optional": true,
+          "validate": false
+        },
+        "operation": {
+          "type": "string"
+        },
+        "source": {
+          "type": "string",
+          "optional": true,
+          "nullable": true
+        },
+        "frame": {
+          "type": "number",
+          "optional": true
+        },
+        "direction": {
+          "type": "number",
+          "optional": true
+        },
+        "step": {
+          "type": "number",
+          "optional": true
+        },
+        "frames": {
+          "type": "number",
+          "optional": true
+        },
+        "configuration_index": {
+          "type": "number",
+          "optional": true
+        },
+        "data_path": {
+          "type": "string",
+          "optional": true,
+          "nullable": true
+        },
+        "enabled": {
+          "type": "boolean",
+          "optional": true
+        },
+        "label": {
+          "type": "string",
+          "optional": true,
+          "nullable": true
+        },
+        "run": {
+          "type": "number",
+          "optional": true,
+          "nullable": true
+        },
+        "proposal": {
+          "type": "number",
+          "optional": true,
+          "nullable": true
+        },
+        "used_frames": {
+          "type": "number",
+          "optional": true,
+          "nullable": true
+        },
+        "basis": {
+          "type": "string",
+          "optional": true,
+          "nullable": true
+        },
+        "defer_integration": {
+          "type": "boolean",
+          "optional": true,
+          "validate": false
+        },
+        "requested_products": {
+          "type": "RequestedProducts",
+          "optional": true
+        }
+      }
+    },
+    "LiveStreamPollPayload": {
+      "fields": {
+        "defer_integration": {
+          "type": "boolean",
+          "optional": true,
+          "validate": false
+        },
+        "skip_raw_image": {
+          "type": "boolean",
+          "optional": true,
+          "validate": false
+        },
+        "requested_products": {
+          "type": "RequestedProducts",
+          "optional": true
+        }
+      }
+    },
     "BatchGlassureProfilesPayload": {
       "fields": {
         "start_index": {
@@ -412,6 +580,18 @@
     },
     "batch_glassure_profiles": {
       "record": "BatchGlassureProfilesPayload"
+    },
+    "live_stream_connect": {
+      "record": "LiveStreamConnectPayload"
+    },
+    "live_stream_disconnect": {
+      "record": "LiveStreamDisconnectPayload"
+    },
+    "live_stream_control": {
+      "record": "LiveStreamControlPayload"
+    },
+    "live_stream_poll": {
+      "record": "LiveStreamPollPayload"
     },
     "configuration": {
       "selector": "operation",

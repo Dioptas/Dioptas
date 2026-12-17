@@ -56,6 +56,7 @@ body {
   min-height: 0;
 }
 .app-body > .workspace-stage {
+  position: relative;
   grid-column: 2;
   grid-row: 1;
 }
@@ -434,6 +435,7 @@ h1 {
   min-height: 600px;
 }
 .panel {
+  position: relative;
   border: 1px solid #2e3843;
   border-radius: 9px;
   background: #10151b;
@@ -1387,14 +1389,14 @@ main {
 }
 input,
 select {
-  font-size: var(--text-body);
-  padding: 7px 8px;
-  min-height: 32px;
+  font-size: var(--text-small);
+  padding: 5px 8px;
+  min-height: var(--ui-control-height);
 }
 input[type="checkbox"] {
-  width: 17px;
-  height: 17px;
-  min-height: 17px;
+  width: var(--ui-checkbox-size);
+  height: var(--ui-checkbox-size);
+  min-height: var(--ui-checkbox-size);
 }
 .check-row {
   font-size: var(--text-small);
@@ -1462,7 +1464,7 @@ input[type="checkbox"] {
 }
 .geometry-field input {
   width: 100%;
-  font-size: var(--text-body);
+  font-size: var(--text-small);
 }
 .validation-options {
   display: flex;
@@ -1806,8 +1808,8 @@ input[type="checkbox"] {
   color: #ccd5de;
 }
 .peak-search-options input[type="radio"] {
-  width: 17px;
-  height: 17px;
+  width: var(--ui-checkbox-size);
+  height: var(--ui-checkbox-size);
   margin: 0;
 }
 .search-size {
@@ -2152,9 +2154,9 @@ input[type="checkbox"] {
   gap: 8px;
 }
 .display-settings .display-settings-check input {
-  width: 17px;
-  height: 17px;
-  min-height: 17px;
+  width: var(--ui-checkbox-size);
+  height: var(--ui-checkbox-size);
+  min-height: var(--ui-checkbox-size);
 }
 
 .color-map-backdrop {
@@ -2223,3 +2225,119 @@ input[type="checkbox"] {
 .pattern-container canvas[data-testid="pattern-canvas"] {
   position: relative;
 }
+
+.plot-loading-overlay {
+  position: absolute;
+  inset: 0;
+  z-index: 25;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  pointer-events: none;
+}
+.plot-loading-overlay--empty {
+  padding: 16px;
+  opacity: 0;
+  animation: plot-loading-appear 140ms ease 140ms forwards;
+}
+.plot-loading-overlay--bar {
+  bottom: auto;
+  height: 2px;
+  align-items: flex-start;
+  background: transparent;
+  opacity: 0;
+  animation: plot-loading-appear 140ms ease 140ms forwards;
+}
+.plot-loading-overlay--immediate {
+  opacity: 1;
+  animation: none;
+}
+.plot-loading-bar {
+  position: relative;
+  width: 100%;
+  height: 2px;
+  overflow: hidden;
+  background: transparent;
+}
+.plot-loading-bar-fill {
+  position: absolute;
+  inset: 0 auto 0 0;
+  width: 36%;
+  background: linear-gradient(
+    90deg,
+    transparent 0%,
+    rgba(234, 136, 42, 0.45) 28%,
+    #ea882a 50%,
+    rgba(234, 136, 42, 0.45) 72%,
+    transparent 100%
+  );
+  animation: plot-bar-sweep 1.25s ease-in-out infinite;
+}
+.plot-loading-empty {
+  display: inline-flex;
+  align-items: center;
+  gap: 12px;
+  max-width: min(560px, calc(100% - 32px));
+  color: #e6edf3;
+  font-size: 14px;
+  line-height: 1.35;
+}
+.plot-loading-spinner {
+  width: 22px;
+  height: 22px;
+  border-radius: 50%;
+  border: 2.5px solid rgba(255, 255, 255, 0.14);
+  border-top-color: #ea882a;
+  animation: plot-spinner-rotate 0.8s linear infinite;
+  flex-shrink: 0;
+}
+.plot-loading-text {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+.plot-loading-label {
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+.plot-loading-detail {
+  color: #8fa1b1;
+  font-size: 12px;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+@keyframes plot-spinner-rotate {
+  to {
+    transform: rotate(360deg);
+  }
+}
+@keyframes plot-bar-sweep {
+  0% {
+    transform: translateX(-110%);
+  }
+  100% {
+    transform: translateX(310%);
+  }
+}
+@keyframes plot-loading-appear {
+  to {
+    opacity: 1;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .plot-loading-overlay--empty,
+  .plot-loading-overlay--bar {
+    opacity: 1;
+    animation: none;
+  }
+  .plot-loading-spinner {
+    animation: none;
+    border-color: #ea882a;
+  }
+  .plot-loading-bar-fill {
+    width: 100%;
+    animation: none;
+    background: #ea882a;
+  }
+}
+

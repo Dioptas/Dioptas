@@ -275,6 +275,7 @@ export interface CommandContracts {
       module_width?: number;
       gap_height?: number;
       gap_width?: number;
+      fit_rotation?: boolean;
       fit_z?: boolean;
       regularization?: number;
       n_passes?: number;
@@ -381,6 +382,25 @@ export interface CommandContracts {
     WorkspaceDelta
   >;
   integration_autoprocess_poll: Spec<P.EmptyPayload, WorkspaceDelta>;
+  live_stream_connect: Spec<
+    NativePayloadContracts["live_stream_connect"],
+    WorkspaceDelta
+  >;
+  live_stream_disconnect: Spec<
+    NativePayloadContracts["live_stream_disconnect"],
+    WorkspaceDelta
+  >;
+  live_stream_control: Spec<
+    NativePayloadContracts["live_stream_control"],
+    WorkspaceDelta
+  >;
+  live_stream_poll: Spec<
+    NativePayloadContracts["live_stream_poll"],
+    WorkspaceDelta & {
+      unchanged?: boolean;
+      liveStream?: import("./types").LiveStreamState;
+    }
+  >;
   integration_save_pattern: Spec<P.FigureExportPayload, Saved>;
   integration_save_image: Spec<P.FigureExportPayload, Saved>;
   integration_save_background: Spec<P.FilePayload, Saved>;

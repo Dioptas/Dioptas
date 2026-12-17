@@ -1,0 +1,465 @@
+//! External frame loading and per-configuration integration cache.
+use super::*;
+const EXTERNAL_FRAME_CACHE_MAX: usize = 8;
+const EXTERNAL_FRAME_CACHE_MAX_BYTES: usize = 512 * 1024 * 1024;
+pub(super) struct ExternalFrameCacheEntry {
+    config_id: u64,
+    file_hash: [u8; 32],
+    settings: Settings,
+    mask: Arc<Vec<u8>>,
+    plugins_details: Value,
+    processing_details: Value,
+    processing_factor_bits: u64,
+    processing_planes: [Option<Arc<Vec<f64>>>; 4],
+    image: Image,
+    image_raster: Raster,
+    processed_values: Option<Arc<Vec<f64>>>,
+    processed_raster: Option<Raster>,
+    effective_mask: Arc<Vec<u8>>,
+    mask_raster: Option<Raster>,
+    raw_curve: Option<Arc<crate::pattern::Curve>>,
+    cake: Option<Raster>,
+    cake_values: Option<Arc<Vec<f64>>>,
+    #[cfg(feature = "dioptrin")]
+    sigma: Option<Vec<f64>>,
+    elapsed_ms: Option<f64>,
+}
+impl ExternalFrameCacheEntry {
+    fn approx_bytes(&self) -> usize {
+        self.image.values.len() * std::mem::size_of::<f64>()
+            + self.image_raster.buffer.bytes.len()
+            + self
+                .processed_values
+                .as_ref()
+                .map_or(0, |v| v.len() * std::mem::size_of::<f64>())
+            + self
+                .processed_raster
+                .as_ref()
+                .map_or(0, |r| r.buffer.bytes.len())
+            + self.cake.as_ref().map_or(0, |r| r.buffer.bytes.len())
+            + self
+                .cake_values
+                .as_ref()
+                .map_or(0, |v| v.len() * std::mem::size_of::<f64>())
+    }
+}
+pub(super) fn hash_file_blake3(path: &Path) -> Option<[u8; 32]> {
+    let bytes = std::fs::read(path).ok()?;
+    let mut hasher = blake3::Hasher::new();
+    if bytes.len() >= 1_000_000 {
+        crate::worker_pool::install(|| {
+            hasher.update_rayon(bytes.as_slice());
+        });
+    } else {
+        hasher.update(bytes.as_slice());
+    }
+    Some(*hasher.finalize().as_bytes())
+}
+fn optional_arc_ptr_eq<T>(a: &Option<Arc<T>>, b: &Option<Arc<T>>) -> bool {
+    match (a, b) {
+        (Some(x), Some(y)) => Arc::ptr_eq(x, y),
+        (None, None) => true,
+        _ => false,
+    }
+}
+
+impl Session {
+    #[cfg(feature = "dioptrin")]
+    pub(super) fn retained_array_bytes(&self) -> Value {
+        // Count shared allocations once across the active image, companion
+        // configurations and cached frames. History and series have separate budgets.
+        let mut pixels = std::collections::HashSet::new();
+        let mut buffers = std::collections::HashSet::new();
+        let mut detector = 0;
+        let mut raster = 0;
+        let mut count = |image: Option<&Image>,
+                         processed: Option<&Arc<Vec<f64>>>,
+                         rasters: [Option<&Raster>; 4]| {
+            for v in image
+                .into_iter()
+                .flat_map(|i| [&i.source_values, &i.values])
+                .chain(processed)
+            {
+                if pixels.insert(Arc::as_ptr(v)) {
+                    detector += v.capacity() * size_of::<f64>();
+                }
+            }
+            for r in rasters.into_iter().flatten() {
+                if buffers.insert(Arc::as_ptr(&r.buffer.bytes)) {
+                    raster += r.buffer.bytes.capacity();
+                }
+            }
+        };
+        count(
+            self.image.as_ref(),
+            self.processed_values.as_ref(),
+            [
+                self.image_raster.as_ref(),
+                self.processed_raster.as_ref(),
+                self.mask_raster.as_ref(),
+                self.cake.as_ref(),
+            ],
+        );
+        for cfg in self.project.configurations.iter().flatten() {
+            let c = &cfg.state;
+            count(
+                c.image.as_ref(),
+                c.processed_values.as_ref(),
+                [
+                    c.image_raster.as_ref(),
+                    c.processed_raster.as_ref(),
+                    c.mask_raster.as_ref(),
+                    c.cake.as_ref(),
+                ],
+            );
+        }
+        for e in &self.external_frame_cache {
+            count(
+                Some(&e.image),
+                e.processed_values.as_ref(),
+                [
+                    Some(&e.image_raster),
+                    e.processed_raster.as_ref(),
+                    e.mask_raster.as_ref(),
+                    e.cake.as_ref(),
+                ],
+            );
+        }
+        count(
+            None,
+            None,
+            [self.combination.cake.as_ref(), None, None, None],
+        );
+        json!({"detector":detector,"raster":raster,"planArrays":self.engine.plan_array_bytes()+self.combination_plans.plan_array_bytes()})
+    }
+
+    pub(super) fn store_external_frame_cache(&mut self, fh: [u8; 32]) {
+        if let (Some(img), Some(img_raster)) = (self.image.clone(), self.image_raster.clone()) {
+            let new_entry = ExternalFrameCacheEntry {
+                config_id: self.project.active_id,
+                file_hash: fh,
+                settings: self.settings.clone(),
+                mask: self.mask.clone(),
+                plugins_details: self.plugins.details(),
+                processing_details: self.processing.details(),
+                processing_factor_bits: self.processing.factor.to_bits(),
+                processing_planes: self.processing.cache_planes(),
+                image: img,
+                image_raster: img_raster,
+                processed_values: self.processed_values.clone(),
+                processed_raster: self.processed_raster.clone(),
+                effective_mask: self.effective_mask.clone(),
+                mask_raster: self.mask_raster.clone(),
+                raw_curve: self.patterns.raw.clone(),
+                cake: self.cake.clone(),
+                cake_values: self.cake_values.clone(),
+                #[cfg(feature = "dioptrin")]
+                sigma: self.sigma.clone(),
+                elapsed_ms: self.elapsed_ms,
+            };
+            self.external_frame_cache.push_back(new_entry);
+            while self.external_frame_cache.len() > EXTERNAL_FRAME_CACHE_MAX
+                || (self.external_frame_cache.len() > 2
+                    && self
+                        .external_frame_cache
+                        .iter()
+                        .map(ExternalFrameCacheEntry::approx_bytes)
+                        .sum::<usize>()
+                        > EXTERNAL_FRAME_CACHE_MAX_BYTES)
+            {
+                self.external_frame_cache.pop_front();
+            }
+        }
+    }
+    pub(super) fn open_external_frame(
+        &mut self,
+        args: &Value,
+        defer: bool,
+    ) -> Result<Reply, String> {
+        check_keys(
+            args,
+            &[
+                "data_path",
+                "display_path",
+                "frame",
+                "frames",
+                "sources",
+                "selected_source",
+                "file_info",
+                "auto_dark",
+                "run_frame",
+                "dark_reference",
+                "defer_integration",
+                "configuration_index",
+                "silent",
+            ],
+        )?;
+        let data_path = args["data_path"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .ok_or("open_external_frame requires data_path.")?;
+        let display_path = args["display_path"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .unwrap_or(data_path);
+        let frame = args["frame"].as_u64().unwrap_or(0) as usize;
+        let frames = args["frames"].as_u64().unwrap_or(1).max(1) as usize;
+        let selected_source = args["selected_source"].as_str().unwrap_or("");
+        let auto_dark = args
+            .get("auto_dark")
+            .map(|v| boolean(v, "Auto dark"))
+            .transpose()?
+            .unwrap_or(false);
+        let silent = args
+            .get("silent")
+            .map(|v| boolean(v, "Silent"))
+            .transpose()?
+            .unwrap_or(false);
+        let target_config = args
+            .get("configuration_index")
+            .map(|v| {
+                integer(
+                    v,
+                    "Configuration",
+                    0,
+                    self.project.configurations.len().saturating_sub(1),
+                )
+            })
+            .transpose()?;
+        if let Some(label) = args.get("dark_reference") {
+            let label = label
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .ok_or("Missing dark reference label.")?;
+            let image = self
+                .image
+                .as_ref()
+                .ok_or("Select an Auto dark run first.")?;
+            if selected_source.is_empty()
+                || target_config != Some(self.project.selected)
+                || !image.manages_dark()
+                || image.options["external"] != true
+                || image.options["dataset"] != selected_source
+                || image.path != Path::new(display_path)
+                || image.frame != frame
+            {
+                return Err("The displayed run frame changed. Select the frame again.".into());
+            }
+            let dark = Image::open(Path::new(data_path), &json!({}))?;
+            if dark.source_shape != image.source_shape {
+                return Err("Auto dark dimensions differ from the detector.".into());
+            }
+            self.processing.restore_background(
+                label.into(),
+                dark.source_shape,
+                Arc::unwrap_or_clone(dark.source_values),
+                true,
+            );
+            let meta = &image.options["run_frame"];
+            self.processing.run_dark = Some(crate::processing::RunDark {
+                source: selected_source.to_owned(),
+                proposal: meta["proposal"].as_u64(),
+                run: meta["run"].as_u64(),
+                frames: meta["darkFrames"].as_u64(),
+                basis: meta["darkBasis"].as_str().map(str::to_owned),
+                pulse_mode: meta["pulseMode"].as_str().map(str::to_owned),
+            });
+            self.processing.scale = 1.;
+            self.processing.offset = 0.;
+            // Use this refreshed reference on raw Live frames, even if an
+            // older Live dark was previously selected for this detector.
+            if self
+                .live_stream
+                .config_dark_for(self.project.selected)
+                .is_some()
+            {
+                self.live_stream
+                    .set_config_dark_enabled(self.project.selected, false)?;
+            }
+            self.revision += 1;
+            return Ok(self.snapshot(false));
+        }
+        let sources: Vec<crate::hdf5_sources::Source> = args
+            .get("sources")
+            .cloned()
+            .map(serde_json::from_value)
+            .transpose()
+            .map_err(|e| format!("Invalid external sources: {e}"))?
+            .unwrap_or_default();
+        let options = json!({
+            "dataset": selected_source, "external": true,
+            "detector_dark": auto_dark, "run_frame": args["run_frame"],
+        });
+        let original_selected = self.project.selected;
+        let switched = target_config.is_some_and(|idx| idx != original_selected);
+        if let Some(idx) = target_config
+            && idx != original_selected
+        {
+            self.select_configuration(idx)?;
+        }
+        let load_res = (|| -> Result<(), String> {
+            self.control.check()?;
+            let can_lookup_cache = !self.settings.auto_save && !self.settings.geometry.auto_assign;
+            let file_hash = if can_lookup_cache {
+                hash_file_blake3(Path::new(data_path))
+            } else {
+                None
+            };
+            if let Some(fh) = file_hash {
+                let plugins_details = self.plugins.details();
+                let processing_details = self.processing.details();
+                let processing_factor_bits = self.processing.factor.to_bits();
+                let processing_planes = self.processing.cache_planes();
+                let need_cake = self.control.cake_requested();
+                if let Some(pos) = self.external_frame_cache.iter().position(|e| {
+                    e.config_id == self.project.active_id
+                        && e.file_hash == fh
+                        && e.image.options == options
+                        && e.settings == self.settings
+                        && Arc::ptr_eq(&e.mask, &self.mask)
+                        && e.plugins_details == plugins_details
+                        && e.processing_details == processing_details
+                        && e.processing_factor_bits == processing_factor_bits
+                        && e.processing_planes
+                            .iter()
+                            .zip(processing_planes.iter())
+                            .all(|(a, b)| optional_arc_ptr_eq(a, b))
+                        && (!need_cake || !self.settings.calibrated || e.cake.is_some())
+                        && self
+                            .image
+                            .as_ref()
+                            .is_some_and(|old| old.source_shape == e.image.source_shape)
+                }) {
+                    let entry = self.external_frame_cache.remove(pos).unwrap();
+                    self.last_external_file_hash = None;
+                    let mut image = entry.image.clone();
+                    image.path = PathBuf::from(display_path);
+                    image.frame = frame.min(frames - 1);
+                    image.frames = frames;
+                    image.sources = sources;
+                    image.automatic_source = false;
+                    image.source_discovery_error = None;
+                    image.options = options;
+                    if let Some(info) = args["file_info"].as_str() {
+                        image.file_info = Arc::new(info.to_owned());
+                    }
+                    if self.live_stream.owns_config(self.project.selected) {
+                        self.live_stream.hold_config(self.project.selected, false);
+                    }
+                    if !self.files.auto_process {
+                        self.files.image_directory = image
+                            .path
+                            .parent()
+                            .unwrap_or(Path::new("."))
+                            .to_string_lossy()
+                            .into_owned();
+                    }
+                    self.integration_history = Default::default();
+                    #[cfg(feature = "dioptrin")]
+                    {
+                        self.prepared = None;
+                    }
+                    self.image_generation += 1;
+                    self.scientific_generation += 1;
+                    self.retain_inspection(image.shape);
+                    self.calibration.picks.clear();
+                    self.calibration.rms = None;
+                    self.calibration_history = History::default();
+                    self.image_raster = Some(entry.image_raster.clone());
+                    self.processed_values = entry.processed_values.clone();
+                    self.processed_raster = entry.processed_raster.clone();
+                    self.effective_mask = entry.effective_mask.clone();
+                    self.mask_raster = entry.mask_raster.clone();
+                    self.cake = entry.cake.clone();
+                    self.cake_values = entry.cake_values.clone();
+                    #[cfg(feature = "dioptrin")]
+                    {
+                        self.sigma = entry.sigma.clone();
+                    }
+                    self.elapsed_ms = entry.elapsed_ms;
+                    let pattern_name = if image.frames > 1 {
+                        format!(
+                            "{}_{:05}",
+                            image.path.file_stem().unwrap_or_default().to_string_lossy(),
+                            image.frame
+                        )
+                    } else {
+                        image
+                            .path
+                            .file_stem()
+                            .unwrap_or_default()
+                            .to_string_lossy()
+                            .into_owned()
+                    };
+                    self.image = Some(image);
+                    if let Some(raw_curve) = entry.raw_curve.as_ref() {
+                        self.patterns.ingest(
+                            raw_curve.as_ref().clone(),
+                            &self.settings.unit,
+                            &pattern_name,
+                            None,
+                            false,
+                        );
+                        self.extend_phase_reflections_for_range();
+                        self.rebuild_pattern()?;
+                    } else {
+                        self.patterns.raw = None;
+                        self.patterns.extracted = None;
+                        self.pattern = None;
+                    }
+                    self.external_frame_cache.push_back(entry);
+                    return Ok(());
+                }
+            }
+            let mut candidate = Image::prepare(Path::new(data_path), &json!({}))?;
+            candidate.read(0)?;
+            let coordinates_changed = self
+                .image
+                .as_ref()
+                .is_some_and(|old| old.source_shape != candidate.source_shape);
+            if coordinates_changed {
+                self.reset_image_coordinates(candidate.source_shape);
+            }
+            self.assign_image_detector(&candidate)?;
+            candidate.orient(&self.settings.transformations, &self.control)?;
+            self.settings.geometry.sync_shape(candidate.shape)?;
+            candidate.path = PathBuf::from(display_path);
+            candidate.frame = frame.min(frames - 1);
+            candidate.frames = frames;
+            candidate.sources = sources;
+            candidate.automatic_source = false;
+            candidate.source_discovery_error = None;
+            candidate.options = options;
+            if let Some(info) = args["file_info"].as_str() {
+                candidate.file_info = Arc::new(info.to_owned());
+            }
+            self.publish_image(candidate)?;
+            self.calculate(defer)?;
+            if let Some(fh) = file_hash {
+                if !defer {
+                    self.store_external_frame_cache(fh);
+                    self.last_external_file_hash = None;
+                } else {
+                    self.last_external_file_hash = Some((self.image_generation, fh));
+                }
+            } else {
+                self.last_external_file_hash = None;
+            }
+            Ok(())
+        })();
+        if switched {
+            let restore = self.select_configuration(original_selected);
+            if load_res.is_ok() {
+                restore?;
+            }
+        }
+        load_res?;
+        self.revision += 1;
+        if silent {
+            self.combination.last_match = None;
+            self.combination.last_match_error = None;
+            return Ok(Reply::metadata(json!({ "ok": true, "silent": true })));
+        }
+        Ok(self.snapshot(true))
+    }
+}

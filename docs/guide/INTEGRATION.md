@@ -85,3 +85,167 @@ responsive checks cover both layouts and text
 sizes, actual scale/offset edits, and horizontal overflow in Chromium and WebKit. `node scripts/overlay_responsive_sweep.mjs` additionally sweeps 76 splitter widths per
 text size and browser, checking spacing visibility, row transitions, overflow and
 actual pointer hit targets above the table.
+
+## Live detector streams
+
+Enable **Show live stream control** in Settings, then open **Stream…** in
+Integration → Image. Choose a Karabo Bridge or Metro endpoint and press
+**Connect**. On a new connection, leave the dialog open while the first
+images arrive. Check the suggested sources and pixel dimensions, then press
+**Use sources**. Only assigned configurations switch to Live. Select
+**Keep current image** for any other configuration. If you close the dialog
+early, **Choose sources** resumes setup while the receiver keeps buffering.
+**Cancel connection** stops discovery. A source must have a buffered image
+before Dioptas can check its dimensions. If a camera has already dropped out of
+the buffer, wait for the next shot or increase the buffer size.
+
+A selected camera
+stays selected across missing frames. **Waiting for source** means the last
+displayed image may be older than the current buffer position.
+
+The ring buffer keeps the train IDs reported by each detector. Browsing and
+live polling prefer an exact match. For a source or Metro view whose name
+contains “Varex” (case insensitive), Dioptas also accepts the nearest available
+ID within two trains in either direction. For
+example, a reference at 100 can match Varex 98 through 102. For a combined
+pattern, cake or automatic factor match, all non-Varex IDs must agree and the
+largest and smallest IDs in the group must differ by at most two. Separate
+messages without IDs cannot be synchronized. A deliberately unassigned
+configuration can still provide a static reference.
+
+Check the configuration source mapping for the detector IDs and relative
+arrival times. The time difference in milliseconds measures receipt at
+Dioptas relative to the selected buffer train. Network latency contributes
+to this difference. The displayed train ID and file information retain each
+camera's reported ID. If closely spaced events make the offset ambiguous,
+check the IDs before interpreting a combined pattern.
+
+### Combining and matching
+
+**Combine patterns** displays the merged curve. Use the arrow beside
+**Match now** to choose a method and reference detector. **Match now**
+updates the scale factors once. **Auto match** repeats the calculation as
+new data arrive. You can inspect the individual scaled curves before
+enabling **Combine patterns**. The orange **On** indicator marks enabled
+controls. Amber **Waiting** means the setting is enabled but unavailable
+for the current detector or shot. **Warning** means Auto match failed and
+the previous scale factors remain in use.
+
+You can combine two saved runs while the receiver buffers incoming shots.
+Check that you have selected the intended run and frame for each detector.
+If one mapped detector shows a run and the other shows Live, switch both to
+Runs or both to Live before combining or matching.
+
+To work with a file alongside a live detector, leave the file configuration
+unassigned in **Stream…**. Its Image panel shows which detector is streaming
+in the background. Set **Group** to **Off** to keep it standalone. If both
+configurations share a group, Dioptas suspends combination and matching until
+you choose **Allow fixed reference**. This lets each new live shot use the
+same file frame. Check the file and scale factors first, since enabled controls
+resume immediately. Changing the file, stream assignment or group clears this
+choice. A project does not store this permission.
+
+### Reopening a project
+
+Saving a `.dio` while connected or browsing buffered shots stores the
+displayed images, combination and matching settings, and a stream preset.
+The preset includes endpoints, protocol, socket type, subscription topic,
+pulse reduction, buffer limits, detector assignments and linked playback.
+Live darks and buffered shots stay in the current session.
+
+Opening the project restores the images offline. In **Integration → Image**,
+review the endpoint under **Saved stream**. Choose **Reconnect** to follow
+new shots or **Buffer only** to keep viewing your images while shots arrive.
+With **Buffer only**, choose **Live** for each detector when ready. Both
+options check the saved source names and calibration dimensions. If a
+detector was renamed or is unavailable, click **Choose sources** to remap
+it while the receiver continues buffering. Opening the picker leaves the
+saved assignments intact until you confirm a replacement. Changing pulse
+reduction clears incompatible frames and live darks while preserving paused
+and background playback.
+
+**Stream…** shows the saved assignments and connection settings. Changing
+the settings starts source selection again on connection. **Remove preset**
+excludes the connection settings from the next save. A live image path can
+still include an endpoint and train ID. Recent endpoints are stored locally
+in the browser.
+
+### Live darks
+
+Capture a dark with the beam blocked. Dioptas uses up to 50 matching frames
+ending at the current buffer position, ignoring other cameras and mismatched
+shapes. It averages finite values per pixel. In Sum mode it first divides
+each frame by its pulse count, then scales the dark to the incoming pulse
+count during subtraction. A nearby Varex match does not duplicate a sample
+in the dark. Live darks apply only to compatible live images.
+
+## EuXFEL caching and web previews
+
+The worker checks the personal disk cache before the shared proposal cache
+for eligible data, including shot frames, metadata, darks and averages. When
+available, the automatic shared location is `usr/Shared/dioptas-cache` under
+the proposal. **Clear** releases personal worker cache entries. Other team
+members' shared data remains available and can supply the next request.
+Set `DIOPTAS_EUXFEL_SHARED_CACHE=0` before starting the worker to disable
+automatic shared caching.
+
+On slower connections the zoom badge shows **Preview** while the browser
+displays a 2×2 block-mean image. Wait for the badge to return to the zoom
+percentage before inspecting fine detail. A failed navigation leaves the
+current image's refinement running.
+
+The native `integration_diagnostics` reply includes
+`integrationDiagnostics.retainedArrayBytes`. The detector and raster counts
+deduplicate shared arrays across configurations and cached frames. The plan
+count covers exposed masks, normalization arrays and lookup tables. These
+figures exclude private Dioptrin allocations, GPU storage and history.
+The live buffer has its own memory counter.
+
+## EuXFEL runs and live shots
+
+With a stream connected, **Runs** and **Pause** leave the receiver running.
+You can inspect a saved run or a frozen live frame while new shots enter the
+buffer. The number beside **Live** counts newer buffered frames for the
+selected detector. **Live** shows the newest available frame immediately,
+even if it arrived several seconds ago. Until the first shot arrives, the
+saved image stays visible. Choose **Cancel** to keep viewing the run.
+In Runs, compare **Saved train** with **Latest train** to see which exposure
+is displayed and which arrived most recently.
+Each configuration can stay on a saved run while another follows live shots.
+
+Mapped live detectors start with **Link detector playback** enabled. **Pause**
+freezes them together. The arrows step through complete shots and pause playback.
+Switching detectors keeps the same shot. **Play** returns to the newest matched
+shot and follows incoming shots. **Latest** also resumes a connected stream.
+A Varex train ID can differ by up to two from its companion. Each detector
+shows its own train ID and the time since Dioptas received the image.
+
+If a detector is late, the last matched shot stays visible while Dioptas waits.
+Use the chain icon beside Play or Pause to browse each detector independently,
+including unmatched frames. Linking again while paused aligns the other live
+detectors to the selected shot. A saved run stays visible until you choose Live.
+
+**Runs** reopens the configuration's remembered run and frame, or opens the
+browser if there is no remembered run. Run and live dark subtraction have
+separate settings. Live settings show the endpoints and buffer usage.
+
+For Varex, Live requests the dark from the selected run in that configuration.
+On a first connection without a proposal, **Dark off** means the live image
+has no dark correction. Press **Dark** to open the buffer capture controls,
+or open a run in **Runs** to enable **Use rXXXX dark** and **Use latest run**.
+If a run dark fails to load, hover over the warning for details and use **Retry**
+when ready. Playback remains available. Check the displayed
+run number before interpreting the corrected data. Switching to another run
+leaves an explicitly disabled dark off and preserves a captured buffer dark.
+
+**Capture from buffer** averages the displayed exposure and earlier buffered
+frames from the same detector, then enables that correction for Live. Use this
+only with beam-off frames. Capturing a diffraction shot subtracts its signal
+from subsequent images. The Image panel's **Capture dark** uses up to ten
+frames. The EuXFEL bar uses the remembered frame count or five by default.
+
+Retention depends on the frame and memory limits. If the displayed exposure
+falls outside the buffer, the image stays on screen but cannot be revisited
+after leaving it. **Stop** ends reception and keeps the buffer. **Clear**
+discards buffered frames while keeping the displayed train ID and receipt age.
+Dioptas cannot recover shots missed while offline.

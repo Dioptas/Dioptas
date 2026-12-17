@@ -8,6 +8,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 import { chromium, webkit } from "playwright";
+import { expect } from "playwright/test";
 import { withWebkit } from "./ui_browsers.mjs";
 import { nativeClient, root } from "./native_backend_client.mjs";
 import { runExample } from "./test_fixtures.mjs";
@@ -87,9 +88,6 @@ try {
       let savedProfiles = 0;
       let inFlight = 0;
       let lastActivity = performance.now();
-      await context.exposeBinding("__detectorIdleFor", () =>
-        inFlight === 0 ? performance.now() - lastActivity : 0,
-      );
       await context.exposeBinding("__nativeInvoke", async (_, a, p = {}) => {
         const tracked = !["progress", "pixel"].includes(a);
         if (tracked) {
@@ -122,11 +120,15 @@ try {
       const ready = async () => {
         // Wait for a continuous quiet period so effect- or timer-scheduled
         // follow-up commands (such as 25 ms correction-preview polls) settle.
-        await page.waitForFunction(
-          async () =>
-            !document.querySelector(".spin") &&
-            (await window.__detectorIdleFor()) >= 90,
-        );
+        await expect
+          .poll(
+            async () =>
+              (await page.locator(".spin").count()) === 0 &&
+              inFlight === 0 &&
+              performance.now() - lastActivity >= 90,
+            { timeout: 20000, intervals: [25, 50] },
+          )
+          .toBe(true);
         await page.evaluate(
           () =>
             new Promise((resolve) =>
@@ -165,12 +167,12 @@ try {
       );
       assert.equal((await native.invoke("state")).state.integration.frame, 2);
       // Source metadata and pixels are published together (B clamps A's frame 3 to B2).
-      await child.mouse.move(400, 300);
-      await child.waitForTimeout(250);
-      assert.match(
-        await child.getByTestId("detector-readout").innerText(),
-        /31/,
-      );
+      await child.getByTestId("detector-canvas").hover();
+      await expect(
+        child
+          .getByTestId("detector-readout")
+          .locator('[data-field="I"] .plot-coordinate-value'),
+      ).toHaveText("31");
       const science = async () => {
         const reply = await native.invoke("state");
         return {
@@ -349,12 +351,10 @@ try {
         await child.locator(".detached-detector-heading").innerText(),
         /Mean-normalized.*dimensionless/,
       );
-      await child.mouse.move(400, 300);
-      await child.waitForTimeout(250);
-      assert.match(
-        await child.getByTestId("detector-readout").innerText(),
-        /Factor/,
-      );
+      await child.getByTestId("detector-canvas").hover();
+      await expect(
+        child.getByTestId("detector-readout").locator('[data-field="Factor"]'),
+      ).toBeVisible();
       assert.equal(previewRequests, 1, "Detached preview was calculated twice");
       const readsDuringPreview = profileRequests;
       assert.equal(

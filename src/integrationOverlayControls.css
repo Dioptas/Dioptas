@@ -1,12 +1,12 @@
 .integration-fieldset.integration-tab-overlay {
   container: overlay-panel / inline-size;
   display: flex;
-  padding: 6px;
+  padding: 8px 10px;
   overflow: hidden;
 }
 .qt-overlay-controls {
   display: grid;
-  grid-template-columns: 29px minmax(0, 1fr) 110px;
+  grid-template-columns: 28px minmax(0, 1fr) 114px;
   gap: 6px;
   width: 100%;
   min-width: 0;
@@ -30,8 +30,8 @@
   display: grid;
   place-items: center;
   width: 28px;
-  min-height: 25px;
-  height: 25px;
+  min-height: 26px;
+  height: 26px;
   padding: 3px;
 }
 .qt-overlay-actions {
@@ -48,7 +48,7 @@
 .qt-overlay-action-pair {
   display: flex;
   flex-direction: column;
-  gap: 4px;
+  gap: 3px;
   flex-shrink: 0;
 }
 .qt-overlay-clear-group {
@@ -101,18 +101,24 @@
   grid-template-rows: auto auto minmax(0, 1fr);
   grid-template-columns: minmax(0, 1fr);
 }
-.qt-overlay-table thead,
-.qt-overlay-original-group {
+.qt-overlay-table thead {
   min-width: 0;
   background: var(--ui-raised);
   display: block;
   overflow: hidden;
   box-sizing: border-box;
 }
+.qt-overlay-original-group {
+  min-width: 0;
+  background: transparent;
+  display: block;
+  overflow: hidden;
+  box-sizing: border-box;
+}
 .qt-overlay-table tr {
   display: grid;
-  grid-template-columns: 23px 25px minmax(72px, 1fr) 75px 75px;
-  min-width: 270px;
+  grid-template-columns: 26px 28px minmax(72px, 1fr) 75px 75px;
+  min-width: 276px;
 }
 .qt-overlay-table th {
   display: flex;
@@ -124,10 +130,10 @@
   height: 29px;
 }
 .qt-overlay-table th:nth-child(1) {
-  width: 23px;
+  width: 26px;
 }
 .qt-overlay-table th:nth-child(2) {
-  width: 25px;
+  width: 28px;
 }
 .qt-overlay-table th:nth-child(4),
 .qt-overlay-table th:nth-child(5) {
@@ -141,9 +147,9 @@
   border-bottom: 1px solid #ffffff0b;
 }
 .qt-overlay-controls .qt-overlay-show-all {
-  min-height: 25px;
+  min-height: 24px;
   padding: 0;
-  width: 22px;
+  width: 24px;
   background: none;
 }
 .qt-overlay-controls input[type="number"] {
@@ -210,8 +216,8 @@
 }
 .integration-controls .qt-overlay-parameters button {
   font-size: inherit;
-  height: 25px;
-  min-height: 25px;
+  height: var(--table-control-height);
+  min-height: var(--table-control-height);
   padding: 3px 4px;
 }
 .qt-overlay-waterfall-actions {
@@ -265,7 +271,7 @@
 /* Match Phase: keep the table wide and wrap compact controls above it. */
 @container overlay-panel (max-width: 600px) {
   .qt-overlay-controls {
-    grid-template-columns: 29px minmax(0, 1fr);
+    grid-template-columns: 28px minmax(0, 1fr);
     grid-template-rows: max-content minmax(0, 1fr);
   }
   .qt-overlay-actions {
@@ -397,6 +403,7 @@
 
 .qt-overlay-original-row {
   min-height: var(--table-row-height);
+  background: var(--ui-raised);
 }
 .qt-overlay-original-row td {
   border-bottom-color: #62676d;

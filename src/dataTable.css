@@ -7,7 +7,7 @@
   --table-selection: #ff95002e;
   --table-row-height: 26px;
   --table-header-height: 29px;
-  --table-control-height: 23px;
+  --table-control-height: 24px;
   --table-cell-padding: 1px 2px;
   --table-header-padding: 1px;
   --table-control-background: var(--ui-input);
@@ -109,9 +109,9 @@
 }
 .app .data-table input[type="checkbox"],
 .app .data-table-grid input[type="checkbox"] {
-  width: 17px;
-  height: 17px;
-  min-height: 17px;
+  width: var(--ui-checkbox-size);
+  height: var(--ui-checkbox-size);
+  min-height: var(--ui-checkbox-size);
   margin: 0;
   vertical-align: middle;
 }

@@ -57,9 +57,18 @@ export function useCorrectionPreviewReadout(
               kind: "pixel",
             },
             {
-              label: map.units === "mm" ? "Integral (mm)" : "Factor",
+              label:
+                map.units === "mm"
+                  ? "Integral (mm)"
+                  : map.units === "fraction"
+                    ? "Fraction"
+                    : "Factor",
               value: intensityValue(point.value),
-              title: `${map.label} (${map.units}); image is divided by this map`,
+              title: `${map.label} (${map.units}); ${
+                map.convention === "subtrahend"
+                  ? "flux-normalized template subtracted from image"
+                  : "image is divided by this map"
+              }`,
               kind: "intensity",
             },
           ];
@@ -85,7 +94,7 @@ export function useCorrectionPreviewReadout(
               value: point.value,
               fields,
               text: `${map.label}: ${intensityValue(point.value)} ${map.units}`,
-              hint: `${map.label} · ${map.units} · divisor · Back restores the image view`,
+              hint: `${map.label} · ${map.units} · ${map.convention} · Back restores the image view`,
             });
           }
           if (latest.current !== point) scheduleReading();
@@ -93,7 +102,14 @@ export function useCorrectionPreviewReadout(
         Math.max(0, 100 - (performance.now() - last.current)),
       );
     },
-    [map.label, map.units, map.raster.fullHeight, wavelength, report],
+    [
+      map.label,
+      map.units,
+      map.convention,
+      map.raster.fullHeight,
+      wavelength,
+      report,
+    ],
   );
   return useCallback(
     (point: Point | null) => {

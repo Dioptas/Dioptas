@@ -15,7 +15,7 @@ Choose the DMG that matches your Mac: **Apple Silicon (arm64)** or **Intel (x64)
 
 On 64-bit x86 Windows, run the `-setup.exe` installer and start **Dioptas** from the Start menu. The installer includes the WebView2 runtime installer and the Visual C++ runtime libraries.
 
-The `0.14.0` Windows installer is currently **unsigned** and may show publisher or SmartScreen warnings (Authenticode signing through SignPath Foundation is planned for the next release).
+The `0.15.0` Windows installer is currently **unsigned** and may show publisher or SmartScreen warnings (Authenticode signing through SignPath Foundation is planned for an upcoming release).
 
 ## Linux
 

@@ -64,13 +64,31 @@ impl Plane {
 struct Cached {
     generation: u64,
     factor: f64,
+    polarization_bits: u64,
+    mask: Option<Arc<Vec<u8>>>,
     geometry: Option<Geometry>,
     values: Arc<Vec<f64>>,
     variance: Arc<Vec<f64>>,
 }
+/// Copied run references store one pulse. File backgrounds retain the
+/// ordinary user-controlled scale and have no detector binding.
+#[derive(Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct RunDark {
+    pub source: String,
+    pub proposal: Option<u64>,
+    pub run: Option<u64>,
+    pub frames: Option<u64>,
+    pub basis: Option<String>,
+    pub pulse_mode: Option<String>,
+}
+
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
+#[serde(from = "ProcessingWire")]
 pub(crate) struct Processing {
     background: Option<Plane>,
+    background_enabled: bool,
+    pub run_dark: Option<RunDark>,
     pub scale: f64,
     pub offset: f64,
     pub factor: f64,
@@ -89,6 +107,56 @@ pub(crate) struct Processing {
     #[cfg(feature = "dioptrin")]
     #[serde(skip)]
     detector_maps: crate::detector_absorption::Maps,
+    #[cfg(feature = "dioptrin")]
+    #[serde(skip)]
+    fluorescence_maps: crate::fluorescence::Maps,
+}
+
+#[derive(serde::Deserialize)]
+struct ProcessingWire {
+    background: Option<Plane>,
+    #[serde(default)]
+    background_enabled: Option<bool>,
+    run_dark: Option<RunDark>,
+    scale: f64,
+    offset: f64,
+    factor: f64,
+    flat: Option<Plane>,
+    flat_enabled: bool,
+    transfer_original: Option<Plane>,
+    transfer_response: Option<Plane>,
+    transfer_enabled: bool,
+    background_poisson: bool,
+    #[serde(deserialize_with = "deserialize_corrections")]
+    corrections: Value,
+}
+
+impl From<ProcessingWire> for Processing {
+    fn from(raw: ProcessingWire) -> Self {
+        let background_enabled =
+            raw.background_enabled.unwrap_or(raw.background.is_some()) && raw.background.is_some();
+        Self {
+            background: raw.background,
+            run_dark: raw.run_dark,
+            background_enabled,
+            scale: raw.scale,
+            offset: raw.offset,
+            factor: raw.factor,
+            flat: raw.flat,
+            flat_enabled: raw.flat_enabled,
+            transfer_original: raw.transfer_original,
+            transfer_response: raw.transfer_response,
+            transfer_enabled: raw.transfer_enabled,
+            background_poisson: raw.background_poisson,
+            corrections: raw.corrections,
+            cache: None,
+            maps: crate::correction_maps::Maps::default(),
+            #[cfg(feature = "dioptrin")]
+            detector_maps: crate::detector_absorption::Maps::default(),
+            #[cfg(feature = "dioptrin")]
+            fluorescence_maps: crate::fluorescence::Maps::default(),
+        }
+    }
 }
 
 // Development handoffs restore Processing directly instead of going through
@@ -166,6 +234,8 @@ impl PartialEq for Processing {
         self.scale == other.scale
             && self.offset == other.offset
             && self.factor == other.factor
+            && self.run_dark == other.run_dark
+            && self.background_enabled == other.background_enabled
             && self.flat_enabled == other.flat_enabled
             && self.transfer_enabled == other.transfer_enabled
             && self.background_poisson == other.background_poisson
@@ -180,6 +250,8 @@ impl Default for Processing {
     fn default() -> Self {
         Self {
             background: None,
+            run_dark: None,
+            background_enabled: false,
             scale: 1.0,
             offset: 0.0,
             factor: 1.0,
@@ -194,10 +266,16 @@ impl Default for Processing {
             maps: crate::correction_maps::Maps::default(),
             #[cfg(feature = "dioptrin")]
             detector_maps: crate::detector_absorption::Maps::default(),
+            #[cfg(feature = "dioptrin")]
+            fluorescence_maps: crate::fluorescence::Maps::default(),
         }
     }
 }
 impl Processing {
+    pub fn fluorescence_enabled(&self) -> bool {
+        self.corrections["fluorescence"]["enabled"] == true
+    }
+
     /// Qt Plot shows get_data(): the divisor, including response/original for
     /// transfer. Extract the actual native operation, never process an image of
     /// ones (which would mix backgrounds, gains and other corrections).
@@ -207,6 +285,7 @@ impl Processing {
         kind: &str,
         image: &Image,
         geometry: &Geometry,
+        polarization: f64,
         control: &crate::control::Control,
     ) -> Result<Arc<Vec<f64>>, String> {
         if kind == "flat" {
@@ -217,6 +296,21 @@ impl Processing {
             let key = self.transfer_key(image)?;
             let gains = self.transfer_map(image, control)?;
             return self.transfer_preview_map(key, gains, control);
+        }
+        if kind == "fluorescence" {
+            let mut selected = self.clone();
+            for (key, entry) in selected.corrections.as_object_mut().unwrap() {
+                let keep = matches!(
+                    key.as_str(),
+                    "fluorescence" | "window" | "plate" | "cbn" | "oiadac"
+                ) && entry["enabled"] == true;
+                entry["enabled"] = json!(keep);
+            }
+            selected.resolve_materials(geometry)?;
+            if selected.corrections["fluorescence"]["enabled"] != true {
+                return Err("This correction has no available map. Enable it first.".into());
+            }
+            return selected.fluorescence_fraction_map(image, geometry, polarization, control);
         }
         let mut selected = self.clone();
         for (key, entry) in selected.corrections.as_object_mut().unwrap() {
@@ -322,6 +416,7 @@ impl Processing {
         &self,
         image: &Image,
         geometry: &Geometry,
+        polarization: f64,
     ) -> (Vec<crate::display::Raster>, bool) {
         use crate::correction_maps::Key;
         let mut specs = vec![];
@@ -345,10 +440,15 @@ impl Processing {
             if entry["enabled"] != true {
                 continue;
             }
-            let mut parameters = entry["parameters"].clone();
-            if kind == "cylinder" && entry["container"]["enabled"] != true {
-                parameters["container_absorption_coefficient"] = json!(0.);
-            }
+            let parameters = if kind == "fluorescence" {
+                self.fluorescence_map_key(polarization)
+            } else {
+                let mut p = entry["parameters"].clone();
+                if kind == "cylinder" && entry["container"]["enabled"] != true {
+                    p["container_absorption_coefficient"] = json!(0.);
+                }
+                p
+            };
             specs.push((
                 kind.clone(),
                 Key::Analytical(parameters, Box::new(geometry.clone()), image.shape),
@@ -362,6 +462,7 @@ impl Processing {
         kind: &str,
         image: &Image,
         geometry: &Geometry,
+        polarization: f64,
         control: &crate::control::Control,
     ) -> Result<(), String> {
         let ready = match kind {
@@ -370,9 +471,80 @@ impl Processing {
             _ => false,
         };
         if ready {
-            self.preview_map(kind, image, geometry, control)?;
+            self.preview_map(kind, image, geometry, polarization, control)?;
         }
         Ok(())
+    }
+    #[cfg(feature = "dioptrin")]
+    fn fluorescence_map_key(&self, polarization: f64) -> Value {
+        let downstream = |k: &str| {
+            let e = &self.corrections[k];
+            if e["enabled"] == true {
+                json!({
+                    "parameters": e["parameters"],
+                    "material": e.get("material").cloned().unwrap_or(Value::Null),
+                })
+            } else {
+                Value::Null
+            }
+        };
+        json!({
+            "parameters": self.corrections["fluorescence"]["parameters"],
+            "material": self.corrections["fluorescence"]["material"],
+            "polarization_bits": polarization.to_bits(),
+            "window": downstream("window"),
+            "plate": downstream("plate"),
+            "cbn": downstream("cbn"),
+            "oiadac": downstream("oiadac"),
+        })
+    }
+    #[cfg(feature = "dioptrin")]
+    fn fluorescence_template(
+        &self,
+        image: &Image,
+        geometry: &Geometry,
+        polarization: f64,
+        control: &crate::control::Control,
+    ) -> Result<Arc<crate::fluorescence::Template>, String> {
+        let key_value = self.fluorescence_map_key(polarization);
+        let (tth, azi) = self.maps.angles(geometry, image.shape, control)?;
+        let template = self.fluorescence_maps.get(
+            &key_value,
+            &self.corrections,
+            geometry,
+            image.shape,
+            polarization,
+            &tth,
+            &azi,
+            control,
+        )?;
+        let map_key = crate::correction_maps::Key::Analytical(
+            key_value,
+            Box::new(geometry.clone()),
+            image.shape,
+        );
+        let fraction = template.fraction.clone();
+        self.maps
+            .get("fluorescence", map_key, control, || Ok(fraction))?;
+        Ok(template)
+    }
+    #[cfg(feature = "dioptrin")]
+    fn fluorescence_fraction_map(
+        &self,
+        image: &Image,
+        geometry: &Geometry,
+        polarization: f64,
+        control: &crate::control::Control,
+    ) -> Result<Arc<Vec<f64>>, String> {
+        let template = self.fluorescence_template(image, geometry, polarization, control)?;
+        let map_key = crate::correction_maps::Key::Analytical(
+            self.fluorescence_map_key(polarization),
+            Box::new(geometry.clone()),
+            image.shape,
+        );
+        self.maps.get("fluorescence", map_key, control, || {
+            Ok(template.fraction.clone())
+        })
     }
     #[cfg(feature = "dioptrin")]
     fn analytical_map(
@@ -429,6 +601,8 @@ impl Processing {
         &self,
         image: &Image,
         geometry: &Geometry,
+        polarization: f64,
+        mask: Option<&[u8]>,
         control: &crate::control::Control,
     ) -> Result<SeriesProcessing, String> {
         let mut processing = self.clone();
@@ -436,12 +610,11 @@ impl Processing {
         let orient = |p: &Plane| {
             crate::transform::apply(&p.values, p.shape, &image.transformations, control)
         };
-        let background = processing
-            .background
-            .as_ref()
-            .filter(|p| p.shape == image.source_shape)
-            .map(orient)
-            .transpose()?;
+        let background = if processing.uses_background(image) {
+            processing.background.as_ref().map(orient).transpose()?
+        } else {
+            None
+        };
         let mut operations = vec![];
         if processing.flat_enabled
             && let Some(flat) = processing
@@ -463,8 +636,17 @@ impl Processing {
                 processing.transfer_map(image, control)?,
             ));
         }
+        if processing.corrections["fluorescence"]["enabled"] == true {
+            let template =
+                processing.fluorescence_template(image, geometry, polarization, control)?;
+            if let Some((weights, active)) =
+                crate::fluorescence::normalized_subtraction(&template, mask)
+            {
+                operations.push(SeriesOperation::SubtractNormalized { weights, active });
+            }
+        }
         for (kind, entry) in processing.corrections.as_object().unwrap() {
-            if entry["enabled"] == true {
+            if entry["enabled"] == true && kind != "fluorescence" {
                 operations.push(SeriesOperation::Divide(
                     processing.analytical_map(kind, entry, image, geometry, control)?,
                 ));
@@ -473,7 +655,7 @@ impl Processing {
         Ok(SeriesProcessing {
             operations,
             background,
-            scale: self.scale,
+            scale: self.background_scale(image),
             offset: self.offset,
             factor: self.factor,
             background_poisson: self.background_poisson,
@@ -482,7 +664,7 @@ impl Processing {
     pub fn estimated_bytes(&self) -> usize {
         let map_bytes = self.maps.bytes();
         #[cfg(feature = "dioptrin")]
-        let map_bytes = map_bytes + self.detector_maps.bytes();
+        let map_bytes = map_bytes + self.detector_maps.bytes() + self.fluorescence_maps.bytes();
         map_bytes
             + self
                 .cache
@@ -504,8 +686,11 @@ impl Processing {
         self.maps.diagnostics()
     }
     pub fn active(&self) -> bool {
+        self.active_for_background(true)
+    }
+    fn active_for_background(&self, allow_background: bool) -> bool {
         self.factor != 1.0
-            || self.background.is_some()
+            || (allow_background && self.background_enabled && self.background.is_some())
             || self.flat_enabled
             || self.transfer_enabled
             || self
@@ -515,13 +700,47 @@ impl Processing {
                 .values()
                 .any(|v| v["enabled"] == true)
     }
-    pub fn project_background(&self) -> Option<(&str, [usize; 2], &[f64])> {
-        self.background
-            .as_ref()
-            .map(|p| (p.path.as_str(), p.shape, p.values.as_slice()))
+    pub fn project_background(&self) -> Option<(&str, [usize; 2], &[f64], bool)> {
+        self.background.as_ref().map(|p| {
+            (
+                p.path.as_str(),
+                p.shape,
+                p.values.as_slice(),
+                self.background_enabled,
+            )
+        })
+    }
+    pub fn uses_background(&self, image: &Image) -> bool {
+        !image.manages_dark()
+            && self.has_background(image.source_shape)
+            && self.background_matches(image)
+    }
+    pub fn background_matches(&self, image: &Image) -> bool {
+        let Some(reference) = &self.run_dark else {
+            return true;
+        };
+        if let Some(source) = image.options["live_source"].as_str() {
+            return !source.is_empty()
+                && crate::live_stream::live_dark_matches_source(source, Some(&reference.source));
+        }
+        image.options["external"] == true
+            && image.options["dataset"].as_str() == Some(reference.source.as_str())
+    }
+    pub fn background_scale(&self, image: &Image) -> f64 {
+        if self.run_dark.is_none() {
+            return self.scale;
+        }
+        let pulses = image
+            .options
+            .get("live_dark_scale")
+            .or_else(|| image.options.get("run_frame")?.get("darkScale"))
+            .and_then(Value::as_f64)
+            .filter(|n| *n >= 1.0 && n.is_finite())
+            .unwrap_or(1.0);
+        self.scale * pulses
     }
     pub fn has_background(&self, shape: [usize; 2]) -> bool {
-        self.background.as_ref().is_some_and(|p| p.shape == shape)
+        self.background_enabled && self.background.as_ref().is_some_and(|p| p.shape == shape)
     }
     pub fn project_flat(&self) -> Option<(&str, [usize; 2], &[f64], bool)> {
         self.flat.as_ref().map(|p| {
@@ -624,12 +843,20 @@ impl Processing {
         self.cache = None;
         Ok(())
     }
-    pub fn restore_background(&mut self, path: String, shape: [usize; 2], values: Vec<f64>) {
+    pub fn restore_background(
+        &mut self,
+        path: String,
+        shape: [usize; 2],
+        values: Vec<f64>,
+        enabled: bool,
+    ) {
+        self.run_dark = None;
         self.background = Some(Plane {
             path,
             shape,
             values: Arc::new(values),
         });
+        self.background_enabled = enabled;
         self.cache = None;
     }
     pub fn restore_flat(
@@ -653,7 +880,15 @@ impl Processing {
         Ok(())
     }
     pub fn details(&self) -> Value {
-        json!({"imageBackground":{"filename":self.background.as_ref().map(|p|&p.path),"scale":self.scale,"offset":self.offset,"poisson":self.background_poisson},"flatField":{"filename":self.flat.as_ref().map(|p|&p.path),"enabled":self.flat_enabled},"transfer":{"original":self.transfer_original.as_ref().map(|p|&p.path),"response":self.transfer_response.as_ref().map(|p|&p.path),"enabled":self.transfer_enabled},"corrections":self.corrections})
+        json!({"imageBackground":{"filename":self.background.as_ref().map(|p|&p.path),"enabled":self.background_enabled,"scale":self.scale,"offset":self.offset,"poisson":self.background_poisson},"flatField":{"filename":self.flat.as_ref().map(|p|&p.path),"enabled":self.flat_enabled},"transfer":{"original":self.transfer_original.as_ref().map(|p|&p.path),"response":self.transfer_response.as_ref().map(|p|&p.path),"enabled":self.transfer_enabled},"corrections":self.corrections})
+    }
+    pub(crate) fn cache_planes(&self) -> [Option<Arc<Vec<f64>>>; 4] {
+        [
+            self.background.as_ref().map(|p| p.values.clone()),
+            self.flat.as_ref().map(|p| p.values.clone()),
+            self.transfer_original.as_ref().map(|p| p.values.clone()),
+            self.transfer_response.as_ref().map(|p| p.values.clone()),
+        ]
     }
     pub fn background(
         &mut self,
@@ -663,9 +898,44 @@ impl Processing {
         transformations: &[crate::transform::Transform],
         control: &crate::control::Control,
     ) -> Result<(), String> {
-        if args.get("reset").is_some_and(|v| v == true) {
+        let reset = args
+            .get("reset")
+            .map(|v| v.as_bool().ok_or("Reset must be a boolean."))
+            .transpose()?
+            .unwrap_or(false);
+        let enabled = args
+            .get("enabled")
+            .map(|v| v.as_bool().ok_or("Background enabled must be a boolean."))
+            .transpose()?;
+        let poisson = args
+            .get("poisson")
+            .map(|v| {
+                v.as_bool()
+                    .ok_or("Background counting noise must be a boolean.")
+            })
+            .transpose()?;
+        let scale = args
+            .get("scale")
+            .map(|v| {
+                v.as_f64()
+                    .filter(|v| v.is_finite() && v.abs() <= 1e12)
+                    .ok_or("Background scale/offset must be finite and within ±1e12.")
+            })
+            .transpose()?;
+        let offset = args
+            .get("offset")
+            .map(|v| {
+                v.as_f64()
+                    .filter(|v| v.is_finite() && v.abs() <= 1e12)
+                    .ok_or("Background scale/offset must be finite and within ±1e12.")
+            })
+            .transpose()?;
+        let path = args.get("path").and_then(Value::as_str);
+        if reset {
+            self.run_dark = None;
             self.background = None;
-        } else if let Some(path) = args.get("path").and_then(Value::as_str) {
+            self.background_enabled = false;
+        } else if let Some(path) = path {
             self.background = Some(Plane::open(
                 Path::new(path),
                 shape,
@@ -673,22 +943,22 @@ impl Processing {
                 transformations,
                 control,
             )?);
-        }
-        if let Some(v) = args.get("poisson") {
-            self.background_poisson = v
-                .as_bool()
-                .ok_or("Background counting noise must be a boolean.")?;
-        }
-        for (key, slot) in [("scale", &mut self.scale), ("offset", &mut self.offset)] {
-            if let Some(v) = args.get(key) {
-                *slot = v
-                    .as_f64()
-                    .filter(|v| v.is_finite() && v.abs() <= 1e12)
-                    .ok_or("Background scale/offset must be finite and within ±1e12.")?;
+            self.run_dark = None;
+            self.background_enabled = enabled.unwrap_or(true);
+        } else if let Some(flag) = enabled {
+            if flag && self.background.is_none() {
+                return Err("Choose a background image first.".into());
             }
+            self.background_enabled = flag;
         }
-        if args.get("reset").is_some_and(|v| !v.is_boolean()) {
-            return Err("Reset must be a boolean.".into());
+        if let Some(v) = poisson {
+            self.background_poisson = v;
+        }
+        if let Some(v) = scale {
+            self.scale = v;
+        }
+        if let Some(v) = offset {
+            self.offset = v;
         }
         self.cache = None;
         Ok(())
@@ -754,7 +1024,14 @@ impl Processing {
             .as_str()
             .filter(|v| {
                 [
-                    "cbn", "oiadac", "plate", "window", "slab", "cylinder", "sphere",
+                    "cbn",
+                    "oiadac",
+                    "plate",
+                    "window",
+                    "slab",
+                    "cylinder",
+                    "sphere",
+                    "fluorescence",
                 ]
                 .contains(v)
             })
@@ -800,9 +1077,18 @@ impl Processing {
             }
         }
         if let Some(patch) = args.get("material") {
-            if !["plate", "window", "slab", "cylinder", "sphere"].contains(&kind) {
+            if ![
+                "plate",
+                "window",
+                "slab",
+                "cylinder",
+                "sphere",
+                "fluorescence",
+            ]
+            .contains(&kind)
+            {
                 return Err(
-                    "Material lookup is available for plate, window, slab, cylinder and sphere absorption."
+                    "Material lookup is available for plate, window, slab, cylinder, sphere and fluorescence."
                         .into(),
                 );
             }
@@ -891,7 +1177,14 @@ impl Processing {
         Ok(())
     }
     fn resolve_materials(&mut self, geometry: &Geometry) -> Result<(), String> {
-        for kind in ["plate", "window", "slab", "cylinder", "sphere"] {
+        for kind in [
+            "plate",
+            "window",
+            "slab",
+            "cylinder",
+            "sphere",
+            "fluorescence",
+        ] {
             let entry = &mut self.corrections[kind];
             if entry["enabled"] == true && entry["material"]["mode"] == "formula" {
                 let mu = material_mu(&entry["material"], geometry.wavelength)?;
@@ -918,14 +1211,20 @@ impl Processing {
         image: &Image,
         generation: u64,
         geometry: &Geometry,
+        polarization: f64,
+        mask: Option<&Arc<Vec<u8>>>,
         control: &crate::control::Control,
     ) -> Result<Arc<Vec<f64>>, String> {
+        #[cfg(not(feature = "dioptrin"))]
+        let _ = (polarization, mask);
         if self
             .background
             .as_ref()
             .is_some_and(|p| p.shape != image.source_shape)
         {
+            self.run_dark = None;
             self.background = None;
+            self.background_enabled = false;
             self.cache = None;
         }
         if self
@@ -951,7 +1250,7 @@ impl Processing {
             self.transfer_enabled = false;
             self.cache = None;
         }
-        if !self.active() {
+        if !self.active_for_background(self.uses_background(image)) {
             self.cache = None;
             return Ok(image.values.clone());
         }
@@ -963,11 +1262,20 @@ impl Processing {
             .unwrap()
             .values()
             .any(|v| v["enabled"] == true);
+        let fluorescence_on = self.fluorescence_enabled();
+        let pol_bits = if fluorescence_on {
+            polarization.to_bits()
+        } else {
+            0
+        };
+        let cached_mask = if fluorescence_on { mask.cloned() } else { None };
         let g = geometry_active.then(|| geometry.clone());
         if let Some(c) = &self.cache
             && c.generation == generation
             && c.geometry == g
             && c.factor == self.factor
+            && c.polarization_bits == pol_bits
+            && c.mask.as_deref() == cached_mask.as_deref()
         {
             return Ok(c.values.clone());
         }
@@ -976,17 +1284,20 @@ impl Processing {
             .input_variance()
             .map(|v| v.as_ref().clone())
             .unwrap_or_else(|| values.iter().map(|v| v.max(0.0)).collect());
-        if let Some(background) = &self.background {
+        if self.uses_background(image)
+            && let Some(background) = &self.background
+        {
             let background = crate::transform::apply(
                 &background.values,
                 background.shape,
                 &image.transformations,
                 control,
             )?;
+            let scale = self.background_scale(image);
             for ((v, var), b) in values.iter_mut().zip(&mut variance).zip(background.iter()) {
-                *v -= self.scale * b + self.offset;
+                *v -= scale * b + self.offset;
                 if self.background_poisson {
-                    *var += self.scale * self.scale * b.max(0.0);
+                    *var += scale * scale * b.max(0.0);
                 }
             }
         }
@@ -1007,8 +1318,26 @@ impl Processing {
         }
         #[cfg(feature = "dioptrin")]
         if geometry_active {
+            if fluorescence_on {
+                let template =
+                    self.fluorescence_template(image, geometry, polarization, control)?;
+                if let Some((weights, active)) = crate::fluorescence::normalized_subtraction(
+                    &template,
+                    cached_mask.as_deref().map(Vec::as_slice),
+                ) {
+                    let mut active_sum = 0.0_f64;
+                    for (&v, &flag) in values.iter().zip(active.iter()) {
+                        if flag != 0 {
+                            active_sum += v;
+                        }
+                    }
+                    for (v, &w) in values.iter_mut().zip(weights.iter()) {
+                        *v -= active_sum * w;
+                    }
+                }
+            }
             for (kind, entry) in self.corrections.as_object().unwrap() {
-                if entry["enabled"] != true {
+                if entry["enabled"] != true || kind == "fluorescence" {
                     continue;
                 }
                 let factors = self.analytical_map(kind, entry, image, geometry, control)?;
@@ -1031,6 +1360,8 @@ impl Processing {
         self.cache = Some(Cached {
             generation,
             factor: self.factor,
+            polarization_bits: pol_bits,
+            mask: cached_mask,
             geometry: g,
             values: values.clone(),
             variance: Arc::new(variance),
@@ -1056,6 +1387,10 @@ pub(crate) struct SeriesProcessing {
 enum SeriesOperation {
     Divide(Arc<Vec<f64>>),
     Multiply(Arc<Vec<f64>>),
+    SubtractNormalized {
+        weights: Arc<Vec<f64>>,
+        active: Arc<Vec<u8>>,
+    },
 }
 #[cfg(feature = "dioptrin")]
 impl SeriesProcessing {
@@ -1082,6 +1417,95 @@ impl SeriesProcessing {
         if let Some(v) = variance.as_mut() {
             v.resize(values.len(), 0.);
         }
+        let subtract_idx = self
+            .operations
+            .iter()
+            .position(|op| matches!(op, SeriesOperation::SubtractNormalized { .. }));
+        if let Some(split) = subtract_idx {
+            let SeriesOperation::SubtractNormalized { weights, active } = &self.operations[split]
+            else {
+                unreachable!();
+            };
+            let pre_ops = &self.operations[..split];
+            let post_ops = &self.operations[split + 1..];
+            let mut local_var = if variance.is_none() {
+                Vec::new()
+            } else {
+                vec![0.0; values.len()]
+            };
+            let mut active_sum = 0.0_f64;
+            for (i, value) in values.iter_mut().enumerate() {
+                if i % 65536 == 0 {
+                    control.check()?;
+                }
+                let mut var = value.max(0.);
+                if let Some(background) = &self.background {
+                    *value -= self.scale * background[i] + self.offset;
+                    if self.background_poisson {
+                        var += self.scale * self.scale * background[i].max(0.);
+                    }
+                }
+                for operation in pre_ops {
+                    match operation {
+                        SeriesOperation::Divide(factors) => {
+                            *value /= factors[i];
+                            var /= factors[i] * factors[i];
+                        }
+                        SeriesOperation::Multiply(factors) => {
+                            *value *= factors[i];
+                            var *= factors[i] * factors[i];
+                        }
+                        SeriesOperation::SubtractNormalized { .. } => {}
+                    }
+                }
+                if active[i] != 0 {
+                    active_sum += *value;
+                }
+                if !local_var.is_empty() {
+                    local_var[i] = var;
+                }
+            }
+            for (i, value) in values.iter_mut().enumerate() {
+                if i % 65536 == 0 {
+                    control.check()?;
+                }
+                let mut var = if !local_var.is_empty() {
+                    local_var[i]
+                } else {
+                    0.0
+                };
+                *value -= active_sum * weights[i];
+                for operation in post_ops {
+                    match operation {
+                        SeriesOperation::Divide(factors) => {
+                            *value /= factors[i];
+                            var /= factors[i] * factors[i];
+                        }
+                        SeriesOperation::Multiply(factors) => {
+                            *value *= factors[i];
+                            var *= factors[i] * factors[i];
+                        }
+                        SeriesOperation::SubtractNormalized {
+                            weights: w2,
+                            active: _,
+                        } => {
+                            *value -= active_sum * w2[i];
+                        }
+                    }
+                }
+                if self.factor != 1. {
+                    *value *= self.factor;
+                    var *= self.factor * self.factor;
+                }
+                if !value.is_finite() || !var.is_finite() {
+                    return Err("Processing produced nonfinite intensities or variances; check correction parameters.".into());
+                }
+                if let Some(v) = variance.as_mut() {
+                    v[i] = var;
+                }
+            }
+            return Ok(());
+        }
         for (i, value) in values.iter_mut().enumerate() {
             if i % 65536 == 0 {
                 control.check()?;
@@ -1103,6 +1527,7 @@ impl SeriesProcessing {
                         *value *= factors[i];
                         var *= factors[i] * factors[i];
                     }
+                    SeriesOperation::SubtractNormalized { .. } => {}
                 }
             }
             if self.factor != 1. {
@@ -1142,14 +1567,24 @@ mod series_tests {
         let (geometry, _) = Geometry::manual(&json!({"dist":0.15,"poni1":0.0012,"poni2":0.0016,
             "rot1":0.01,"rot2":-0.02,"rot3":0.,"pixel1":0.0001,"pixel2":0.0001,"wavelength":0.5e-10,"polarization_factor":0.965})).unwrap();
         let control = crate::control::Control::default();
+        let sample_mask = Arc::new((0..n).map(|i| u8::from(i % 7 == 0)).collect::<Vec<u8>>());
         for kind in [
-            "none", "cbn", "oiadac", "plate", "window", "slab", "cylinder", "sphere",
+            "none",
+            "cbn",
+            "oiadac",
+            "plate",
+            "window",
+            "slab",
+            "cylinder",
+            "sphere",
+            "fluorescence",
         ] {
             let mut processing = Processing::default();
             processing.restore_background(
                 "background".into(),
                 shape,
                 (0..n).map(|i| 80. + (i % 19) as f64).collect(),
+                true,
             );
             processing.scale = 1.3;
             processing.offset = -2.4;
@@ -1179,24 +1614,41 @@ mod series_tests {
                     processing.factor = factor;
                     processing.cache = None;
                     let prepared = processing
-                        .series_snapshot(&image, &geometry, &control)
+                        .series_snapshot(
+                            &image,
+                            &geometry,
+                            0.965,
+                            Some(sample_mask.as_slice()),
+                            &control,
+                        )
                         .unwrap();
                     if kind != "none" {
                         let map = processing
-                            .preview_map(kind, &image, &geometry, &control)
+                            .preview_map(kind, &image, &geometry, 0.965, &control)
                             .unwrap();
                         let again = processing
-                            .preview_map(kind, &image, &geometry, &control)
+                            .preview_map(kind, &image, &geometry, 0.965, &control)
                             .unwrap();
                         assert!(Arc::ptr_eq(&map, &again), "{kind} Plot rebuilt its map");
-                        let Some(SeriesOperation::Divide(snapshot)) = prepared.operations.last()
-                        else {
-                            panic!("Missing analytical divisor");
-                        };
-                        assert!(
-                            Arc::ptr_eq(&map, snapshot),
-                            "{kind} snapshot and Plot use different maps"
-                        );
+                        if kind == "fluorescence" {
+                            assert!(
+                                prepared.operations.iter().any(|op| matches!(
+                                    op,
+                                    SeriesOperation::SubtractNormalized { .. }
+                                )),
+                                "Missing fluorescence normalized subtraction"
+                            );
+                        } else {
+                            let Some(SeriesOperation::Divide(snapshot)) =
+                                prepared.operations.last()
+                            else {
+                                panic!("Missing analytical divisor");
+                            };
+                            assert!(
+                                Arc::ptr_eq(&map, snapshot),
+                                "{kind} snapshot and Plot use different maps"
+                            );
+                        }
                         let first = processing
                             .preview_raster(kind, &image, map.clone(), "percentile", 2.5, &control)
                             .unwrap();
@@ -1208,7 +1660,9 @@ mod series_tests {
                             "{kind} Plot rebuilt display bytes"
                         );
                     }
-                    let expected = processing.values(&image, 1, &geometry, &control).unwrap();
+                    let expected = processing
+                        .values(&image, 1, &geometry, 0.965, Some(&sample_mask), &control)
+                        .unwrap();
                     let expected_var = processing.variance().unwrap();
                     let mut actual = image.values.as_ref().clone();
                     let mut variance = vec![];
@@ -1252,6 +1706,15 @@ fn validate_material(material: &Value) -> Result<(), String> {
     }
     Ok(())
 }
+pub(crate) fn xray_db() -> Result<&'static xraydb::XrayDb, String> {
+    static DB: std::sync::OnceLock<Result<xraydb::XrayDb, String>> = std::sync::OnceLock::new();
+    DB.get_or_init(|| {
+        xraydb::XrayDb::load_uncompressed(include_bytes!("../data/attenuation.bin"))
+            .map_err(|e| format!("Could not load embedded X-ray reference data: {e}"))
+    })
+    .as_ref()
+    .map_err(Clone::clone)
+}
 fn material_mu(material: &Value, wavelength: f64) -> Result<f64, String> {
     validate_material(material)?;
     let energy = (6.626_070_15e-34 * 299_792_458. / 1.602_176_634e-19) / wavelength;
@@ -1261,14 +1724,7 @@ fn material_mu(material: &Value, wavelength: f64) -> Result<f64, String> {
             "Material attenuation requires photon energy from {low} to {high} eV; check the calibration wavelength."
         ));
     }
-    static DB: std::sync::OnceLock<Result<xraydb::XrayDb, String>> = std::sync::OnceLock::new();
-    let db = DB
-        .get_or_init(|| {
-            xraydb::XrayDb::load_uncompressed(include_bytes!("../data/attenuation.bin"))
-                .map_err(|e| format!("Could not load embedded X-ray reference data: {e}"))
-        })
-        .as_ref()
-        .map_err(Clone::clone)?;
+    let db = xray_db()?;
     let density = material["density"].as_f64().unwrap();
     let mu = db
         .material_mu_named_at(
@@ -1891,5 +2347,149 @@ mod tests {
         )
         .unwrap()[0];
         assert!(t_grazing.is_finite() && t_grazing > 0.0 && (t_grazing * t_grazing) > 0.0);
+    }
+}
+
+#[cfg(test)]
+mod background_tests {
+    use super::*;
+
+    fn test_image(dir: &Path, name: &str, fill: f64) -> (std::path::PathBuf, Image) {
+        let path = dir.join(name);
+        let shape = [6, 8];
+        let n = shape[0] * shape[1];
+        let file = hdf5::File::create(&path).unwrap();
+        file.new_dataset::<f64>()
+            .shape(shape)
+            .create("counts")
+            .unwrap()
+            .write_raw(&vec![fill; n])
+            .unwrap();
+        drop(file);
+        let image = Image::open(&path, &json!({"dataset": "/counts"})).unwrap();
+        (path, image)
+    }
+
+    #[test]
+    fn image_background_toggle_preserves_plane_and_migrates_legacy_state() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_raw_path, image) = test_image(dir.path(), "raw.h5", 100.0);
+        let (bg_path, _) = test_image(dir.path(), "bg.h5", 10.0);
+        let shape = image.source_shape;
+        let control = crate::control::Control::default();
+        let geometry = Geometry::default();
+
+        let mut proc = Processing::default();
+        assert!(!proc.active());
+        assert!(!proc.has_background(shape));
+        assert_eq!(proc.details()["imageBackground"]["enabled"], json!(false));
+
+        // Cannot enable before loading a background image.
+        assert!(
+            proc.background(&json!({"enabled": true}), shape, &[], &[], &control)
+                .is_err()
+        );
+        assert!(!proc.active());
+
+        // Loading a background enables it by default.
+        proc.background(&json!({"path": bg_path}), shape, &[], &[], &control)
+            .unwrap();
+        assert!(proc.active());
+        assert!(proc.has_background(shape));
+        assert_eq!(proc.details()["imageBackground"]["enabled"], json!(true));
+        let sub = proc
+            .values(&image, 1, &geometry, 0.99, None, &control)
+            .unwrap();
+        assert!(sub.iter().all(|&v| (v - 90.0).abs() < 1e-12));
+
+        // Disabling preserves filename/scale/offset/poisson and skips subtraction.
+        proc.background(&json!({"enabled": false}), shape, &[], &[], &control)
+            .unwrap();
+        assert!(!proc.active());
+        assert!(!proc.has_background(shape));
+        assert!(proc.project_background().is_some());
+        assert_eq!(proc.details()["imageBackground"]["enabled"], json!(false));
+        assert!(proc.details()["imageBackground"]["filename"].is_string());
+        let unsub = proc
+            .values(&image, 1, &geometry, 0.99, None, &control)
+            .unwrap();
+        assert!(Arc::ptr_eq(&unsub, &image.values));
+
+        // Editing scale, offset, and poisson while disabled keeps background disabled.
+        proc.background(
+            &json!({"scale": 2.0, "offset": 5.0, "poisson": false}),
+            shape,
+            &[],
+            &[],
+            &control,
+        )
+        .unwrap();
+        assert!(!proc.active());
+        assert_eq!(proc.details()["imageBackground"]["enabled"], json!(false));
+        assert_eq!(proc.details()["imageBackground"]["scale"], json!(2.0));
+        assert_eq!(proc.details()["imageBackground"]["offset"], json!(5.0));
+        assert_eq!(proc.details()["imageBackground"]["poisson"], json!(false));
+
+        // Re-enabling applies the edited scale and offset.
+        proc.background(&json!({"enabled": true}), shape, &[], &[], &control)
+            .unwrap();
+        assert!(proc.active());
+        assert!(proc.has_background(shape));
+        let updated = proc
+            .values(&image, 1, &geometry, 0.99, None, &control)
+            .unwrap();
+        assert!(updated.iter().all(|&v| (v - 75.0).abs() < 1e-12));
+
+        #[cfg(feature = "dioptrin")]
+        {
+            let snap_on = proc
+                .series_snapshot(&image, &geometry, 0.99, None, &control)
+                .unwrap();
+            assert!(snap_on.background_plane().is_some());
+            proc.background(&json!({"enabled": false}), shape, &[], &[], &control)
+                .unwrap();
+            let snap_off = proc
+                .series_snapshot(&image, &geometry, 0.99, None, &control)
+                .unwrap();
+            assert!(snap_off.background_plane().is_none());
+            let mut buf = image.values.as_ref().clone();
+            snap_off.apply(&mut buf, None, &control).unwrap();
+            assert!(buf.iter().all(|&v| (v - 100.0).abs() < 1e-12));
+        }
+
+        // Reset clears both plane and enabled flag.
+        proc.background(&json!({"reset": true}), shape, &[], &[], &control)
+            .unwrap();
+        assert!(!proc.active());
+        assert!(proc.project_background().is_none());
+        assert_eq!(proc.details()["imageBackground"]["enabled"], json!(false));
+
+        // Legacy Processing deserialization without background_enabled.
+        let mut without_bg = serde_json::to_value(Processing::default()).unwrap();
+        without_bg
+            .as_object_mut()
+            .unwrap()
+            .remove("background_enabled");
+        let restored_empty: Processing = serde_json::from_value(without_bg).unwrap();
+        assert!(!restored_empty.active());
+        assert_eq!(
+            restored_empty.details()["imageBackground"]["enabled"],
+            json!(false)
+        );
+
+        let mut with_bg_proc = Processing::default();
+        with_bg_proc.restore_background("bg.h5".into(), shape, vec![10.0; 48], true);
+        let mut with_bg = serde_json::to_value(&with_bg_proc).unwrap();
+        with_bg
+            .as_object_mut()
+            .unwrap()
+            .remove("background_enabled");
+        let restored_active: Processing = serde_json::from_value(with_bg).unwrap();
+        assert!(restored_active.active());
+        assert!(restored_active.has_background(shape));
+        assert_eq!(
+            restored_active.details()["imageBackground"]["enabled"],
+            json!(true)
+        );
     }
 }

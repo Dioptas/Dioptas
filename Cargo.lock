@@ -854,7 +854,7 @@ dependencies = [
 
 [[package]]
 name = "dioptas-desktop"
-version = "0.14.0"
+version = "0.15.0"
 dependencies = [
  "block2",
  "dioptas-contract",
@@ -872,7 +872,7 @@ dependencies = [
 
 [[package]]
 name = "dioptas-web"
-version = "0.14.0"
+version = "0.15.0"
 dependencies = [
  "axum",
  "dioptas-contract",
@@ -886,9 +886,9 @@ dependencies = [
 
 [[package]]
 name = "dioptrin"
-version = "0.20.4"
+version = "0.21.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d465a81524fcf83e337bce93edaaf23a31dee48f881ef1c51f2a57492691d0bc"
+checksum = "1eea4be44d5963eb92495832afd04f2aa4f1ae8a4b99ecdc8057321ef61ea2ae"
 dependencies = [
  "cudarc",
  "flate2",

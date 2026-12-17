@@ -83,6 +83,8 @@ const DEFERRABLE_MASK_COMMANDS = new Set<CommandName>([
   "next_image",
   "select_image_source",
   "integration_navigation",
+  "live_stream_poll",
+  "live_stream_control",
   "open_calibration",
   "manual_geometry",
   "reset_calibration",

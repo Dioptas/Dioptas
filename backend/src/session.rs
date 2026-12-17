@@ -69,6 +69,9 @@ struct DetectorMaskCache {
 }
 #[cfg(feature = "dioptrin")]
 type NativeGeometryCache = (Geometry, [usize; 2], dioptrin::geometry::Geometry);
+#[path = "external_frame.rs"]
+mod external_frame;
+use external_frame::ExternalFrameCacheEntry;
 #[derive(Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 struct Settings {
     transformations: Vec<crate::transform::Transform>,
@@ -159,7 +162,7 @@ pub struct Session {
     project: project::Project,
     combination: combination::State,
     #[cfg(feature = "dioptrin")]
-    combination_plans: Option<combination::Plans>,
+    combination_plans: combination::PlanCache,
     image: Option<Image>,
     image_raster: Option<Raster>,
     processed_raster: Option<Raster>,
@@ -186,8 +189,8 @@ pub struct Session {
     mask_mode: bool,
     effective_mask: Arc<Vec<u8>>,
     #[cfg(feature = "dioptrin")]
-    native_geometry_cache: std::cell::RefCell<Option<NativeGeometryCache>>,
-    detector_mask: std::cell::RefCell<Option<DetectorMaskCache>>,
+    native_geometry_cache: std::cell::RefCell<Vec<NativeGeometryCache>>,
+    detector_mask: std::cell::RefCell<Vec<DetectorMaskCache>>,
     plugins: Plugins,
     image_generation: u64,
     mask_raster: Option<Raster>,
@@ -216,6 +219,9 @@ pub struct Session {
     glassure_engine: std::sync::Mutex<crate::integration::Engine>,
     #[cfg(feature = "dioptrin")]
     prepared: Option<crate::integration::Prepared>,
+    external_frame_cache: std::collections::VecDeque<ExternalFrameCacheEntry>,
+    last_external_file_hash: Option<(u64, [u8; 32])>,
+    pub(super) live_stream: crate::live_stream::LiveStreamManager,
 }
 #[derive(Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 struct MaskSnapshot {
@@ -224,6 +230,15 @@ struct MaskSnapshot {
     user: Arc<Vec<u8>>,
     plugins: Vec<PluginState>,
 }
+struct LivePlaneContext<'a> {
+    endpoint: &'a str,
+    train: &'a crate::live_stream::BufferedTrain,
+    source_key: &'a str,
+    plane: &'a crate::live_stream::BufferedPlane,
+    buffer_index: usize,
+    buffer_count: usize,
+}
+
 impl Session {
     pub fn new(root: PathBuf) -> Self {
         Self {
@@ -238,7 +253,7 @@ impl Session {
             project: project::Project::default(),
             combination: Default::default(),
             #[cfg(feature = "dioptrin")]
-            combination_plans: None,
+            combination_plans: Default::default(),
             image: None,
             image_raster: None,
             processed_raster: None,
@@ -295,7 +310,338 @@ impl Session {
             glassure_engine: Default::default(),
             #[cfg(feature = "dioptrin")]
             prepared: None,
+            external_frame_cache: std::collections::VecDeque::new(),
+            last_external_file_hash: None,
+            live_stream: Default::default(),
         }
+    }
+    fn parse_stream_mapping(
+        &self,
+        value: &Value,
+    ) -> Result<std::collections::BTreeMap<usize, String>, String> {
+        let mut mapping = std::collections::BTreeMap::new();
+        if value.is_null() {
+            return Ok(mapping);
+        }
+        let map = value
+            .as_object()
+            .ok_or("Configuration source mapping must be an object.")?;
+        for (key, value) in map {
+            let idx = key
+                .parse::<usize>()
+                .ok()
+                .filter(|&i| i < self.project.configurations.len())
+                .ok_or_else(|| format!("Invalid configuration index '{key}'."))?;
+            let source = value
+                .as_str()
+                .ok_or("Mapped stream source must be a string.")?
+                .trim();
+            if !source.is_empty() {
+                mapping.insert(idx, source.to_owned());
+            }
+        }
+        Ok(mapping)
+    }
+    fn check_live_plane_shape_parts(
+        image: Option<&Image>,
+        calibrated: bool,
+        transformations: &[crate::transform::Transform],
+        geometry: &Geometry,
+        cfg_label: &str,
+        raw_shape: [usize; 2],
+    ) -> Result<(), String> {
+        if !calibrated {
+            return Ok(());
+        }
+        if let Some(old) = image
+            && old.source_shape != raw_shape
+        {
+            return Err(format!(
+                "{cfg_label}: live stream dimensions changed ({}x{} -> {}x{}). Paused to protect calibration.",
+                old.source_shape[0], old.source_shape[1], raw_shape[0], raw_shape[1]
+            ));
+        }
+        let oriented = crate::transform::shape(raw_shape, transformations);
+        geometry
+            .validate_shape(oriented)
+            .map_err(|e| format!("{cfg_label}: {e} Live stream paused to protect calibration."))?;
+        Ok(())
+    }
+
+    fn check_stream_assignment(&self, idx: usize, shape: [usize; 2]) -> Result<(), String> {
+        let labels = self.project.labels();
+        if idx == self.project.selected {
+            return self.check_live_plane_shape(&labels[idx], shape);
+        }
+        let other = &self.project.configurations[idx]
+            .as_ref()
+            .ok_or("Configuration unavailable.")?
+            .state;
+        Self::check_live_plane_shape_parts(
+            other.image.as_ref(),
+            other.settings.calibrated,
+            &other.settings.transformations,
+            &other.settings.geometry,
+            &labels[idx],
+            shape,
+        )
+    }
+
+    fn check_live_plane_shape(&self, cfg_label: &str, raw_shape: [usize; 2]) -> Result<(), String> {
+        Self::check_live_plane_shape_parts(
+            self.image.as_ref(),
+            self.settings.calibrated,
+            &self.settings.transformations,
+            &self.settings.geometry,
+            cfg_label,
+            raw_shape,
+        )
+    }
+
+    fn apply_live_plane_to_current_config(
+        &mut self,
+        ctx: LivePlaneContext<'_>,
+        sources: Vec<crate::hdf5_sources::Source>,
+        defer: bool,
+        lazy_raster: bool,
+    ) -> Result<(), String> {
+        let LivePlaneContext {
+            endpoint,
+            train,
+            source_key,
+            plane,
+            buffer_index,
+            buffer_count,
+        } = ctx;
+        let coordinates_changed = self
+            .image
+            .as_ref()
+            .is_some_and(|old| old.source_shape != plane.shape);
+        if !self.settings.calibrated && coordinates_changed {
+            self.reset_image_coordinates(plane.shape);
+        }
+        let primary_ep = endpoint.split([',', ';']).next().unwrap_or(endpoint).trim();
+        let host = primary_ep
+            .strip_prefix("tcp://")
+            .unwrap_or(primary_ep)
+            .trim_end_matches('/');
+        let source_id = train.source_train_id(source_key);
+        let train_label = source_id
+            .map(|tid| format!("train_{tid}"))
+            .unwrap_or_else(|| format!("seq_{}", train.seq));
+        let display_path = PathBuf::from(format!("zmq://{host}/{train_label}"));
+        let active_cfg = self.project.selected;
+        let pulse_mode = self.live_stream.pulse_mode();
+        let dark = self.live_stream.config_dark_for(active_cfg).filter(|d| {
+            d.enabled
+                && d.shape == plane.shape
+                && d.data.len() == plane.data.len()
+                && crate::live_stream::live_dark_matches_source(source_key, d.source.as_deref())
+        });
+        let dark_scale =
+            if matches!(pulse_mode, crate::live_stream::PulseReduction::Sum) && plane.pulses > 1 {
+                plane.pulses as f32
+            } else {
+                1.0
+            };
+        let values = if let Some(ref dark) = dark {
+            plane
+                .data
+                .iter()
+                .zip(dark.data.iter())
+                .map(|(&s, &d)| s - d * dark_scale)
+                .collect()
+        } else {
+            (*plane.data).clone()
+        };
+        let dark_line = dark.as_ref().map_or_else(String::new, |d| {
+            let label = if d.label.is_empty() {
+                "run dark"
+            } else {
+                d.label.as_str()
+            };
+            if d.used_frames > 0 {
+                format!(
+                    "\nLive dark: {label} ({} {} frames)",
+                    d.used_frames, d.basis
+                )
+            } else {
+                format!("\nLive dark: {label}")
+            }
+        });
+        let file_info = format!(
+            "Live ZeroMQ stream\nEndpoint: {endpoint}\nSource: {source_key}\nTrain ID: {}\nShape: {} × {} px · {} (pulses: {}){dark_line}",
+            source_id
+                .map(|t| t.to_string())
+                .unwrap_or_else(|| "n/a".into()),
+            plane.shape[1],
+            plane.shape[0],
+            plane.dtype,
+            plane.pulses
+        );
+        let mut candidate = Image::from_in_memory(
+            display_path,
+            plane.shape,
+            values,
+            plane.dtype.clone(),
+            buffer_index,
+            buffer_count,
+            source_key,
+            sources,
+            file_info,
+        )?;
+        candidate.options["detector_dark"] = json!(dark.is_some());
+        // Retain correction provenance even for a static .dio snapshot.
+        candidate.options["live_source"] = json!(source_key);
+        candidate.options["live_dark_scale"] = json!(dark_scale);
+        candidate.options["live_dark_label"] = json!(dark.as_ref().map(|d| &d.label));
+        candidate.options["live_train_id"] = json!(source_id);
+        candidate.options["live_seq"] = json!(train.seq);
+        candidate.options["live_arrival_ms"] = json!(train.source_arrivals.get(source_key));
+        self.assign_image_detector(&candidate)?;
+        self.publish_image_inner(candidate, lazy_raster)?;
+        // Readiness depends on the new image's train ID, including on the
+        // first unmatched frame after a successful combination.
+        let combine_handles_active = !lazy_raster
+            && self.combination_patterns_active()
+            && (!self.control.cake_requested() || self.combination_cakes_active());
+        self.calculate_products_inner(defer || combine_handles_active, true, lazy_raster)?;
+        Ok(())
+    }
+
+    pub(super) fn apply_live_train(
+        &mut self,
+        train: &crate::live_stream::BufferedTrain,
+        buffer_index: usize,
+        buffer_count: usize,
+        defer: bool,
+        only_config: Option<usize>,
+    ) -> Result<(bool, Vec<usize>), String> {
+        let (endpoint, _, _) = self.live_stream.metadata_snapshot();
+        if train.planes.is_empty() {
+            return Ok((false, Vec::new()));
+        }
+        let original_selected = self.project.selected;
+        let targets: Vec<(usize, String)> = self
+            .live_stream
+            .target_configs(train)
+            .into_iter()
+            .filter(|(cfg_idx, _)| {
+                *cfg_idx < self.project.configurations.len()
+                    && only_config.is_none_or(|only| *cfg_idx == only)
+            })
+            .collect();
+        if targets.is_empty() {
+            return Ok((false, Vec::new()));
+        }
+
+        // Pre-validate all target configurations without full select_configuration transitions.
+        let labels = self.project.labels();
+        for (cfg_idx, src_key) in &targets {
+            let plane = &train.planes[src_key];
+            if *cfg_idx == original_selected {
+                let active_label = labels
+                    .get(original_selected)
+                    .map(String::as_str)
+                    .unwrap_or("Configuration");
+                if let Err(msg) = self.check_live_plane_shape(active_label, plane.shape) {
+                    self.live_stream.pause_with_error(msg);
+                    return Ok((false, Vec::new()));
+                }
+            } else {
+                let comp = self.project.configurations[*cfg_idx]
+                    .as_ref()
+                    .ok_or("Configuration is unavailable.")?;
+                let label = labels
+                    .get(*cfg_idx)
+                    .map(String::as_str)
+                    .unwrap_or("Companion configuration");
+                if let Err(msg) = Self::check_live_plane_shape_parts(
+                    comp.state.image.as_ref(),
+                    comp.state.settings.calibrated,
+                    &comp.state.settings.transformations,
+                    &comp.state.settings.geometry,
+                    label,
+                    plane.shape,
+                ) {
+                    self.live_stream.pause_with_error(msg);
+                    return Ok((false, Vec::new()));
+                }
+            }
+        }
+
+        let sources: Vec<crate::hdf5_sources::Source> = train
+            .planes
+            .iter()
+            .map(|(key, plane)| crate::hdf5_sources::Source {
+                dataset: key.clone(),
+                frames: Some(buffer_count),
+                shape: Some(plane.shape),
+                needs_bindings: false,
+            })
+            .collect();
+
+        let mut updated_configs = Vec::with_capacity(targets.len());
+        let mut active_source: Option<&str> = None;
+        for (cfg_idx, src_key) in &targets {
+            updated_configs.push(*cfg_idx);
+            if *cfg_idx == original_selected {
+                active_source = Some(src_key.as_str());
+                continue;
+            }
+            let plane = &train.planes[src_key];
+            let saved_active = self.checkpoint();
+            let comp_state = self.project.configurations[*cfg_idx]
+                .as_ref()
+                .ok_or("Configuration is unavailable.")?
+                .state
+                .clone();
+            self.restore_checkpoint(comp_state);
+            self.project.selected = *cfg_idx;
+            let companion_res = self.apply_live_plane_to_current_config(
+                LivePlaneContext {
+                    endpoint: &endpoint,
+                    train,
+                    source_key: src_key,
+                    plane,
+                    buffer_index,
+                    buffer_count,
+                },
+                sources.clone(),
+                true,
+                true,
+            );
+            let updated_comp = self.checkpoint();
+            self.restore_checkpoint(saved_active);
+            self.project.selected = original_selected;
+            companion_res?;
+            if let Some(Some(owned)) = self.project.configurations.get_mut(*cfg_idx) {
+                std::rc::Rc::make_mut(owned).state = updated_comp;
+            }
+        }
+
+        let mut active_updated = false;
+        if let Some(active_key) = active_source {
+            let active_plane = &train.planes[active_key];
+            self.apply_live_plane_to_current_config(
+                LivePlaneContext {
+                    endpoint: &endpoint,
+                    train,
+                    source_key: active_key,
+                    plane: active_plane,
+                    buffer_index,
+                    buffer_count,
+                },
+                sources,
+                defer,
+                false,
+            )?;
+            active_updated = true;
+        }
+        if only_config.is_none() {
+            self.live_stream.mark_applied(train);
+        }
+        Ok((active_updated, updated_configs))
     }
     pub fn invoke(&mut self, request: &Request) -> Reply {
         self.invoke_controlled(request, Arc::new(Control::default()))
@@ -361,8 +707,23 @@ impl Session {
                 | "integration_glassure_patterns"
                 | "batch_glassure_profiles"
         );
-        let project_checkpoint = (!read_only).then(|| self.project.clone());
-        let shared_before = (!read_only).then(|| {
+        let polled_train = if request.action == "live_stream_poll"
+            && check_keys(&payload, &["defer_integration", "skip_raw_image"]).is_ok()
+        {
+            self.live_stream.try_preset(
+                self.project.selected,
+                self.project.configurations.len(),
+                |idx, shape| self.check_stream_assignment(idx, shape),
+            );
+            self.live_stream.poll_playback(false)
+        } else {
+            None
+        };
+        let skip_outer_checkpoint =
+            read_only || (request.action == "live_stream_poll" && polled_train.is_none());
+        let project_checkpoint = (!skip_outer_checkpoint).then(|| self.project.clone());
+        let combination_checkpoint = (!skip_outer_checkpoint).then(|| self.combination.clone());
+        let shared_before = (!skip_outer_checkpoint).then(|| {
             (
                 self.phases.clone(),
                 self.patterns.overlays.clone(),
@@ -377,7 +738,7 @@ impl Session {
                 self.patterns.separation,
             )
         });
-        let checkpoint = (!read_only).then(|| self.checkpoint());
+        let checkpoint = (!skip_outer_checkpoint).then(|| self.checkpoint());
         let integration_before =
             integration_history::is_edit(&request.action).then(|| self.integration_snapshot());
         if matches!(
@@ -407,7 +768,7 @@ impl Session {
         )
         .then(|| self.patterns.clone());
         let dispatched = self
-            .dispatch(&request.action, &payload)
+            .dispatch_with_poll(&request.action, &payload, polled_train)
             .and_then(|mut reply| {
                 if let Some(before) = &background_before
                     && self.synchronize_batch_background(before)?
@@ -529,6 +890,9 @@ impl Session {
                 if let Some(project) = project_checkpoint {
                     self.project = project;
                 }
+                if let Some(combination) = combination_checkpoint {
+                    self.combination = combination;
+                }
                 if let Some(checkpoint) = checkpoint {
                     self.restore_checkpoint(checkpoint);
                 }
@@ -564,6 +928,14 @@ impl Session {
         }
     }
     fn dispatch(&mut self, action: &str, args: &Value) -> Result<Reply, String> {
+        self.dispatch_with_poll(action, args, None)
+    }
+    fn dispatch_with_poll(
+        &mut self,
+        action: &str,
+        args: &Value,
+        polled_train: Option<(crate::live_stream::BufferedTrain, usize, usize)>,
+    ) -> Result<Reply, String> {
         if action.starts_with("scxrd_") {
             if !matches!(
                 action,
@@ -592,8 +964,11 @@ impl Session {
                     .image
                     .as_ref()
                     .map(|image| {
-                        self.processing
-                            .prepared_previews(image, &self.settings.geometry)
+                        self.processing.prepared_previews(
+                            image,
+                            &self.settings.geometry,
+                            self.settings.polarization,
+                        )
                     })
                     .unwrap_or_default();
                 return Ok(Reply {
@@ -634,6 +1009,7 @@ impl Session {
                 &self.processing,
                 self.image.as_ref().ok_or("Open an image first.")?,
                 &self.settings.geometry,
+                self.settings.polarization,
                 &self.control,
                 args,
             );
@@ -657,6 +1033,11 @@ impl Session {
         if action == "open_image" && args.get("paths").is_some() {
             let paths = batch_workflow::source_paths(args)?;
             if paths.len() > 1 {
+                if self.live_stream.is_following()
+                    && self.live_stream.owns_config(self.project.selected)
+                {
+                    self.live_stream.hold_config(self.project.selected, false);
+                }
                 return self.image_batch(paths, args);
             }
             let mut single = args.clone();
@@ -736,6 +1117,9 @@ impl Session {
                 check_keys(args, &["dataset", "defer_integration"])?;
                 let dataset = args["dataset"].as_str().ok_or("Choose an image source.")?;
                 let image = self.image.as_ref().ok_or("Open an image first.")?;
+                if image.options.get("live_stream") == Some(&json!(true)) {
+                    return self.apply_selected_live_source(Some(dataset.to_owned()), defer, true);
+                }
                 if !(dataset.is_empty() && image.automatic_source)
                     && !image.sources.iter().any(|s| s.dataset == dataset)
                 {
@@ -762,73 +1146,16 @@ impl Session {
                 return self.dispatch("open_image", &options);
             }
             "open_image" => {
+                if self.live_stream.is_following()
+                    && self.live_stream.owns_config(self.project.selected)
+                {
+                    self.live_stream.hold_config(self.project.selected, false);
+                }
                 if let Some(reply) = self.open_image_model(args, defer)? {
                     return Ok(reply);
                 }
             }
-            "open_external_frame" => {
-                check_keys(
-                    args,
-                    &[
-                        "data_path",
-                        "display_path",
-                        "frame",
-                        "frames",
-                        "sources",
-                        "selected_source",
-                        "file_info",
-                        "defer_integration",
-                    ],
-                )?;
-                let data_path = args["data_path"]
-                    .as_str()
-                    .filter(|s| !s.is_empty())
-                    .ok_or("open_external_frame requires data_path.")?;
-                let display_path = args["display_path"]
-                    .as_str()
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or(data_path);
-                let frame = args["frame"].as_u64().unwrap_or(0) as usize;
-                let frames = args["frames"].as_u64().unwrap_or(1).max(1) as usize;
-                let selected_source = args["selected_source"].as_str().unwrap_or("");
-                let sources: Vec<crate::hdf5_sources::Source> = args
-                    .get("sources")
-                    .cloned()
-                    .map(serde_json::from_value)
-                    .transpose()
-                    .map_err(|e| format!("Invalid external sources: {e}"))?
-                    .unwrap_or_default();
-                self.control.check()?;
-                let mut candidate = Image::prepare(Path::new(data_path), &json!({}))?;
-                candidate.read(0)?;
-                let coordinates_changed = self
-                    .image
-                    .as_ref()
-                    .is_some_and(|old| old.source_shape != candidate.source_shape);
-                if coordinates_changed {
-                    self.reset_image_coordinates(candidate.source_shape);
-                }
-                self.assign_image_detector(&candidate)?;
-                candidate.orient(&self.settings.transformations, &self.control)?;
-                self.settings.geometry.sync_shape(candidate.shape)?;
-                candidate.path = PathBuf::from(display_path);
-                candidate.frame = frame.min(frames - 1);
-                candidate.frames = frames;
-                candidate.sources = sources;
-                candidate.automatic_source = false;
-                candidate.source_discovery_error = None;
-                candidate.options = json!({
-                    "dataset": selected_source,
-                    "external": true,
-                });
-                if let Some(info) = args["file_info"].as_str() {
-                    candidate.file_info = Arc::new(info.to_owned());
-                }
-                self.publish_image(candidate)?;
-                self.calculate(defer)?;
-                self.revision += 1;
-                return Ok(self.snapshot(true));
-            }
+            "open_external_frame" => return self.open_external_frame(args, defer),
             "reset_calibration" => {
                 check_keys(args, &["defer_integration"])?;
                 self.reset_detector_state()?;
@@ -863,6 +1190,20 @@ impl Session {
                     .transpose()?
                     .unwrap_or(1);
                 let image = self.image.as_ref().ok_or("Open an image first.")?;
+                if image.options.get("live_stream") == Some(&json!(true)) {
+                    if files_only {
+                        return Ok(Reply::metadata(json!({"ok":true,"imageUnavailable":true})));
+                    }
+                    return self.dispatch(
+                        "live_stream_control",
+                        &json!({
+                            "operation": "step_frame",
+                            "direction": if direction < 0 { -1 } else { 1 },
+                            "step": step,
+                            "defer_integration": defer,
+                        }),
+                    );
+                }
                 let index = (image.frame as i64)
                     .checked_add(
                         direction
@@ -1313,6 +1654,13 @@ impl Session {
                     return Err("This native processor has no numerical engine. Build with --features dioptrin; Python will not be started.".into());
                 }
                 self.calculate(false)?;
+                if let Some((img_gen, fh)) = self.last_external_file_hash.take()
+                    && img_gen == self.image_generation
+                    && !self.settings.auto_save
+                    && !self.settings.geometry.auto_assign
+                {
+                    self.store_external_frame_cache(fh);
+                }
             }
             "integration_roi" => {
                 check_keys(args, &["limits", "defer_integration"])?;
@@ -1351,6 +1699,7 @@ impl Session {
                             args,
                             &[
                                 "path",
+                                "enabled",
                                 "reset",
                                 "scale",
                                 "offset",
@@ -1358,6 +1707,20 @@ impl Session {
                                 "defer_integration",
                             ],
                         )?;
+                        if self.image.as_ref().is_some_and(Image::manages_dark)
+                            && (args.get("path").is_some() || args["enabled"] == true)
+                        {
+                            return Err("Turn off detector dark before loading or enabling an image background.".into());
+                        }
+                        if args["enabled"] == true
+                            && args.get("path").is_none()
+                            && self
+                                .image
+                                .as_ref()
+                                .is_some_and(|im| !self.processing.background_matches(im))
+                        {
+                            return Err("The stored dark belongs to a different detector.".into());
+                        }
                         self.processing.background(
                             args,
                             shape,
@@ -1415,6 +1778,7 @@ impl Session {
                         },
                         self.image.as_ref().unwrap(),
                         &self.settings.geometry,
+                        self.settings.polarization,
                         &self.control,
                     )?;
                 }
@@ -1437,7 +1801,7 @@ impl Session {
                 return Ok(self.pattern_reply(true));
             }
             "integration_overlay" => {
-                if self.combination.patterns
+                if self.combination_patterns_active()
                     && args["operation"].as_str() == Some("capture_background")
                 {
                     return Err(
@@ -1446,15 +1810,12 @@ impl Session {
                     );
                 }
                 let is_capture = args["operation"].as_str() == Some("capture");
-                if is_capture
-                    && self.combination.patterns
-                    && self.combination.pattern.is_none()
-                    && self.combination_state()["ready"] == true
-                {
+                let combine_active = self.combination_patterns_active();
+                if is_capture && combine_active && self.combination.pattern.is_none() {
                     #[cfg(feature = "dioptrin")]
                     self.refresh_combination()?;
                 }
-                let (displayed, capture_name) = if self.combination.patterns {
+                let (displayed, capture_name) = if combine_active {
                     let count = self.combination_configurations().len();
                     (
                         self.combination.pattern.as_deref(),
@@ -1756,6 +2117,7 @@ impl Session {
             #[cfg(feature = "dioptrin")]
             "integration_diagnostics" => {
                 let mut diagnostics = self.engine.diagnostics();
+                diagnostics["retainedArrayBytes"] = self.retained_array_bytes();
                 diagnostics
                     .as_object_mut()
                     .unwrap()
@@ -1769,6 +2131,603 @@ impl Session {
                     json!({"ok": true, "customCommands": [], "customCommandRuns": {}}),
                 ));
             }
+            "live_stream_connect" => {
+                check_keys(
+                    args,
+                    &[
+                        "endpoint",
+                        "protocol",
+                        "socket_type",
+                        "topic",
+                        "pulse_mode",
+                        "max_frames",
+                        "max_memory_mb",
+                        "selected_source",
+                        "discover_only",
+                        "config_sources",
+                        "defer_integration",
+                    ],
+                )?;
+                let endpoint = args["endpoint"]
+                    .as_str()
+                    .filter(|s| !s.trim().is_empty())
+                    .ok_or("Enter a ZeroMQ endpoint (for example tcp://host:4545).")?
+                    .to_owned();
+                let protocol = crate::live_stream::StreamProtocol::parse(
+                    args["protocol"].as_str().unwrap_or("karabo_bridge"),
+                )?;
+                let socket_type = crate::live_stream::SocketKind::parse(
+                    args["socket_type"].as_str().unwrap_or("REQ"),
+                )?;
+                let topic = args["topic"].as_str().unwrap_or("").to_owned();
+                let pulse_mode = crate::live_stream::PulseReduction::parse(
+                    args["pulse_mode"].as_str().unwrap_or("first"),
+                )?;
+                let max_frames = args
+                    .get("max_frames")
+                    .map(|v| integer(v, "Ring buffer max trains", 1, 500))
+                    .transpose()?
+                    .unwrap_or(50);
+                let max_memory_mb = args
+                    .get("max_memory_mb")
+                    .map(|v| integer(v, "Ring buffer memory cap (MB)", 32, 4096))
+                    .transpose()?
+                    .unwrap_or(512);
+                let selected_source = args
+                    .get("selected_source")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned);
+                let config_sources = self.parse_stream_mapping(&args["config_sources"])?;
+                let discover = args["discover_only"] == true;
+                if discover && (!config_sources.is_empty() || selected_source.is_some()) {
+                    return Err("Source discovery requires an unassigned stream.".into());
+                }
+                self.live_stream
+                    .connect(crate::live_stream::LiveStreamConnectOptions {
+                        endpoint,
+                        protocol,
+                        socket_type,
+                        topic,
+                        pulse_mode,
+                        max_frames,
+                        max_memory_mb,
+                        selected_source,
+                        config_sources,
+                        primary_config: (!discover).then_some(self.project.selected),
+                    })?;
+                self.reset_fixed_reference();
+                self.revision += 1;
+                return Ok(self.snapshot(false));
+            }
+            "live_stream_disconnect" => {
+                check_keys(args, &["clear_buffer", "defer_integration"])?;
+                let clear = args["clear_buffer"].as_bool().unwrap_or(false);
+                self.live_stream.disconnect(clear);
+                self.reset_fixed_reference();
+                self.revision += 1;
+                return Ok(self.snapshot(false));
+            }
+            "live_stream_control" => {
+                check_keys(
+                    args,
+                    &[
+                        "operation",
+                        "source",
+                        "config_sources",
+                        "frame",
+                        "direction",
+                        "step",
+                        "frames",
+                        "configuration_index",
+                        "data_path",
+                        "enabled",
+                        "label",
+                        "run",
+                        "proposal",
+                        "used_frames",
+                        "basis",
+                        "defer_integration",
+                    ],
+                )?;
+                let op = args["operation"]
+                    .as_str()
+                    .ok_or("live_stream_control requires operation.")?;
+                use crate::live_stream::Playback;
+                match op {
+                    "reconnect_preset" | "buffer_preset" => {
+                        self.live_stream.reconnect_preset(op == "buffer_preset")?;
+                        self.reset_fixed_reference();
+                        self.revision += 1;
+                        return Ok(self.snapshot(false));
+                    }
+                    "review_sources" => {
+                        self.live_stream.review_sources();
+                        self.reset_fixed_reference();
+                        self.revision += 1;
+                        return Ok(self.snapshot(false));
+                    }
+                    "forget_preset" => {
+                        if self.live_stream.snapshot_json()["active"] == true {
+                            return Err("Disconnect before removing the preset.".into());
+                        }
+                        self.live_stream = Default::default();
+                        self.revision += 1;
+                        return Ok(self.snapshot(false));
+                    }
+                    "assign_sources" | "buffer_sources" => {
+                        let mut mapping = self.parse_stream_mapping(&args["config_sources"])?;
+                        let single = mapping.is_empty();
+                        if single && let Some(src) = args["source"].as_str() {
+                            mapping.insert(self.project.selected, src.to_owned());
+                        }
+                        self.live_stream.assign_sources(
+                            self.project.selected,
+                            mapping,
+                            single,
+                            op == "buffer_sources",
+                            |idx, shape| self.check_stream_assignment(idx, shape),
+                        )?;
+                        self.reset_fixed_reference();
+                        self.revision += 1;
+                        return Ok(self.snapshot(false));
+                    }
+                    "set_playback_linked" => {
+                        let enabled = boolean(&args["enabled"], "Linked playback")?;
+                        let cfg = self.project.selected;
+                        let live: Vec<_> = (0..self.project.configurations.len())
+                            .filter(|&i| self.config_displays_live(i))
+                            .collect();
+                        let rollback = self.live_stream.save_view_state();
+                        let paused = self.live_stream.set_linked(enabled, cfg, &live);
+                        if enabled && live.contains(&cfg) {
+                            let action = if paused {
+                                Playback::Current
+                            } else {
+                                Playback::Latest
+                            };
+                            if let Some((train, idx, count)) =
+                                self.live_stream.playback_frame(cfg, action)
+                            {
+                                match self.apply_live_train(&train, idx, count, defer, None) {
+                                    Ok((active, updated)) => {
+                                        return Ok(self.live_train_reply(active, &updated));
+                                    }
+                                    Err(err) => {
+                                        self.live_stream.restore_view_state(rollback, true);
+                                        return Err(err);
+                                    }
+                                }
+                            } else if paused {
+                                self.live_stream.restore_view_state(rollback, true);
+                                return Err("No buffered match for this shot. Choose another shot or Play before linking.".into());
+                            }
+                        }
+                        self.revision += 1;
+                        return Ok(self.snapshot(false));
+                    }
+                    "pause" => {
+                        if let Some(cfg) = args.get("configuration_index") {
+                            let cfg = integer(
+                                cfg,
+                                "Configuration",
+                                0,
+                                self.project.configurations.len().saturating_sub(1),
+                            )?;
+                            self.live_stream
+                                .pause_display(cfg, self.config_displays_live(cfg));
+                        } else {
+                            self.live_stream.pause();
+                        }
+                        self.revision += 1;
+                        return Ok(self.snapshot(false));
+                    }
+                    "resume" => {
+                        let config = args
+                            .get("configuration_index")
+                            .map(|cfg| {
+                                integer(
+                                    cfg,
+                                    "Configuration",
+                                    0,
+                                    self.project.configurations.len().saturating_sub(1),
+                                )
+                            })
+                            .transpose()?;
+                        let rollback = self.live_stream.save_view_state();
+                        self.live_stream.resume_config(config);
+                        let latest = if let Some(cfg) = config {
+                            if self.live_stream.multiple_sources() {
+                                self.live_stream.playback_frame(cfg, Playback::Latest)
+                            } else {
+                                self.live_stream.source_frame(cfg, None)
+                            }
+                        } else {
+                            self.live_stream.poll_playback(true)
+                        };
+                        if let Some((train, idx, count)) = latest {
+                            let saved_project = self.project.clone();
+                            let saved_checkpoint = self.checkpoint();
+                            match self.apply_live_train(&train, idx, count, defer, None) {
+                                Ok((active_updated, updated)) => {
+                                    return Ok(self.live_train_reply(active_updated, &updated));
+                                }
+                                Err(err) => {
+                                    self.project = saved_project;
+                                    self.restore_checkpoint(saved_checkpoint);
+                                    self.live_stream.restore_view_state(rollback, true);
+                                    return Err(err);
+                                }
+                            }
+                        }
+                        self.revision += 1;
+                        return Ok(self.snapshot(false));
+                    }
+                    "clear_buffer" => {
+                        self.live_stream.clear_buffer();
+                        self.revision += 1;
+                        return Ok(self.snapshot(false));
+                    }
+                    "select_source" => {
+                        let source = match args.get("source") {
+                            None | Some(Value::Null) => None,
+                            Some(Value::String(s)) => Some(s.clone()),
+                            Some(_) => {
+                                return Err("select_source source must be a string or null.".into());
+                            }
+                        };
+                        return self.apply_selected_live_source(source, defer, false);
+                    }
+                    "select_frame" => {
+                        let frame = integer(&args["frame"], "Frame", 1, 100_000)?;
+                        let rollback = self.live_stream.save_view_state();
+                        let (train, idx, count) = if self.live_stream.multiple_sources() {
+                            self.live_stream
+                                .playback_frame(self.project.selected, Playback::Select(frame))
+                                .ok_or("No matching shot in the buffer.")?
+                        } else {
+                            let (mut train, idx, count) =
+                                self.live_stream.select_buffer_frame(frame)?;
+                            train.manual_config = Some(self.project.selected);
+                            (train, idx, count)
+                        };
+                        let saved_project = self.project.clone();
+                        let saved_checkpoint = self.checkpoint();
+                        match self.apply_live_train(&train, idx, count, defer, None) {
+                            Ok((active_updated, updated)) if !updated.is_empty() => {
+                                return Ok(self.live_train_reply(active_updated, &updated));
+                            }
+                            Ok(_) => {
+                                self.live_stream.restore_view_state(rollback, false);
+                                self.revision += 1;
+                                return Ok(self.snapshot(false));
+                            }
+                            Err(err) => {
+                                self.project = saved_project;
+                                self.restore_checkpoint(saved_checkpoint);
+                                self.live_stream.restore_view_state(rollback, true);
+                                return Err(err);
+                            }
+                        }
+                    }
+                    "step_frame" => {
+                        let direction = args["direction"]
+                            .as_i64()
+                            .filter(|&d| d == -1 || d == 1)
+                            .ok_or("step_frame direction must be -1 or 1.")?;
+                        let step = args
+                            .get("step")
+                            .map(|v| integer(v, "Frame step", 1, 100_000))
+                            .transpose()?
+                            .unwrap_or(1);
+                        let rollback = self.live_stream.save_view_state();
+                        let (train, idx, count) = if self.live_stream.multiple_sources() {
+                            let cfg = args
+                                .get("configuration_index")
+                                .map(|v| {
+                                    integer(
+                                        v,
+                                        "Configuration",
+                                        0,
+                                        self.project.configurations.len().saturating_sub(1),
+                                    )
+                                })
+                                .transpose()?
+                                .unwrap_or(self.project.selected);
+                            self.live_stream.playback_frame(cfg,Playback::Step(direction * step as i64))
+                                .ok_or("No buffered match for the displayed shot. Choose Latest to continue.")?
+                        } else if let Some(cfg) = args.get("configuration_index") {
+                            let cfg = integer(
+                                cfg,
+                                "Configuration",
+                                0,
+                                self.project.configurations.len().saturating_sub(1),
+                            )?;
+                            self.live_stream.source_frame(cfg, Some(direction * step as i64))
+                                .ok_or("The displayed frame is no longer buffered. Choose Latest to continue.")?
+                        } else {
+                            let (mut train, idx, count) =
+                                self.live_stream.step_buffer_frame(direction, step)?;
+                            train.manual_config = Some(self.project.selected);
+                            (train, idx, count)
+                        };
+                        let saved_project = self.project.clone();
+                        let saved_checkpoint = self.checkpoint();
+                        match self.apply_live_train(&train, idx, count, defer, None) {
+                            Ok((active_updated, updated)) if !updated.is_empty() => {
+                                return Ok(self.live_train_reply(active_updated, &updated));
+                            }
+                            Ok(_) => {
+                                self.live_stream.restore_view_state(rollback, false);
+                                self.revision += 1;
+                                return Ok(self.snapshot(false));
+                            }
+                            Err(err) => {
+                                self.project = saved_project;
+                                self.restore_checkpoint(saved_checkpoint);
+                                self.live_stream.restore_view_state(rollback, true);
+                                return Err(err);
+                            }
+                        }
+                    }
+                    "set_config_source" => {
+                        let cfg_idx = integer(
+                            &args["configuration_index"],
+                            "Configuration",
+                            0,
+                            self.project.configurations.len().saturating_sub(1),
+                        )?;
+                        let source = args
+                            .get("source")
+                            .and_then(|v| v.as_str())
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_owned);
+                        let removing = source.is_none();
+                        let prev_cfg_source = self
+                            .live_stream
+                            .metadata_snapshot()
+                            .2
+                            .get(&cfg_idx)
+                            .cloned();
+                        let source_changed = source.as_deref() != prev_cfg_source.as_deref();
+                        let prev_dark = if source_changed {
+                            let existing = self.live_stream.config_dark_for(cfg_idx);
+                            self.live_stream.set_config_dark(cfg_idx, None);
+                            existing
+                        } else {
+                            None
+                        };
+                        let source_clone = source.clone();
+                        let prev_primary = self.live_stream.save_view_state().primary_config;
+                        self.live_stream.set_config_source(cfg_idx, source);
+                        if !removing
+                            && let Some((mut train, idx, count)) =
+                                self.live_stream.current_train_for_reapply()
+                        {
+                            // Binding a paused camera is explicit navigation. A saved
+                            // run, however, must stay visible until Live is requested.
+                            if self.config_displays_live(cfg_idx) {
+                                train.manual_config = Some(cfg_idx);
+                            } else if self.live_stream.is_held(cfg_idx) {
+                                self.revision += 1;
+                                return Ok(self.snapshot(false));
+                            }
+                            let source_in_train = source_clone
+                                .as_deref()
+                                .is_some_and(|s| train.planes.contains_key(s));
+                            let saved_project = self.project.clone();
+                            let saved_checkpoint = self.checkpoint();
+                            match self.apply_live_train(&train, idx, count, defer, None) {
+                                Ok((active_updated, updated)) if !updated.is_empty() => {
+                                    return Ok(self.live_train_reply(active_updated, &updated));
+                                }
+                                Ok(_) => {
+                                    if source_in_train {
+                                        self.live_stream
+                                            .set_config_source(cfg_idx, prev_cfg_source);
+                                        self.live_stream.set_primary_config(prev_primary);
+                                        if source_changed {
+                                            self.live_stream.set_config_dark(cfg_idx, prev_dark);
+                                        }
+                                    }
+                                    self.revision += 1;
+                                    return Ok(self.snapshot(false));
+                                }
+                                Err(err) => {
+                                    self.project = saved_project;
+                                    self.restore_checkpoint(saved_checkpoint);
+                                    self.live_stream.set_config_source(cfg_idx, prev_cfg_source);
+                                    self.live_stream.set_primary_config(prev_primary);
+                                    if source_changed {
+                                        self.live_stream.set_config_dark(cfg_idx, prev_dark);
+                                    }
+                                    return Err(err);
+                                }
+                            }
+                        }
+                        self.revision += 1;
+                        return Ok(self.snapshot(false));
+                    }
+                    "set_live_dark" => {
+                        let cfg_idx = args
+                            .get("configuration_index")
+                            .map(|v| {
+                                integer(
+                                    v,
+                                    "Configuration",
+                                    0,
+                                    self.project.configurations.len().saturating_sub(1),
+                                )
+                            })
+                            .transpose()?
+                            .unwrap_or(self.project.selected);
+                        let prev_dark = self.live_stream.config_dark_for(cfg_idx);
+                        if let Some(data_path) = args
+                            .get("data_path")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                        {
+                            let mut dark_img = Image::prepare(Path::new(data_path), &json!({}))?;
+                            dark_img.read(0)?;
+                            self.check_live_dark_shape(cfg_idx, dark_img.source_shape)?;
+                            let enabled =
+                                args.get("enabled").and_then(Value::as_bool).unwrap_or(true);
+                            let label = args
+                                .get("label")
+                                .and_then(Value::as_str)
+                                .unwrap_or("Dark")
+                                .to_owned();
+                            let run = args.get("run").and_then(Value::as_u64);
+                            let proposal = args.get("proposal").and_then(Value::as_u64);
+                            let used_frames =
+                                args.get("used_frames").and_then(Value::as_u64).unwrap_or(0)
+                                    as usize;
+                            let basis = args
+                                .get("basis")
+                                .and_then(Value::as_str)
+                                .unwrap_or("pre-shot")
+                                .to_owned();
+                            let source = args
+                                .get("source")
+                                .and_then(Value::as_str)
+                                .filter(|s| !s.is_empty())
+                                .map(str::to_owned);
+                            // `dark_img.read(0)` vertically flips rows into Dioptas display order,
+                            // whereas `BufferedPlane.data` is in raw top-to-bottom order; unflip here
+                            // so `plane - dark` aligns row-for-row before `Image::from_in_memory`.
+                            let [_h, w] = dark_img.source_shape;
+                            let raw_dark: Vec<f32> = if w > 0 {
+                                dark_img
+                                    .values
+                                    .chunks_exact(w)
+                                    .rev()
+                                    .flatten()
+                                    .map(|&v| v as f32)
+                                    .collect()
+                            } else {
+                                dark_img.values.iter().map(|&v| v as f32).collect()
+                            };
+                            self.live_stream.set_config_dark(
+                                cfg_idx,
+                                Some(crate::live_stream::LiveDarkPlane {
+                                    enabled,
+                                    shape: dark_img.source_shape,
+                                    data: Arc::new(raw_dark),
+                                    label,
+                                    run,
+                                    proposal,
+                                    used_frames,
+                                    basis,
+                                    source,
+                                }),
+                            );
+                        } else if let Some(enabled) = args.get("enabled").and_then(Value::as_bool) {
+                            self.live_stream.set_config_dark_enabled(cfg_idx, enabled)?;
+                        } else {
+                            self.live_stream.set_config_dark(cfg_idx, None);
+                        }
+                        return self.finish_live_dark_update(cfg_idx, prev_dark, defer);
+                    }
+                    "capture_live_dark" => {
+                        let cfg_idx = args
+                            .get("configuration_index")
+                            .map(|v| {
+                                integer(
+                                    v,
+                                    "Configuration",
+                                    0,
+                                    self.project.configurations.len().saturating_sub(1),
+                                )
+                            })
+                            .transpose()?
+                            .unwrap_or(self.project.selected);
+                        let frames = args
+                            .get("frames")
+                            .map(|v| integer(v, "Dark frames", 1, 50))
+                            .transpose()?
+                            .unwrap_or(10);
+                        let enabled = args.get("enabled").and_then(Value::as_bool).unwrap_or(true);
+                        let mut dark = self.live_stream.capture_dark_for_config(cfg_idx, frames)?;
+                        dark.enabled = enabled;
+                        self.check_live_dark_shape(cfg_idx, dark.shape)?;
+                        let prev_dark = self.live_stream.config_dark_for(cfg_idx);
+                        self.live_stream.set_config_dark(cfg_idx, Some(dark));
+                        return self.finish_live_dark_update(cfg_idx, prev_dark, defer);
+                    }
+                    other => {
+                        return Err(format!(
+                            "Unsupported live_stream_control operation '{other}'."
+                        ));
+                    }
+                }
+            }
+            "live_stream_poll" => {
+                check_keys(args, &["defer_integration", "skip_raw_image"])?;
+                let skip_raw_image = args["skip_raw_image"] == true;
+                if let Some((train, idx, count)) = polled_train {
+                    let saved_project = self.project.clone();
+                    let saved_checkpoint = self.checkpoint();
+                    let was_ready = self.combination_ready();
+                    match self.apply_live_train(&train, idx, count, defer, None) {
+                        Ok((true, updated)) => {
+                            return Ok(self.live_train_reply_with_options(
+                                true,
+                                &updated,
+                                skip_raw_image,
+                            ));
+                        }
+                        Ok((false, updated)) if !updated.is_empty() => {
+                            let active_indices = self.active_combination_indices();
+                            let combine_affected = (self.combination.patterns
+                                || self.combination.cakes)
+                                && (was_ready || self.combination_ready())
+                                && updated.iter().any(|cfg| active_indices.contains(cfg));
+                            // Refresh the Combine controls on the first live frame of a
+                            // calibrated companion. Keep subsequent background polls cheap.
+                            let sources_changed = self.settings.calibrated
+                                && updated.iter().any(|&cfg| {
+                                    active_indices.contains(&cfg)
+                                        && saved_project.configurations[cfg].as_ref().is_some_and(
+                                            |c| {
+                                                c.state.settings.calibrated
+                                                    && c.state.image.as_ref().is_none_or(|im| {
+                                                        im.options["live_stream"] != true
+                                                    })
+                                            },
+                                        )
+                                });
+                            if combine_affected || sources_changed {
+                                return Ok(self.live_train_reply_with_options(
+                                    false,
+                                    &updated,
+                                    skip_raw_image,
+                                ));
+                            }
+                            self.revision += 1;
+                            return Ok(Reply::metadata(json!({
+                                "ok": true,
+                                "unchanged": true,
+                                "liveStream": self.live_status(),
+                                "liveStreamUpdatedConfigs": updated,
+                            })));
+                        }
+                        Ok((false, _)) => {}
+                        Err(err) => {
+                            self.project = saved_project;
+                            self.restore_checkpoint(saved_checkpoint);
+                            self.live_stream.pause_with_error(err);
+                        }
+                    }
+                }
+                return Ok(Reply::metadata(json!({
+                    "ok": true,
+                    "unchanged": true,
+                    "liveStream": self.live_status(),
+                })));
+            }
             _ => {
                 return Err(format!(
                     "Command {action} is not migrated to the Rust backend yet. No Python fallback was used."
@@ -1777,6 +2736,237 @@ impl Session {
         }
         self.revision += 1;
         Ok(self.snapshot(true))
+    }
+
+    fn live_train_reply(&mut self, active_updated: bool, updated_configs: &[usize]) -> Reply {
+        self.live_train_reply_with_options(active_updated, updated_configs, false)
+    }
+
+    fn live_train_reply_with_options(
+        &mut self,
+        active_updated: bool,
+        updated_configs: &[usize],
+        skip_raw_image: bool,
+    ) -> Reply {
+        self.revision += 1;
+        let mut reply = self.snapshot_with_options(active_updated, true, true, skip_raw_image);
+        if !updated_configs.is_empty() {
+            reply.result["liveStreamUpdatedConfigs"] = json!(updated_configs);
+        }
+        reply
+    }
+
+    fn check_live_dark_shape(&self, cfg_idx: usize, dark_shape: [usize; 2]) -> Result<(), String> {
+        let cur_img = if cfg_idx == self.project.selected {
+            self.image.as_ref()
+        } else {
+            self.project
+                .configurations
+                .get(cfg_idx)
+                .and_then(|c| c.as_ref())
+                .and_then(|c| c.state.image.as_ref())
+        };
+        if let Some(cur) = cur_img
+            && cur.options.get("live_stream") == Some(&json!(true))
+            && cur.source_shape != dark_shape
+        {
+            return Err(format!(
+                "Live dark dimensions ({}×{}) do not match live stream detector ({}×{}).",
+                dark_shape[0], dark_shape[1], cur.source_shape[0], cur.source_shape[1]
+            ));
+        }
+        Ok(())
+    }
+
+    // During a companion update the original configuration is temporarily
+    // held in a checkpoint outside the project slots.
+    pub(super) fn detector_view(
+        &self,
+        idx: usize,
+    ) -> Option<(&Image, &crate::processing::Processing)> {
+        if idx == self.project.selected {
+            Some((self.image.as_ref()?, &self.processing))
+        } else {
+            let state = &self.project.configurations.get(idx)?.as_ref()?.state;
+            Some((state.image.as_ref()?, &state.processing))
+        }
+    }
+
+    fn live_status(&self) -> Value {
+        let mut status = self.live_stream.snapshot_for_config(self.project.selected);
+        if status["active"] != true {
+            return status;
+        }
+        // Report the correction on the displayed pixels, even if a different
+        // reference is armed for the next arrival or this detector is paused.
+        let mut applied = json!({});
+        for idx in 0..self.project.configurations.len() {
+            let Some((image, processing)) = self.detector_view(idx) else {
+                continue;
+            };
+            if image.options["live_stream"] != true {
+                continue;
+            }
+            let label = if image.manages_dark() {
+                image.options["live_dark_label"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("Live")
+                    .to_owned()
+            } else if processing.uses_background(image) {
+                processing
+                    .run_dark
+                    .as_ref()
+                    .and_then(|d| d.run)
+                    .map_or_else(|| "Manual".to_owned(), |run| format!("r{run:04}"))
+            } else {
+                "off".to_owned()
+            };
+            applied[idx.to_string()] = json!(label);
+        }
+        status["appliedDarks"] = applied;
+        status
+    }
+
+    fn config_displays_live(&self, cfg_idx: usize) -> bool {
+        self.detector_view(cfg_idx)
+            .is_some_and(|(image, _)| image.options["live_stream"] == true)
+    }
+
+    fn finish_live_dark_update(
+        &mut self,
+        cfg_idx: usize,
+        prev_dark: Option<crate::live_stream::LiveDarkPlane>,
+        defer: bool,
+    ) -> Result<Reply, String> {
+        if self.live_stream.owns_config(cfg_idx)
+            && self.config_displays_live(cfg_idx)
+            && let Some((mut train, idx, count)) = self.live_stream.train_for_dark_update(cfg_idx)
+        {
+            train.manual_config = Some(cfg_idx);
+            let saved_project = self.project.clone();
+            let saved_checkpoint = self.checkpoint();
+            match self.apply_live_train(&train, idx, count, defer, Some(cfg_idx)) {
+                Ok((active_updated, updated)) => {
+                    return Ok(self.live_train_reply(active_updated, &updated));
+                }
+                Err(err) => {
+                    self.project = saved_project;
+                    self.restore_checkpoint(saved_checkpoint);
+                    self.live_stream.set_config_dark(cfg_idx, prev_dark);
+                    return Err(err);
+                }
+            }
+        }
+        self.revision += 1;
+        Ok(self.snapshot(false))
+    }
+
+    fn apply_selected_live_source(
+        &mut self,
+        source: Option<String>,
+        defer: bool,
+        error_if_empty: bool,
+    ) -> Result<Reply, String> {
+        let active_cfg = self.project.selected;
+        let owns_active = self.live_stream.owns_config(active_cfg);
+        let (_, prev_selected_source, prev_config_sources) = self.live_stream.metadata_snapshot();
+        let has_other_mapped = prev_config_sources.keys().any(|&idx| idx != active_cfg);
+        let prev_cfg_source = prev_config_sources.get(&active_cfg).cloned();
+        let prev_effective_source = prev_cfg_source
+            .as_deref()
+            .or(prev_selected_source.as_deref())
+            .map(str::to_owned);
+        let rollback = self.live_stream.save_view_state();
+        if !has_other_mapped && prev_cfg_source.is_some() {
+            self.live_stream.set_config_source(active_cfg, None);
+            self.live_stream.set_primary_config(Some(active_cfg));
+        }
+        let selected_train = self.live_stream.select_source(source);
+        let resolved_source = self.live_stream.metadata_snapshot().1;
+        let update_mapped_active = has_other_mapped && (owns_active || error_if_empty);
+        let restore_single_mapped = !has_other_mapped && prev_cfg_source.is_some();
+        if update_mapped_active {
+            if let Some(resolved) = resolved_source.clone() {
+                self.live_stream
+                    .set_config_source(active_cfg, Some(resolved));
+            }
+        } else if !has_other_mapped && error_if_empty && !owns_active {
+            self.live_stream.set_primary_config(Some(active_cfg));
+        }
+        let dark_target_cfg = if update_mapped_active {
+            resolved_source.as_ref().map(|_| active_cfg)
+        } else if !has_other_mapped {
+            if owns_active || error_if_empty {
+                Some(active_cfg)
+            } else {
+                rollback.primary_config
+            }
+        } else {
+            None
+        };
+        let prev_dark_target_src = if update_mapped_active {
+            prev_cfg_source.as_deref()
+        } else {
+            prev_effective_source.as_deref()
+        };
+        let source_changed =
+            dark_target_cfg.is_some() && resolved_source.as_deref() != prev_dark_target_src;
+        let prev_dark = if source_changed && let Some(cfg) = dark_target_cfg {
+            let existing = self.live_stream.config_dark_for(cfg);
+            self.live_stream.set_config_dark(cfg, None);
+            existing
+        } else {
+            None
+        };
+        if let Some((mut train, idx, count)) = selected_train {
+            train.manual_config = Some(active_cfg);
+            let saved_project = self.project.clone();
+            let saved_checkpoint = self.checkpoint();
+            match self.apply_live_train(&train, idx, count, defer, None) {
+                Ok((active_updated, updated)) if !updated.is_empty() => {
+                    Ok(self.live_train_reply(active_updated, &updated))
+                }
+                Ok(_) => {
+                    if update_mapped_active || restore_single_mapped {
+                        self.live_stream
+                            .set_config_source(active_cfg, prev_cfg_source);
+                    }
+                    if source_changed && let Some(cfg) = dark_target_cfg {
+                        self.live_stream.set_config_dark(cfg, prev_dark);
+                    }
+                    self.live_stream.restore_view_state(rollback, false);
+                    self.revision += 1;
+                    Ok(self.snapshot(false))
+                }
+                Err(err) => {
+                    self.project = saved_project;
+                    self.restore_checkpoint(saved_checkpoint);
+                    if update_mapped_active || restore_single_mapped {
+                        self.live_stream
+                            .set_config_source(active_cfg, prev_cfg_source);
+                    }
+                    if source_changed && let Some(cfg) = dark_target_cfg {
+                        self.live_stream.set_config_dark(cfg, prev_dark);
+                    }
+                    self.live_stream.restore_view_state(rollback, true);
+                    Err(err)
+                }
+            }
+        } else if error_if_empty {
+            if update_mapped_active || restore_single_mapped {
+                self.live_stream
+                    .set_config_source(active_cfg, prev_cfg_source);
+            }
+            if source_changed && let Some(cfg) = dark_target_cfg {
+                self.live_stream.set_config_dark(cfg, prev_dark);
+            }
+            self.live_stream.restore_view_state(rollback, true);
+            Err("Live stream buffer is empty.".into())
+        } else {
+            self.revision += 1;
+            Ok(self.snapshot(false))
+        }
     }
     fn require_image(&self) -> Result<(), String> {
         if self.image.is_some() {
@@ -2026,12 +3216,20 @@ impl Session {
         }
         Ok(())
     }
-    fn publish_image(&mut self, mut image: Image) -> Result<(), String> {
+    fn publish_image(&mut self, image: Image) -> Result<(), String> {
+        self.publish_image_inner(image, false)
+    }
+
+    fn publish_image_inner(&mut self, mut image: Image, lazy_raster: bool) -> Result<(), String> {
         image.orient(&self.settings.transformations, &self.control)?;
         self.integration_history = Default::default();
-        // Opening a reference image must not redirect an active acquisition
-        // watcher. Folder selection is the explicit boundary for changing it.
-        if !self.files.auto_process {
+        // Opening a reference image or live ZMQ stream must not redirect an
+        // active acquisition watcher or local input folder.
+        let is_live = image.options.get("live_stream") == Some(&json!(true));
+        if !is_live && self.live_stream.owns_config(self.project.selected) {
+            self.live_stream.hold_config(self.project.selected, false);
+        }
+        if !self.files.auto_process && !is_live {
             self.files.image_directory = image
                 .path
                 .parent()
@@ -2050,7 +3248,11 @@ impl Session {
         self.calibration.picks.clear();
         self.calibration.rms = None;
         self.calibration_history = History::default();
-        self.image_raster = Some(Raster::image(&image.values, image.shape));
+        self.image_raster = if lazy_raster {
+            None
+        } else {
+            Some(Raster::image(&image.values, image.shape))
+        };
         if self
             .image
             .as_ref()
@@ -2111,17 +3313,33 @@ impl Session {
         }
     }
     #[cfg(feature = "dioptrin")]
-    fn native_geometry(&self, shape: [usize; 2]) -> Result<dioptrin::geometry::Geometry, String> {
+    pub(super) fn native_geometry_for(
+        &self,
+        geometry: &Geometry,
+        shape: [usize; 2],
+    ) -> Result<dioptrin::geometry::Geometry, String> {
         let mut cache = self.native_geometry_cache.borrow_mut();
-        if let Some((parameters, size, g)) = cache.as_ref()
-            && parameters == &self.settings.geometry
-            && *size == shape
+        if let Some(pos) = cache
+            .iter()
+            .position(|(parameters, size, _)| parameters == geometry && *size == shape)
         {
-            return Ok(g.clone());
+            let g = cache[pos].2.clone();
+            if pos + 1 != cache.len() {
+                let entry = cache.remove(pos);
+                cache.push(entry);
+            }
+            return Ok(g);
         }
-        let g = self.settings.geometry.native_geometry(shape)?;
-        *cache = Some((self.settings.geometry.clone(), shape, g.clone()));
+        let g = geometry.native_geometry(shape)?;
+        if cache.len() >= 8 {
+            cache.remove(0);
+        }
+        cache.push((geometry.clone(), shape, g.clone()));
         Ok(g)
+    }
+    #[cfg(feature = "dioptrin")]
+    fn native_geometry(&self, shape: [usize; 2]) -> Result<dioptrin::geometry::Geometry, String> {
+        self.native_geometry_for(&self.settings.geometry, shape)
     }
     fn physical_mask(&self, shape: [usize; 2]) -> Result<Option<Arc<Vec<u8>>>, String> {
         self.physical_mask_for(shape, self.image.as_ref())
@@ -2131,7 +3349,15 @@ impl Session {
         shape: [usize; 2],
         image: Option<&Image>,
     ) -> Result<Option<Arc<Vec<u8>>>, String> {
-        let Some(d) = &self.settings.geometry.detector else {
+        self.physical_mask_for_detector(&self.settings, shape, image)
+    }
+    fn physical_mask_for_detector(
+        &self,
+        settings: &Settings,
+        shape: [usize; 2],
+        image: Option<&Image>,
+    ) -> Result<Option<Arc<Vec<u8>>>, String> {
+        let Some(d) = &settings.geometry.detector else {
             return Ok(None);
         };
         let mut cache = self.detector_mask.borrow_mut();
@@ -2146,15 +3372,20 @@ impl Session {
                     i.derived,
                 )
             });
-        if let Some(entry) = cache.as_ref()
-            && entry.shape == shape
-            && Arc::ptr_eq(d, &entry.detector)
-            && entry.source == source
-            && entry
-                .probe_frame
-                .is_none_or(|frame| image.is_some_and(|i| i.frame == frame))
-        {
-            return Ok(Some(entry.mask.clone()));
+        if let Some(pos) = cache.iter().position(|entry| {
+            entry.shape == shape
+                && Arc::ptr_eq(d, &entry.detector)
+                && entry.source == source
+                && entry
+                    .probe_frame
+                    .is_none_or(|frame| image.is_some_and(|i| i.frame == frame))
+        }) {
+            let mask = cache[pos].mask.clone();
+            if pos + 1 != cache.len() {
+                let entry = cache.remove(pos);
+                cache.push(entry);
+            }
+            return Ok(Some(mask));
         }
         let mut values = d.builtin_mask(shape)?;
         let established = if source.is_some()
@@ -2170,7 +3401,10 @@ impl Session {
             true
         };
         let values = Arc::new(values);
-        *cache = Some(DetectorMaskCache {
+        if cache.len() >= 8 {
+            cache.remove(0);
+        }
+        cache.push(DetectorMaskCache {
             detector: d.clone(),
             shape,
             source,
@@ -2298,17 +3532,18 @@ impl Session {
         Ok(self.snapshot(false))
     }
     fn calculate(&mut self, defer: bool) -> Result<(), String> {
-        self.calculate_products(defer, true)
+        self.calculate_products_inner(defer, true, false)
     }
     pub(super) fn calculate_preserving_cake(&mut self) -> Result<(), String> {
         let retained = (self.cake.take(), self.cake_values.take());
         self.calculate_products(false, false)?;
         (self.cake, self.cake_values) = retained;
+        let combine_cakes_ready = self.combination_cakes_active();
         if self.control.cake_requested()
             && self.cake.is_none()
             && self.image.is_some()
             && self.settings.calibrated
-            && !self.combination.cakes
+            && !combine_cakes_ready
         {
             self.ensure_cake()?;
         }
@@ -2322,8 +3557,8 @@ impl Session {
         }
         #[cfg(feature = "dioptrin")]
         {
-            if self.combination.cakes {
-                if self.combination.cake.is_none() && self.combination_state()["ready"] == true {
+            if self.combination_cakes_active() {
+                if self.combination.cake.is_none() {
                     self.refresh_combination()?;
                     if self.combination.patterns
                         && self.combination.pattern.is_some()
@@ -2356,15 +3591,24 @@ impl Session {
         Err("Cake calculation requires the native Dioptrin engine.".into())
     }
     fn calculate_products(&mut self, defer: bool, include_cake: bool) -> Result<(), String> {
+        self.calculate_products_inner(defer, include_cake, false)
+    }
+    fn calculate_products_inner(
+        &mut self,
+        defer: bool,
+        include_cake: bool,
+        lazy_raster: bool,
+    ) -> Result<(), String> {
         #[cfg(feature = "dioptrin")]
-        let include_cake = include_cake && self.control.cake_requested();
+        let include_cake =
+            include_cake && self.control.cake_requested() && !self.combination_cakes_active();
         #[cfg(not(feature = "dioptrin"))]
         let _ = include_cake;
         self.control.check()?;
         if let Some(image) = &self.image {
             self.settings.geometry.sync_shape(image.shape)?;
         }
-        self.prepare_processing()?;
+        self.prepare_processing_inner(lazy_raster)?;
         self.refresh_masks(&self.control.clone())?;
         if self.image.is_none() && self.patterns.imported && !defer {
             self.extend_phase_reflections_for_range();
@@ -2543,21 +3787,68 @@ impl Session {
             })
             .flatten()
     }
+    pub(super) fn processing_mask(&self, image: &Image) -> Result<Option<Arc<Vec<u8>>>, String> {
+        self.processing_mask_for(&self.processing, &self.settings, image, &self.mask)
+    }
+    fn processing_mask_for(
+        &self,
+        processing: &crate::processing::Processing,
+        settings: &Settings,
+        image: &Image,
+        user_mask: &Arc<Vec<u8>>,
+    ) -> Result<Option<Arc<Vec<u8>>>, String> {
+        if !processing.fluorescence_enabled() {
+            return Ok(None);
+        }
+        let n = image.shape[0] * image.shape[1];
+        let mut m = if settings.use_mask && user_mask.len() == n {
+            user_mask.as_ref().clone()
+        } else {
+            vec![0; n]
+        };
+        if let Some(built) = self.physical_mask_for_detector(settings, image.shape, Some(image))? {
+            for (v, b) in m.iter_mut().zip(built.iter()) {
+                *v |= *b;
+            }
+        }
+        if let Some([r0, r1, c0, c1]) = settings.roi {
+            for row in 0..image.shape[0] {
+                for col in 0..image.shape[1] {
+                    if row < r0 || row >= r1 || col < c0 || col >= c1 {
+                        m[row * image.shape[1] + col] = 1;
+                    }
+                }
+            }
+        }
+        Ok(Some(Arc::new(m)))
+    }
     fn prepare_processing(&mut self) -> Result<(), String> {
+        self.prepare_processing_inner(false)
+    }
+    fn prepare_processing_inner(&mut self, lazy_raster: bool) -> Result<(), String> {
         if let Some(image) = &self.image {
+            let mask = self.processing_mask(image)?;
             let values = self.processing.values(
                 image,
                 self.image_generation,
                 &self.settings.geometry,
+                self.settings.polarization,
+                mask.as_ref(),
                 &self.control,
             )?;
-            if self
+            let values_changed = self
                 .processed_values
                 .as_ref()
-                .is_none_or(|old| !Arc::ptr_eq(old, &values))
-            {
-                self.scientific_generation += 1;
-                self.processed_raster = if Arc::ptr_eq(&values, &image.values) {
+                .is_none_or(|old| !Arc::ptr_eq(old, &values));
+            let need_raster =
+                !lazy_raster && self.processed_raster.is_none() && self.processing.active();
+            if values_changed || need_raster {
+                if values_changed {
+                    self.scientific_generation += 1;
+                }
+                self.processed_raster = if lazy_raster {
+                    None
+                } else if Arc::ptr_eq(&values, &image.values) {
                     self.image_raster.clone()
                 } else {
                     Some(Raster::image(&values, image.shape))
@@ -2608,13 +3899,22 @@ impl Session {
         reply
     }
     fn snapshot_products(&self, include_image: bool, include_rings: bool) -> Reply {
-        self.snapshot_with_series(include_image, include_rings, true)
+        self.snapshot_with_options(include_image, include_rings, true, false)
     }
     fn snapshot_with_series(
         &self,
         include_image: bool,
         include_rings: bool,
         include_series: bool,
+    ) -> Reply {
+        self.snapshot_with_options(include_image, include_rings, include_series, false)
+    }
+    fn snapshot_with_options(
+        &self,
+        include_image: bool,
+        include_rings: bool,
+        include_series: bool,
+        skip_raw_image: bool,
     ) -> Reply {
         let mut trace = crate::frame_trace::FrameTrace::new(
             "snapshot",
@@ -2673,15 +3973,15 @@ impl Session {
             "bins": if s.automatic_binning {Value::Null}else{json!(s.bins)}, "useMask": s.use_mask, "transparentMask": s.transparent_mask,
             "maskedPixels": self.mask_raster.as_ref().and_then(|r|r.cached_mask_count(&self.effective_mask)).unwrap_or_else(||self.effective_mask.iter().filter(|&&v| v != 0).count()), "canUndoMask": !self.undo.is_empty(), "canRedoMask": !self.redo.is_empty(),
             "maskDetails": {"mode": self.mask_mode, "filename": null, "plugins": self.plugins.details()}, "exampleAvailable": false,
-            "elapsedMs": self.elapsed_ms, "integrationDirty": self.image.is_some() && s.calibrated && self.pattern.is_none(), "configurationCount": self.project.configurations.len(), "configurationIndex": self.project.selected,
+            "elapsedMs": self.elapsed_ms, "integrationDirty": self.image.is_some() && s.calibrated && self.patterns.raw.is_none() && !(self.combination_patterns_active() && self.combination.pattern.is_some()), "configurationCount": self.project.configurations.len(), "configurationIndex": self.project.selected,
             "configurationLabels": self.project.labels(),"configurationSummaries": self.configuration_summaries(),"configurationContext":self.project.active_id,
             "geometry": {"dist":g.dist,"poni1":g.poni1,"poni2":g.poni2,"rot1":g.rot1,"rot2":g.rot2,"rot3":g.rot3,"wavelength":g.wavelength},
             "integration": {
                 "roi":s.roi, "automaticBinning": s.automatic_binning, "actualBins": if s.automatic_binning {self.automatic_bins()}else{s.bins}, "supersampling":s.supersampling, "method":if s.pyfai_splitting {"pyfai_full"} else if s.supersampling > 1 {"subpixel"} else {"polygon"}, "azimuthRange":s.azimuth, "cakeAzimuthRange":s.cake_azimuth,
                 "sparseLayout":if s.auto_layout {"auto"}else if s.csc {"csc"}else{"csr"},
                 "cakeBins": s.cake_bins, "solidAngle":s.solid_angle, "polarization":s.polarization, "poissonErrors":s.errors, "trimZeros":s.trim_zeros, "azimuthalStd":s.spread, "spottinessRelative":s.spottiness_relative,
-                "spottinessAvailable":!self.combination.patterns && self.patterns.raw.as_ref().is_some_and(|c| c.spread.is_some()),
-                "autoSave":s.auto_save, "formats":s.formats, "outputDirectory":"", "imageBackground":{"filename":null,"scale":1,"offset":0},
+                "spottinessAvailable":!self.combination_patterns_active() && self.patterns.raw.as_ref().is_some_and(|c| c.spread.is_some()),
+                "autoSave":s.auto_save, "formats":s.formats, "outputDirectory":"", "imageBackground":{"filename":null,"enabled":false,"scale":1,"offset":0},
                 "patternBackground":{"enabled":false,"smoothing":1,"iterations":1,"order":1,"range":null,"overlay":false},
                 "flatField":{"filename":null,"enabled":false}, "corrections":serde_json::from_str::<Value>(include_str!("correction_defaults.json")).expect("checked correction schema"), "overlayDirectory":"", "waterfallSeparation":100, "overlays":[], "sameConditions":true,
                 "phaseColdPressure":false, "phases":[], "batchFrames":0, "patternName":name.clone().unwrap_or_default(), "patternPath":"", "patternFileIteration":"number",
@@ -2719,6 +4019,8 @@ impl Session {
         result["state"]["integration"]["fileIteration"] = json!(self.files.image_mode);
         result["state"]["integration"]["autoProcess"] = json!(self.files.auto_process);
         result["state"]["integration"]["autoProcessError"] = json!(self.files.auto_error);
+        result["state"]["liveStream"] = self.live_status();
+        result["state"]["isLiveImage"] = json!(self.config_displays_live(self.project.selected));
         result["state"]["integration"]["fileInfo"] = json!(
             self.image
                 .as_ref()
@@ -2742,6 +4044,20 @@ impl Session {
         for (key, value) in self.calibration_payload().as_object().unwrap() {
             result["state"]["calibration"][key] = value.clone();
         }
+        if let Some(image) = &self.image {
+            let background = &mut result["state"]["integration"]["imageBackground"];
+            if image.manages_dark() {
+                background["enabled"] = json!(false);
+                background["detectorDark"] = json!(true);
+            }
+            if let Some(reference) = &self.processing.run_dark {
+                background["runDark"] = json!(reference);
+                if !self.processing.background_matches(image) {
+                    background["enabled"] = json!(false);
+                    background["sourceMismatch"] = json!(true);
+                }
+            }
+        }
         trace.mark("processing and calibration metadata");
         #[cfg(feature = "dioptrin")]
         if self.settings.calibrated && include_rings && self.control.calibration_rings_requested() {
@@ -2754,9 +4070,11 @@ impl Session {
             result["nativeSource"] = json!({"dtype":image.source_dtype,"storedOrientationPreserved":true,"scientificRowOrder":"bottom-up","frame":image.frame,"frames":image.frames,"ordinaryDecodes":image.ordinary_decodes,"loadPath":if image.parallel_pixels{"parallel-hdf5"}else if image.combined{"combined-hdf5"}else{"native-reader"}});
         }
         if include_image && let Some(raster) = &self.image_raster {
-            result["rawImage"] = raster.metadata.clone();
-            buffers.push(raster.buffer.clone());
             let processed = self.processed_raster.as_ref().unwrap_or(raster);
+            if !skip_raw_image || processed.buffer.id == raster.buffer.id {
+                result["rawImage"] = raster.metadata.clone();
+                buffers.push(raster.buffer.clone());
+            }
             result["image"] = processed.metadata.clone();
             buffers.push(processed.buffer.clone());
         }
@@ -2897,5 +4215,2302 @@ mod detector_mask_cache_tests {
             &learned,
             &session.physical_mask([h, w]).unwrap().unwrap()
         ));
+    }
+}
+
+#[cfg(test)]
+mod external_frame_cache_tests {
+    use super::*;
+
+    fn write_npy_f32(path: &Path, rows: usize, cols: usize, value: f32) {
+        let header =
+            format!("{{'descr': '<f4', 'fortran_order': False, 'shape': ({rows}, {cols}), }}");
+        let preamble = 10usize;
+        let pad_len = (16 - ((preamble + header.len() + 1) % 16)) % 16;
+        let header_bytes = format!("{header}{}\n", " ".repeat(pad_len));
+        let mut out = Vec::new();
+        out.extend_from_slice(b"\x93NUMPY\x01\x00");
+        out.extend_from_slice(&(header_bytes.len() as u16).to_le_bytes());
+        out.extend_from_slice(header_bytes.as_bytes());
+        for _ in 0..(rows * cols) {
+            out.extend_from_slice(&value.to_le_bytes());
+        }
+        std::fs::write(path, out).unwrap();
+    }
+
+    #[test]
+    fn detector_dark_overrides_manual_background_per_frame_and_cache_entry() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("frame.npy");
+        let bg = dir.path().join("bg.npy");
+        write_npy_f32(&data, 16, 16, 42.);
+        write_npy_f32(&bg, 16, 16, 5.);
+        let mut s = Session::new(dir.path().to_path_buf());
+        s.settings.geometry.auto_assign = false;
+        let call = |s: &mut Session, action: &str, payload: Value| {
+            let r = s.invoke(&Request {
+                id: 1,
+                action: action.into(),
+                payload,
+                cached_buffers: vec![],
+            });
+            assert_eq!(r.result["ok"], true, "{action}: {}", r.result);
+            r.result
+        };
+        let open = |auto_dark: bool| {
+            json!({"data_path":data,"auto_dark":auto_dark,"selected_source":"VAREX",
+            "run_frame":{"proposal":7316,"run":123,"trainId":100,"darkFrames":4,"darkBasis":"pre-shot","darkScale":1,"pulseMode":"mean"}})
+        };
+        call(&mut s, "open_external_frame", open(false));
+        call(&mut s, "integration_image_background", json!({"path":bg}));
+        for auto_dark in [true, false, true, false] {
+            let frame = call(&mut s, "open_external_frame", open(auto_dark));
+            let background = &frame["state"]["integration"]["imageBackground"];
+            assert_eq!(background["enabled"], !auto_dark);
+            assert_eq!(
+                s.processed_values.as_ref().unwrap()[0],
+                if auto_dark { 42. } else { 37. }
+            );
+        }
+        let push = |s: &Session| {
+            s.live_stream.push_test_train(
+                Some(100),
+                std::collections::BTreeMap::from([(
+                    "VAREX".into(),
+                    crate::live_stream::BufferedPlane {
+                        shape: [16, 16],
+                        dtype: "F32".into(),
+                        data: Arc::new(vec![100.; 256]),
+                        pulses: 1,
+                    },
+                )]),
+            )
+        };
+        push(&s);
+        call(&mut s, "live_stream_poll", json!({}));
+        assert_eq!(s.processed_values.as_ref().unwrap()[0], 95.);
+        call(
+            &mut s,
+            "live_stream_control",
+            json!({"operation":"set_live_dark","data_path":bg,"enabled":true}),
+        );
+        assert_eq!(s.image.as_ref().unwrap().values[0], 95.);
+        assert_eq!(s.processed_values.as_ref().unwrap()[0], 95.);
+        call(&mut s, "open_external_frame", open(true));
+        assert_eq!(s.processed_values.as_ref().unwrap()[0], 42.);
+        call(
+            &mut s,
+            "live_stream_control",
+            json!({"operation":"resume","configuration_index":0}),
+        );
+        assert_eq!(s.processed_values.as_ref().unwrap()[0], 95.);
+        let rejected = s.invoke(&Request {
+            id: 1,
+            action: "integration_image_background".into(),
+            payload: json!({"path":bg}),
+            cached_buffers: vec![],
+        });
+        assert_eq!(rejected.result["ok"], false);
+        let path = dir.path().join("corrected.dio");
+        call(&mut s, "save_project", json!({"path":path}));
+        let restored = call(&mut s, "open_project", json!({"path":path}));
+        assert_eq!(
+            restored["state"]["integration"]["imageBackground"]["enabled"],
+            false
+        );
+        assert_eq!(s.processed_values.as_ref().unwrap()[0], 95.);
+        call(&mut s, "open_external_frame", open(false));
+        assert_eq!(s.processed_values.as_ref().unwrap()[0], 37.);
+        let reference = json!({"dark_reference":"r0123 · 4 pre-shot","data_path":bg,"display_path":data,"configuration_index":0,"selected_source":"VAREX"});
+        let failed = s.invoke(&Request {
+            id: 1,
+            action: "open_external_frame".into(),
+            payload: reference.clone(),
+            cached_buffers: vec![],
+        });
+        assert_eq!(failed.result["ok"], false);
+        call(&mut s, "open_external_frame", open(true));
+        write_npy_f32(&bg, 16, 16, 8.);
+        let copied = call(&mut s, "open_external_frame", reference);
+        let b = &copied["state"]["integration"]["imageBackground"];
+        assert_eq!(b["filename"], "r0123 · 4 pre-shot");
+        assert_eq!(b["enabled"], false);
+        assert_eq!(s.processed_values.as_ref().unwrap()[0], 42.);
+        std::fs::remove_file(bg).unwrap();
+        call(&mut s, "open_external_frame", open(false));
+        assert_eq!(s.processed_values.as_ref().unwrap()[0], 34.);
+        let mut sum = open(false);
+        sum["run_frame"]["darkScale"] = json!(2);
+        sum["run_frame"]["pulseMode"] = json!("sum");
+        call(&mut s, "open_external_frame", sum.clone());
+        assert_eq!(s.processed_values.as_ref().unwrap()[0], 26.);
+        let path = dir.path().join("per-pulse.dio");
+        call(&mut s, "save_project", json!({"path":path}));
+        let restored = call(&mut s, "open_project", json!({"path":path}));
+        let saved = &restored["state"]["integration"]["imageBackground"]["runDark"];
+        assert_eq!(saved["source"], "VAREX");
+        assert_eq!(saved["run"], 123);
+        assert_eq!(saved["frames"], 4);
+        assert_eq!(s.processed_values.as_ref().unwrap()[0], 26.);
+        // Same pixels and dimensions, different detector. No cached subtraction.
+        sum["selected_source"] = json!("VAREX2");
+        let other = call(&mut s, "open_external_frame", sum);
+        let b = &other["state"]["integration"]["imageBackground"];
+        assert_eq!(b["sourceMismatch"], true);
+        assert_eq!(b["enabled"], false);
+        assert_eq!(s.processed_values.as_ref().unwrap()[0], 42.);
+        call(&mut s, "open_external_frame", open(false));
+        assert_eq!(s.processed_values.as_ref().unwrap()[0], 34.);
+        push(&s);
+        let live = call(&mut s, "live_stream_poll", json!({}));
+        assert_eq!(live["state"]["liveStream"]["appliedDarks"]["0"], "r0123");
+        assert_eq!(s.processed_values.as_ref().unwrap()[0], 92.);
+    }
+
+    #[test]
+    fn saved_run_holds_pixels_and_revision_until_resume_even_for_one_shot() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("run.npy");
+        write_npy_f32(&path, 16, 16, 42.);
+        let mut s = Session::new(dir.path().to_path_buf());
+        let call = |s: &mut Session, action: &str, payload: Value| {
+            let r = s.invoke(&Request {
+                id: 1,
+                action: action.into(),
+                payload,
+                cached_buffers: vec![],
+            });
+            assert_eq!(r.result["ok"], true, "{action}: {}", r.result);
+            r.result
+        };
+        let push = |s: &Session, tid: u64| {
+            s.live_stream.push_test_train(
+                Some(tid),
+                std::collections::BTreeMap::from([(
+                    "VAREX".into(),
+                    crate::live_stream::BufferedPlane {
+                        shape: [16, 16],
+                        dtype: "F32".into(),
+                        data: Arc::new(vec![tid as f32; 256]),
+                        pulses: 1,
+                    },
+                )]),
+            )
+        };
+        push(&s, 100);
+        call(&mut s, "live_stream_poll", json!({}));
+        for tid in [101, 102] {
+            let run = call(
+                &mut s,
+                "open_external_frame",
+                json!({"data_path":path,"display_path":"p011658 / r1130","frame":7,"frames":10,"sources":[],"selected_source":"disk"}),
+            );
+            assert_eq!(run["state"]["liveStream"]["paused"], true);
+            let before = (s.revision, s.image_generation, s.scientific_generation);
+            push(&s, tid);
+            for _ in 0..3 {
+                let poll = call(&mut s, "live_stream_poll", json!({}));
+                assert_eq!(poll["unchanged"], true);
+                assert_eq!(poll["liveStream"]["sourceViews"]["VAREX"]["unseen"], 1);
+                assert_eq!(
+                    (s.revision, s.image_generation, s.scientific_generation),
+                    before
+                );
+                assert_eq!(s.image.as_ref().unwrap().frame, 7);
+                assert_eq!(s.image.as_ref().unwrap().options["dataset"], "disk");
+            }
+            let resumed = call(
+                &mut s,
+                "live_stream_control",
+                json!({"operation":"resume","configuration_index":0}),
+            );
+            assert_eq!(
+                resumed["state"]["liveStream"]["sourceViews"]["VAREX"]["unseen"],
+                0
+            );
+            assert_eq!(s.image.as_ref().unwrap().options["live_train_id"], tid);
+        }
+    }
+
+    #[cfg(feature = "dioptrin")]
+    #[test]
+    fn deferred_cache_follows_configuration_and_matches_fresh_integration() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = dir.path().join("a.npy");
+        let b = dir.path().join("b.npy");
+        write_npy_f32(&a, 16, 16, 42.);
+        write_npy_f32(&b, 16, 16, 99.);
+        let mut s = Session::new(dir.path().to_path_buf());
+        let call = |s: &mut Session, action: &str, payload: Value| {
+            let r = s.invoke(&Request {
+                id: 1,
+                action: action.into(),
+                payload,
+                cached_buffers: vec![],
+            });
+            assert_eq!(r.result["ok"], true, "{action}: {}", r.result);
+            r.result
+        };
+        let open = |path: &Path, defer: bool| json!({"data_path":path,"display_path":path,"selected_source":"cam","frames":1,"frame":0,"sources":[],"defer_integration":defer});
+        s.settings.geometry.auto_assign = false;
+        s.settings.calibrated = true;
+        call(&mut s, "configuration", json!({"operation":"duplicate"}));
+        call(&mut s, "open_external_frame", open(&b, false));
+        let b_gen = s.image_generation;
+        call(
+            &mut s,
+            "configuration",
+            json!({"operation":"select","index":0}),
+        );
+        call(&mut s, "open_external_frame", open(&a, true));
+        assert_eq!(s.image_generation, b_gen);
+        let pending = s.last_external_file_hash.unwrap();
+        call(
+            &mut s,
+            "configuration",
+            json!({"operation":"select","index":1}),
+        );
+        assert!(s.last_external_file_hash.is_none());
+        call(&mut s, "integrate", json!({}));
+        call(
+            &mut s,
+            "configuration",
+            json!({"operation":"select","index":0}),
+        );
+        assert_eq!(s.last_external_file_hash, Some(pending));
+        let fresh = call(&mut s, "integrate", json!({}));
+        assert!(fresh["pattern"]["y"].is_array());
+        let n = s.external_frame_cache.len();
+        let cached = call(&mut s, "open_external_frame", open(&a, false));
+        assert_eq!(s.external_frame_cache.len(), n);
+        assert_eq!(cached["pattern"]["y"], fresh["pattern"]["y"]);
+        assert_eq!(cached["cake"]["bufferId"], fresh["cake"]["bufferId"]);
+        assert_eq!(s.image.as_ref().unwrap().values[0], 42.);
+    }
+
+    #[cfg(feature = "dioptrin")]
+    #[test]
+    fn linked_live_playback_matches_steps_waits_and_unlinks() {
+        let mut s = Session::new(std::env::temp_dir());
+        let call = |s: &mut Session, action: &str, payload: Value| {
+            let reply = s.invoke(&Request {
+                id: 1,
+                action: action.into(),
+                payload,
+                cached_buffers: vec![],
+            });
+            assert_eq!(reply.result["ok"], true, "{action}: {}", reply.result);
+            reply.result
+        };
+        call(&mut s, "configuration", json!({"operation":"duplicate"}));
+        s.live_stream.set_config_source(0, Some("JF".into()));
+        s.live_stream.set_config_source(1, Some("VAREX".into()));
+        let push = |s: &Session, id: u64, key: &str| {
+            s.live_stream.push_test_train(
+                Some(id),
+                [(
+                    key.into(),
+                    crate::live_stream::BufferedPlane {
+                        shape: [16, 16],
+                        dtype: "F32".into(),
+                        data: Arc::new(vec![id as f32; 256]),
+                        pulses: 1,
+                    },
+                )]
+                .into(),
+            )
+        };
+        let check = |s: &Session, jf: u64, v: u64, paused: bool| {
+            for (i, id) in [jf, v].into_iter().enumerate() {
+                let image = if i == s.project.selected {
+                    s.image.as_ref()
+                } else {
+                    s.project.configurations[i]
+                        .as_ref()
+                        .unwrap()
+                        .state
+                        .image
+                        .as_ref()
+                }
+                .unwrap();
+                assert_eq!(image.options["live_train_id"], id);
+                assert_eq!(s.live_stream.snapshot_for_config(i)["paused"], paused);
+            }
+        };
+        let control = |s: &mut Session, args| call(s, "live_stream_control", args);
+        push(&s, 100, "JF");
+        push(&s, 102, "VAREX");
+        let first = call(&mut s, "live_stream_poll", json!({}));
+        assert_eq!(first["state"]["liveStream"]["playbackLinked"], true);
+        let dir = tempfile::tempdir().unwrap();
+        let dark = dir.path().join("manual.npy");
+        write_npy_f32(&dark, 16, 16, 5.);
+        call(&mut s, "integration_image_background", json!({"path":dark}));
+        assert_eq!(s.processed_values.as_ref().unwrap()[0], 97.);
+        check(&s, 100, 102, false);
+        control(&mut s, json!({"operation":"pause","configuration_index":1}));
+        push(&s, 110, "JF");
+        push(&s, 113, "VAREX");
+        push(&s, 120, "JF");
+        push(&s, 118, "VAREX");
+        call(&mut s, "live_stream_poll", json!({}));
+        let switched = call(&mut s, "configuration_select", json!({"index":0}));
+        assert_eq!(switched["state"]["liveStream"]["playbackView"]["count"], 2);
+        assert_eq!(
+            switched["state"]["liveStream"]["appliedDarks"],
+            json!({"0":"off","1":"Manual"})
+        );
+        check(&s, 100, 102, true);
+        control(
+            &mut s,
+            json!({"operation":"step_frame","configuration_index":0,"direction":1}),
+        );
+        check(&s, 120, 118, true);
+        call(&mut s, "configuration_select", json!({"index":1}));
+        control(&mut s, json!({"operation":"step_frame","direction":-1}));
+        check(&s, 100, 102, true);
+        push(&s, 130, "JF");
+        let resumed = control(
+            &mut s,
+            json!({"operation":"resume","configuration_index":1}),
+        );
+        check(&s, 120, 118, false);
+        assert_eq!(
+            resumed["state"]["liveStream"]["playbackView"]["waitingFor"],
+            json!(["VAREX"])
+        );
+        call(&mut s, "live_stream_poll", json!({}));
+        check(&s, 120, 118, false);
+        push(&s, 130, "VAREX");
+        call(&mut s, "live_stream_poll", json!({}));
+        check(&s, 130, 130, false);
+        control(
+            &mut s,
+            json!({"operation":"set_playback_linked","enabled":false}),
+        );
+        control(&mut s, json!({"operation":"pause","configuration_index":1}));
+        push(&s, 140, "JF");
+        push(&s, 142, "VAREX");
+        call(&mut s, "live_stream_poll", json!({}));
+        assert_eq!(s.live_stream.snapshot_for_config(0)["paused"], false);
+        assert_eq!(s.live_stream.snapshot_for_config(1)["paused"], true);
+        assert_eq!(
+            s.live_stream.snapshot_json()["sourceViews"]["JF"]["trainId"],
+            140
+        );
+        control(&mut s, json!({"operation":"select_frame","frame":1}));
+        assert_eq!(
+            s.live_stream.snapshot_json()["sourceViews"]["JF"]["trainId"],
+            140
+        );
+        control(
+            &mut s,
+            json!({"operation":"set_playback_linked","enabled":true}),
+        );
+        check(&s, 100, 102, true);
+        control(
+            &mut s,
+            json!({"operation":"resume","configuration_index":1}),
+        );
+        check(&s, 140, 142, false);
+    }
+
+    #[test]
+    fn live_combination_waits_for_matching_detector_ids_and_recovers() {
+        let mut s = Session::new(std::env::temp_dir());
+        s.settings.calibrated = true;
+        s.settings.geometry.auto_assign = false;
+        let call = |s: &mut Session, action: &str, payload: Value| {
+            let r = s.invoke(&Request {
+                id: 1,
+                action: action.into(),
+                payload,
+                cached_buffers: vec![],
+            });
+            assert_eq!(r.result["ok"], true, "{action}: {}", r.result);
+            r.result
+        };
+        call(&mut s, "configuration", json!({"operation":"duplicate"}));
+        s.live_stream.set_config_source(0, Some("JF".into()));
+        s.live_stream
+            .set_config_source(1, Some("VAREX/shot/varex1".into()));
+        let push = |s: &mut Session, id: u64, src: &str| {
+            s.live_stream.push_test_train(
+                Some(id),
+                [(
+                    src.into(),
+                    crate::live_stream::BufferedPlane {
+                        shape: [16, 16],
+                        dtype: "F32".into(),
+                        data: Arc::new(vec![2.; 256]),
+                        pulses: 1,
+                    },
+                )]
+                .into(),
+            );
+            call(s, "live_stream_poll", json!({}))
+        };
+        push(&mut s, 100, "JF");
+        push(&mut s, 102, "VAREX/shot/varex1");
+        assert!(s.combination_ready());
+        assert_eq!(s.image.as_ref().unwrap().options["live_train_id"], 102);
+        assert_eq!(
+            s.project.configurations[0]
+                .as_ref()
+                .unwrap()
+                .state
+                .image
+                .as_ref()
+                .unwrap()
+                .options["live_train_id"],
+            100
+        );
+        // Both builds track train alignment. Only Dioptrin produces the
+        // combined pattern and cake, including their input metadata.
+        if cfg!(feature = "dioptrin") {
+            call(
+                &mut s,
+                "combination_settings",
+                json!({"patterns":true,"cakes":true}),
+            );
+            assert!(s.combination.pattern.is_some());
+        }
+        // Independent displays may advance separately; combination must still wait.
+        call(
+            &mut s,
+            "live_stream_control",
+            json!({"operation":"set_playback_linked","enabled":false}),
+        );
+        let waiting = push(&mut s, 105, "JF");
+        assert!(!s.combination_ready());
+        if cfg!(feature = "dioptrin") {
+            assert_eq!(waiting["state"]["combination"]["ready"], false);
+        }
+        assert!(s.combination.pattern.is_none() && s.combination.cake.is_none());
+        let recovered = push(&mut s, 104, "VAREX/shot/varex1");
+        assert!(s.combination_ready());
+        if cfg!(feature = "dioptrin") {
+            assert!(s.combination.pattern.is_some());
+            assert_eq!(recovered["pattern"]["liveInputs"][0]["trainId"], 105);
+            assert_eq!(recovered["cake"]["liveInputs"][1]["trainId"], 104);
+        }
+        s.live_stream
+            .set_config_source(1, Some("VAREX/shot/varex2".into()));
+        assert!(!s.combination_ready());
+        // The current buffer position is now an unassigned camera. Once JF
+        // arrives again, only the newly mapped Varex should still be missing.
+        assert_eq!(
+            s.live_stream.snapshot_json()["missingConfigs"],
+            json!([0, 1])
+        );
+        push(&mut s, 106, "JF");
+        assert_eq!(s.live_stream.snapshot_json()["missingConfigs"], json!([1]));
+    }
+
+    #[cfg(feature = "dioptrin")]
+    #[test]
+    fn saved_run_combination_checks_frame_identity_before_auto_match() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("saved.npy");
+        write_npy_f32(&data, 16, 16, 42.);
+        let mut s = Session::new(dir.path().to_path_buf());
+        s.settings.geometry.auto_assign = false;
+        s.settings.calibrated = true;
+        let mut call = |action: &str, payload: Value| {
+            let r = s.invoke(&Request {
+                id: 1,
+                action: action.into(),
+                payload,
+                cached_buffers: vec![],
+            });
+            assert_eq!(r.result["ok"], true, "{action}: {}", r.result);
+            r.result["state"]["combination"].clone()
+        };
+        let open = |src: &str, run: u64, train: u64, average: bool| {
+            json!({
+                "data_path":data, "selected_source":src,
+                "run_frame":{"proposal":7316,"run":run,"trainId":train,"averageRun":average}
+            })
+        };
+        call("open_external_frame", open("JF", 500, 2008, false));
+        call("configuration", json!({"operation":"duplicate"}));
+        call("open_external_frame", open("VAREX", 500, 2006, false));
+        call(
+            "combination_settings",
+            json!({"patterns":true,"cakes":true}),
+        );
+        for (src, run, train, avg, reason) in [
+            ("VAREX", 500, 2050, false, "Different saved trains"),
+            ("VAREX", 500, 2005, false, "Different saved trains"),
+            ("JF2", 500, 2009, false, "Different saved trains"),
+            ("VAREX", 500, 2008, true, "Different averaging modes"),
+            ("VAREX", 501, 2008, false, "Different saved runs"),
+        ] {
+            let state = call("open_external_frame", open(src, run, train, avg));
+            assert_eq!(state["ready"], false);
+            assert!(state["reason"].as_str().unwrap().contains(reason));
+            assert_eq!(state["patterns"], true);
+            assert_eq!(state["cakes"], true);
+        }
+        let ready = call("open_external_frame", open("VAREX", 500, 2010, false));
+        assert_eq!(ready["ready"], true);
+        assert!(s.combination_patterns_active() && s.combination_cakes_active());
+    }
+
+    #[test]
+    fn saved_runs_combine_while_mapped_live_sources_keep_buffering() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = Session::new(dir.path().into());
+        s.settings.calibrated = true;
+        s.settings.geometry.auto_assign = false;
+        let call = |s: &mut Session, action: &str, payload: Value| {
+            let reply = s.invoke(&Request {
+                id: 1,
+                action: action.into(),
+                payload,
+                cached_buffers: vec![],
+            });
+            assert_eq!(reply.result["ok"], true, "{action}: {}", reply.result);
+            reply.result
+        };
+        call(&mut s, "configuration", json!({"operation":"duplicate"}));
+        for (i, key) in ["JF", "VAREX"].iter().enumerate() {
+            s.live_stream.set_config_source(i, Some(key.to_string()));
+        }
+        let push = |s: &Session, id: u64| {
+            s.live_stream.push_test_train(
+                Some(id),
+                ["JF", "VAREX"]
+                    .iter()
+                    .map(|&key| {
+                        (
+                            key.into(),
+                            crate::live_stream::BufferedPlane {
+                                shape: [16, 16],
+                                dtype: "F32".into(),
+                                data: Arc::new(vec![2.; 256]),
+                                pulses: 1,
+                            },
+                        )
+                    })
+                    .collect(),
+            );
+        };
+        push(&s, 100);
+        call(&mut s, "live_stream_poll", json!({}));
+        assert!(s.combination_ready());
+        #[cfg(feature = "dioptrin")]
+        call(&mut s, "combination_settings", json!({"patterns":true}));
+        for i in [1, 0] {
+            call(&mut s, "configuration_select", json!({"index":i}));
+            let path = dir.path().join(format!("saved-{i}.npy"));
+            write_npy_f32(&path, 16, 16, 10.);
+            let run = call(
+                &mut s,
+                "open_external_frame",
+                json!({"data_path":path,"display_path":"p011658 / r0508","frame":0,"frames":1,"sources":[],"selected_source":"run","file_info":"saved"}),
+            );
+            assert_eq!(run["state"]["combination"]["ready"], i == 0);
+            if i == 1 {
+                assert!(
+                    run["state"]["combination"]["reason"]
+                        .as_str()
+                        .unwrap()
+                        .contains("Runs or Live")
+                );
+            }
+        }
+        assert_eq!(s.combination_patterns_active(), cfg!(feature = "dioptrin"));
+        push(&s, 110);
+        assert_eq!(
+            call(&mut s, "live_stream_poll", json!({}))["unchanged"],
+            true
+        );
+        assert!(s.combination_ready());
+        assert_eq!(s.combination_patterns_active(), cfg!(feature = "dioptrin"));
+        for i in [0, 1] {
+            call(
+                &mut s,
+                "live_stream_control",
+                json!({"operation":"resume","configuration_index":i}),
+            );
+            assert_eq!(s.combination_ready(), i == 1);
+        }
+        assert_eq!(
+            s.live_stream.snapshot_json()["sourceViews"]["JF"]["trainId"],
+            110
+        );
+    }
+
+    #[test]
+    fn silent_companion_open_and_external_frame_cache_hit() {
+        let dir = tempfile::tempdir().unwrap();
+        let f1 = dir.path().join("r1130.npy");
+        let f2 = dir.path().join("r1129.npy");
+        write_npy_f32(&f1, 16, 16, 42.0);
+        write_npy_f32(&f2, 16, 16, 99.0);
+
+        let mut session = Session::new(dir.path().to_path_buf());
+        session.settings.geometry.auto_assign = false;
+        let r1 = session.invoke(&Request {
+            id: 1,
+            action: "open_external_frame".into(),
+            payload: json!({
+                "data_path": f1,
+                "display_path": "p011658 / r1130",
+                "frame": 0,
+                "frames": 1,
+                "sources": [],
+                "selected_source": "varex",
+                "file_info": "r1130",
+                "defer_integration": false,
+            }),
+            cached_buffers: vec![],
+        });
+        assert_eq!(r1.result["ok"], true);
+        assert_eq!(session.external_frame_cache.len(), 1);
+        let r1_buf_id = r1.result["image"]["bufferId"].as_str().unwrap().to_owned();
+
+        // Add Configuration 2 and update Configuration 1 silently via configuration_index.
+        let add_reply = session.invoke(&Request {
+            id: 2,
+            action: "configuration".into(),
+            payload: json!({ "operation": "add" }),
+            cached_buffers: vec![],
+        });
+        assert_eq!(add_reply.result["ok"], true);
+        assert_eq!(session.project.selected, 1);
+
+        let silent_reply = session.invoke(&Request {
+            id: 3,
+            action: "open_external_frame".into(),
+            payload: json!({
+                "data_path": f2,
+                "display_path": "p011658 / r1129",
+                "frame": 0,
+                "frames": 1,
+                "sources": [],
+                "selected_source": "varex",
+                "file_info": "r1129",
+                "defer_integration": false,
+                "configuration_index": 0,
+                "silent": true,
+            }),
+            cached_buffers: vec![],
+        });
+        assert_eq!(silent_reply.result["ok"], true);
+        assert_eq!(silent_reply.result["silent"], true);
+        assert!(silent_reply.buffers.is_empty());
+        assert_eq!(session.project.selected, 1);
+        assert_eq!(session.external_frame_cache.len(), 2);
+
+        // Switch back to Config 0 and revisit r1130 -> must hit external_frame_cache
+        // and produce the exact same bufferId.
+        let sel_reply = session.invoke(&Request {
+            id: 4,
+            action: "configuration".into(),
+            payload: json!({ "operation": "select", "index": 0 }),
+            cached_buffers: vec![],
+        });
+        assert_eq!(sel_reply.result["ok"], true);
+        let r1_again = session.invoke(&Request {
+            id: 5,
+            action: "open_external_frame".into(),
+            payload: json!({
+                "data_path": f1,
+                "display_path": "p011658 / r1130",
+                "frame": 0,
+                "frames": 1,
+                "sources": [],
+                "selected_source": "varex",
+                "file_info": "r1130",
+                "defer_integration": false,
+            }),
+            cached_buffers: vec![],
+        });
+        assert_eq!(r1_again.result["ok"], true);
+        assert_eq!(
+            r1_again.result["image"]["bufferId"].as_str(),
+            Some(r1_buf_id.as_str())
+        );
+        assert_eq!(session.external_frame_cache.len(), 2);
+    }
+
+    #[test]
+    fn live_stream_poll_navigation_source_switch_and_dimension_guard() {
+        let mut session = Session::new(std::env::temp_dir());
+        let make_train = |v1: f32, v2: f32, shape1: [usize; 2]| {
+            let mut m = std::collections::BTreeMap::new();
+            m.insert(
+                "CAM/1::pixels".to_owned(),
+                crate::live_stream::BufferedPlane {
+                    shape: shape1,
+                    dtype: "F32".into(),
+                    data: Arc::new(vec![v1; shape1[0] * shape1[1]]),
+                    pulses: 1,
+                },
+            );
+            m.insert(
+                "CAM/2::adc".to_owned(),
+                crate::live_stream::BufferedPlane {
+                    shape: [6, 6],
+                    dtype: "F32".into(),
+                    data: Arc::new(vec![v2; 36]),
+                    pulses: 1,
+                },
+            );
+            m
+        };
+
+        session
+            .live_stream
+            .push_test_train(Some(5001), make_train(10.0, 20.0, [4, 4]));
+        session
+            .live_stream
+            .push_test_train(Some(5002), make_train(30.0, 40.0, [4, 4]));
+
+        // Poll applies the latest train (5002) and exposes all sources + buffer frame metadata.
+        let p1 = session.invoke(&Request {
+            id: 1,
+            action: "live_stream_poll".into(),
+            payload: json!({}),
+            cached_buffers: vec![],
+        });
+        assert_eq!(p1.result["ok"], true);
+        assert!(p1.result.get("unchanged").is_none());
+        assert_eq!(p1.result["state"]["liveStream"]["trainId"], 5002);
+        assert_eq!(p1.result["state"]["liveStream"]["bufferCount"], 2);
+        assert_eq!(p1.result["state"]["liveStream"]["bufferIndex"], 2);
+        assert_eq!(p1.result["state"]["integration"]["frame"], 2);
+        assert_eq!(p1.result["state"]["integration"]["frames"], 2);
+
+        // Second poll with no new train returns fast `unchanged: true`.
+        let p2 = session.invoke(&Request {
+            id: 2,
+            action: "live_stream_poll".into(),
+            payload: json!({}),
+            cached_buffers: vec![],
+        });
+        assert_eq!(p2.result["unchanged"], true);
+
+        // Existing IntegrationFrameNavigator (`integration_navigation`) steps backward in buffer and auto-pauses.
+        let back = session.invoke(&Request {
+            id: 3,
+            action: "integration_navigation".into(),
+            payload: json!({ "direction": -1, "step": 1 }),
+            cached_buffers: vec![],
+        });
+        assert_eq!(back.result["ok"], true);
+        assert_eq!(back.result["state"]["liveStream"]["paused"], true);
+        assert_eq!(back.result["state"]["liveStream"]["trainId"], 5001);
+        assert_eq!(back.result["state"]["integration"]["frame"], 1);
+
+        // Existing IntegrationImageSourceControl (`select_image_source`) switches detector inside buffered train.
+        let sw = session.invoke(&Request {
+            id: 4,
+            action: "select_image_source".into(),
+            payload: json!({ "dataset": "CAM/2::adc" }),
+            cached_buffers: vec![],
+        });
+        assert_eq!(sw.result["ok"], true);
+        assert_eq!(sw.result["state"]["selectedImageSource"], "CAM/2::adc");
+        assert_eq!(sw.result["state"]["shape"], json!([6, 6]));
+
+        // Dimension mismatch while calibrated auto-pauses cleanly rather than corrupting calibration.
+        session.settings.calibrated = true;
+        session
+            .live_stream
+            .select_source(Some("CAM/1::pixels".to_owned()));
+        session.live_stream.resume();
+        session
+            .live_stream
+            .push_test_train(Some(5003), make_train(50.0, 60.0, [8, 8]));
+        let mismatch = session.invoke(&Request {
+            id: 5,
+            action: "live_stream_poll".into(),
+            payload: json!({}),
+            cached_buffers: vec![],
+        });
+        assert_eq!(mismatch.result["ok"], true);
+        assert_eq!(mismatch.result["unchanged"], true);
+        assert_eq!(mismatch.result["liveStream"]["paused"], true);
+        assert!(
+            mismatch.result["liveStream"]["error"]
+                .as_str()
+                .unwrap_or("")
+                .contains("dimensions changed")
+        );
+
+        // Multi-configuration companion dimension mismatch also rejects the whole train atomically
+        // instead of applying the new train to only the active configuration.
+        session
+            .dispatch("configuration", &json!({ "operation": "add" }))
+            .unwrap();
+        assert_eq!(session.project.selected, 1);
+        session
+            .live_stream
+            .set_config_source(0, Some("CAM/1::pixels".to_owned()));
+        session
+            .live_stream
+            .set_config_source(1, Some("CAM/2::adc".to_owned()));
+        session
+            .live_stream
+            .select_source(Some("CAM/2::adc".to_owned()));
+        session.select_configuration(0).unwrap();
+        session.settings.calibrated = true;
+        session.select_configuration(1).unwrap();
+        session.settings.calibrated = true;
+        session.live_stream.resume();
+        let before_comp_tid = session.live_stream.snapshot_json()["trainId"].clone();
+        session
+            .live_stream
+            .push_test_train(Some(5004), make_train(70.0, 80.0, [8, 8]));
+        let comp_mismatch = session.invoke(&Request {
+            id: 6,
+            action: "live_stream_poll".into(),
+            payload: json!({}),
+            cached_buffers: vec![],
+        });
+        assert_eq!(comp_mismatch.result["unchanged"], true);
+        assert_eq!(comp_mismatch.result["liveStream"]["paused"], true);
+        assert_eq!(session.project.selected, 1);
+        assert_eq!(
+            comp_mismatch.result["liveStream"]["trainId"],
+            before_comp_tid
+        );
+    }
+
+    #[test]
+    fn live_stream_project_roundtrip_strips_transient_metadata_and_disconnects_on_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let dio_path = dir.path().join("live_snapshot.dio");
+        let mut session = Session::new(std::env::temp_dir());
+        let mut planes = std::collections::BTreeMap::new();
+        planes.insert(
+            "DET/CAM::pixels".to_owned(),
+            crate::live_stream::BufferedPlane {
+                shape: [4, 4],
+                dtype: "F32".into(),
+                data: Arc::new(vec![12.0; 16]),
+                pulses: 1,
+            },
+        );
+        session
+            .live_stream
+            .push_test_train(Some(8001), planes.clone());
+        session.live_stream.push_test_train(Some(8002), planes);
+        let poll = session.invoke(&Request {
+            id: 1,
+            action: "live_stream_poll".into(),
+            payload: json!({}),
+            cached_buffers: vec![],
+        });
+        assert_eq!(poll.result["state"]["integration"]["frames"], 2);
+
+        let save = session.invoke(&Request {
+            id: 2,
+            action: "save_project".into(),
+            payload: json!({ "path": dio_path }),
+            cached_buffers: vec![],
+        });
+        assert_eq!(
+            save.result["ok"], true,
+            "save_project failed: {:?}",
+            save.result
+        );
+
+        // Open saved project: must disconnect live stream and open as a clean 1-frame cached image.
+        let open = session.invoke(&Request {
+            id: 3,
+            action: "open_project".into(),
+            payload: json!({ "path": dio_path }),
+            cached_buffers: vec![],
+        });
+        assert_eq!(
+            open.result["ok"], true,
+            "open_project failed: {:?}",
+            open.result
+        );
+        assert_eq!(open.result["state"]["liveStream"]["connected"], false);
+        assert_eq!(open.result["state"]["isLiveImage"], false);
+        assert_eq!(open.result["state"]["liveStream"]["bufferCount"], 0);
+        assert_eq!(open.result["state"]["integration"]["frames"], 1);
+        assert_eq!(
+            open.result["state"]["imageSources"]
+                .as_array()
+                .map_or(0, Vec::len),
+            0
+        );
+        assert!(
+            session
+                .image
+                .as_ref()
+                .unwrap()
+                .options
+                .get("live_stream")
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn live_stream_navigation_bounds_autosave_next_image_and_source_rollback() {
+        let mut session = Session::new(std::env::temp_dir());
+        let make_train = |v1: f32, v2: f32| {
+            let mut m = std::collections::BTreeMap::new();
+            m.insert(
+                "CAM/1::pixels".to_owned(),
+                crate::live_stream::BufferedPlane {
+                    shape: [4, 4],
+                    dtype: "F32".into(),
+                    data: Arc::new(vec![v1; 16]),
+                    pulses: 1,
+                },
+            );
+            m.insert(
+                "CAM/2::adc".to_owned(),
+                crate::live_stream::BufferedPlane {
+                    shape: [6, 6],
+                    dtype: "F32".into(),
+                    data: Arc::new(vec![v2; 36]),
+                    pulses: 1,
+                },
+            );
+            m
+        };
+
+        // Invalid live_stream_connect inputs rejected cleanly
+        let bad_frames = session.invoke(&Request {
+            id: 1,
+            action: "live_stream_connect".into(),
+            payload: json!({ "endpoint": "tcp://127.0.0.1:4545", "max_frames": -5 }),
+            cached_buffers: vec![],
+        });
+        assert_eq!(bad_frames.result["ok"], false);
+
+        // Enable auto_save with empty output_directory — live poll must not crash on `zmq://`
+        session.settings.auto_save = true;
+        session.files.output_directory.clear();
+        session
+            .live_stream
+            .push_test_train(Some(9001), make_train(1.0, 2.0));
+        session
+            .live_stream
+            .push_test_train(Some(9002), make_train(3.0, 4.0));
+        let p1 = session.invoke(&Request {
+            id: 2,
+            action: "live_stream_poll".into(),
+            payload: json!({}),
+            cached_buffers: vec![],
+        });
+        assert_eq!(p1.result["ok"], true);
+
+        // `next_image` files_only on zmq:// image returns `imageUnavailable: true` cleanly
+        let next_file = session.invoke(&Request {
+            id: 3,
+            action: "next_image".into(),
+            payload: json!({ "direction": 1, "step": 1, "files_only": true }),
+            cached_buffers: vec![],
+        });
+        assert_eq!(next_file.result["ok"], true);
+        assert_eq!(next_file.result["imageUnavailable"], true);
+
+        // Pause on frame 1/2, push train 3 while paused, then select frame 3 via integration_navigation!
+        let step_back = session.invoke(&Request {
+            id: 4,
+            action: "live_stream_control".into(),
+            payload: json!({ "operation": "select_frame", "frame": 1 }),
+            cached_buffers: vec![],
+        });
+        assert_eq!(step_back.result["ok"], true);
+        assert_eq!(step_back.result["state"]["integration"]["frames"], 2);
+        session
+            .live_stream
+            .push_test_train(Some(9003), make_train(5.0, 6.0));
+        // Combined frame+direction must fail
+        let bad_nav = session.invoke(&Request {
+            id: 5,
+            action: "integration_navigation".into(),
+            payload: json!({ "frame": 3, "direction": 1 }),
+            cached_buffers: vec![],
+        });
+        assert_eq!(bad_nav.result["ok"], false);
+        // Selecting frame 3 (> stale image.frames 2) succeeds against live buffer_count=3
+        let nav3 = session.invoke(&Request {
+            id: 6,
+            action: "integration_navigation".into(),
+            payload: json!({ "frame": 3 }),
+            cached_buffers: vec![],
+        });
+        assert_eq!(nav3.result["ok"], true);
+        assert_eq!(nav3.result["state"]["liveStream"]["trainId"], 9003);
+
+        // Calibrated incompatible source switch via select_source pauses and rolls back selectedSource!
+        session.settings.calibrated = true;
+        let bad_src = session.invoke(&Request {
+            id: 7,
+            action: "live_stream_control".into(),
+            payload: json!({ "operation": "select_source", "source": "CAM/2::adc" }),
+            cached_buffers: vec![],
+        });
+        assert_eq!(bad_src.result["ok"], true);
+        assert_eq!(bad_src.result["state"]["liveStream"]["paused"], true);
+        assert_eq!(
+            bad_src.result["state"]["liveStream"]["selectedSource"],
+            "CAM/1::pixels"
+        );
+        assert_eq!(bad_src.result["state"]["shape"], json!([4, 4]));
+
+        // Uncalibrated set_config_source on active config immediately re-applies current train with new source
+        session.settings.calibrated = false;
+        let cfg_map = session.invoke(&Request {
+            id: 8,
+            action: "live_stream_control".into(),
+            payload: json!({
+                "operation": "set_config_source",
+                "configuration_index": 0,
+                "source": "CAM/2::adc"
+            }),
+            cached_buffers: vec![],
+        });
+        assert_eq!(cfg_map.result["ok"], true);
+        assert_eq!(cfg_map.result["state"]["selectedImageSource"], "CAM/2::adc");
+        assert_eq!(cfg_map.result["state"]["shape"], json!([6, 6]));
+
+        // Explicit select_source overrides and clears the active configuration's mapping
+        let override_src = session.invoke(&Request {
+            id: 9,
+            action: "live_stream_control".into(),
+            payload: json!({
+                "operation": "select_source",
+                "source": "CAM/1::pixels"
+            }),
+            cached_buffers: vec![],
+        });
+        assert_eq!(override_src.result["ok"], true);
+        assert_eq!(
+            override_src.result["state"]["selectedImageSource"],
+            "CAM/1::pixels"
+        );
+        assert_eq!(override_src.result["state"]["shape"], json!([4, 4]));
+        assert_eq!(
+            override_src.result["state"]["liveStream"]["selectedSource"],
+            "CAM/1::pixels"
+        );
+        assert!(
+            override_src.result["state"]["liveStream"]["configSources"]
+                .get("0")
+                .is_none()
+        );
+
+        // Calibrated set_config_source mismatch pauses and rolls back configSources
+        session.settings.calibrated = true;
+        let bad_cfg = session.invoke(&Request {
+            id: 10,
+            action: "live_stream_control".into(),
+            payload: json!({
+                "operation": "set_config_source",
+                "configuration_index": 0,
+                "source": "CAM/2::adc"
+            }),
+            cached_buffers: vec![],
+        });
+        assert_eq!(bad_cfg.result["ok"], true);
+        assert_eq!(bad_cfg.result["state"]["liveStream"]["paused"], true);
+        assert!(
+            bad_cfg.result["state"]["liveStream"]["configSources"]
+                .get("0")
+                .is_none()
+        );
+        assert_eq!(
+            bad_cfg.result["state"]["selectedImageSource"],
+            "CAM/1::pixels"
+        );
+        assert_eq!(bad_cfg.result["state"]["shape"], json!([4, 4]));
+    }
+
+    #[test]
+    fn live_stream_per_config_ownership_and_non_live_autopause() {
+        let mut session = Session::new(std::env::temp_dir());
+        let img0 = crate::image::Image::from_in_memory(
+            PathBuf::from("/tmp/ref0.tif"),
+            [4, 4],
+            vec![10.0; 16],
+            "F32".into(),
+            0,
+            1,
+            "raw",
+            vec![],
+            "ref".into(),
+        )
+        .unwrap();
+        let mut img0 = img0;
+        img0.options = json!({});
+        session.publish_image(img0).unwrap();
+        session.calculate(false).unwrap();
+
+        let add = session.invoke(&Request {
+            id: 1,
+            action: "configuration".into(),
+            payload: json!({ "operation": "add" }),
+            cached_buffers: vec![],
+        });
+        assert_eq!(add.result["ok"], true);
+        let sel0 = session.invoke(&Request {
+            id: 2,
+            action: "configuration".into(),
+            payload: json!({ "operation": "select", "index": 0 }),
+            cached_buffers: vec![],
+        });
+        assert_eq!(sel0.result["ok"], true);
+
+        // Bind only config 1 to CAM/1::pixels while viewing config 0
+        let conn = session.invoke(&Request {
+            id: 3,
+            action: "live_stream_connect".into(),
+            payload: json!({
+                "endpoint": "tcp://127.0.0.1:9",
+                "config_sources": { "1": "CAM/1::pixels" }
+            }),
+            cached_buffers: vec![],
+        });
+        assert_eq!(conn.result["ok"], true);
+        assert!(conn.result["state"]["liveStream"]["primaryConfig"].is_null());
+
+        let mut planes = std::collections::BTreeMap::new();
+        planes.insert(
+            "CAM/1::pixels".to_owned(),
+            crate::live_stream::BufferedPlane {
+                shape: [4, 4],
+                dtype: "F32".into(),
+                data: Arc::new(vec![7.0; 16]),
+                pulses: 1,
+            },
+        );
+        session.live_stream.push_test_train(Some(8101), planes);
+
+        // Polling while on config 0 updates only config 1 and leaves config 0's ref image untouched
+        let poll = session.invoke(&Request {
+            id: 4,
+            action: "live_stream_poll".into(),
+            payload: json!({}),
+            cached_buffers: vec![],
+        });
+        assert_eq!(poll.result["ok"], true);
+        assert_eq!(poll.result["unchanged"], true);
+        assert_eq!(poll.result["liveStreamUpdatedConfigs"], json!([1]));
+        assert_eq!(
+            session.image.as_ref().unwrap().path,
+            PathBuf::from("/tmp/ref0.tif")
+        );
+
+        // Switching to config 1 shows its updated live stream frame, and opening a non-live image auto-pauses
+        let sel1 = session.invoke(&Request {
+            id: 5,
+            action: "configuration".into(),
+            payload: json!({ "operation": "select", "index": 1 }),
+            cached_buffers: vec![],
+        });
+        assert_eq!(sel1.result["ok"], true);
+        assert!(
+            sel1.result["state"]["imagePath"]
+                .as_str()
+                .unwrap()
+                .starts_with("zmq://")
+        );
+
+        let mut offline1 = crate::image::Image::from_in_memory(
+            PathBuf::from("/tmp/offline1.tif"),
+            [4, 4],
+            vec![3.0; 16],
+            "F32".into(),
+            0,
+            1,
+            "raw",
+            vec![],
+            "offline".into(),
+        )
+        .unwrap();
+        offline1.options = json!({});
+        session.publish_image(offline1).unwrap();
+        let snap = session
+            .live_stream
+            .snapshot_for_config(session.project.selected);
+        assert_eq!(snap["paused"], true);
+        assert_eq!(snap["bufferCount"], 1);
+        let _ = session.live_stream.disconnect(true);
+    }
+
+    #[cfg(feature = "dioptrin")]
+    #[test]
+    fn combine_groups_support_off_excluded_and_multiple_groups() {
+        let mut session = Session::new(std::env::temp_dir());
+        let set_cfg = |s: &mut Session, val: f32| {
+            let mut img = crate::image::Image::from_in_memory(
+                PathBuf::from(format!("/tmp/det_{val}.tif")),
+                [16, 16],
+                vec![val; 256],
+                "F32".into(),
+                0,
+                1,
+                "raw",
+                vec![],
+                "det".into(),
+            )
+            .unwrap();
+            img.options = json!({});
+            s.publish_image(img).unwrap();
+            s.settings.calibrated = true;
+            s.calculate(false).unwrap();
+        };
+
+        // Config 0 & 1 calibrated in Group 1; Config 2 uncalibrated in Group: Off (null)
+        set_cfg(&mut session, 10.0);
+        session.invoke(&Request {
+            id: 1,
+            action: "configuration".into(),
+            payload: json!({ "operation": "add" }),
+            cached_buffers: vec![],
+        });
+        set_cfg(&mut session, 20.0);
+        session.invoke(&Request {
+            id: 2,
+            action: "configuration".into(),
+            payload: json!({ "operation": "add" }),
+            cached_buffers: vec![],
+        });
+        // Leave Config 2 uncalibrated & put it in Group: Off
+        session.settings.calibrated = false;
+        let off = session.invoke(&Request {
+            id: 3,
+            action: "combination_settings".into(),
+            payload: json!({ "combine_group": null }),
+            cached_buffers: vec![],
+        });
+        assert_eq!(off.result["ok"], true);
+        assert_eq!(off.result["state"]["combination"]["excluded"], true);
+        assert_eq!(off.result["state"]["combination"]["ready"], false);
+
+        // Switching to Config 0 (Group 1) shows Combine is ready even though Config 2 is uncalibrated
+        session.invoke(&Request {
+            id: 4,
+            action: "configuration".into(),
+            payload: json!({ "operation": "select", "index": 0 }),
+            cached_buffers: vec![],
+        });
+        let enable = session.invoke(&Request {
+            id: 5,
+            action: "combination_settings".into(),
+            payload: json!({ "patterns": true }),
+            cached_buffers: vec![],
+        });
+        assert_eq!(enable.result["ok"], true);
+        assert_eq!(enable.result["state"]["combination"]["ready"], true);
+        assert_eq!(
+            enable.result["state"]["combination"]["activeIndices"],
+            json!([0, 1])
+        );
+        assert!(enable.result["pattern"].is_object());
+
+        // Switching to uncalibrated Off Config 2 keeps patterns=true while Config 2 stays standalone
+        let sel2 = session.invoke(&Request {
+            id: 6,
+            action: "configuration".into(),
+            payload: json!({ "operation": "select", "index": 2 }),
+            cached_buffers: vec![],
+        });
+        assert_eq!(sel2.result["state"]["combination"]["patterns"], true);
+        assert_eq!(sel2.result["state"]["combination"]["excluded"], true);
+        assert_eq!(sel2.result["state"]["combination"]["ready"], false);
+
+        // Calibrate Config 2, add Config 3, assign both to Group 2 -> separate combined pattern
+        set_cfg(&mut session, 100.0);
+        session.invoke(&Request {
+            id: 7,
+            action: "combination_settings".into(),
+            payload: json!({ "combine_group": 2 }),
+            cached_buffers: vec![],
+        });
+        session.invoke(&Request {
+            id: 8,
+            action: "configuration".into(),
+            payload: json!({ "operation": "add" }),
+            cached_buffers: vec![],
+        });
+        set_cfg(&mut session, 200.0);
+        let grp2 = session.invoke(&Request {
+            id: 9,
+            action: "combination_settings".into(),
+            payload: json!({ "combine_group": 2 }),
+            cached_buffers: vec![],
+        });
+        assert_eq!(grp2.result["ok"], true);
+        assert_eq!(grp2.result["state"]["combination"]["activeGroup"], 2);
+        assert_eq!(
+            grp2.result["state"]["combination"]["activeIndices"],
+            json!([2, 3])
+        );
+        let y2: f64 = grp2.result["pattern"]["y"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_f64)
+            .fold(0.0, f64::max);
+
+        let sel0 = session.invoke(&Request {
+            id: 10,
+            action: "configuration".into(),
+            payload: json!({ "operation": "select", "index": 0 }),
+            cached_buffers: vec![],
+        });
+        assert_eq!(sel0.result["state"]["combination"]["activeGroup"], 1);
+        assert_eq!(
+            sel0.result["state"]["combination"]["activeIndices"],
+            json!([0, 1])
+        );
+        let y1: f64 = sel0.result["pattern"]["y"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_f64)
+            .fold(0.0, f64::max);
+        assert!(
+            y1 > 5.0 && y2 > y1 * 5.0,
+            "Group 2 ({y2}) must differ from Group 1 ({y1})"
+        );
+
+        // Removing Config 1 shifts Config 2 & 3 -> 1 & 2 while keeping Group 2 membership intact
+        let sel1 = session.invoke(&Request {
+            id: 11,
+            action: "configuration".into(),
+            payload: json!({ "operation": "select", "index": 1 }),
+            cached_buffers: vec![],
+        });
+        assert_eq!(sel1.result["ok"], true);
+        let rm = session.invoke(&Request {
+            id: 12,
+            action: "configuration".into(),
+            payload: json!({ "operation": "remove" }),
+            cached_buffers: vec![],
+        });
+        assert_eq!(rm.result["ok"], true);
+        assert_eq!(
+            rm.result["state"]["combination"]["activeIndices"],
+            json!([1, 2])
+        );
+    }
+
+    #[test]
+    fn open_image_on_non_live_config_does_not_pause_other_config_stream() {
+        let mut session = Session::new(std::env::temp_dir());
+        let mut img0 = crate::image::Image::from_in_memory(
+            PathBuf::from("/tmp/cfg0.tif"),
+            [4, 4],
+            vec![1.0; 16],
+            "F32".into(),
+            0,
+            1,
+            "raw",
+            vec![],
+            "ref".into(),
+        )
+        .unwrap();
+        img0.options = json!({});
+        session.publish_image(img0).unwrap();
+
+        let add = session.invoke(&Request {
+            id: 1,
+            action: "configuration".into(),
+            payload: json!({ "operation": "add" }),
+            cached_buffers: vec![],
+        });
+        assert_eq!(add.result["ok"], true);
+        let sel0 = session.invoke(&Request {
+            id: 2,
+            action: "configuration".into(),
+            payload: json!({ "operation": "select", "index": 0 }),
+            cached_buffers: vec![],
+        });
+        assert_eq!(sel0.result["ok"], true);
+
+        let conn = session.invoke(&Request {
+            id: 3,
+            action: "live_stream_connect".into(),
+            payload: json!({
+                "endpoint": "tcp://127.0.0.1:9",
+                "config_sources": { "1": "CAM/1::pixels" }
+            }),
+            cached_buffers: vec![],
+        });
+        assert_eq!(conn.result["ok"], true);
+        assert_eq!(conn.result["state"]["liveStream"]["paused"], false);
+
+        // Dispatch open_image while on Config 0 (even to a missing path) must not pause Config 1's stream
+        let _ = session.invoke(&Request {
+            id: 4,
+            action: "open_image".into(),
+            payload: json!({ "path": "/tmp/nonexistent_cfg0_frame.tif" }),
+            cached_buffers: vec![],
+        });
+        assert_eq!(
+            session
+                .live_stream
+                .snapshot_for_config(session.project.selected)["paused"],
+            false
+        );
+
+        // Opening another offline image via publish_image on Config 0 also leaves Config 1 streaming
+        let mut offline0 = crate::image::Image::from_in_memory(
+            PathBuf::from("/tmp/cfg0_next.tif"),
+            [4, 4],
+            vec![2.0; 16],
+            "F32".into(),
+            0,
+            1,
+            "raw",
+            vec![],
+            "ref".into(),
+        )
+        .unwrap();
+        offline0.options = json!({});
+        session.publish_image(offline0).unwrap();
+        assert_eq!(
+            session
+                .live_stream
+                .snapshot_for_config(session.project.selected)["paused"],
+            false
+        );
+
+        // Switching to owned Config 1 and loading a non-live image DOES pause the stream
+        session.invoke(&Request {
+            id: 5,
+            action: "configuration".into(),
+            payload: json!({ "operation": "select", "index": 1 }),
+            cached_buffers: vec![],
+        });
+        let _ = session.invoke(&Request {
+            id: 6,
+            action: "open_image".into(),
+            payload: json!({ "path": "/tmp/nonexistent_cfg1_frame.tif" }),
+            cached_buffers: vec![],
+        });
+        assert_eq!(
+            session
+                .live_stream
+                .snapshot_for_config(session.project.selected)["paused"],
+            true
+        );
+        let _ = session.live_stream.disconnect(true);
+    }
+
+    #[test]
+    fn live_stream_multi_config_select_source_preserves_mapping_and_set_config_source_null_unbinds()
+    {
+        let mut session = Session::new(std::env::temp_dir());
+        session.invoke(&Request {
+            id: 1,
+            action: "configuration".into(),
+            payload: json!({ "operation": "add" }),
+            cached_buffers: vec![],
+        });
+        session.invoke(&Request {
+            id: 2,
+            action: "configuration".into(),
+            payload: json!({ "operation": "select", "index": 0 }),
+            cached_buffers: vec![],
+        });
+
+        let conn = session.invoke(&Request {
+            id: 3,
+            action: "live_stream_connect".into(),
+            payload: json!({
+                "endpoint": "tcp://127.0.0.1:9",
+                "config_sources": {
+                    "0": "DET/A::data",
+                    "1": "DET/B::data",
+                }
+            }),
+            cached_buffers: vec![],
+        });
+        assert_eq!(conn.result["ok"], true);
+
+        let mut planes = std::collections::BTreeMap::new();
+        for (key, val) in [
+            ("DET/A::data", 1.0_f32),
+            ("DET/B::data", 2.0_f32),
+            ("DET/C::data", 3.0_f32),
+        ] {
+            planes.insert(
+                key.to_owned(),
+                crate::live_stream::BufferedPlane {
+                    shape: [4, 4],
+                    dtype: "F32".into(),
+                    data: Arc::new(vec![val; 16]),
+                    pulses: 1,
+                },
+            );
+        }
+        session.live_stream.push_test_train(Some(9201), planes);
+
+        let poll = session.invoke(&Request {
+            id: 4,
+            action: "live_stream_poll".into(),
+            payload: json!({}),
+            cached_buffers: vec![],
+        });
+        assert_eq!(poll.result["ok"], true);
+        assert_eq!(poll.result["state"]["selectedImageSource"], "DET/A::data");
+
+        // Changing source via select_source while on Config 0 keeps both Config 0 and Config 1 mapped
+        let sel_src = session.invoke(&Request {
+            id: 5,
+            action: "live_stream_control".into(),
+            payload: json!({ "operation": "select_source", "source": "DET/C::data" }),
+            cached_buffers: vec![],
+        });
+        assert_eq!(sel_src.result["ok"], true);
+        assert_eq!(
+            sel_src.result["state"]["selectedImageSource"],
+            "DET/C::data"
+        );
+        assert_eq!(
+            sel_src.result["state"]["liveStream"]["configSources"],
+            json!({ "0": "DET/C::data", "1": "DET/B::data" })
+        );
+
+        // Unbinding Config 1 via set_config_source(None) succeeds without rolling back
+        let unbind1 = session.invoke(&Request {
+            id: 6,
+            action: "live_stream_control".into(),
+            payload: json!({
+                "operation": "set_config_source",
+                "configuration_index": 1,
+                "source": null
+            }),
+            cached_buffers: vec![],
+        });
+        assert_eq!(unbind1.result["ok"], true);
+        assert_eq!(
+            unbind1.result["state"]["liveStream"]["configSources"],
+            json!({ "0": "DET/C::data" })
+        );
+
+        // Unbinding the final Config 0 also commits cleanly and clears primary_config so new trains don't overwrite it
+        let unbind0 = session.invoke(&Request {
+            id: 7,
+            action: "live_stream_control".into(),
+            payload: json!({
+                "operation": "set_config_source",
+                "configuration_index": 0,
+                "source": null
+            }),
+            cached_buffers: vec![],
+        });
+        assert_eq!(unbind0.result["ok"], true);
+        assert_eq!(
+            unbind0.result["state"]["liveStream"]["configSources"],
+            json!({})
+        );
+        assert!(!session.live_stream.owns_config(0));
+
+        // Binding a config to a source absent from the current train must not silently roll back
+        let bind_missing = session.invoke(&Request {
+            id: 8,
+            action: "live_stream_control".into(),
+            payload: json!({
+                "operation": "set_config_source",
+                "configuration_index": 1,
+                "source": "DET/FUTURE::data"
+            }),
+            cached_buffers: vec![],
+        });
+        assert_eq!(bind_missing.result["ok"], true);
+        assert_eq!(
+            bind_missing.result["state"]["liveStream"]["configSources"],
+            json!({ "1": "DET/FUTURE::data" })
+        );
+        let _ = session.live_stream.disconnect(true);
+    }
+
+    #[cfg(feature = "dioptrin")]
+    #[test]
+    fn off_group_uses_standalone_cake_and_background_live_update_refreshes_combine() {
+        let mut session = Session::new(std::env::temp_dir());
+        let load_det = |s: &mut Session, val: f32, name: &str| {
+            let mut img = crate::image::Image::from_in_memory(
+                PathBuf::from(format!("/tmp/{name}.tif")),
+                [16, 16],
+                vec![val; 256],
+                "F32".into(),
+                0,
+                1,
+                "raw",
+                vec![],
+                "det".into(),
+            )
+            .unwrap();
+            img.options = json!({});
+            s.publish_image(img).unwrap();
+            s.settings.calibrated = true;
+            s.control.request_cake(true);
+            s.calculate(false).unwrap();
+        };
+
+        // Config 0 & Config 1 in Group 1; Config 2 in Group Off with its own standalone cake
+        load_det(&mut session, 10.0, "c0");
+        session.invoke(&Request {
+            id: 1,
+            action: "configuration".into(),
+            payload: json!({ "operation": "add" }),
+            cached_buffers: vec![],
+        });
+        load_det(&mut session, 20.0, "c1");
+        session.invoke(&Request {
+            id: 2,
+            action: "configuration".into(),
+            payload: json!({ "operation": "add" }),
+            cached_buffers: vec![],
+        });
+        load_det(&mut session, 50.0, "c2");
+        session.invoke(&Request {
+            id: 3,
+            action: "combination_settings".into(),
+            payload: json!({ "combine_group": null }),
+            cached_buffers: vec![],
+        });
+
+        // Enable Combine patterns & cakes on Group 1 first
+        session.invoke(&Request {
+            id: 4,
+            action: "configuration".into(),
+            payload: json!({ "operation": "select", "index": 0 }),
+            cached_buffers: vec![],
+        });
+        let combo = session.invoke(&Request {
+            id: 5,
+            action: "combination_settings".into(),
+            payload: json!({ "patterns": true, "cakes": true }),
+            cached_buffers: vec![],
+        });
+        assert_eq!(combo.result["ok"], true);
+        assert!(session.combination_patterns_active());
+
+        // Switching to standalone Config 2 (Group Off) must report combination_patterns_active == false
+        // and displayed_cake() must return Config 2's standalone cake rather than None
+        session.invoke(&Request {
+            id: 6,
+            action: "configuration".into(),
+            payload: json!({ "operation": "select", "index": 2 }),
+            cached_buffers: vec![],
+        });
+        assert!(!session.combination_patterns_active());
+        assert!(session.cake.is_some());
+        assert!(session.displayed_cake().is_some());
+        assert!(session.displayed_cake_values().is_some());
+
+        // Select Config 0 (Group 1) and connect Config 1 to a live stream while Config 0 stays static
+        session.invoke(&Request {
+            id: 7,
+            action: "configuration".into(),
+            payload: json!({ "operation": "select", "index": 0 }),
+            cached_buffers: vec![],
+        });
+        let before_max: f64 = session
+            .combination
+            .pattern
+            .as_deref()
+            .and_then(|v| {
+                v["y"]
+                    .as_array()
+                    .map(|arr| arr.iter().filter_map(Value::as_f64).fold(0.0, f64::max))
+            })
+            .unwrap_or(0.0);
+
+        session.invoke(&Request {
+            id: 8,
+            action: "live_stream_connect".into(),
+            payload: json!({
+                "endpoint": "tcp://127.0.0.1:9",
+                "config_sources": { "1": "DET/1::data" }
+            }),
+            cached_buffers: vec![],
+        });
+        let mut planes = std::collections::BTreeMap::new();
+        planes.insert(
+            "DET/1::data".to_owned(),
+            crate::live_stream::BufferedPlane {
+                shape: [16, 16],
+                dtype: "F32".into(),
+                data: Arc::new(vec![200.0; 256]),
+                pulses: 1,
+            },
+        );
+        session
+            .live_stream
+            .push_test_train(Some(9301), planes.clone());
+
+        // A live exposure must suspend the previous file/file combination.
+        let first = session.invoke(&Request {
+            id: 9,
+            action: "live_stream_poll".into(),
+            payload: json!({}),
+            cached_buffers: vec![],
+        });
+        let state = &first.result["state"]["combination"];
+        assert_eq!(state["fixedReferenceAvailable"], true);
+        assert_eq!(state["ready"], false);
+        assert!(session.combination.pattern.is_none() && session.combination.cake.is_none());
+        let change = |s: &mut Session, payload| {
+            s.invoke(&Request {
+                id: 10,
+                action: "combination_settings".into(),
+                payload,
+                cached_buffers: vec![],
+            })
+        };
+        assert_eq!(
+            change(&mut session, json!({"auto_match":true})).result["ok"],
+            false
+        );
+        let allowed = change(&mut session, json!({"fixed_reference":true}));
+        assert_eq!(
+            allowed.result["state"]["combination"]["fixedReference"],
+            true
+        );
+        assert!(session.combination_patterns_active() && session.combination_cakes_active());
+        session.live_stream.push_test_train(Some(9302), planes);
+
+        // A new train from the same source keeps the explicit reference.
+        let poll = session.invoke(&Request {
+            id: 9,
+            action: "live_stream_poll".into(),
+            payload: json!({}),
+            cached_buffers: vec![],
+        });
+        assert_eq!(poll.result["ok"], true);
+        assert_eq!(poll.result["liveStreamUpdatedConfigs"], json!([1]));
+        assert!(poll.result["pattern"].is_object());
+        let after_max = poll.result["pattern"]["y"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_f64)
+            .fold(0.0, f64::max);
+        assert!(
+            after_max > before_max * 2.0,
+            "Combined pattern max should reflect Config 1 live update (before={before_max}, after={after_max})"
+        );
+        assert_eq!(
+            change(&mut session, json!({"fixed_reference":false})).result["ok"],
+            true
+        );
+        assert!(!session.combination_ready());
+        assert_eq!(
+            change(&mut session, json!({"fixed_reference":true})).result["ok"],
+            true
+        );
+        load_det(&mut session, 40.0, "c0");
+        assert!(
+            !session.combination_ready(),
+            "reloading the same path requires consent"
+        );
+        session.image.as_mut().unwrap().options["run_frame"] = json!({"run": 509, "trainId":9302});
+        assert_eq!(
+            change(&mut session, json!({"fixed_reference":true})).result["ok"],
+            false
+        );
+        assert!(!session.combination_ready());
+        let _ = session.live_stream.disconnect(true);
+    }
+
+    #[test]
+    fn live_dark_subtracts_only_live_frames_and_leaves_offline_images_untouched() {
+        let mut session = Session::new(std::env::temp_dir());
+        let dark_path =
+            std::env::temp_dir().join(format!("dioptas_live_dark_test_{}.npy", std::process::id()));
+        {
+            // Non-symmetric row gradient: raw row r has value (r + 1) * 2.5
+            let header = "{'descr': '<f4', 'fortran_order': False, 'shape': (4, 4), }";
+            let mut npy = Vec::new();
+            npy.extend_from_slice(b"\x93NUMPY\x01\x00");
+            let pad = (16 - ((10 + header.len() + 1) % 16)) % 16;
+            let header_len = header.len() + pad + 1;
+            npy.extend_from_slice(&(header_len as u16).to_le_bytes());
+            npy.extend_from_slice(header.as_bytes());
+            npy.extend(std::iter::repeat_n(b' ', pad));
+            npy.push(b'\n');
+            for r in 0..4 {
+                let v = ((r + 1) as f32) * 2.5;
+                for _c in 0..4 {
+                    npy.extend_from_slice(&v.to_le_bytes());
+                }
+            }
+            std::fs::write(&dark_path, npy).unwrap();
+        }
+
+        // Add Config 1 with an offline image so set_live_dark on Config 0 does not touch Config 1
+        session.invoke(&Request {
+            id: 100,
+            action: "configuration".into(),
+            payload: json!({ "operation": "add" }),
+            cached_buffers: vec![],
+        });
+        let mut offline_cfg1 = crate::image::Image::from_in_memory(
+            PathBuf::from("/tmp/cfg1_offline.tif"),
+            [4, 4],
+            vec![99.0; 16],
+            "F32".into(),
+            0,
+            1,
+            "raw",
+            vec![],
+            "offline1".into(),
+        )
+        .unwrap();
+        offline_cfg1.options = json!({});
+        session.publish_image(offline_cfg1).unwrap();
+        session.invoke(&Request {
+            id: 101,
+            action: "configuration".into(),
+            payload: json!({ "operation": "select", "index": 0 }),
+            cached_buffers: vec![],
+        });
+
+        let conn = session.invoke(&Request {
+            id: 1,
+            action: "live_stream_connect".into(),
+            payload: json!({
+                "endpoint": "tcp://127.0.0.1:9",
+                "config_sources": {
+                    "0": "HED_EXP_VAREX/CAM/1:daqOutput::data.image.pixels",
+                    "1": "HED_IA1_JF500K2/DET/JNGFR02:daqOutput::data.adc"
+                }
+            }),
+            cached_buffers: vec![],
+        });
+        assert_eq!(conn.result["ok"], true);
+
+        // Non-symmetric live plane: raw row r has value (r + 1) * 10.0
+        let mut raw_live = Vec::with_capacity(16);
+        for r in 0..4 {
+            let v = ((r + 1) as f32) * 10.0;
+            raw_live.extend(std::iter::repeat_n(v, 4));
+        }
+        let mut planes = std::collections::BTreeMap::new();
+        planes.insert(
+            "HED_EXP_VAREX/CAM/1:daqOutput::data.image.pixels".to_owned(),
+            crate::live_stream::BufferedPlane {
+                shape: [4, 4],
+                dtype: "F32".into(),
+                data: Arc::new(raw_live),
+                pulses: 1,
+            },
+        );
+        session.live_stream.push_test_train(Some(9401), planes);
+        let poll = session.invoke(&Request {
+            id: 2,
+            action: "live_stream_poll".into(),
+            payload: json!({}),
+            cached_buffers: vec![],
+        });
+        assert_eq!(poll.result["ok"], true);
+        // Image::from_in_memory flips rows: values[0] is raw row 3 (40.0), values[12] is raw row 0 (10.0)
+        assert_eq!(session.image.as_ref().unwrap().values[0], 40.0);
+        assert_eq!(session.image.as_ref().unwrap().values[12], 10.0);
+
+        let set_dark = session.invoke(&Request {
+            id: 3,
+            action: "live_stream_control".into(),
+            payload: json!({
+                "operation": "set_live_dark",
+                "configuration_index": 0,
+                "data_path": dark_path,
+                "enabled": true,
+                "label": "r0123",
+                "run": 123,
+                "proposal": 11658,
+                "used_frames": 10,
+                "basis": "pre-shot",
+                "source": "HED_EXP_VAREX/CAM/1:daqOutput::data.image.pixels"
+            }),
+            cached_buffers: vec![],
+        });
+        assert_eq!(set_dark.result["ok"], true);
+        assert_eq!(
+            set_dark.result["state"]["liveStream"]["configDarks"]["0"]["enabled"],
+            true
+        );
+        assert_eq!(
+            set_dark.result["state"]["liveStream"]["configDarks"]["0"]["label"],
+            "r0123"
+        );
+        // Raw row 3 (40.0 - 10.0 = 30.0) lands at values[0]; raw row 0 (10.0 - 2.5 = 7.5) lands at values[12]
+        assert_eq!(session.image.as_ref().unwrap().values[0], 30.0);
+        assert_eq!(session.image.as_ref().unwrap().values[12], 7.5);
+        // Companion Config 1 offline image remains untouched
+        session.invoke(&Request {
+            id: 102,
+            action: "configuration".into(),
+            payload: json!({ "operation": "select", "index": 1 }),
+            cached_buffers: vec![],
+        });
+        assert_eq!(
+            session.image.as_ref().unwrap().path,
+            PathBuf::from("/tmp/cfg1_offline.tif")
+        );
+        assert_eq!(session.image.as_ref().unwrap().values[0], 99.0);
+        session.invoke(&Request {
+            id: 103,
+            action: "configuration".into(),
+            payload: json!({ "operation": "select", "index": 0 }),
+            cached_buffers: vec![],
+        });
+
+        let off_dark = session.invoke(&Request {
+            id: 4,
+            action: "live_stream_control".into(),
+            payload: json!({
+                "operation": "set_live_dark",
+                "configuration_index": 0,
+                "enabled": false
+            }),
+            cached_buffers: vec![],
+        });
+        assert_eq!(off_dark.result["ok"], true);
+        assert_eq!(
+            off_dark.result["state"]["liveStream"]["configDarks"]["0"]["enabled"],
+            false
+        );
+        assert_eq!(session.image.as_ref().unwrap().values[0], 40.0);
+        assert_eq!(session.image.as_ref().unwrap().values[12], 10.0);
+
+        // Re-enable live dark, then verify non-live image does NOT get live dark subtracted
+        session.invoke(&Request {
+            id: 5,
+            action: "live_stream_control".into(),
+            payload: json!({
+                "operation": "set_live_dark",
+                "configuration_index": 0,
+                "enabled": true
+            }),
+            cached_buffers: vec![],
+        });
+        let mut offline = crate::image::Image::from_in_memory(
+            PathBuf::from("/tmp/offline_run_frame.tif"),
+            [4, 4],
+            vec![10.0; 16],
+            "F32".into(),
+            0,
+            1,
+            "raw",
+            vec![],
+            "run".into(),
+        )
+        .unwrap();
+        offline.options = json!({});
+        session.publish_image(offline).unwrap();
+        assert_eq!(session.image.as_ref().unwrap().values[0], 10.0);
+
+        // Resume after offline image auto-pause, then verify wrong detector-unit dark
+        // (CAM/2 dark against CAM/1 stream) is NOT subtracted
+        session.live_stream.resume();
+        session.live_stream.set_config_dark(
+            0,
+            Some(crate::live_stream::LiveDarkPlane {
+                data: Arc::new(vec![5.0; 16]),
+                shape: [4, 4],
+                enabled: true,
+                label: "r0999".into(),
+                run: Some(999),
+                proposal: Some(11658),
+                used_frames: 5,
+                basis: "pre-shot".into(),
+                source: Some("HED_EXP_VAREX/CAM/2:daqOutput::data.image.pixels".into()),
+            }),
+        );
+        let mut planes2 = std::collections::BTreeMap::new();
+        planes2.insert(
+            "HED_EXP_VAREX/CAM/1:daqOutput::data.image.pixels".to_owned(),
+            crate::live_stream::BufferedPlane {
+                shape: [4, 4],
+                dtype: "F32".into(),
+                data: Arc::new(vec![25.0; 16]),
+                pulses: 1,
+            },
+        );
+        session.live_stream.push_test_train(Some(9402), planes2);
+        let poll2 = session.invoke(&Request {
+            id: 6,
+            action: "live_stream_poll".into(),
+            payload: json!({}),
+            cached_buffers: vec![],
+        });
+        assert_eq!(poll2.result["ok"], true);
+        assert_eq!(session.image.as_ref().unwrap().values[0], 25.0);
+
+        // Capture dark directly from buffered live trains and subtract mean
+        let _ = session.invoke(&Request {
+            id: 7,
+            action: "live_stream_control".into(),
+            payload: json!({ "operation": "set_live_dark", "configuration_index": 0 }),
+            cached_buffers: vec![],
+        });
+        let mut planes3 = std::collections::BTreeMap::new();
+        planes3.insert(
+            "HED_EXP_VAREX/CAM/1:daqOutput::data.image.pixels".to_owned(),
+            crate::live_stream::BufferedPlane {
+                shape: [4, 4],
+                dtype: "F32".into(),
+                data: Arc::new(vec![15.0; 16]),
+                pulses: 1,
+            },
+        );
+        session.live_stream.push_test_train(Some(9403), planes3);
+        let _ = session.invoke(&Request {
+            id: 8,
+            action: "live_stream_poll".into(),
+            payload: json!({}),
+            cached_buffers: vec![],
+        });
+        // Buffer has train 9402 (25.0) and train 9403 (15.0) for CAM/1 -> mean = 20.0 -> 15 - 20 = -5.0
+        let cap = session.invoke(&Request {
+            id: 9,
+            action: "live_stream_control".into(),
+            payload: json!({
+                "operation": "capture_live_dark",
+                "configuration_index": 0,
+                "frames": 2
+            }),
+            cached_buffers: vec![],
+        });
+        assert_eq!(cap.result["ok"], true);
+        assert_eq!(
+            cap.result["state"]["liveStream"]["configDarks"]["0"]["basis"],
+            "live-buffer"
+        );
+        assert_eq!(
+            cap.result["state"]["liveStream"]["configDarks"]["0"]["usedFrames"],
+            2
+        );
+        assert_eq!(session.image.as_ref().unwrap().values[0], -5.0);
+
+        let _ = std::fs::remove_file(&dark_path);
+        let _ = session.live_stream.disconnect(true);
+    }
+
+    #[cfg(feature = "dioptrin")]
+    #[test]
+    fn auto_match_caches_q_plan_lazily_updates_companion_and_preserves_heterogeneous_combine_cache()
+    {
+        let mut session = Session::new(std::env::temp_dir());
+        let load_det = |s: &mut Session, val: f32, name: &str, tilt: f64, bins: usize| {
+            let mut img = crate::image::Image::from_in_memory(
+                PathBuf::from(format!("/tmp/{name}.tif")),
+                [16, 16],
+                vec![val; 256],
+                "F32".into(),
+                0,
+                1,
+                "raw",
+                vec![],
+                "det".into(),
+            )
+            .unwrap();
+            img.options = json!({});
+            s.publish_image(img).unwrap();
+            s.settings.calibrated = true;
+            s.settings.geometry.dist = 0.2;
+            s.settings.geometry.wavelength = 1.0e-10;
+            s.settings.geometry.pixel1 = 1e-3;
+            s.settings.geometry.pixel2 = 1e-3;
+            s.settings.geometry.poni1 = 8.0 * 1e-3;
+            s.settings.geometry.poni2 = 8.0 * 1e-3;
+            s.settings.geometry.rot1 = tilt;
+            s.settings.unit = "2th_deg".into();
+            s.settings.automatic_binning = true;
+            s.settings.bins = bins;
+        };
+
+        // Config 0 & Config 1 with different tilts (overlapping 2theta, distinct geometry) in 2th_deg
+        load_det(&mut session, 100.0, "auto0", 0.0, 20);
+        session.invoke(&Request {
+            id: 1,
+            action: "configuration".into(),
+            payload: json!({ "operation": "add" }),
+            cached_buffers: vec![],
+        });
+        load_det(&mut session, 50.0, "auto1", 0.015, 24);
+        session.invoke(&Request {
+            id: 2,
+            action: "configuration".into(),
+            payload: json!({ "operation": "select", "index": 0 }),
+            cached_buffers: vec![],
+        });
+
+        // Capture a visible overlay on Config 0 before enabling combine patterns.
+        session.invoke(&Request {
+            id: 20,
+            action: "integrate".into(),
+            payload: json!({}),
+            cached_buffers: vec![],
+        });
+        let ovl = session.invoke(&Request {
+            id: 21,
+            action: "integration_overlay".into(),
+            payload: json!({ "operation": "capture" }),
+            cached_buffers: vec![],
+        });
+        assert_eq!(ovl.result["ok"], true);
+
+        // Enable combine patterns + auto_match (method: integral) -> triggers q_A^-1 matching & plan caching
+        let combined = session.invoke(&Request {
+            id: 3,
+            action: "combination_settings".into(),
+            payload: json!({
+                "patterns": true,
+                "auto_match": true,
+                "match_method": "integral",
+                "match_reference": 0
+            }),
+            cached_buffers: vec![],
+        });
+        assert_eq!(combined.result["ok"], true, "{}", combined.result);
+        assert_eq!(combined.result["state"]["integrationDirty"], false);
+        assert_eq!(
+            combined.result["pattern"]["curves"]
+                .as_array()
+                .map_or(0, |c| c.len()),
+            1,
+            "visible overlays must be retained in combine-pattern fast paths"
+        );
+        assert!(
+            session.combination_plans.has_coverage("q_A^-1"),
+            "auto_match should persist q_A^-1 coverage/plan in combination_plans"
+        );
+        // Inactive Config 1 had factor updated lazily without building processed_raster eagerly
+        let comp_state = &session.project.configurations[1].as_ref().unwrap().state;
+        assert!(comp_state.processing.factor > 1.5);
+        assert!(comp_state.processed_raster.is_none());
+
+        // Switching to Config 1 preserves the combined pattern (cache hit) and materializes raster lazily
+        let combined_ptr_before = Arc::as_ptr(session.combination.pattern.as_ref().unwrap());
+        let sel1 = session.invoke(&Request {
+            id: 4,
+            action: "configuration".into(),
+            payload: json!({ "operation": "select", "index": 1 }),
+            cached_buffers: vec![],
+        });
+        assert_eq!(sel1.result["ok"], true);
+        assert_eq!(sel1.result["state"]["integrationDirty"], false);
+        assert_eq!(
+            sel1.result["pattern"]["curves"]
+                .as_array()
+                .map_or(0, |c| c.len()),
+            1
+        );
+        assert!(session.processed_raster.is_some());
+        assert_eq!(
+            Arc::as_ptr(session.combination.pattern.as_ref().unwrap()),
+            combined_ptr_before,
+            "switching configs in same combine group should reuse cached combined pattern"
+        );
+
+        // Turning off Combine patterns with an overlay loaded must integrate the single-detector
+        // pattern instead of leaving an empty x=[] pattern.
+        let single = session.invoke(&Request {
+            id: 5,
+            action: "combination_settings".into(),
+            payload: json!({ "patterns": false }),
+            cached_buffers: vec![],
+        });
+        assert_eq!(single.result["ok"], true);
+        assert_eq!(single.result["state"]["integrationDirty"], false);
+        assert!(
+            !single.result["pattern"]["x"].as_array().unwrap().is_empty(),
+            "disabling Combine patterns with overlays loaded must populate standalone pattern x/y"
+        );
+    }
+
+    #[cfg(feature = "dioptrin")]
+    #[test]
+    fn live_train_defers_companion_rasters_until_selected() {
+        let mut session = Session::new(std::env::temp_dir());
+        let setup = |s: &mut Session| {
+            let mut img = crate::image::Image::from_in_memory(
+                PathBuf::from("/tmp/live_init.tif"),
+                [8, 8],
+                vec![5.0; 64],
+                "F32".into(),
+                0,
+                1,
+                "raw",
+                vec![],
+                "det".into(),
+            )
+            .unwrap();
+            img.options = json!({});
+            s.publish_image(img).unwrap();
+            s.settings.calibrated = true;
+            s.settings.geometry.dist = 0.2;
+            s.settings.geometry.wavelength = 1.0e-10;
+            s.settings.geometry.pixel1 = 1e-4;
+            s.settings.geometry.pixel2 = 1e-4;
+            s.settings.geometry.poni1 = 4e-4;
+            s.settings.geometry.poni2 = 4e-4;
+        };
+        setup(&mut session);
+        session.invoke(&Request {
+            id: 1,
+            action: "configuration".into(),
+            payload: json!({ "operation": "add" }),
+            cached_buffers: vec![],
+        });
+        setup(&mut session);
+        session.invoke(&Request {
+            id: 2,
+            action: "configuration".into(),
+            payload: json!({ "operation": "select", "index": 0 }),
+            cached_buffers: vec![],
+        });
+        session.invoke(&Request {
+            id: 3,
+            action: "live_stream_connect".into(),
+            payload: json!({
+                "endpoint": "tcp://127.0.0.1:9",
+                "config_sources": { "0": "CAM/0::px", "1": "CAM/1::px" }
+            }),
+            cached_buffers: vec![],
+        });
+        let mut planes = std::collections::BTreeMap::new();
+        let mk = |v: f32| crate::live_stream::BufferedPlane {
+            shape: [8, 8],
+            dtype: "F32".into(),
+            data: Arc::new(vec![v; 64]),
+            pulses: 1,
+        };
+        planes.insert("CAM/0::px".into(), mk(12.0));
+        planes.insert("CAM/1::px".into(), mk(34.0));
+        session.live_stream.push_test_train(Some(9901), planes);
+        let poll = session.invoke(&Request {
+            id: 4,
+            action: "live_stream_poll".into(),
+            payload: json!({ "skip_raw_image": false }),
+            cached_buffers: vec![],
+        });
+        assert_eq!(poll.result["ok"], true);
+        // Active config has raster; inactive companion skipped Raster::image build until selected
+        assert!(session.image_raster.is_some());
+        let comp = &session.project.configurations[1].as_ref().unwrap().state;
+        assert_eq!(comp.image.as_ref().unwrap().values[0], 34.0);
+        assert!(comp.image_raster.is_none());
+
+        let sel1 = session.invoke(&Request {
+            id: 5,
+            action: "configuration".into(),
+            payload: json!({ "operation": "select", "index": 1 }),
+            cached_buffers: vec![],
+        });
+        assert_eq!(sel1.result["ok"], true);
+        assert!(session.image_raster.is_some());
+        let _ = session.live_stream.disconnect(true);
     }
 }

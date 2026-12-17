@@ -1088,6 +1088,36 @@ test("canSendPatternToGlassure and hasActiveGlassureBackground handle imported p
       ...baseState,
       integration: {
         ...baseState.integration,
+        imageBackground: {
+          filename: "/tmp/bkg.tif",
+          enabled: false,
+          scale: 1,
+          offset: 0,
+        },
+      },
+    }),
+    false,
+  );
+  assert.equal(
+    hasActiveGlassureBackground({
+      ...baseState,
+      integration: {
+        ...baseState.integration,
+        imageBackground: {
+          filename: "/tmp/bkg.tif",
+          enabled: true,
+          scale: 1,
+          offset: 0,
+        },
+      },
+    }),
+    true,
+  );
+  assert.equal(
+    hasActiveGlassureBackground({
+      ...baseState,
+      integration: {
+        ...baseState.integration,
         patternPath: "/tmp/imported.xy",
         patternBackground: { enabled: true, overlay: false },
       },

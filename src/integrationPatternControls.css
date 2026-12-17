@@ -1,21 +1,17 @@
 /* Keep Pattern's save choices together, with the same file browser as Image. */
-.integration-pattern-files,
-.integration-pattern-files .integration-file-browser {
-  gap: 4px;
-}
 .integration-pattern-files .integration-pattern-options {
   display: flex;
   flex-wrap: wrap;
-  gap: 4px 10px;
+  gap: 6px 12px;
   align-items: center;
-  padding-top: 4px;
+  padding-top: 6px;
 }
 .integration-pattern-files .integration-autocreate {
   margin-left: 0;
   order: 0;
 }
 .integration-pattern-options > .check-row {
-  min-height: 30px;
+  min-height: var(--ui-control-height);
   white-space: nowrap;
   flex: 0 0 auto;
 }

@@ -121,6 +121,102 @@
       "sha256": "9bbcdff34201c8e0f90041789d38db36e20d738a7f7f6ec16bdbcc8042153313"
     },
     {
+      "name": "distortion-eiger9m-after-cake",
+      "file": "manual/src/assets/screenshots/distortion-eiger9m-after-cake.jpg",
+      "description": "Integration Cake and 1D pattern (17.0-23.6 deg 2theta) after applying the multi-configuration per-module distortion correction: vertical cake lines align across module gaps and 1D peaks sharpen.",
+      "capturedAt": "2026-12-11T11:26:16.082Z",
+      "viewport": {
+        "width": 1440,
+        "height": 900
+      },
+      "status": "Applied Per-module (512×1028, rot+Δz) distortion to 4 configurations",
+      "sha256": "9934be224482814f93cf9b837e1939824f803e983f6fd342a85d474bfda48e9b"
+    },
+    {
+      "name": "distortion-eiger9m-beam-bottom-right",
+      "file": "manual/src/assets/screenshots/distortion-eiger9m-beam-bottom-right.jpg",
+      "description": "Synthetic Eiger2 CdTe 9M CeO2 exposure with beam center shifted to bottom-right at 180 mm (Calibration Validate image view with fitted ring overlays).",
+      "capturedAt": "2026-12-11T11:25:39.869Z",
+      "viewport": {
+        "width": 1440,
+        "height": 900
+      },
+      "status": "Inspect fitted ring alignment and RMS, then save .poni.",
+      "sha256": "f0dd40807ff561015d4a92f74370001cf6e6846e72deba355801275a2903069f"
+    },
+    {
+      "name": "distortion-eiger9m-beam-center",
+      "file": "manual/src/assets/screenshots/distortion-eiger9m-beam-center.jpg",
+      "description": "Synthetic Eiger2 CdTe 9M CeO2 exposure with centered direct beam at 180 mm (Calibration Validate image view with fitted ring overlays).",
+      "capturedAt": "2026-12-11T11:25:35.669Z",
+      "viewport": {
+        "width": 1440,
+        "height": 900
+      },
+      "status": "Inspect fitted ring alignment and RMS, then save .poni.",
+      "sha256": "350c265cd9adcca169fd2a525b9b01846bdbfb299e19833d5e615995b4d06963"
+    },
+    {
+      "name": "distortion-eiger9m-beam-top-left",
+      "file": "manual/src/assets/screenshots/distortion-eiger9m-beam-top-left.jpg",
+      "description": "Synthetic Eiger2 CdTe 9M CeO2 exposure with beam center shifted to top-left at 180 mm (Calibration Validate image view with fitted ring overlays).",
+      "capturedAt": "2026-12-11T11:25:37.786Z",
+      "viewport": {
+        "width": 1440,
+        "height": 900
+      },
+      "status": "Inspect fitted ring alignment and RMS, then save .poni.",
+      "sha256": "c764d54d45e7c42e0334eff267b055aeb865e070fdca82e9a5713ab7e4db43a4"
+    },
+    {
+      "name": "distortion-eiger9m-beam-top-right",
+      "file": "manual/src/assets/screenshots/distortion-eiger9m-beam-top-right.jpg",
+      "description": "Synthetic Eiger2 CdTe 9M CeO2 exposure with beam center shifted to top-right at 180 mm (Calibration Validate image view with fitted ring overlays).",
+      "capturedAt": "2026-12-11T11:25:41.953Z",
+      "viewport": {
+        "width": 1440,
+        "height": 900
+      },
+      "status": "Inspect fitted ring alignment and RMS, then save .poni.",
+      "sha256": "97cb0aab7eed5c157b665c3530cdcde7bd82bf60e84f738f93fa481c9f036da9"
+    },
+    {
+      "name": "distortion-eiger9m-before-cake",
+      "file": "manual/src/assets/screenshots/distortion-eiger9m-before-cake.jpg",
+      "description": "Integration Cake and 1D pattern (17.0-23.6 deg 2theta) on the synthetic Eiger2 CdTe 9M Center exposure before distortion correction: panel boundary steps, intra-panel ring tilts, and split/broadened peaks are visible.",
+      "capturedAt": "2026-12-11T11:25:48.447Z",
+      "viewport": {
+        "width": 1440,
+        "height": 900
+      },
+      "status": "Ready",
+      "sha256": "6c5002bd15b3c8af0d8654988abf3399e4428e33dc9b066ef1b0a1033f71cbb2"
+    },
+    {
+      "name": "distortion-eiger9m-configs",
+      "file": "manual/src/assets/screenshots/distortion-eiger9m-configs.jpg",
+      "description": "Calibration, Validate tab with four calibrated synthetic Eiger2 CdTe 9M CeO2 exposures at shifted beam-center positions (Center, Top-left, Bottom-right, Top-right at 180 mm) before per-module distortion correction.",
+      "capturedAt": "2026-12-11T11:25:44.067Z",
+      "viewport": {
+        "width": 1440,
+        "height": 900
+      },
+      "status": "Inspect fitted ring alignment and RMS, then save .poni.",
+      "sha256": "5ed525421de7f96824bcd99b4e3062ba200068cd5308208f65945928b91655d8"
+    },
+    {
+      "name": "distortion-eiger9m-dialog",
+      "file": "manual/src/assets/screenshots/distortion-eiger9m-dialog.jpg",
+      "description": "Detector distortion correction dialog after multi-configuration Per-module rigid offsets (.h5) estimation (with in-plane rotation and Δz) across four shifted-beam-center synthetic Eiger2 CdTe 9M exposures.",
+      "capturedAt": "2026-12-11T11:25:53.490Z",
+      "viewport": {
+        "width": 1440,
+        "height": 900
+      },
+      "status": "Inspect fitted ring alignment and RMS, then save .poni.",
+      "sha256": "9f90b7792a6f83ef2b0c0bee99a550532058f86ad3fc9c0d3ae22f44e5735fcd"
+    },
+    {
       "name": "first-start",
       "file": "manual/src/assets/screenshots/first-start.jpg",
       "description": "Empty workspace directly after start: Calibration mode, Image tab, no image loaded.",
@@ -422,5 +518,5 @@
     }
   ],
   "method": "Actual Dioptas interface in headless Chromium (Playwright) at 1440 × 900, device scale 1.5, connected to the native Rust processor. Driven through the visible controls; no compositing.",
-  "sourceCommit": "dafe1afc3aff5809aafbb1384b206e1e9fb0bc68"
+  "sourceCommit": "ba2014008cfc0e018378587112bc531e740c0584"
 }

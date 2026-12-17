@@ -126,6 +126,10 @@ import {
   registerEuxfelExecutor,
   registerEuxfelLocalFileOpener,
   registerEuxfelRefresh,
+  setSkipRawImageProvider,
+  subscribeTransferStatus,
+  type TransferStatus,
+  webBootstrap,
 } from "./webTransport";
 import { recordAction } from "./errorReporting";
 import { SettingsWorkspace } from "./SettingsWorkspace";
@@ -218,6 +222,8 @@ import type { RingOverlay } from "./types";
 import type { ZoomMode } from "./usePlotNavigation";
 import { EmptyPlot } from "./EmptyPlot";
 import { LoadCalibrationButton } from "./LoadCalibrationButton";
+import { resolvePlotLoading } from "./plotLoading";
+import { PlotLoadingOverlay } from "./PlotLoadingOverlay";
 
 const VALIDATION_PATTERN_DEFAULT = 40;
 const VALIDATION_PATTERN_MIN = 20;
@@ -285,6 +291,7 @@ export default function App() {
   const [showImagePhases, setShowImagePhases] = useState(false);
   const [phaseGuides, setPhaseGuides] = useState<RingOverlay[]>([]);
   const phaseGuideRevision = useRef<number | null>(null);
+  const phaseGuideKey = useRef<string | null>(null);
   const [calibrationStep, setCalibrationStep] = useState(0);
   const [wavelengthHint, setWavelengthHint] = useState<NonNullable<
     import("./types").Response["wavelengthHint"]
@@ -349,6 +356,23 @@ export default function App() {
       showConfigurationControls,
     );
   }, [showConfigurationControls]);
+  const [showLiveStreamControls, setShowLiveStreamControls] = useState(() => {
+    try {
+      return localStorage.getItem("dioptas-live-stream-controls") === "true";
+    } catch {
+      return false;
+    }
+  });
+  useEffect(() => {
+    try {
+      localStorage.setItem(
+        "dioptas-live-stream-controls",
+        String(showLiveStreamControls),
+      );
+    } catch {
+      /* Preferences are optional when local storage is unavailable. */
+    }
+  }, [showLiveStreamControls]);
   const [showRings, setShowRings] = useState(true),
     [showNumbers, setShowNumbers] = useState(true);
   const currentLinked = useRef<Response["linked"]>(undefined);
@@ -602,6 +626,8 @@ export default function App() {
     state?.geometry.wavelength,
   );
   const [busy, setBusy] = useState("Connecting to Dioptas…"),
+    [activeCommand, setActiveCommand] = useState<string | null>(null),
+    [transferStatus, setTransferStatus] = useState<TransferStatus | null>(null),
     [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useWorkflowNotice();
   const canSwitchToPick = !!state?.hasImage && !setupDirty && !geometryDirty;
@@ -691,6 +717,7 @@ export default function App() {
   const hoverLatest = useRef<{ x: number; y: number } | null>(null);
   const hoverLastSent = useRef(0);
   const hoverRequest = useRef(false);
+  const sampleHoverRef = useRef<(() => void) | null>(null);
   const canDeferIntegration = useRef(false);
   const apply = useCallback(
     (result: Response, resetImageView = true, retainClick = false) =>
@@ -723,14 +750,20 @@ export default function App() {
               !correctedImageRef.current,
             levels: setLimits,
             resetView: () => setResetKey((k) => k + 1),
-            invalidateHover: (clearTimer) => {
+            invalidateHover: (clearTimer, keepReadout = false) => {
               ++hoverSequence.current;
-              hoverLatest.current = null;
+              if (!keepReadout) {
+                hoverLatest.current = null;
+              }
               if (clearTimer) {
                 if (hoverTimer.current) clearTimeout(hoverTimer.current);
                 hoverTimer.current = null;
               }
-              setPixel(null);
+              if (!keepReadout) {
+                setPixel(null);
+              } else if (hoverLatest.current) {
+                sampleHoverRef.current?.();
+              }
             },
           },
           cake: {
@@ -848,12 +881,17 @@ export default function App() {
           if (!quiet) {
             ++progressGeneration.current;
             setProgress(undefined);
+            setActiveCommand(command);
             setBusy(message);
             // The automatic display refresh after a load must not wipe the
             // notice of the command that triggered it (e.g. Loaded calibration).
             if (command !== "display_products") setNotice(null);
           }
-          if (command !== "integration_autoprocess_poll") setError(null);
+          if (
+            command !== "integration_autoprocess_poll" &&
+            command !== "live_stream_poll"
+          )
+            setError(null);
           if (command === "workflow_settings")
             setState((s) =>
               s
@@ -1036,6 +1074,7 @@ export default function App() {
             if (!quiet) {
               ++progressGeneration.current;
               setProgress(undefined);
+              setActiveCommand(null);
               setBusy("");
             }
           }
@@ -1094,126 +1133,224 @@ export default function App() {
       run("open_image", { path }, "Opening image…"),
     );
     registerEuxfelErrorReporter((message) => setError(message));
+    let euxfelBusyCount = 0;
+    let euxfelActionSeq = 0;
+    const euxfelBusyLabel = (
+      action: string,
+      payload?: Record<string, unknown>,
+    ): string => {
+      switch (action) {
+        case "euxfel_open_run":
+        case "euxfel_step_run":
+        case "euxfel_open_latest":
+          return "Loading EuXFEL run";
+        case "euxfel_configure":
+          return "Updating EuXFEL view";
+        case "select_image_source":
+          return "Switching detector";
+        case "live_stream_control":
+          return "Updating live stream";
+        case "euxfel_live_dark":
+          if (payload?.operation === "toggle") return "Updating live dark";
+          if (payload?.operation === "clear") return "Clearing live dark";
+          return payload?.latest === false
+            ? "Loading EuXFEL run dark"
+            : "Loading latest run dark";
+        default:
+          return "Loading EuXFEL frame";
+      }
+    };
     registerEuxfelExecutor(async (action, payload) => {
+      const isSilentDark =
+        action === "euxfel_live_dark" && payload.silent === true;
+      const isQuietLiveControl =
+        action === "live_stream_control" &&
+        (payload.operation === "pause" ||
+          payload.operation === "resume" ||
+          payload.operation === "set_playback_linked");
       const invoke = bridge.current;
       if (!invoke) {
         const msg = "Web transport is not connected.";
-        if (action !== "euxfel_poll_latest") setError(msg);
+        if (action !== "euxfel_poll_latest" && !isSilentDark) setError(msg);
         return { ok: false, error: msg };
       }
-      if (action !== "euxfel_poll_latest") setError(null);
-      let raw: Record<string, unknown> | undefined;
+      const trackLoading =
+        action !== "euxfel_poll_latest" && !isSilentDark && !isQuietLiveControl;
+      const cleanPayload = isSilentDark
+        ? Object.fromEntries(
+            Object.entries(payload).filter(([k]) => k !== "silent"),
+          )
+        : payload;
+      const deferrableEuxfel =
+        action === "euxfel_open_run" ||
+        action === "euxfel_step_run" ||
+        action === "euxfel_configure" ||
+        action === "euxfel_open_latest" ||
+        action === "select_image_source";
+      const effectivePayload =
+        deferrableEuxfel && cleanPayload.defer_integration === undefined
+          ? { ...cleanPayload, defer_integration: true }
+          : cleanPayload;
+      const mySeq =
+        trackLoading || isQuietLiveControl
+          ? ++euxfelActionSeq
+          : euxfelActionSeq;
+      if (trackLoading) {
+        setError(null);
+        euxfelBusyCount += 1;
+        setActiveCommand("euxfel_load");
+        setBusy(euxfelBusyLabel(action, cleanPayload));
+      }
       try {
-        raw = (await (
-          invoke as unknown as (
-            act: string,
-            args: Record<string, unknown>,
-          ) => Promise<Record<string, unknown>>
-        )(action, payload)) as Record<string, unknown> | undefined;
-      } catch (err) {
-        const msg = err instanceof Error ? err.message : String(err);
-        if (action !== "euxfel_poll_latest") setError(msg);
-        return { ok: false, error: msg };
-      }
-      if (!raw || raw.ok === false) {
-        const msg =
-          typeof raw?.error === "string"
-            ? raw.error
-            : "EuXFEL command failed.";
-        if (action !== "euxfel_poll_latest") setError(msg);
-        return { ok: false, error: msg };
-      }
-      if (raw.unchanged === true) {
-        return {
-          ok: true,
-          unchanged: true,
-          pendingRun:
-            typeof raw.pendingRun === "number" ? raw.pendingRun : undefined,
-          pendingError:
-            typeof raw.pendingError === "string" ? raw.pendingError : undefined,
-        };
-      }
-      if (raw.cancelled === true) {
-        return { ok: true, unchanged: true };
-      }
-      const nextRev = (raw.state as { revision?: number } | undefined)?.revision;
-      const curRev = currentState.current?.revision;
-      if (
-        typeof nextRev === "number" &&
-        typeof curRev === "number" &&
-        nextRev < curRev
-      ) {
-        return { ok: true, unchanged: true };
-      }
-      let prepared = raw as unknown as Response;
-      const useRaw =
-        activeMode.current === "integration" && !correctedImageRef.current;
-      const prevRaster = useRaw
-        ? rawImageSource.current
-        : imageSource.current;
-      if (detectorAutoActive.current) {
+        let raw: Record<string, unknown> | undefined;
         try {
-          const display = detectorDisplay.current;
-          prepared = await prepareDetectorImage(
-            invoke,
-            prepared,
-            prevRaster,
-            readImageAutoLevels(display.name, display.filterGaps),
-            useRaw,
-          );
+          raw = (await (
+            invoke as unknown as (
+              act: string,
+              args: Record<string, unknown>,
+            ) => Promise<Record<string, unknown>>
+          )(action, effectivePayload)) as Record<string, unknown> | undefined;
         } catch (err) {
+          if (!isSilentDark && mySeq !== euxfelActionSeq) {
+            return { ok: true, unchanged: true };
+          }
           const msg = err instanceof Error ? err.message : String(err);
-          setError(msg);
+          if (trackLoading) setError(msg);
           return { ok: false, error: msg };
         }
-      }
-      // Re-check revision and configuration after awaiting prepareDetectorImage so
-      // a concurrent configuration switch is never overwritten by a stale EuXFEL reply.
-      const latestCurRev = currentState.current?.revision;
-      const nextCfg = prepared.state?.configurationIndex;
-      const latestCfg = currentState.current?.configurationIndex;
-      if (
-        (typeof nextRev === "number" &&
-          typeof latestCurRev === "number" &&
-          nextRev < latestCurRev) ||
-        (typeof nextCfg === "number" &&
-          typeof latestCfg === "number" &&
-          nextCfg !== latestCfg)
-      ) {
-        return { ok: true, unchanged: true };
-      }
-      const nextRaster = useRaw ? prepared.rawImage : prepared.image;
-      const sizeChanged = Boolean(
-        prevRaster &&
+        if (!isSilentDark && mySeq !== euxfelActionSeq) {
+          return { ok: true, unchanged: true };
+        }
+        if (!raw || raw.ok === false) {
+          const msg =
+            typeof raw?.error === "string"
+              ? raw.error
+              : "EuXFEL command failed.";
+          if (trackLoading) setError(msg);
+          return { ok: false, error: msg };
+        }
+        if (raw.unchanged === true) {
+          return {
+            ok: true,
+            unchanged: true,
+            pendingRun:
+              typeof raw.pendingRun === "number" ? raw.pendingRun : undefined,
+            pendingError:
+              typeof raw.pendingError === "string"
+                ? raw.pendingError
+                : undefined,
+          };
+        }
+        if (raw.cancelled === true) {
+          return { ok: true, unchanged: true };
+        }
+        const nextRev = (raw.state as { revision?: number } | undefined)
+          ?.revision;
+        const curRev = currentState.current?.revision;
+        if (
+          typeof nextRev === "number" &&
+          typeof curRev === "number" &&
+          nextRev < curRev
+        ) {
+          return { ok: true, unchanged: true };
+        }
+        let prepared = raw as unknown as Response;
+        const useRaw =
+          activeMode.current === "integration" && !correctedImageRef.current;
+        const prevRaster = useRaw
+          ? rawImageSource.current
+          : imageSource.current;
+        if (detectorAutoActive.current) {
+          try {
+            const display = detectorDisplay.current;
+            prepared = await prepareDetectorImage(
+              invoke,
+              prepared,
+              prevRaster,
+              readImageAutoLevels(display.name, display.filterGaps),
+              useRaw,
+            );
+          } catch (err) {
+            const msg = err instanceof Error ? err.message : String(err);
+            if (trackLoading) setError(msg);
+            return { ok: false, error: msg };
+          }
+        }
+        // Re-check sequence, revision, and configuration after awaiting
+        // prepareDetectorImage so a superseded load or concurrent configuration
+        // switch is never overwritten by a stale EuXFEL reply.
+        if (!isSilentDark && mySeq !== euxfelActionSeq) {
+          return { ok: true, unchanged: true };
+        }
+        const latestCurRev = currentState.current?.revision;
+        const nextCfg = prepared.state?.configurationIndex;
+        const latestCfg = currentState.current?.configurationIndex;
+        if (
+          (typeof nextRev === "number" &&
+            typeof latestCurRev === "number" &&
+            nextRev < latestCurRev) ||
+          (typeof nextCfg === "number" &&
+            typeof latestCfg === "number" &&
+            nextCfg !== latestCfg)
+        ) {
+          return { ok: true, unchanged: true };
+        }
+        const nextRaster = useRaw ? prepared.rawImage : prepared.image;
+        const sizeChanged = Boolean(
+          prevRaster &&
           nextRaster &&
           (prevRaster.width !== nextRaster.width ||
             prevRaster.height !== nextRaster.height),
-      );
-      const isFileOpen =
-        action === "open_image" &&
-        typeof payload.path === "string" &&
-        payload.path.length > 0;
-      if (
-        isFileOpen ||
-        action === "euxfel_open_run" ||
-        action === "euxfel_step_run" ||
-        action === "euxfel_open_latest" ||
-        action === "select_image_source"
-      ) {
-        setSelectedPicks((previous) => (previous.length ? [] : previous));
-      }
-      const companionWarnings = (
-        raw.euxfel as { companionWarnings?: unknown } | undefined
-      )?.companionWarnings;
-      if (Array.isArray(companionWarnings) && companionWarnings.length > 0) {
-        setNotice(
-          companionWarnings
-            .filter((w): w is string => typeof w === "string" && w.length > 0)
-            .join(" · "),
         );
+        const isFileOpen =
+          action === "open_image" &&
+          typeof payload.path === "string" &&
+          payload.path.length > 0;
+        if (
+          isFileOpen ||
+          action === "euxfel_open_run" ||
+          action === "euxfel_step_run" ||
+          action === "euxfel_open_latest" ||
+          action === "select_image_source"
+        ) {
+          setSelectedPicks((previous) => (previous.length ? [] : previous));
+        }
+        const companionWarnings = (
+          raw.euxfel as { companionWarnings?: unknown } | undefined
+        )?.companionWarnings;
+        if (Array.isArray(companionWarnings) && companionWarnings.length > 0) {
+          setNotice(
+            companionWarnings
+              .filter((w): w is string => typeof w === "string" && w.length > 0)
+              .join(" · "),
+          );
+        }
+        const retainClick =
+          action === "live_stream_control" &&
+          cleanPayload.operation !== "select_source" &&
+          !isFileOpen &&
+          !sizeChanged;
+        apply(prepared, isFileOpen || sizeChanged, retainClick);
+        return { ok: true };
+      } finally {
+        if (trackLoading) {
+          euxfelBusyCount = Math.max(0, euxfelBusyCount - 1);
+          if (euxfelBusyCount === 0) {
+            setActiveCommand((cur) => (cur === "euxfel_load" ? null : cur));
+            setBusy((cur) =>
+              cur.startsWith("Loading EuXFEL") ||
+              cur === "Updating EuXFEL view" ||
+              cur === "Switching detector" ||
+              cur === "Updating live stream" ||
+              cur === "Loading latest run dark" ||
+              cur === "Updating live dark" ||
+              cur === "Clearing live dark"
+                ? ""
+                : cur,
+            );
+          }
+        }
       }
-      apply(prepared, isFileOpen || sizeChanged, false);
-      return { ok: true };
     });
     return () => {
       registerEuxfelExecutor(null);
@@ -1222,6 +1359,16 @@ export default function App() {
       registerEuxfelRefresh(null);
     };
   }, [run, apply]);
+  useEffect(() => {
+    setSkipRawImageProvider(
+      () => activeMode.current === "integration" && correctedImageRef.current,
+    );
+    const unsubTransfer = subscribeTransferStatus(setTransferStatus);
+    return () => {
+      setSkipRawImageProvider(null);
+      unsubTransfer();
+    };
+  }, []);
   useEffect(() => {
     if (state?.combination?.patterns || state?.combination?.cakes)
       setShowConfigurationControls(true);
@@ -1280,6 +1427,33 @@ export default function App() {
     }, 1000);
     return () => clearInterval(timer);
   }, [mode, state?.integration.autoProcess, settingsOpen, run]);
+  const liveConnected = Boolean(state?.liveStream?.connected);
+  const livePaused = Boolean(state?.liveStream?.paused);
+  useEffect(() => {
+    if (mode !== "integration" || !liveConnected) return;
+    const intervalMs = livePaused ? 500 : 200;
+    let cancelled = false;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    const tick = async () => {
+      const started = performance.now();
+      if (!settingsOpen) {
+        await run("live_stream_poll", {}, "");
+      }
+      if (cancelled) return;
+      const elapsed = performance.now() - started;
+      const delay = Math.max(50, intervalMs - elapsed);
+      timer = setTimeout(() => {
+        void tick();
+      }, delay);
+    };
+    timer = setTimeout(() => {
+      void tick();
+    }, intervalMs);
+    return () => {
+      cancelled = true;
+      if (timer) clearTimeout(timer);
+    };
+  }, [mode, liveConnected, livePaused, settingsOpen, run]);
   useEffect(() => {
     if (
       state?.integrationDirty &&
@@ -1461,12 +1635,31 @@ export default function App() {
           supportsRequestedProducts.current
             ? forwardInvoke(displayInvoke, call)
             : forwardInvoke(invoke, call);
-        await run("state", {}, "Opening workspace…");
+        const startupProject = webBootstrap()?.initialProject;
+        await run(
+          "state",
+          {},
+          startupProject ? `Loading ${startupProject}…` : "Opening workspace…",
+          startupProject
+            ? (result: Response) => {
+                if (!result.state) return;
+                resetIntegrationDraft(result.state);
+                resetGeometryDraft(result.state.calibration);
+                resetFitDraft(result.state.calibration);
+                setCleanRevision(result.state.revision);
+                if (result.state.calibrated) setMode("integration");
+                if ((result.state.configurationCount ?? 1) > 1) {
+                  setShowConfigurationControls(true);
+                }
+              }
+            : undefined,
+        );
         if (mounted) await recovery.start();
       })
       .catch((e) => {
         if (mounted) {
           setError(String(e.message));
+          setActiveCommand(null);
           setBusy("");
         }
       });
@@ -1476,7 +1669,13 @@ export default function App() {
       hoverLatest.current = null;
       if (hoverTimer.current) clearTimeout(hoverTimer.current);
     };
-  }, [run, recovery.start]);
+  }, [
+    run,
+    recovery.start,
+    resetIntegrationDraft,
+    resetGeometryDraft,
+    resetFitDraft,
+  ]);
   useEffect(() => {
     if (!busy && !quietBackgroundProcessing) {
       setProgress(undefined);
@@ -1729,6 +1928,7 @@ export default function App() {
       Math.max(0, 100 - (performance.now() - hoverLastSent.current)),
     );
   }, []);
+  sampleHoverRef.current = sampleHover;
   const onHover = useCallback(
     (point: { x: number; y: number } | null) => {
       hoverLatest.current = point;
@@ -1864,6 +2064,20 @@ export default function App() {
   );
 
   const ready = !!state && !busy;
+  const plotLoading = resolvePlotLoading({
+    activeCommand,
+    busy,
+    progress,
+    startupProject: webBootstrap()?.initialProject,
+    integrationDirty: !!state?.integrationDirty,
+    hasImage: !!state?.hasImage,
+    calibrated: !!state?.calibrated,
+    hasError: Boolean(error),
+    mode,
+    requestedCake,
+    hasCake: Boolean(cake),
+    transfer: transferStatus,
+  });
   const glassure = useGlassureBridge({
     state,
     pattern,
@@ -2218,28 +2432,58 @@ export default function App() {
   const backgroundRange = inspectedBackground
     ? (liveBackground.settings.range ?? backgroundBounds)
     : undefined;
+  const nextPhaseGuideKey = state
+    ? JSON.stringify([
+        state.configurationContext ?? state.configurationIndex,
+        state.calibrated,
+        state.hasImage,
+        state.shape,
+        state.geometry,
+        state.unit,
+        state.calibration?.detector,
+        state.calibration?.pixelX,
+        state.calibration?.pixelY,
+        state.calibration?.detectorFile,
+        state.calibration?.distortionFile,
+        state.calibration?.detectorOrientation,
+        state.calibration?.transformations,
+        state.integration.phaseColdPressure,
+        state.integration.phaseDacThermalPressureFactor,
+        state.integration.phases,
+        state.combination?.patterns,
+        pattern?.phaseLines?.map((l) => [
+          l.phaseIndex ?? -1,
+          l.x,
+          l.name,
+          l.color,
+          l.hkl,
+        ]),
+      ])
+    : null;
   useEffect(() => {
     if (!showImagePhases) {
       phaseGuideRevision.current = null;
+      phaseGuideKey.current = null;
       return;
     }
     if (
       mode === "integration" &&
       ready &&
       state &&
-      phaseGuideRevision.current !== state.revision
+      phaseGuideKey.current !== nextPhaseGuideKey
     ) {
+      const targetKey = nextPhaseGuideKey;
+      phaseGuideKey.current = targetKey;
       phaseGuideRevision.current = state.revision;
-      const revision = state.revision;
       void run(
         "integration_phase_guides",
         state.supportsBinaryPhaseGuides ? { binary: true } : {},
         "",
         undefined,
-        () => phaseGuideRevision.current === revision,
+        () => phaseGuideKey.current === targetKey,
       );
     }
-  }, [mode, showImagePhases, state?.revision, ready]);
+  }, [mode, showImagePhases, nextPhaseGuideKey, ready, run]);
   const canIntegrate = !!state?.hasImage && !!state?.calibrated;
   const calibrationPreview =
     mode === "calibration" && busy ? progress?.calibration : undefined;
@@ -2375,8 +2619,14 @@ export default function App() {
           : fitPoints < Math.max(1, freeFitParameters)
             ? `Select at least ${Math.max(1, freeFitParameters)} peaks for the current free parameters.`
             : "Processing…";
+  const transferStatusMessage = transferStatus?.active
+    ? transferStatus.total > 1
+      ? `Transferring image (${transferStatus.received} / ${transferStatus.total} chunks)`
+      : "Transferring image"
+    : "";
   const powderStatusMessage =
     error ||
+    transferStatusMessage ||
     (progress?.running
       ? processingProgressText(
           progress,
@@ -2583,10 +2833,15 @@ export default function App() {
       onShowPhases={() => setShowImagePhases((v) => !v)}
       corrected={correctedImage}
       onCorrected={() => {
-        setCorrectedImage((v) => !v);
+        const nextCorrected = !correctedImage;
+        correctedImageRef.current = nextCorrected;
+        setCorrectedImage(nextCorrected);
         if (detectorAutoActive.current)
-          setLimits((correctedImage ? rawImage : image)?.limits ?? limits);
+          setLimits((nextCorrected ? image : rawImage)?.limits ?? limits);
         onHover(null);
+        if (!nextCorrected && !rawImageSource.current && state?.hasImage) {
+          void run("state", {}, "Loading raw image…");
+        }
       }}
       roi={!!state?.integration.roi}
       onRoi={() => {
@@ -2851,6 +3106,7 @@ export default function App() {
         <div
           className={`workspace-stage ${configurationControlsVisible && mode !== "scxrd" ? "has-configurations" : ""}`}
         >
+          <PlotLoadingOverlay indicator={plotLoading.workspace} />
           {configurationControlsVisible && mode !== "scxrd" && state && (
             <div className="configuration-toolbar">
               <ConfigurationControls
@@ -2949,6 +3205,7 @@ export default function App() {
                   request={requestMap}
                   tools={maskTools}
                   resetKey={resetKey}
+                  loadingIndicator={plotLoading.detector}
                   onHover={onHover}
                   onSelectionStatus={setMaskSelection}
                 />
@@ -3049,6 +3306,7 @@ export default function App() {
                       }
                     >
                       <section className="panel detector-panel">
+                        <PlotLoadingOverlay indicator={plotLoading.detector} />
                         {correctionPreview.map && (
                           <CorrectionPreviewDetector
                             key={correctionPreview.map.kind}
@@ -3071,6 +3329,7 @@ export default function App() {
                           >
                             <RasterView
                               exportRef={detectorExport}
+                              layoutKey={`${mode}:${calibrationStep}:${integrationDisplay}:${batchDockVisible ? 1 : 0}:${showCakeProfile ? 1 : 0}:${profileVisible ? 1 : 0}:${multipleImages ? 1 : 0}:${settingsOpen ? 1 : 0}:${validationPatternShare}:${correctionPreview.map ? 1 : 0}`}
                               raster={
                                 mode === "integration" &&
                                 !correctedImage &&
@@ -3201,7 +3460,7 @@ export default function App() {
                               onPalette={setPalette}
                             />
                           </DetectorSurface>
-                        ) : (
+                        ) : plotLoading.detector ? null : (
                           <EmptyPlot
                             icon={<FileImage size={26} strokeWidth={1.5} />}
                             title={
@@ -3236,6 +3495,7 @@ export default function App() {
                       </section>
                       {(mode === "integration" || calibrationStep === 1) && (
                         <section className="panel cake-panel">
+                          <PlotLoadingOverlay indicator={plotLoading.cake} />
                           {cake ? (
                             <DetectorSurface
                               enabled={mode === "integration"}
@@ -3251,6 +3511,7 @@ export default function App() {
                             >
                               <RasterView
                                 exportRef={cakeExport}
+                                layoutKey={`${mode}:${calibrationStep}:${integrationDisplay}:${batchDockVisible ? 1 : 0}:${showCakeProfile ? 1 : 0}:${profileVisible ? 1 : 0}:${multipleImages ? 1 : 0}:${settingsOpen ? 1 : 0}:${validationPatternShare}`}
                                 viewport={cakeNavigation.viewport}
                                 raster={displayedCake ?? cake}
                                 radialAxis={cakeRadialAxis}
@@ -3316,11 +3577,18 @@ export default function App() {
                                     displayedCake ?? cake,
                                     point,
                                   );
-                                  void run("validation_position", {
-                                    source: "cake",
-                                    unit: cake.unit,
-                                    ...coords,
-                                  });
+                                  void run(
+                                    "validation_position",
+                                    {
+                                      source: "cake",
+                                      unit: cake.unit,
+                                      ...coords,
+                                    },
+                                    "",
+                                    undefined,
+                                    undefined,
+                                    true,
+                                  );
                                 }}
                                 zoomMode={cakeZoom}
                                 onZoomMode={setCakeZoom}
@@ -3371,7 +3639,7 @@ export default function App() {
                                 onPalette={setCakePalette}
                               />
                             </DetectorSurface>
-                          ) : (
+                          ) : plotLoading.cake ? null : (
                             <EmptyPlot
                               variant="secondary"
                               icon={<Layers size={24} strokeWidth={1.5} />}
@@ -3442,12 +3710,14 @@ export default function App() {
                     {((pattern && calibrationStep === 1) ||
                       mode === "integration") && (
                       <section className="panel pattern-panel">
+                        <PlotLoadingOverlay indicator={plotLoading.pattern} />
                         {mode === "integration" && (
                           <>
                             <IntegrationPatternActions
                               state={state}
                               patternUnit={pattern?.unit}
                               ready={ready}
+                              integrating={plotLoading.patternUpdating}
                               run={run}
                               glassure={glassure}
                               onSaveFigure={() => {
@@ -3575,7 +3845,7 @@ export default function App() {
                             }
                             onPick={patternPlot!.inspect}
                           />
-                        ) : (
+                        ) : plotLoading.pattern ? null : (
                           <EmptyPlot
                             variant="secondary"
                             className="empty-pattern"
@@ -4185,6 +4455,7 @@ export default function App() {
                           onControlsCollapsedChange={
                             setIntegrationControlsCollapsed
                           }
+                          showLiveStreamControls={showLiveStreamControls}
                           overlayReveal={overlayReveal}
                           fileStep={imageFileStep}
                           setFileStep={setImageFileStep}
@@ -4520,6 +4791,8 @@ export default function App() {
               onPatternZoom={setPatternZoom}
               showConfigurationControls={showConfigurationControls}
               onShowConfigurationControls={changeConfigurationControls}
+              showLiveStreamControls={showLiveStreamControls}
+              onShowLiveStreamControls={setShowLiveStreamControls}
               onClose={closeSettings}
               returnLabel={
                 {

@@ -5,7 +5,7 @@ export interface CorrectionPreview {
   kind: import("./commandPayloads").CorrectionPreviewKind;
   label: string;
   units: string;
-  convention: "divisor";
+  convention: "divisor" | "subtrahend";
   raster: Raster;
 }
 
@@ -56,6 +56,7 @@ export function retainsCorrectionPreview(command: string) {
     "integration_phase_guides",
     "integration_diagnostics",
     "integration_autoprocess_poll",
+    "live_stream_poll",
     "save_project",
     "save_combined_pattern",
     "batch_snapshot",

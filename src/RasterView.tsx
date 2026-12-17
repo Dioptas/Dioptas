@@ -7,6 +7,7 @@ import { useCakeProfileResize } from "./useCakeProfileResize";
 import { navigationTrace } from "./navigationTiming";
 import {
   getProgressiveRasterVersion,
+  isProgressiveIncomplete,
   subscribeProgressiveRaster,
 } from "./webTransport";
 import {
@@ -115,6 +116,7 @@ export function RasterView({
   currentPeakRing = activeRing,
   maskOpacity = 0.72,
   imagePadding = 0,
+  layoutKey,
   overlay,
   roi,
   onRoiChange,
@@ -172,6 +174,7 @@ export function RasterView({
   currentPeakRing?: number;
   maskOpacity?: number;
   imagePadding?: number;
+  layoutKey?: string;
   overlay?: MaskOverlay;
   roi?: DetectorRoi | null;
   onRoiChange?: (roi: DetectorRoi) => Promise<void>;
@@ -336,7 +339,14 @@ export function RasterView({
   }, []);
   // Mode/layout changes can retain this component. Recheck synchronously so
   // those transitions also finish resizing before the browser paints.
-  useLayoutEffect(measure);
+  useLayoutEffect(measure, [
+    measure,
+    cake,
+    showCakeAzimuthAxis,
+    raster.fullWidth,
+    raster.fullHeight,
+    layoutKey,
+  ]);
   useLayoutEffect(() => {
     // ResizeObserver runs before paint, but an ordinary React update can be
     // deferred past it. Commit external resizes in this same browser frame.
@@ -1376,7 +1386,10 @@ export function RasterView({
           label="Cake"
         />
       )}
-      <span className="zoom-badge">{number(zoom, 1)}×</span>
+      <span className="zoom-badge">
+        {isProgressiveIncomplete(raster.bufferId) ? "Preview · " : ""}
+        {number(zoom, 1)}×
+      </span>
     </div>
   );
 }

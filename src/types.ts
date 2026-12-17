@@ -145,7 +145,76 @@ export interface DistortionPreview {
   grid: Array<[number, number, number, number, number]>;
 }
 
+export interface LiveStreamDarkInfo {
+  enabled: boolean;
+  label: string;
+  shape: [number, number];
+  run: number | null;
+  proposal: number | null;
+  usedFrames: number;
+  basis: string;
+  source: string | null;
+}
+
+export interface LiveStreamState {
+  active: boolean;
+  connected: boolean;
+  status:
+    | "disconnected"
+    | "connecting"
+    | "live"
+    | "reconnecting"
+    | "buffered"
+    | string;
+  paused: boolean;
+  awaitingSources?: boolean;
+  checkingPreset?: boolean;
+  presetSources?: Record<string, string> | null;
+  sourceShapes?: Record<string, [number, number]> | null;
+  playbackLinked?: boolean;
+  playbackView?: { index: number; count: number; waitingFor: string[] };
+  endpoint: string;
+  endpoints?: string[];
+  protocol: "karabo_bridge" | "metro" | string;
+  socketType: "REQ" | "SUB" | "PULL" | string;
+  topic: string;
+  pulseMode: "first" | "mean" | "sum" | string;
+  maxFrames: number;
+  maxMemoryMb: number;
+  bufferCount: number;
+  bufferIndex: number;
+  bufferMb: number;
+  seq: number;
+  trainId: number | null;
+  receivedMs: number;
+  rateHz: number;
+  sourceViews?: Record<
+    string,
+    {
+      index: number;
+      count: number;
+      unseen: number;
+      evicted: boolean;
+      trainId: number | null;
+      receivedMs: number | null;
+      latestTrainId: number | null;
+      latestReceivedMs: number | null;
+    }
+  >;
+  receivedCount: number;
+  droppedCount: number;
+  sources: string[];
+  selectedSource: string | null;
+  configSources: Record<string, string>;
+  missingConfigs?: number[];
+  configDarks?: Record<string, LiveStreamDarkInfo>;
+  appliedDarks?: Record<string, string>;
+  primaryConfig?: number | null;
+  error: string | null;
+}
+
 export interface State {
+  isLiveImage?: boolean;
   processingWorkers?: {
     requested: number | null;
     effective: number;
@@ -197,10 +266,15 @@ export interface State {
   combination?: {
     patterns: boolean;
     cakes: boolean;
+    fixedReferenceAvailable?: boolean;
+    fixedReference?: boolean;
     outerEdgeTrim?: number;
     autoMatch?: boolean;
     matchMethod?: "median_ratio" | "huber" | "integral" | "weighted_lsq";
     matchReference?: number;
+    activeGroup?: number | null;
+    activeIndices?: number[];
+    excluded?: boolean;
     lastMatch?: {
       method: "median_ratio" | "huber" | "integral" | "weighted_lsq";
       methodLabel: string;
@@ -221,6 +295,11 @@ export interface State {
       imageName: string;
       calibrated: boolean;
       factor: number;
+      liveTrainId?: number | null;
+      liveArrivalMs?: number | null;
+      liveSource?: string | null;
+      combineGroup?: number | null;
+      inActiveGroup?: boolean;
     }[];
     backends: Record<string, string>;
   };
@@ -235,6 +314,7 @@ export interface State {
   };
   integration: import("./integration").IntegrationState;
   calibration: Calibration;
+  liveStream?: LiveStreamState;
 }
 export interface Calibration {
   setupConfirmed: boolean;
@@ -402,9 +482,11 @@ export interface Response {
   ok: boolean;
   error?: string;
   cancelled?: boolean;
+  unchanged?: boolean;
   patternOnly?: boolean;
   phaseOnly?: boolean;
   state?: State;
+  liveStream?: LiveStreamState;
   image?: Raster;
   correctionPreview?: import("./correctionPreview").CorrectionPreview;
   /** Prepared during correction calculation and preloaded into the byte cache. */

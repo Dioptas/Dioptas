@@ -402,6 +402,7 @@ try {
             sourceBox.width <= 320 && sourceBox.height <= 32,
             "Source selector stays compact",
           );
+          const expectedControlHeight = large ? 32 : 28;
           for (const arrow of [
             nextFile,
             previousFile,
@@ -410,7 +411,7 @@ try {
           ]) {
             const box = await arrow.boundingBox();
             assert.ok(
-              box.width === 32 && box.height === 30,
+              box.width === 32 && box.height === expectedControlHeight,
               "Navigation arrows have compact, usable targets",
             );
           }
@@ -474,11 +475,8 @@ try {
           }));
           assert.ok(
             Math.abs(columns.file - columns.source) < 2 &&
-              Math.abs(
-                (columns.width <= 540 ? columns.edge : columns.file) -
-                  columns.load,
-              ) < 2,
-            `File and Source align; Load uses the existing compact toolbar at container widths ≤540 px: ${JSON.stringify(columns)}`,
+              Math.abs(columns.edge - columns.load) < 2,
+            `File and Source align; Load aligns with the left toolbar edge: ${JSON.stringify(columns)}`,
           );
           assert.equal(
             await page

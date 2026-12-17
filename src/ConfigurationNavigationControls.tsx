@@ -1,7 +1,9 @@
+import { useEffect, useState } from "react";
 import { ChevronLeft, ChevronRight } from "lucide-react";
 import { Button } from "./ui";
 import type { IntegrationRun } from "./integration";
 import { useConfigurationBrowsing } from "./configurationBrowsing";
+import { isEuxfelEnabled, subscribeEuxfelState } from "./webTransport";
 import "./configurationNavigation.css";
 
 export function ConfigurationNavigationControls({
@@ -11,7 +13,13 @@ export function ConfigurationNavigationControls({
   ready: boolean;
   run: IntegrationRun;
 }) {
+  const [euxfelActive, setEuxfelActive] = useState(false);
+  useEffect(() => {
+    if (!isEuxfelEnabled()) return;
+    return subscribeEuxfelState((next) => setEuxfelActive(next !== null));
+  }, []);
   const rules = useConfigurationBrowsing();
+  if (euxfelActive) return null;
   const scope = "all configurations";
   const navigate = (target: "file" | "folder", direction: number) =>
     void run(

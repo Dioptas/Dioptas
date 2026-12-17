@@ -62,6 +62,7 @@ export interface FlatFieldPayload {
 
 export interface ImageBackgroundPayload {
   path?: string | null;
+  enabled?: boolean;
   reset?: boolean;
   scale?: number;
   offset?: number;
@@ -77,6 +78,9 @@ export interface CombinationPayload {
   match_method?: string;
   match_reference?: number;
   auto_match?: boolean;
+  combine_group?: number | null;
+  fixed_reference?: boolean;
+  combine_group_index?: number;
 }
 
 export interface ConfigurationSelectPayload {
@@ -127,6 +131,49 @@ export interface IntegrationGlassurePatternsPayload {
   include_background?: boolean;
 }
 
+export interface LiveStreamConnectPayload {
+  endpoint: string;
+  protocol?: string;
+  socket_type?: string;
+  topic?: string;
+  pulse_mode?: string;
+  max_frames?: number;
+  max_memory_mb?: number;
+  selected_source?: string | null;
+  discover_only?: boolean;
+  config_sources?: Record<string, string>;
+}
+
+export interface LiveStreamDisconnectPayload {
+  clear_buffer?: boolean;
+}
+
+export interface LiveStreamControlPayload {
+  config_sources?: Record<string, string>;
+  operation: string;
+  source?: string | null;
+  frame?: number;
+  direction?: number;
+  step?: number;
+  frames?: number;
+  configuration_index?: number;
+  data_path?: string | null;
+  enabled?: boolean;
+  label?: string | null;
+  run?: number | null;
+  proposal?: number | null;
+  used_frames?: number | null;
+  basis?: string | null;
+  defer_integration?: boolean;
+  requested_products?: RequestedProducts;
+}
+
+export interface LiveStreamPollPayload {
+  defer_integration?: boolean;
+  skip_raw_image?: boolean;
+  requested_products?: RequestedProducts;
+}
+
 export interface BatchGlassureProfilesPayload {
   start_index?: number;
   count?: number;
@@ -151,6 +198,10 @@ export interface NativePayloadContracts {
   choose_hdf5_companion: Hdf5CompanionPayload;
   integration_glassure_patterns: IntegrationGlassurePatternsPayload;
   batch_glassure_profiles: BatchGlassureProfilesPayload;
+  live_stream_connect: LiveStreamConnectPayload;
+  live_stream_disconnect: LiveStreamDisconnectPayload;
+  live_stream_control: LiveStreamControlPayload;
+  live_stream_poll: LiveStreamPollPayload;
   configuration: (ConfigurationSelectPayload & { operation?: "select" }) | (EmptyPayload & { operation: "add" }) | (EmptyPayload & { operation: "duplicate" }) | (ConfigurationRenamePayload & { operation: "rename" }) | (ConfigurationRemovePayload & { operation: "remove" });
 }
 

@@ -34,6 +34,7 @@ const quiet = new Set([
   "integration_phase_guides",
   "validation_position",
   "integration_autoprocess_poll",
+  "live_stream_poll",
   "euxfel_poll_latest",
   "integration_glassure_patterns",
   "batch_glassure_profiles",
@@ -220,9 +221,18 @@ export function reportFailure(
     return;
   }
   if (pendingFailure && quiet.has(action)) return;
+  const stopped = processorStoppedFailure(details);
+  // The Live bar shows the run-dark error and Retry beside the displayed shot.
+  if (
+    !stopped &&
+    action === "euxfel_live_dark" &&
+    "operation" in args &&
+    args.operation === "load_latest"
+  )
+    return;
   const short = details.includes("Open the matching detector image first.");
   const failure: OperationFailure = {
-    ...(processorStoppedFailure(details) ??
+    ...(stopped ??
       fileOperationFailure(action, details, args) ?? {
         title: "An error occurred",
         details,

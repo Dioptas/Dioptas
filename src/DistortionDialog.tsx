@@ -14,7 +14,7 @@ const MODEL_DESCRIPTIONS: Record<DistortionModelKind, string> = {
   bow_z:
     "Smooth out-of-plane panel curvature (Δz). Best for large flat-panel detectors (PerkinElmer, Varex, Dexela); exports to NeXus .h5.",
   per_module:
-    "Independent rigid tile offsets (and optional Δz) for tiled pixel detectors (Pilatus, Eiger, Jungfrau). Works best with 2+ detector positions; exports to NeXus .h5.",
+    "Independent rigid tile offsets, in-plane rotations, and optional Δz for tiled pixel detectors (Pilatus, Eiger, Jungfrau). Works best with 2+ shifted beam-center positions; exports to NeXus .h5.",
 };
 
 function modulePresetForDetector(
@@ -243,6 +243,7 @@ export function DistortionDialog({
   const [moduleW, setModuleW] = useState("487");
   const [gapH, setGapH] = useState("17");
   const [gapW, setGapW] = useState("7");
+  const [fitRotation, setFitRotation] = useState(false);
   const [fitZ, setFitZ] = useState(false);
   const [nPasses, setNPasses] = useState("3");
   const [detectNote, setDetectNote] = useState<string | null>(null);
@@ -394,6 +395,7 @@ export function DistortionDialog({
       payload.gap_width = Number.isFinite(parsedGapW)
         ? Math.max(0, Math.round(parsedGapW))
         : 7;
+      payload.fit_rotation = fitRotation;
       payload.fit_z = fitZ;
     }
     void run(
@@ -472,8 +474,8 @@ export function DistortionDialog({
               {summaries.length < 2 && (
                 <p className="muted distortion-tip">
                   Tip: enable Configurations (Shift+C or Settings) and add
-                  exposures at different detector distances or positions for
-                  stronger multi-exposure constraints.
+                  exposures at different beam-center positions (or detector
+                  distances) for stronger multi-exposure constraints.
                 </p>
               )}
             </section>
@@ -630,6 +632,15 @@ export function DistortionDialog({
                       />
                     </label>
                   </div>
+                  <label className="check-row">
+                    <Input
+                      type="checkbox"
+                      disabled={!ready}
+                      checked={fitRotation}
+                      onChange={(e) => setFitRotation(e.target.checked)}
+                    />
+                    Fit in-plane rotation per module
+                  </label>
                   <label className="check-row">
                     <Input
                       type="checkbox"

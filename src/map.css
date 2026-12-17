@@ -37,8 +37,8 @@
   min-width: 0;
   min-height: 0;
   background: var(--panel, var(--ui-panel));
-  border: 1px solid #ffffff0b;
-  border-radius: 5px;
+  border: 1px solid var(--border);
+  border-radius: 4px;
   overflow: hidden;
 }
 .map-image-tabbed .map-task-panel {
@@ -241,10 +241,10 @@
 }
 .map-controls input[type="checkbox"],
 .map-controls input[type="radio"] {
-  width: 17px;
-  height: 17px;
-  min-height: 17px;
-  flex: 0 0 17px;
+  width: var(--ui-checkbox-size);
+  height: var(--ui-checkbox-size);
+  min-height: var(--ui-checkbox-size);
+  flex: 0 0 var(--ui-checkbox-size);
 }
 .map-controls .full-input {
   margin-top: 7px;
@@ -469,7 +469,7 @@
   box-shadow: none;
 }
 .app .map-controls .map-tabs button[aria-selected="true"] {
-  color: var(--accent);
+  color: #f3f5f7;
   border-bottom-color: var(--accent);
   background: transparent;
 }

@@ -87,7 +87,7 @@ Testing runs on Linux runners, plus a Windows job; macOS and Windows runners
 also build the installers. Pull requests run a faster subset: no coverage
 instrumentation, a library `cargo check` instead of full `--no-default-features`
 backend Clippy/tests, WebKit on the curated engine-sensitive UI subset (all
-workflows still run in Chromium), and on Windows only the native tests. Pushes
+workflows still run in Chromium), plus Windows native tests and correction previews. Pushes
 to `develop`, tags and manual runs run everything.
 
 1. **Native processor:** formatting, strict Clippy, all native processor tests,
@@ -119,9 +119,11 @@ to `develop`, tags and manual runs run everything.
    tags and manual runs execute all 39 browser checks in full Chromium+WebKit.
    Checks run one at a time within each shard, reusing the prebuilt processor,
    fixture helpers, frontend and HTML test harnesses.
-4. **Windows:** the all-features native tests on every run; outside pull
-   requests also the headless UI checks, in Chromium only (Tauri uses WebView2,
-   a Chromium engine, on Windows). The checkout keeps Git for Windows' default
+4. **Windows** runs the all-features native tests on every run. Pull requests
+   reuse the processor from the integration tests to check correction previews
+   in Chromium. Other runs split the full Chromium suite across three runners,
+   with unit and transport tests on the first runner. Tauri uses WebView2,
+   a Chromium engine, on Windows. The checkout keeps Git for Windows' default
    line-ending conversion, like a developer machine.
 
 Every gate writes per-step logs; GitHub uploads logs, numerical receipts,
