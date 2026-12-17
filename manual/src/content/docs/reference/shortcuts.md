@@ -22,6 +22,7 @@ The same list is available in the application under **Settings → Keyboard shor
 | Undo the latest scientific edit, shared across modes | ⌘ / Ctrl + Z |
 | Redo | ⌘ / Ctrl + Shift + Z, or Ctrl + Y |
 | Delete the selected calibration peak groups | Delete / Backspace |
+| Undo / redo custom actions, in Custom actions settings | ⌘ / Ctrl + Z / Shift + Z |
 
 ## Workspace and mask tools
 
@@ -29,13 +30,13 @@ The same list is available in the application under **Settings → Keyboard shor
 | --- | --- |
 | Open or close Settings, also while editing a field | ⌘ / Ctrl + , |
 | Enable or disable configurations | Shift + C |
-| Enable picking, or switch to Calibration (outside Mask mode) | P |
-| Mask brush / eraser | B / E |
+| Enable picking, or switch to Calibration (with valid image setup, outside Mask mode) | P |
+| Switch to Mask brush / eraser (selects point brush) | B / E |
 | Navigate, in Mask mode | V |
-| Increase / decrease the point brush diameter, in Mask mode | Q / W |
+| Increase / decrease the point brush diameter, when point brush is active in Mask mode | Q / W |
 | Finish a mask polygon | Enter |
 | Cancel the current mask polygon | Esc |
-| Integrate a calibrated image (outside Mask mode) | Enter |
+| Integrate a calibrated image, in Calibration and Integration | Enter |
 | Restore the detector view, when no plot has focus | F |
 | Return from Settings, or close the active dialog | Esc |
 
@@ -93,6 +94,7 @@ The same list is available in the application under **Settings → Keyboard shor
 | **2θ / Q / d** | Scattering angle, momentum transfer or d-spacing as the radial unit |
 | **Log / √** | Logarithmic or square-root intensity display |
 | **bg** | Show or subtract the background |
+| **I** | Inspect the automatic pattern background |
 | **\|** | Show phase reflection markers |
 | **AA** | Antialias the pattern line |
 | **A** | Automatically fit the plot range |

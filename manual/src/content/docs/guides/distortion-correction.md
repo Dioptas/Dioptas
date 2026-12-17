@@ -19,12 +19,12 @@ Inspect the cake and integrated pattern in **Calibration → Validate** or **Int
 
 The **Detector distortion correction** dialog offers four parameterizations under **Distortion model**:
 
-| Model | Geometry modeled | Typical detectors | Export format |
-| --- | --- | --- | --- |
-| **Smooth B-spline (.spline)** | Smooth 2D in-plane displacement field $(\delta d_1, \delta d_2)$ | Fiber-optic tapers (MAR CCD, Rayonix) or general smooth distortions | Fit2D / pyFAI `.spline` or NeXus `.h5` |
-| **Radial optical / taper (.spline)** | Low-parameter radial pincushion/barrel distortion plus low-order harmonic terms | CCD or image-plate optical tapers, especially from a single exposure | Fit2D / pyFAI `.spline` or NeXus `.h5` |
-| **Detector bow Δz (.h5)** | Smooth polynomial out-of-plane curvature $\Delta z(d_1, d_2)$ | Large flat-panel detectors (PerkinElmer, Varex, Dexela) | NeXus `.h5` |
-| **Per-module rigid offsets (.h5)** | Independent rigid in-plane shifts $(\Delta d_1, \Delta d_2)$, optional in-plane rotation $\Delta\theta_z$, and optional per-module $\Delta z$ | Tiled hybrid-pixel detectors (Dectris Eiger / Eiger2, Pilatus, Jungfrau) | NeXus `.h5` |
+| Model | Geometry modeled | Model controls | Typical detectors | Dialog export |
+| --- | --- | --- | --- | --- |
+| **Smooth B-spline (.spline)** | Smooth 2D in-plane displacement field $(\delta d_1, \delta d_2)$ | **Control grid** (`4`–`24`), **Smoothness** | Fiber-optic tapers (MAR CCD, Rayonix) or general smooth distortions | **Save .spline** |
+| **Radial optical / taper (.spline)** | Low-parameter radial pincushion/barrel distortion plus low-order harmonic terms | **Max radial order** (`Order 3 (cubic)`, `Order 5 (quintic)`, `Order 7`) | CCD or image-plate optical tapers, especially from a single exposure | **Save .spline** |
+| **Detector bow Δz (.h5)** | Smooth polynomial out-of-plane curvature $\Delta z(d_1, d_2)$ | **Polynomial degree** (`Degree 2`–`Degree 5`), **Smoothness** | Large flat-panel detectors (PerkinElmer, Varex, Dexela) | **Save .h5** |
+| **Per-module rigid offsets (.h5)** | Independent rigid in-plane shifts $(\Delta d_1, \Delta d_2)$, optional in-plane rotation $\Delta\theta_z$, and optional per-module $\Delta z$ | **Module H · px**, **Module W · px**, **Gap H · px**, **Gap W · px**, **Fit in-plane rotation per module**, **Fit out-of-plane Δz per module** | Tiled hybrid-pixel detectors (Dectris Eiger / Eiger2, Pilatus, Jungfrau) | **Save .h5** |
 
 ### Why tiled detectors need a per-module model
 
@@ -70,7 +70,7 @@ The Eiger2 CdTe 9M images in this walkthrough are **simulated synthetic data**, 
 
 *The four synthetic Eiger2 CdTe 9M CeO₂ calibration exposures recorded at a fixed `180 mm` distance while translating the detector laterally to place the direct beam in four different positions (`Center`, `Top-left`, `Bottom-right`, and `Top-right`).*
 
-![Calibration Validate tab with the Center synthetic Eiger2 CdTe 9M CeO2 exposure active in the four-configuration dropdown selector.](../../../assets/screenshots/distortion-eiger9m-configs.jpg)
+![Calibration Validate tab with the Center synthetic Eiger2 CdTe 9M CeO2 exposure active in the four-configuration toolbar.](../../../assets/screenshots/distortion-eiger9m-configs.jpg)
 
 *The **Validate** tab after auto-calibrating four shifted beam-center exposures (`Center`, `Top-left`, `Bottom-right`, `Top-right`, all at `180 mm`) of the synthetic misaligned Eiger2 CdTe 9M detector. Before distortion correction, the `Center` fit has an RMS deviation of `0.03643°` across `1949` points and `32` rings.*
 
@@ -120,14 +120,14 @@ Returning to **Integration → Cake** over the same `17.0°`–`23.6°` range sh
 
 Once you are satisfied with the preview or applied correction:
 
-- **Export for reuse**: Click **Save .h5** in the **Detector distortion correction** dialog (or **Save .spline** for **Smooth B-spline (.spline)** and **Radial optical / taper (.spline)**) to write a reusable detector definition. **Per-module rigid offsets (.h5)** and **Detector bow Δz (.h5)** include 3D pixel coordinates and therefore export only to NeXus `.h5`.
-- **Load in future experiments**: In **Calibration → Calibrate**, expand **Detector & distortion files** and click **Detector file** to load your saved `.h5` file (or **Distortion spline** for a `.spline` file) before calibrating your sample distance and beam center for a new beamline setup.
-- **Saving `.poni` files and `.dio` projects**: Saving a `.poni` file via **Save .poni** writes a companion `.h5` or `.spline` asset alongside the `.poni` when needed; keep companion files together with the `.poni`. Saving a `.dio` project embeds the full detector model and distortion state directly inside the project file.
+- **Export for reuse**: Click **Save .spline** for **Smooth B-spline (.spline)** and **Radial optical / taper (.spline)** (choosing an `.h5` filename writes a NeXus `.h5` detector instead), or **Save .h5** for **Detector bow Δz (.h5)** and **Per-module rigid offsets (.h5)**, which include 3D pixel coordinates and therefore export only to NeXus `.h5`.
+- **Load in future experiments**: In **Calibration → Calibrate**, expand **Detector & distortion files** and click **Detector file** to load your saved `.h5` or `.nxs` file (or **Distortion spline** for a `.spline` file) before calibrating your sample distance and beam center for a new beamline setup.
+- **Saving `.poni` files and `.dio` projects**: Saving a `.poni` file via **Save .poni** writes a companion `.nxs` (detector) or `.spline` (distortion) asset alongside the `.poni` when needed; keep companion files together with the `.poni`. Saving a `.dio` project embeds the full detector model and distortion state directly inside the project file.
 - **Undoing or clearing**: Applying a distortion field is recorded in each configuration's Undo/Redo history. To remove an active distortion and revert to the uniform detector grid, click **Clear active distortion** in the dialog (or **×** on the distortion banner at the top of the Calibration task panel).
 
 ## Tips and troubleshooting
 
-- **Image size and pixel pitch must match**: Multi-configuration distortion fitting requires all selected configurations to have the same image dimensions and pixel sizes (the same physical detector).
+- **Image size and pixel pitch must match**: Multi-configuration distortion fitting checks image dimensions for checkbox eligibility in the dialog and verifies matching pixel sizes during estimation (all selected exposures must come from the same physical detector).
 - **Single-exposure limits**: With only one exposure, leave **Fit out-of-plane Δz per module** unchecked, and note that modules with very few or no detected ring points are regularized toward zero offset so they do not drift.
 - **Not significant (CV)**: If the dialog reports **Not significant (CV)** and **CV RMS (px)** does not improve substantially over **RMS (px)** before correction, the detector already matches its nominal geometry within noise, or the chosen model has more parameters than the visible ring points can constrain.
 - **Custom or unexpected module gaps**: If **Auto-detect modules from image** cannot find regular gap bands (for example, if gaps were filled with `0` before export or masked manually), enter **Module H · px**, **Module W · px**, **Gap H · px**, and **Gap W · px** directly from the detector specification.

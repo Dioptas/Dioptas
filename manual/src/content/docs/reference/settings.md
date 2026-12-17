@@ -14,10 +14,12 @@ Open Settings with the gear at the bottom of the left sidebar, or Ctrl/⌘ + , a
 | Setting | Effect |
 | --- | --- |
 | **Interface text** | **Standard** or **Larger** text for all labels and controls |
+| **Pattern drag zoom** | Choose **Rectangle zoom** or **X-range zoom** for left-dragging on the 1D diffraction pattern |
 | **Processing workers** | Number of CPU workers shared by integration, background processing and image preparation. **Automatic** is the default; the line below shows how many cores are used |
+| **Show live stream control** *(`develop`)* | Show the **Stream…** trigger in **Integration → Image** for Karabo Bridge and Metro ZeroMQ streams. Active streams and saved presets stay visible even when switched off. See [Live ZeroMQ streaming](/Dioptas/manual/guides/live-streaming/) |
+| **Glassure** *(Web / JupyterLab)* | Choose how the [Glassure live data bridge](/Dioptas/manual/guides/jupyterlab/#glassure-live-data-bridge) connects (**Auto (JupyterLab)**, **Glassure Web (glassure.vercel.app)**, **Custom URL**, or **Disabled**) |
 | **Check for updates automatically** | Installed releases look for a new version shortly after start and a few times a day. Switch it off on computers without internet access or with managed installations |
 | **Check for updates** | Look now |
-| **Glassure** *(Web / JupyterLab)* | Choose how the [Glassure live data bridge](/Dioptas/manual/guides/jupyterlab/#glassure-live-data-bridge) connects (**Auto (JupyterLab)**, **Glassure Web**, **Custom URL**, or **Disabled**) |
 
 A new version is downloaded only when you choose to, and installed when you restart. When one is available, a download button appears above the Settings gear. Development and preview builds do not update themselves; the page says so.
 
@@ -39,10 +41,11 @@ General preferences take effect immediately.
 | --- | --- |
 | **Radial coordinate** | The coordinate the pattern is integrated in |
 | **Automatic radial binning**, **Radial bins** | Let Dioptas choose the number of radial bins, or set it |
-| **Integration method** | How pixel intensity is distributed over bins. The text below the selector describes the chosen method |
+| **Integration method** | Choose **Pixel splitting (polygon)**, **Pixel splitting (pyFAI-compatible)**, or **Subpixel sampling** (with **Subpixels per axis**, 2–20). The note below describes the chosen method |
 | **1D azimuth full range**, **Minimum**, **Maximum** | Integrate the full circle, or only a sector. A minimum larger than the maximum selects a sector across ±180° |
-| **1D execution layout** | A performance choice (bin-oriented CSR, pixel-oriented CSC, or automatic). It does not change the splitting weights; results can differ by rounding |
-| **GPU acceleration & precision** | Optional Metal (macOS) or CUDA GPU integration with selectable floating-point precision when a supported GPU is available |
+| **Compute backend** | Shown when GPU acceleration is supported by the build: choose **Automatic · `<device>`** (or **Automatic · CPU**; enables GPU on detectors with at least 65,536 pixels, e.g. 256 × 256), **CPU**, or **GPU · `<device>`** (Metal on macOS, CUDA on Linux/Windows) for fixed-mask 1D/2D integration and series batches. Dynamic masks, sectors, spread, disabled solid-angle, variance maps and pyFAI-compatible splitting run on CPU |
+| **GPU precision** | Shown when GPU acceleration is active: **Compensated float32 (recommended)** (Kahan/Neumaier compensated accumulation with float64 normalization), **Float32 (fastest)**, or **Float64 (double precision)** on CUDA |
+| **1D execution layout** | A performance choice for polygon and subpixel 1D patterns: **Pixel-oriented (CSC)**, **Bin-oriented (CSR)**, or **Automatic · size estimate**. It does not change the splitting weights; results can differ by rounding |
 | **Trim leading and trailing zeros** | Remove empty bins at both ends of the pattern. On by default |
 
 **Cake**
@@ -60,7 +63,7 @@ General preferences take effect immediately.
 | **Calculate Poisson errors** | Propagate counting uncertainty from the original counts into the pattern, for formats that store errors |
 | **Polarization factor** | Polarization correction used for integration |
 
-The Poisson errors describe counting statistics only. Uncertainties of the geometry and of correction references are not included.
+The Poisson errors describe counting statistics only. Uncertainties of the geometry and of correction references are not included, and neighboring split bins can be correlated.
 
 ## Keyboard shortcuts
 
@@ -78,8 +81,8 @@ Create and manage sidebar buttons for your own programs. See [Custom actions](/D
 
 *The Phase page.*
 
-- Off: the pressure you enter is the measured pressure P.
-- On: a **Fraction** scales the thermal-pressure increase that is retained, relative to each model's reference temperature, in equations of state that support it.
+- Off: the pressure you enter in the Phase table (**P (GPa)**) is the measured pressure $P$.
+- On: the Phase table heading switches to **P₀ (GPa)** (the cold/reference pressure), and **Fraction** ($0 \le f < 1$, default `0.25`; `0` gives constant-pressure heating) scales the thermal-pressure increase retained relative to each model's reference temperature in equations of state that support it.
 
 The setting applies to all phases in every configuration, is saved with the project, and is covered by Undo and Redo.
 

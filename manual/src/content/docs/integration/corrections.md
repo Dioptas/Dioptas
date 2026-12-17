@@ -1,6 +1,6 @@
 ---
 title: Corrections
-description: Flat field, transfer, absorption by plates, curved windows, slabs, cylinders and spheres, the cBN seat and detector absorption.
+description: Flat field, transfer, absorption by plates, curved windows, slabs, cylinders and spheres, the cBN seat, detector absorption and 2D sample X-ray fluorescence.
 ---
 
 The **Corrections** tab collects intensity corrections that are applied to the image before integration. Choose a correction from the list at the left of the tab; a dot beside each name shows whether it is applied.
@@ -22,6 +22,11 @@ Every correction has an **Apply** checkbox and a **Plot** button. **Plot** shows
 | **Sphere** | Absorption in a spherical sample | Radius, absorption coefficient and beam width |
 | **cBN seat** | Absorption by the diamond and a cubic boron nitride seat of a diamond anvil cell | Seat and diamond geometry, alignment and absorption lengths |
 | **Detector absorption** | Incomplete absorption in the sensor at oblique incidence | Sensor thickness and absorption length |
+| **Fluorescence** | Isotropic 2D sample X-ray fluorescence subtracted before polarization and incident-energy absorption division | Sample material or μ, thickness, tilt, rotation, detector energy weighting and fluorescence scale |
+
+![Integration mode, Corrections tab with Fluorescence selected.](../../../assets/screenshots/integration-fluorescence.jpg)
+
+*The **Fluorescence** correction in **Integration → Corrections** with **Attenuation source** set to **Formula** (`Ge`, `5.323 g/cm³`). Scroll down in the tab for **Copy sample from Slab** and the sample geometry and energy-weighting fields.*
 
 ## Notes on the individual corrections
 
@@ -32,6 +37,8 @@ Every correction has an **Apply** checkbox and a **Plot** button. **Plot** shows
 **cBN seat** has three groups. *Geometry*: diamond thickness, seat thickness, and the small and large seat radius. *Alignment*: tilt, tilt rotation, center offset and offset angle. *Absorption*: the absorption lengths of diamond and cBN at your energy.
 
 **Detector absorption** takes the detector orientation and the angle of incidence from the calibration.
+
+**Fluorescence** subtracts isotropic 2D sample X-ray fluorescence prior to polarization and incident-energy absorption division, normalized to unmasked detector counts. Choose **Attenuation source → Formula** to compute fluorescence lines and attenuation cross-sections from a chemical formula and density (with **Density** `0` using the built-in material database) at the calibration wavelength, or **Enter μ** to supply **Incident μ (mm⁻¹)**, **Emission energy (keV)**, **Emission μ (mm⁻¹)** and **Fluorescence / scatter ratio** directly. **Copy sample from Slab** transfers thickness, tilt, rotation and material settings from the **Slab** correction. **Detector energy weighting** sets the sensor response (`0` = photon-counting, `1` = energy-integrating). Active **Window**, **Plate**, **cBN seat** and **Detector absorption** layers automatically filter emitted lines at their emission energies. **Plot** previews the estimated fluorescence signal fraction across the detector. The correction applies across live views, Batch series and Glassure exports.
 
 The geometric corrections need both an image and a calibration.
 

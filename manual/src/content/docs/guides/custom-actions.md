@@ -20,7 +20,7 @@ Open **Settings → Custom actions** and press **Add action**.
 | **Program or executable script** | The executable, for example the full path of a Python interpreter |
 | **Arguments · one per line** | One argument per line. For a Python script, the first line is the script's full path. Paths with spaces need no quotes |
 | **Show button in sidebar** | Untick to keep the action but hide its button |
-| **Start detached** | Launch the program in its own window without capturing output or waiting for it to finish |
+| **Start detached** | Launch the program in a detached process without capturing output or waiting for it to finish (on Windows, launches in its own console window; on macOS/Linux, detaches in its own process group without opening a terminal window) |
 
 For a script that looks up motor positions, the arguments could be:
 
@@ -59,7 +59,7 @@ A button is disabled while an input it needs is not available. A geometry that w
 - An action runs only when you click its button. Loading an image or a project never starts one.
 - Each argument is passed to the program as it is, without a shell. To run a shell script, give its executable path, or use a shell such as `/bin/bash` as the program and the script as the first argument.
 - Actions run in the background and do not block processing. The settings page shows whether an action is running, its exit code and the last part of its output.
-- A running action cannot be started a second time or deleted. A program you started may keep running after Dioptas is closed.
+- A tracked running action cannot be started a second time or deleted. Detached actions are not tracked as running, and a program you started may keep running after Dioptas is closed.
 
 ## Organize
 

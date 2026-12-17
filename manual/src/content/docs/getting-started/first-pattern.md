@@ -16,17 +16,17 @@ The values needed for this image are:
 
 ## 1. Open the image and check the setup
 
-In **Calibration → Calibrate**, press **Open image** and choose the file. Dioptas auto-detects known calibrants from the filename when possible (otherwise select **CeO2** under **Calibrant**). Set **Pixel width** and **Pixel height** to 172 µm (or choose **Pilatus 1M** from **Detector**), and enter the **Wavelength** (`0.4066 Å`) and approximate **Distance** (`200 mm`). A wrong pixel size still gives a fit, but with a wrong distance, so check it before calibrating.
+In **Calibration → Calibrate**, press **Open image** and choose the file. When an uncalibrated session opens a new file, Dioptas auto-detects known calibrants from the filename when possible (otherwise select **CeO2** under **Calibrant**). Set **Pixel width · µm** and **Pixel height · µm** to `172` (or choose **Pilatus 1M** from **Detector**), and enter **Wavelength · Å** (`0.4066`) and approximate **Distance · mm** (`200`). A wrong pixel size still gives a fit, but with a wrong distance, so check it before calibrating.
 
 ![Calibration mode with the CeO2 image and 172 µm pixel size.](../../../assets/screenshots/calibration-image.jpg)
 
 *The calibrant image with the pixel size entered. Edits apply when you press Enter or leave the field.*
 
-## 2. Auto calibrate (or pick rings manually)
+## 2. Auto-calibrate (or pick rings manually)
 
-Press **Auto calibrate** in the **Calibrate** tab. Dioptas automatically finds the rings, identifies their indices, and refines the full detector geometry across all visible detector rings in one step.
+Press **Auto-calibrate** in the **Calibrate** tab. Dioptas automatically detects and matches calibrant rings and refines the active geometry parameters in one step.
 
-If you prefer manual picking (or for difficult/partial patterns), open the **Manual** tab, switch **Pick peaks** on (or press **P**), and click once on the innermost ring. With **Auto** peak search and **Auto advance** on, click the next few rings in order and press **Calibrate**.
+If you prefer manual picking (or for difficult/partial patterns), open the **Manual** tab, switch **Pick peaks** on (or press **P**), and click once on the innermost ring. With **Automatic peak search** and **Auto advance** on, click the next few rings in order and press **Calibrate** (available at the bottom of both **Manual → Peaks** and **Manual → Parameters**, with **Automatic refinement** on by default to extend the fit across additional rings).
 
 ![Calibration mode with rings picked and listed in the table.](../../../assets/screenshots/calibration-peaks.jpg)
 
@@ -42,7 +42,7 @@ Open **Validate**. The image, the cake and the pattern are shown together with t
 
 ![Calibration mode, Validate tab: image with ring overlay, cake with straight vertical lines, pattern with numbered calibrant positions and the fitted geometry.](../../../assets/screenshots/calibration-validate.jpg)
 
-*The fit of this example: 213 points on 15 rings, RMS Δ2θ just under 0.01°, distance 208.68 mm.*
+*The manual-picking fit with **Automatic refinement** enabled: 1008 points on 16 rings, 5 free parameters, RMS Δ2θ 0.0063°, distance 208.68 mm.*
 
 Press **Save .poni** to keep the calibration as a file.
 

@@ -30,8 +30,8 @@ const allSections = [
   "integration",
   "batch",
   "map",
-  "scxrd",
   "configurations",
+  "streaming",
   "settings",
 ];
 const sections = option("--section", allSections.join(",")).split(",");
@@ -47,12 +47,13 @@ let record = { records: [] };
 try {
   record = JSON.parse(await readFile(recordPath, "utf8"));
 } catch {}
-record.method =
-  "Actual Dioptas interface in headless Chromium (Playwright) at 1440 × 900, device scale 1.5, connected to the native Rust processor. Driven through the visible controls; no compositing.";
-record.sourceCommit = execFileSync("git", ["rev-parse", "HEAD"], {
+const headCommit = execFileSync("git", ["rev-parse", "HEAD"], {
   cwd: root,
   encoding: "utf8",
 }).trim();
+record.method =
+  "Actual Dioptas interface in headless Chromium (Playwright) at 1440 × 900, device scale 1.5, connected to the native Rust processor. Driven through the visible controls; no compositing.";
+record.sourceCommit = headCommit;
 
 // Neutral working copy of the redistributable test data.
 const work = path.resolve(
@@ -109,6 +110,7 @@ async function session(run) {
       name,
       file: path.relative(root, file).split(path.sep).join("/"),
       description,
+      sourceCommit: headCommit,
       capturedAt: new Date().toISOString(),
       viewport: target.viewportSize(),
       status: await target
@@ -194,7 +196,7 @@ const tasks = {
       await s.open();
       await s.capture(
         "first-start",
-        "Empty workspace directly after start: Calibration mode, Image tab, no image loaded.",
+        "Empty workspace directly after start: Calibration mode, Calibrate tab, no image loaded.",
       );
       s.choose("open_image", ceo2);
       await s.button("Open image").click();
@@ -232,24 +234,27 @@ const tasks = {
       s.choose("open_image", ceo2);
       await s.button("Open image").click();
       await s.settle();
+      await s.page
+        .getByLabel("Setup calibrant", { exact: true })
+        .selectOption({ label: "CeO2" });
+      await s.settle();
       await s.field("Pixel width in micrometres", 172);
       await s.field("Pixel height in micrometres", 172);
+      await s.field("Wavelength in angstroms", 0.4066);
+      await s.field("Starting distance in millimetres", 200);
       await s.capture(
         "calibration-image",
-        "Calibration, Image tab: the raw CeO2 calibrant image with detector, pixel size and orientation controls.",
+        "Calibration, Calibrate tab: the CeO2 calibrant image with detector, pixel size, wavelength and starting distance.",
       );
-      await s.tab("Fit").click();
-      await s.page
-        .getByLabel("Calibration calibrant", { exact: true })
-        .selectOption({ label: "CeO2" });
-      await s.field("Wavelength constraint value", 0.4066);
-      await s.field("Distance constraint value", 200);
-      await s.tab("Peaks").click();
+      await s.tab("Manual").click();
+      await s.settle();
+      await s.page.getByLabel("Pick peaks", { exact: true }).check();
+      await s.settle();
       // One click per ring; automatic peak search follows each ring.
       const centre = { x: 488, y: 514 };
       for (const [radius, angle] of [
         [158.8, 35],
-        [183.9, 140],
+        [183.9, 155],
         [262.3, 215],
         [309.7, 320],
       ]) {
@@ -261,23 +266,27 @@ const tasks = {
       }
       await s.capture(
         "calibration-peaks",
-        "Calibration, Peaks tab: four CeO2 rings picked with automatic peak search, one click each; the group table lists ring, peak count and position.",
+        "Calibration, Manual → Peaks tab: four CeO2 rings picked with automatic peak search, one click each; the group table lists ring, peak count and position.",
       );
-      await s.tab("Fit").click();
+      await s.tab("Parameters").click();
+      await s.settle();
       await s.capture(
         "calibration-fit-start",
-        "Calibration, Fit tab before fitting: calibrant, start values with their Fit checkboxes, and Refinement options.",
+        "Calibration, Manual → Parameters tab before fitting: Start value fields, Fit checkboxes and Automatic refinement.",
       );
       await s.button("Calibrate").click();
       await s.settle(s.page, 1500);
       await s.capture(
-        "calibration-fit",
-        "Calibration, Fit tab after Calibrate with automatic refinement: fitted geometry and calibrant rings over the image.",
-      );
-      await s.tab("Validate").click();
-      await s.capture(
         "calibration-validate",
-        "Calibration, Validate tab: fit residual, geometry in pyFAI convention, ring overlay.",
+        "Calibration, Validate tab: image with ring overlay, cake, pattern, fit residual and fitted geometry.",
+      );
+      await s.tab("Manual").click();
+      await s.settle();
+      await s.tab("Parameters").click();
+      await s.settle();
+      await s.capture(
+        "calibration-fit",
+        "Calibration, Manual → Parameters tab after Calibrate with automatic refinement: fitted geometry and calibrant rings over the image.",
       );
     });
   },
@@ -686,6 +695,12 @@ const tasks = {
         "integration-corrections",
         "Integration, Corrections tab with the cBN seat correction selected (not applied).",
       );
+      await s.button("Fluorescence").click();
+      await s.settle();
+      await s.capture(
+        "integration-fluorescence",
+        "Integration, Corrections tab with the 2D sample X-ray Fluorescence correction selected (not applied).",
+      );
       await s.tab("Overlay").click();
       await s.button("As Overlay").first().click();
       await s.settle();
@@ -768,80 +783,6 @@ const tasks = {
       await s.capture("map-grid", "Map mode, Grid tab: scan dimensions.");
     });
   },
-  async scxrd() {
-    const folder = path.join(root, "artifacts/scxrd-fixture");
-    let frames;
-    try {
-      frames = (await readdir(folder))
-        .filter((name) => name.endsWith(".tif"))
-        .sort();
-    } catch {
-      console.warn(
-        "Skipping scxrd: generate the synthetic scan first with\n  cargo run --locked --manifest-path backend/Cargo.toml --example scxrd_fixture -- artifacts/scxrd-fixture",
-      );
-      return;
-    }
-    const scxrdData = path.join(work, "rotation-scan");
-    await mkdir(scxrdData, { recursive: true });
-    for (const name of [...frames, "detector.poni"])
-      await cp(path.join(folder, name), path.join(scxrdData, name));
-    await session(async (s) => {
-      const { page } = s;
-      await s.open();
-      await s.mode("Single Crystal");
-      await s.capture(
-        "scxrd-start",
-        "Single Crystal XRD before a rotation scan is loaded: stage tabs and the Frames setup.",
-      );
-      const panel = page.getByRole("complementary", {
-        name: "Single-crystal workflow controls",
-      });
-      s.choose(
-        "scxrd_load",
-        frames.map((name) => path.join(scxrdData, name)),
-      );
-      await s.button("Load frames…", panel).click();
-      await page.getByLabel("Rotation frame", { exact: true }).waitFor();
-      await s.settle();
-      await page
-        .getByLabel("Single-crystal workflow", { exact: true })
-        .selectOption("summation");
-      await page.getByLabel("First exposure start").fill("-40");
-      await page.getByLabel("Rotation step", { exact: false }).fill("0.5");
-      await page.getByLabel("Exposure width").fill("0.5");
-      await page
-        .getByRole("checkbox", { name: /^I checked the frame order/ })
-        .check();
-      await s.button("Apply settings").click();
-      await s.settle();
-      s.choose("scxrd_file:calibration", path.join(scxrdData, "detector.poni"));
-      await s.button("Load .poni…").click();
-      await s.settle();
-      await s.capture(
-        "scxrd-frames",
-        "Single Crystal XRD, Frames: a synthetic 161-frame rotation scan with declared acquisition and a loaded calibration (exploratory summation workflow).",
-      );
-      await s.tab("Peaks").click();
-      await s.button("Run peaks").click();
-      await page
-        .getByRole("tab", { name: "Cell", exact: true, selected: true })
-        .waitFor({ timeout: 180000 });
-      await s.settle();
-      await s.tab("Peaks").click();
-      await s.capture(
-        "scxrd-peaks",
-        "Single Crystal XRD, Peaks: detected peaks linked into tracks on the synthetic scan.",
-      );
-      await s.tab("Cell").click();
-      await s.button("Run cell").click();
-      await s.button("Select cell 1").waitFor({ timeout: 180000 });
-      await s.settle();
-      await s.capture(
-        "scxrd-cell",
-        "Single Crystal XRD, Cell: candidate cells from blind indexing of the synthetic scan, waiting for a choice.",
-      );
-    });
-  },
   async configurations() {
     await session(async (s) => {
       await s.openCalibrated();
@@ -857,6 +798,33 @@ const tasks = {
       await s.capture(
         "configuration-toolbar",
         "Integration with the configuration toolbar enabled above the workspace.",
+      );
+      await s.button("Add").click();
+      await s.settle();
+      s.choose("open_image", ceo2);
+      await s.button("Load image…").click();
+      await s.settle();
+      await s.capture(
+        "configuration-combination",
+        "Integration with two calibrated configurations showing Group, Factor, Trim, Match now, Auto match, Combine patterns and Combined cake.",
+      );
+    });
+  },
+  async streaming() {
+    await session(async (s) => {
+      await s.openCalibrated();
+      await s.button("Settings").click();
+      await s.settle();
+      await s.page
+        .getByLabel("Show live stream control", { exact: true })
+        .check();
+      await s.settle();
+      await s.mode("Integration");
+      await s.button("Live ZeroMQ stream…").click();
+      await s.settle();
+      await s.capture(
+        "live-stream-dialog",
+        "Live ZeroMQ Stream dialog opened from Integration → Image → Stream…, showing Karabo Bridge / Metro protocol, endpoints, socket type, multi-pulse reduction and ring buffer controls.",
       );
     });
   },
@@ -910,12 +878,15 @@ const tasks = {
   },
 };
 
-for (const name of sections) {
-  if (!tasks[name]) {
-    console.warn(`Section ${name} is not implemented yet`);
-    continue;
+try {
+  for (const name of sections) {
+    if (!tasks[name]) {
+      console.warn(`Section ${name} is not implemented yet`);
+      continue;
+    }
+    console.log(`# ${name}`);
+    await tasks[name]();
   }
-  console.log(`# ${name}`);
-  await tasks[name]();
+} finally {
+  await rm(work, { recursive: true, force: true });
 }
-await rm(work, { recursive: true, force: true });

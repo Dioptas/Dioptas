@@ -16,8 +16,8 @@ The icons at the left of the tab are, from the top:
 | Icon | Purpose |
 | --- | --- |
 | Folder | **Add phase…** from a JCPDS, CIF or EOSMAT file |
-| Database | **Browse EoS Material Database**, the catalog of equations of state that ships with Dioptas |
-| Pencil | Edit the selected phase: cell, equation of state and reflections |
+| Database | **Browse EoS Material Database**, the built-in catalog of equations of state: search by material, formula, alias or author, filter individual EoS records, load a phase or export records |
+| Pencil | Edit the selected phase in the **Phase Editor**: edit unit-cell parameters, equation of state and thermal models, reflections, add/duplicate/delete EoS records, set the default record, create an independent editable copy, and save `.eosmat` files |
 | Trash | Remove the selected phase |
 | Clear | Remove all phases, after confirmation |
 | Arrows | Move the selected phase up or down |
@@ -29,10 +29,10 @@ The icons at the left of the tab are, from the top:
 | Checkbox | Show or hide the phase's lines |
 | Color | Color of the lines and of the name in the legend |
 | Name | Name from the phase file |
-| **P (GPa)** | Pressure applied to this phase |
+| **P (GPa)** / **P₀ (GPa)** | Pressure applied to this phase (relabels to **P₀ (GPa)** when **DAC thermal pressure** is enabled in Settings) |
 | **T (K)** | Temperature applied to this phase |
 
-Change pressure or temperature by typing, or with the arrows in the field. **P step** and **T step** at the right set the size of one arrow step. With **Apply to all** ticked, a change is applied to every phase at once, which is what you want when all materials are at the same conditions. Untick it to set phases individually.
+Change pressure or temperature by typing, or with the arrows in the field. **P step** and **T step** at the right set the size of one arrow step. With **Apply to all** (shortened to **All** in compact layouts) ticked, a change is applied to every phase at once, which is what you want when all materials are at the same conditions. Untick it to set phases individually.
 
 For a phase with several published references, the **Reference** selector chooses which one is used.
 
@@ -46,8 +46,8 @@ For heated samples set the temperature first. How thermal pressure is treated fo
 
 ## Lines on the image and elsewhere
 
-**Phases** below the detector image draws the same reflections as rings on the image, or as lines on the cake. The **|** button at the right edge of the pattern hides or shows the lines in the pattern. Phases are also shown in the Batch view and in Map mode's pattern.
+**Phases** below the detector image draws the same reflections as rings on the image, or as lines on the cake. The **|** button at the right edge of the pattern hides or shows the lines in the pattern. When **Combine patterns** is active across multiple configurations, phase lines are automatically calculated and extended to cover the full combined pattern range. Phases are also shown in the Batch view and in Map mode's pattern.
 
 ## Phase lists
 
-**Save List** and **Load List**, the two document icons at the right, store and restore the whole set of phases with their conditions. Phases are saved with the project as well.
+**Save List** and **Load List**, the two document icons at the right, store and restore file-backed phases with their conditions. **Save List** is disabled when any loaded phase is unsaved or comes only from the built-in EoS database without an external file—use **Save project** to preserve all phases regardless of source. Phases are saved with the project as well.

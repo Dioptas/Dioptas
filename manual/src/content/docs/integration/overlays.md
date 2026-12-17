@@ -16,12 +16,12 @@ An overlay is a pattern drawn together with the current one. Use overlays to com
 
 ## The table
 
-The first row is always **Original**, the current pattern. Each overlay has:
+The first row is always **Original** (with the current pattern name). Each overlay has:
 
 | Column | Purpose |
 | --- | --- |
 | Checkbox | Show or hide the curve. The header checkbox toggles all |
-| Color | Click to change the color. The palette icon in the header colors the overlays by their scale |
+| Color | Click to change the color. The palette icon in the header colors the overlays from a chosen color scale |
 | Name | The overlay's name, also used in the legend |
 | **Scale** | Factor applied to the intensities |
 | **Offset** | Constant added to the intensities |

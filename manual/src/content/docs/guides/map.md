@@ -33,7 +33,7 @@ The **Points** tab lists the images in scan order.
 | Reintegrate icon | Integrate the whole map again after changing integration settings |
 | ↑ ↓ | Move the selected point within the order |
 | Insert / remove blank | Add or remove an empty cell, for a position where no image was recorded |
-| Numbering check | Check the filename numbers for gaps |
+| Numbering check | Check the filename numbers for gaps and optionally insert missing blank cells |
 | Exclude | Leave the selected point out of the map |
 | Gear | Map settings: reintegrate selected images, and normalization |
 
@@ -47,7 +47,7 @@ A layer defines what the map shows.
 
 *The Layers tab. Window A covers a narrow range around 15.4° and uses the sum of the intensity in it.*
 
-**Pattern windows** are ranges on the pattern. Each has a name, a color, **From** and **To** in the current unit, and a **Value** such as the sum over the range. Add a window with **+**. In the pattern plot, drag a window to move it or its edges to resize it. The **↔** button beside the pattern switches window editing off so that you can zoom inside a window; **ROI** hides or shows the windows.
+**Pattern windows** are ranges on the pattern. Each has a name, a color, **From** and **To** in the current unit, and a **Value** reduction: **Sum**, **Sum − bkg**, **Mean**, **Maximum**, **Peak area**, **Peak position**, or **FWHM**. Add a window with **+**. In the pattern plot, drag a window to move it or its edges to resize it. The **↔** button beside the pattern switches window editing off so that you can zoom inside a window; **ROI** hides or shows the windows.
 
 **Expression layers** combine windows by name, for example `A/B` for the ratio of two reflections. Enter a name and the expression and press **+**.
 

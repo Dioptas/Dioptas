@@ -7,7 +7,10 @@ Batch integrates many images in one step and shows the resulting patterns togeth
 
 ## Loading a series
 
-In **Integration → Image**, set **Batch mode** to **Integrate**, press **Load image…** and select the files. A multi-frame file works the same way. The images are integrated with the current calibration, mask and corrections, and the Batch window opens.
+There are two ways to load a series into Batch:
+
+- **Multiple image files**: in **Integration → Image**, set **Batch mode** to **Integrate**, press **Load image…** and select two or more files. The images are integrated with the current calibration, mask and corrections, and the Batch window opens.
+- **Single multi-frame file or saved processed HDF5 series**: selecting a single multi-frame file from **Integration → Image → Load image…** opens it in Integration for frame stepping. To load a multi-frame file directly as a Batch series (or reopen a saved processed HDF5/NXS series), open **Batch…** and press the load button (**Load raw/proc data**) at the top left of the Batch window.
 
 ![Batch window with a 2D overview of nine frames.](../../../assets/screenshots/batch-window.jpg)
 
@@ -21,14 +24,18 @@ Top row, from the left: load raw or processed data, step to the previous or next
 | --- | --- |
 | **Files** | The list of frames |
 | **2D** | Overview image: radial axis horizontal, frame number vertical, intensity as color |
-| **3D** | The same data as a surface |
+| **3D** | Interactive 3D surface view with camera orientation presets, normalization, surface appearance, phase guides, radial bounds and display resolution controls |
 | Phases icon | Show the loaded [phases](/Dioptas/manual/integration/phases/) on the overview |
-| **Waterfall** | Send the frames to the pattern plot as stacked overlays |
+| **Waterfall** | Enable waterfall selection on the 2D overview: drag a radial/frame rectangle to send stacked overlays to the pattern plot (use **Step** to set the row stride, or press **Esc** to cancel) |
 | **Send batch to Glassure** *(Web / JupyterLab)* | Transfer the integrated series directly to Glassure — see [JupyterLab and Web](/Dioptas/manual/guides/jupyterlab/#glassure-live-data-bridge) |
-| Options icon | Normalization and range settings |
+| Options icon | Normalization, range and **Batch background** extraction settings |
 | Dock icon | Dock Batch below the image in the main window |
 
-The overview has its own histogram and color settings, and unit and scale buttons (**2θ**, **Q**, **d**, **Log**, **√**) at the right. **Original** and **Subtract bg** below the plot switch between the integrated patterns and background-subtracted ones.
+The overview has its own histogram and color settings, and unit and scale buttons (**2θ**, **Q**, **d**, **Log**, **√**) at the right.
+
+### Batch background
+
+**Original** and **Subtract bg** below the plot switch between the integrated patterns and background-subtracted ones. **Subtract bg** stays disabled until a batch background is available (changes to Integration's pattern background update the batch automatically, or open the Options panel to extract a separate batch background with **Smooth width**, **Iterations**, **Polynomial order**, **Apply background settings**, and **Extract background**; if you edit parameters after extraction, a status note prompts you to extract again).
 
 At the bottom, the slider and the arrows select a frame; **Start**, **Stop** and **Step** limit which frames are used.
 
@@ -50,4 +57,11 @@ Closing Batch does not discard the series. **Batch…** in the Image tab brings 
 
 ## Saving
 
-The save icon writes the series as an HDF5 file or as CSV. A saved series can be loaded again with the load icon, without the original images. **Save project** in the main window keeps the series too.
+The save icon opens **Save batch data** with seven export formats:
+
+- **Processed HDF5 / NXS** — saves the full integrated series so it can be reloaded later in Batch without the original detector images.
+- **Single-file CSV** — exports all frames to one CSV file.
+- **Per-frame XY**, **Per-frame CHI**, **Per-frame DAT**, and **Per-frame GSAS FXYE (counting errors)** — writes one numbered pattern file per frame (`<basename>_000.<ext>`, …).
+- **Active Batch view PNG** — saves an image of the open 2D or 3D Batch plot.
+
+**Save project** in the main window keeps the series too.

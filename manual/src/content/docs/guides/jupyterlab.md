@@ -3,9 +3,9 @@ title: JupyterLab and Web
 description: Run Dioptas in a browser tab from JupyterLab, JupyterHub, or standalone web mode backed by the native Rust/Dioptrin processor.
 ---
 
-Dioptas can run in a browser tab backed by the native Rust/Dioptrin `dioptas-processor` on a remote Linux or macOS server. In JupyterLab or JupyterHub, it appears as a **Dioptas** tile in the **`+` Launcher** via `jupyter-server-proxy` and opens into its own full browser tab with Calibration, Mask, Integration, Batch, Map, and Single Crystal XRD.
+Dioptas can run in a browser tab backed by the native Rust/Dioptrin `dioptas-processor` on a remote Linux or macOS server. In JupyterLab or JupyterHub, it appears as a **Dioptas** tile in the **`+` Launcher** via `jupyter-server-proxy` and opens into its own full browser tab with Calibration, Mask, Integration, Batch, and Map.
 
-Because scientific processing and file I/O stay on the server, you can explore large detector datasets on a beamline or HPC cluster without copying files to your laptop. Large detector frames are streamed over binary WebSockets using `bf16` display encoding, 3-pass progressive refinement, `deflate-raw` compression (for frames above 64 KiB), and 2 MiB chunking so multi-megapixel images pass reliably through JupyterHub proxies.
+Because scientific processing and file I/O stay on the server, you can explore large detector datasets on a beamline or HPC cluster without copying files to your laptop. Large detector frames are streamed over binary WebSockets using `bf16` display encoding, adaptive 2-pass `2 × 2` block-mean progressive streaming, optional `deflate-raw` compression (when negotiated and beneficial for frames above 64 KiB), and 2 MiB chunking so multi-megapixel images pass reliably through JupyterHub proxies.
 
 ## Installing in JupyterLab or JupyterHub
 
@@ -81,7 +81,7 @@ Dioptas works on multi-user **JupyterHub** deployments (such as facility hubs, T
 
 In browser mode, native OS file pickers are replaced by the **Server File Dialog**, which browses the filesystem where `dioptas-web` is running:
 
-- **Navigation and filtering**: enter any server path directly, step up to the parent folder, jump to your home folder, create a new folder, sort by name/date/size, or filter by file extension.
+- **Navigation and filtering**: enter any server path directly, step up to the parent folder, jump to your home folder, create a new folder, sort by **Name**, **Modified**, or **Size**, or filter by file extension (directories are capped at 10,000 displayed entries).
 - **Bookmarks (favorites)**: click the star icon in the toolbar to bookmark the current folder for quick access across sessions (stored in your browser).
 - **Upload and download**: upload files from your local computer directly into the current server folder (up to 512 MiB per upload), or download files from the server to your computer.
 - **Overwrite confirmation**: saving over an existing file on the server prompts for confirmation before replacing it.
@@ -91,17 +91,25 @@ In browser mode, native OS file pickers are replaced by the **Server File Dialog
 Each browser tab connects to a pooled `dioptas-processor` session identified by the `?session=<id>` URL query parameter (alphanumeric, `-`, and `_`, up to 64 characters; defaults to `default`):
 
 - **Instant tab reloads**: reloading a tab reconnects to its live `dioptas-processor` in memory without losing calibration, mask, overlays, or loaded images. Use different `?session=...` values in separate tabs to keep independent workspaces.
-- **Automatic recovery checkpoints**: when a tab disconnects, when an idle session is evicted, or when `dioptas-web` receives `SIGTERM`/`SIGINT` (for example during a JupyterHub server restart), `dioptas-web` writes a `.dio` recovery checkpoint to `$XDG_CACHE_HOME/dioptas-web/session_<id>.dio` (defaulting to `~/.cache/dioptas-web/`, with owner-only `0700`/`0600` permissions) and restores it automatically on the next connect. Up to 24 recent checkpoints (within 7 days) are retained; older files are pruned automatically.
+- **Automatic recovery checkpoints**: when a tab disconnects, when an idle session is evicted, or when `dioptas-web` receives `SIGTERM`/`SIGINT` (for example during a JupyterHub server restart), `dioptas-web` writes a `.dio` recovery checkpoint to `$XDG_CACHE_HOME/dioptas-web/<scope_id>/session_<id>.dio` (defaulting to `~/.cache/dioptas-web/<scope_id>/`, where `<scope_id>` hashes the deployment scope, with owner-only `0700`/`0600` permissions) and restores it automatically on the next connect. Up to 24 recent checkpoints (within 7 days) are retained; older files are pruned automatically. When `--project` / `DIOPTAS_PROJECT` is set, precedence between the startup project and a recovery checkpoint depends on the saved project identity and modification time.
 - **Session pool limits**: up to **8** concurrent sessions are kept in memory. Disconnected sessions are evicted after **30 minutes** of inactivity, or least-recently-used when the pool is full.
 
 ## EuXFEL / Maxwell integration
 
 When running on EuXFEL Maxwell (with `/gpfs/exfel/exp` mounted) and `extra-data` available, Dioptas exposes an **EXtra-data** workflow for browsing beamline runs directly without exporting intermediate files:
 
-- **Python auto-detection**: `dioptas-jupyter` looks for `DIOPTAS_EUXFEL_PYTHON`, then checks whether `extra_data` is importable in the current Python environment, and otherwise falls back to the newest `/gpfs/exfel/sw/software/xfel_anaconda3/*/bin/python`. You can also install the optional extra (`pip install "dioptas-jupyter[euxfel]"`).
+- **Python auto-detection**: `dioptas-jupyter` checks `DIOPTAS_EUXFEL_PYTHON`, then whether `extra_data` is importable in the current Python environment, then Maxwell's official `xfel-current` Jupyter kernel, then EuXFEL Pixi environments, then the newest legacy `/gpfs/exfel/sw/software/xfel_anaconda3/*/bin/python`, before falling back to the current interpreter. You can also install the optional extra (`pip install "dioptas-jupyter[euxfel]"`). In standalone `dioptas-web --euxfel` mode outside Jupyter, pass `--euxfel-python` and `--euxfel-worker` if they are not auto-discovered.
 - **Testing outside Maxwell**: set `DIOPTAS_EUXFEL_ENABLE=1` (or pass `--euxfel` to `dioptas-web`) to enable the EuXFEL UI when `/gpfs/exfel/exp` is not present.
-- **Opening runs**: in the Server File Dialog, switch to the EuXFEL run picker to list runs for a proposal (`proc` or `raw`), open a run directory directly, or click **Open Latest**.
-- **`EuxfelRunBar`**: once a run is open, a compact in-flow top bar lets you step runs, jump to or poll for the latest settled run (**Auto-latest**, waiting for HDF5 writes to settle before loading), switch multi-pulse handling (`step`, `mean`, or `sum`), and filter trains using HED pulse-picker transitions (channel, train offset, and neighbor window).
+- **Opening runs**: in the Server File Dialog, switch to the EuXFEL run picker to list runs for a proposal (`all`, `proc`, or `raw`), open a run directory directly, or click **Open Latest**.
+- **EuXFEL run bar**: once a run is open, a compact bar above the workspace provides:
+  - **Runs / Live switcher** (when a [Live ZeroMQ stream](/Dioptas/manual/guides/live-streaming/) is connected for the active detector, `develop`) with background buffering status and **Both live** resume;
+  - **Detector selector** and **Lock** toggle (locks the active detector so stepping to a run without it does not auto-switch);
+  - **Proposal browser**, run dropdown, previous/next/latest run buttons, and **Auto** (auto-follows newly settled runs in the proposal);
+  - **Shots** (filters frames to HED pulse-picker transitions, with shot/frame jump inputs and shot verification badges such as `✓ dt+N`, `~dt+N`, `⚠ dark`, or `No XFEL PPU shot`);
+  - **Average** (averages all frames or filtered PPU shots in the run) and **Dark** (subtracts the median/average of pre-shot dark frames, or leading frames when pre-shot frames are unavailable);
+  - **EuXFEL settings** popover: switch **Data** (`all (proc + raw)`, `proc only`, `raw only`), configure **Pulse Picker (PPU)** channel, **Offset / ± (trains)** and **Shot check**, set **Auto Dark → Avg frames**, switch multi-pulse mode (**Step pulses**, **Train mean**, **Train sum**), and inspect or **Clear** the **Run Cache**.
+- **Multi-tier run caching and rapid browsing**: Dioptas caches runs across an in-memory LRU tier (automatically bounded by the process file-descriptor limit), a personal persistent disk (or `/dev/shm`) rolling cache, directional background prefetching, and a **team-shared proposal cache** automatically resolved to `<proposal>/usr/Shared/dioptas-cache` on Maxwell (added on `develop` after `0.15.0`). Setting `DIOPTAS_EUXFEL_DISK_CACHE=0` disables both the personal disk cache and the shared proposal cache tier. Stepping quickly across runs or frames cancels superseded in-flight loads automatically.
+- **Project and session persistence**: active EuXFEL proposal, run, detector, PPU and dark metadata are saved in `.dio` projects and restored across session recovery.
 
 ### Dark correction when switching between Runs and Live
 
@@ -129,10 +137,10 @@ To browse files while another configuration streams, choose **Keep current image
 
 When running in Web or JupyterLab mode, Dioptas can stream integrated patterns and Batch series directly into [Glassure](https://github.com/CPrescher/Glassure) in full 64-bit precision without writing intermediate files:
 
-- **Toolbar controls**: use **Glassure** (or **Glassure · Live** when connected) above the Pattern plot to **Send to Glassure (Sample)**, **Send as Background**, **Send Sample + Background (Unsubtracted)**, or toggle **Auto-sync** so Glassure updates automatically as you step frames or adjust calibration/mask/integration settings. In the Batch view, **Send batch to Glassure** transfers the active series.
+- **Toolbar controls**: use **Glassure** (relabels to **Glassure · Live** while **Auto-sync to Glassure** is active) above the Pattern plot to **Send to Glassure (Sample)**, **Send as Background**, **Send Sample + Background (Unsubtracted)**, toggle **Auto-sync to Glassure** so Glassure updates automatically as you step frames or adjust calibration/mask/integration settings, or enable **Include background in Auto-sync**. Combined EuXFEL patterns are named automatically by their shared run number, and overlay/Glassure controls remain usable while new images are loading. In the Batch view, **Send batch to Glassure** transfers the active series.
 - **Target configuration**: configure the Glassure target in **Settings → General → Glassure**:
-  - **Auto (JupyterLab)**: checks for a sibling same-origin Glassure instance (`../glassure/api/health`) and communicates via `BroadcastChannel`, falling back to Glassure Web if unavailable.
-  - **Glassure Web (`glassure.vercel.app`)** or **Custom URL**: opens Glassure in a linked browser tab and streams Float64 arrays via `window.postMessage`.
+  - **Auto (JupyterLab)**: checks for a sibling same-origin Glassure instance (`../glassure/api/health`) or an explicitly configured `--glassure-url` / `DIOPTAS_GLASSURE_URL`, and communicates via `BroadcastChannel` (or `window.postMessage` for a configured cross-origin URL). If neither is found, select **Glassure Web (glassure.vercel.app)** explicitly.
+  - **Glassure Web (glassure.vercel.app)** or **Custom URL**: opens Glassure in a linked browser tab and streams Float64 arrays via `window.postMessage`.
   - **Disabled**: hides the Glassure toolbar controls.
 
 ## JupyterLab Launcher extension
@@ -141,16 +149,21 @@ The `dioptas-jupyter` package ships a prebuilt JupyterLab extension (`dioptas-ju
 
 ## Standalone web mode
 
-You can run `dioptas-web` directly without JupyterLab from a source checkout:
+You can run `dioptas-web` directly without JupyterLab from a source checkout (after building the frontend with `npm run build` and the native processor with `cargo build --release -p dioptas-backend`):
 
 ```sh
 cargo run --release -p dioptas-web -- --port 8080
 ```
 
-`dioptas-web` is not installed onto `$PATH` by the Python wheel; if you installed a prebuilt wheel, invoke its bundled binary directly:
+`dioptas-web` is not installed onto `$PATH` by the Python wheel; if you installed a prebuilt wheel, pass the wheel's bundled frontend, processor and resource paths explicitly:
 
 ```sh
-"$(python3 -c 'import pathlib, dioptas_jupyter; print(pathlib.Path(dioptas_jupyter.__file__).parent / "_bin" / "dioptas-web")')" --port 8080
+PKG_DIR="$(python3 -c 'import pathlib, dioptas_jupyter; print(pathlib.Path(dioptas_jupyter.__file__).parent)')"
+"$PKG_DIR/_bin/dioptas-web" \
+  --dist "$PKG_DIR/_dist" \
+  --processor "$PKG_DIR/_bin/dioptas-processor" \
+  --resource-dir "$PKG_DIR/_resources" \
+  --port 8080
 ```
 
 `dioptas-web` prints a tokenized URL such as `http://127.0.0.1:8080/?token=...`. Open that URL in your browser.
@@ -160,7 +173,7 @@ cargo run --release -p dioptas-web -- --port 8080
 ### Transport and authentication
 
 - **Unix domain socket (default on Linux/macOS under `jupyter-server-proxy`)**: `jupyter-server-proxy` starts `dioptas-web --unix-socket <path>`. `dioptas-web` sets socket permissions to `0600` (owner-only), relies on JupyterHub/JupyterLab for user authentication, and verifies WebSocket `Origin` against `Host` or `X-Forwarded-Host`. Set `DIOPTAS_WEB_TCP=1` if your deployment requires TCP proxying instead of Unix sockets.
-- **TCP mode (standalone, Windows, or `DIOPTAS_WEB_TCP=1`)**: `dioptas-web` binds `127.0.0.1` by default and generates a per-launch 64-character random hex token (overridable with `--token` or `DIOPTAS_WEB_TOKEN`). Requests must present the token via `?token=...`, `Authorization: Bearer ...`, `X-Dioptas-Token`, or the `HttpOnly; SameSite=Strict` `dioptas_web_token` cookie set when loading `/`. Every request is checked against a `Host` and WebSocket `Origin` allowlist (`127.0.0.1`, `localhost`, `[::1]`, plus any hostnames added via `--allowed-host` or `DIOPTAS_WEB_ALLOWED_HOSTS`) to prevent CSRF, Cross-Site WebSocket Hijacking, and DNS rebinding. For local development only, `--allow-unauthenticated-local` disables token auth.
+- **TCP mode (standalone, Windows, or `DIOPTAS_WEB_TCP=1`)**: `dioptas-web` binds `127.0.0.1` by default and generates a per-launch random access token (64-character hex when generated by `dioptas-web`, or URL-safe when launched by `dioptas_jupyter`; overridable with `--token` or `DIOPTAS_WEB_TOKEN`). Requests must present the token via `?token=...`, `Authorization: Bearer ...`, `X-Dioptas-Token`, or the `HttpOnly; SameSite=Strict` `dioptas_web_token` cookie set when loading `/`. Every request is checked against a `Host` and WebSocket `Origin` allowlist (`127.0.0.1`, `localhost`, `[::1]`, plus any hostnames added via `--allowed-host` or `DIOPTAS_WEB_ALLOWED_HOSTS`) to prevent CSRF, Cross-Site WebSocket Hijacking, and DNS rebinding. For local development only, `--allow-unauthenticated-local` disables token auth.
 
 ### Filesystem jail and custom commands
 
@@ -177,6 +190,8 @@ cargo run --release -p dioptas-web -- --port 8080
 | `DIOPTAS_RESOURCE_DIR` | `--resource-dir <DIR>` | Packaged resource directory for `dioptas-processor`. |
 | `DIOPTAS_WEB_ROOT` | `--root <DIR>` | Optional root jail for file browsing and processor paths. |
 | — | `--start-dir <DIR>` | Initial directory opened by the Server File Dialog. |
+| `DIOPTAS_PROJECT` | `--project <PATH>` | Optional `.dio` project preloaded automatically on fresh sessions. |
+| `DIOPTAS_GLASSURE_URL` | `--glassure-url <URL>` | Optional paired Glassure URL for the live data bridge. |
 | `DIOPTAS_WEB_TCP` | — | Set to `1` to force TCP instead of a Unix domain socket under `jupyter-server-proxy`. |
 | `DIOPTAS_WEB_TOKEN` | `--token <SECRET>` | Explicit access token for TCP mode (random per launch if unset). |
 | `DIOPTAS_WEB_ALLOWED_HOSTS` | `--allowed-host <HOST>` | Comma-separated extra allowed `Host`/`Origin` hostnames in TCP mode. |
@@ -185,6 +200,14 @@ cargo run --release -p dioptas-web -- --port 8080
 | `DIOPTAS_EUXFEL_ENABLE` | `--euxfel` | Force-enable EuXFEL EXtra-data integration outside `/gpfs/exfel/exp`. |
 | `DIOPTAS_EUXFEL_PYTHON` | `--euxfel-python <PATH>` | Python interpreter with `extra_data` installed. |
 | `DIOPTAS_EUXFEL_WORKER` | `--euxfel-worker <PATH>` | Explicit path to `euxfel_worker.py`. |
+| `DIOPTAS_EUXFEL_RUN_CACHE_MAX` | — | Maximum number of runs in the in-memory EuXFEL LRU cache (default `16`, `1`–`64`). |
+| `DIOPTAS_EUXFEL_CACHE_MB` | — | In-memory EuXFEL run cache cap in MB (default `1024`). |
+| `DIOPTAS_EUXFEL_DISK_CACHE` | — | Set to `0` to disable personal persistent disk/shm run caching (also disables the shared proposal cache tier). |
+| `DIOPTAS_EUXFEL_DISK_CACHE_DIR` | — | Override directory for personal persistent EuXFEL run cache. |
+| `DIOPTAS_EUXFEL_DISK_CACHE_MB` | — | Personal persistent EuXFEL cache cap in MB (default `4096`). |
+| `DIOPTAS_EUXFEL_SHARED_CACHE` | — | Set to `0` to disable the team-shared proposal cache tier. |
+| `DIOPTAS_EUXFEL_SHARED_CACHE_DIR` | — | Override directory for the team-shared proposal cache (auto-resolves to `<proposal>/usr/Shared/dioptas-cache` on Maxwell). |
+| `DIOPTAS_EUXFEL_SHARED_CACHE_MB` | — | Team-shared proposal cache cap in MB (default `16384`). |
 | `DIOPTAS_SERVER_PROXY_LAUNCHER` | — | Set to `1` to use `jupyter-server-proxy`'s launcher tile instead of `dioptas-jupyter-labextension`. |
 | `DIOPTAS_WEB_TRACE` | — | When set, logs per-action processing, encoding, and transfer timings to stderr. |
 

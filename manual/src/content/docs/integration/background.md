@@ -11,11 +11,14 @@ An image background is a detector image, for example of the empty cell, that is 
 
 | Control | Purpose |
 | --- | --- |
-| **Load background…** | Choose the background image. It must have the same dimensions as the data |
-| **Remove background** | Stop using it |
+| **Load background…** | Choose the background image. It must have the same dimensions as the data (rotated TIFF backgrounds follow the active image orientation) |
+| **Remove background** | Stop using it and clear the reference |
+| **Subtract background** | Toggle subtraction on or off without removing the loaded file, **Scale**, **Offset**, or counting-noise setting. Preserved by Undo/Redo and saved in `.dio` projects |
 | **Scale** | Factor applied to the background before subtraction |
 | **Offset** | Constant added to the background |
 | **Include background counting noise** | When Poisson errors are calculated, add the background's contribution (scale² × background counts) to the uncertainty |
+
+When browsing EuXFEL runs with **Dark** (**Auto Dark**) enabled, manual image background subtraction is paused automatically, and **Use as background** copies the current Auto Dark into the detector's manual background reference. See [JupyterLab and Web](/Dioptas/manual/guides/jupyterlab/#dark-correction-when-switching-between-runs-and-live).
 
 ## Pattern background
 

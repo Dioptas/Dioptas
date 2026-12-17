@@ -5,7 +5,7 @@ description: Save and reopen your work, recover a session, and work with several
 
 ## Projects
 
-A project is one `.dio` file that holds a whole session: the image references, calibration, mask, integration options, background and corrections, overlays, phases, and a loaded Batch series or map.
+A project is one `.dio` file that holds a whole session: the image references, calibration, mask, integration options, background (including whether manual image background subtraction is enabled) and corrections, overlays, phases, a loaded Batch series or map, plus any active EuXFEL run metadata and live ZeroMQ stream preset.
 
 The project controls above **Settings** in the left sidebar provide **Open project**, **Save project** (saves in place once a project has a filename, or prompts for a file the first time), **Save project as** (`⌘ / Ctrl + Shift + S`, pre-filling the current filename and folder), and **New project** (clears the workspace). Once a project has a name, it is shown above the icons, and Dioptas asks for confirmation before replacing unsaved applied work on Open or New Project.
 
@@ -16,7 +16,7 @@ Good to know:
 - A project can hold a calibration without an image. This is useful as a starting point for a new sample on the same setup.
 - Dioptas reads current format-2 `.dio` files. Projects from older Qt versions must be opened and re-saved, or exported, with a compatible Qt version. Keep the original file and save under a new name when you move a project to a newer version.
 
-In Mask mode, Ctrl/⌘ + S saves the mask file instead, and in Single Crystal XRD the two icons open and save the [recipe](/Dioptas/manual/guides/single-crystal/#from-geometry-to-export).
+In Mask mode, Ctrl/⌘ + S saves the mask file instead.
 
 ## Session recovery
 
@@ -38,14 +38,33 @@ Configurations are switched off by default. Tick **Settings → Configurations �
 
 | Control | Purpose |
 | --- | --- |
-| **Configuration** | Select the active configuration |
-| **Add**, **Duplicate**, **Rename**, **Remove** | Manage configurations |
+| **Configuration** | Switch between configurations using the color-coded pill buttons (double-click the active button to rename). Automatically switches to a dropdown when more than six configurations exist or window width is narrow |
+| **Add**, **Duplicate**, **Rename**, **Remove** | Icon buttons to add a configuration (starts from the current processed image and calibration with default processing settings; projects support up to 64 configurations), duplicate the active configuration (including masks and processing settings), rename it, or remove it (with inline confirmation) |
 | **File** ‹ › | Step every configuration to its previous or next file together |
 | **Folder** ‹ › | Step every configuration to its previous or next folder together |
 
 The arrows in the Image tab still browse the active detector only.
 
-With more than one calibrated configuration, the toolbar additionally offers a scale factor for each detector, **Combine patterns** and **Combined cake**, and export of the combined pattern. Combination needs calibrated images and the solid-angle correction.
+### Combining detectors
+
+With two or more configurations, the toolbar adds detector combination controls. Combination requires calibrated images and **Correct solid angle** (in **Settings → Integration**).
+
+![Integration mode with two calibrated configurations showing the Group, Factor, Trim, Match now, Auto match, Combine patterns and Combined cake controls.](../../../assets/screenshots/configuration-combination.jpg)
+
+*Two calibrated configurations in the toolbar with **Group**, **Factor**, **Trim**, **Match now**, **Auto match**, **Combine patterns**, **Show detector contributions**, **Save combined pattern** and **Combined cake**.*
+
+| Control | Purpose |
+| --- | --- |
+| **Group** | Assign each configuration to a combine group (`1` and `2` initially; group `3` appears at 6+ configurations and `4` at 8+) or **Off** to keep it standalone. When mixed groups are used, each configuration button shows a `G1`, `G2` or `Off` badge |
+| **Factor** | Multiplicative scale factor applied to the active configuration before combining |
+| **Trim** `%` | Trims inner and outer overlap edges (and sparse corner tails) of each detector inside overlapping regions without cutting the outer start or end of the combined pattern (default `5%`, range `0`–`50%`; set `0` to disable) |
+| **Match now** and options arrow (`▾`) | Fits detector scale factors once across overlapping radial regions against the chosen **Reference** detector. The options menu selects the algorithm (**Median ratio**, **Integrated area**, **Robust Huber**, or **Weighted LSQ**), chooses the **Reference** detector, and reports the overlap bin count and residual percentage from the last fit |
+| **Auto match** | Continuously re-matches detector factors on every reload or live shot (`Off`, `On`, `Waiting`, or an amber `Warning` if the latest fit failed and previous factors remain in use) |
+| **Combine patterns** | Merges 1D patterns from the active combine group (`Off`, `On`, or `Waiting` when detectors do not yet have matching shots/runs). While active, **As Overlay** captures the combined pattern and phase lines automatically extend across the combined range |
+| **Show detector contributions** (eye icon) | Overlays each individual detector's scaled contribution on the combined pattern plot |
+| **Save combined pattern** (save icon) | Saves the combined 1D pattern to disk |
+| **Combined cake** | Merges calibrated 2D cakes from the active combine group into a single cake display |
+| **Allow fixed reference** | Appears when a static file configuration shares a group with a live streaming configuration, allowing its current frame to be combined and matched against incoming live shots (relabels to **Fixed reference · On** when active). Changing the file, stream assignment or group resets this choice |
 
 Switching configurations off hides the toolbar and turns combination off, but keeps every configuration and the active selection. Opening a project that uses combination switches them on again.
 

@@ -13,14 +13,14 @@ The window has the same parts in every mode: the mode bar on the left, plots in 
 
 | Area | Purpose |
 | --- | --- |
-| Mode bar, top left | **Calibration**, **Mask**, **Integration**, **Map** and **Single Crystal** |
-| Mode bar, bottom left | Your [custom actions](/Dioptas/manual/guides/custom-actions/), **Undo** and **Redo**, **Open project**, **Save project**, and **Settings** at the very bottom |
+| Mode bar, top left | **Calibration**, **Mask**, **Integration** and **Map** |
+| Mode bar, bottom left | Your [custom actions](/Dioptas/manual/guides/custom-actions/), **Undo** and **Redo**, **New project**, **Open project**, **Save project**, **Save project as**, and **Settings** at the very bottom |
 | Image area | The detector image or cake, with its intensity histogram and color bar |
 | Task panel, right | The controls of the current mode, usually in tabs |
 | Pattern plot | The integrated pattern with its unit, scale and background buttons along the right edge |
 | Footer | Current file, the live readout and the **Click** position on the left; status and error messages on the right |
 
-Undo and Redo cover scientific edits such as picked peaks, mask changes and integration options, and are shared across Calibration, Mask, Integration and Map. Single Crystal XRD has its own history.
+Undo and Redo cover scientific edits such as picked peaks, mask changes and integration options, and are shared across Calibration, Mask, Integration and Map.
 
 ## The footer readout
 
@@ -30,11 +30,11 @@ Move the pointer over an image or pattern and the footer shows the position unde
 
 *After a click on the second CeO₂ ring: the footer keeps 2θ, Q, d and azimuth (χ) in green, and the pattern shows the same radial position as a dashed green line.*
 
-Processing, save and error messages appear at the right end of the same line. An error can be dismissed there, and **Details** opens a report you can copy when reporting a problem.
+Processing, save and error messages appear at the right end of the same line. An error can be dismissed there, and **Details** opens a report you can copy when reporting a problem. During long operations—such as opening a project, transferring a remote image or integrating a frame—a thin progress bar runs along the top edge of the workspace, and plots show an unobtrusive circular loading or integration indicator while staying interactive.
 
 ## Image intensity
 
-Every image has its own intensity controls: a histogram with two orange handles for the lower and upper limit, a color bar, **A** for automatic limits, and a gear for linear or logarithmic scaling and the automatic mode. The **Color map** button on the histogram chooses the color map. In single-image views the controls are at the right of the image; where two images are shown side by side they sit above each image.
+Every image has its own intensity controls: a histogram with two orange handles for the lower and upper limit, a color bar, **A** for automatic limits, and a gear menu for linear or logarithmic scaling, **Filter gaps**, and the automatic scaling mode (**Percentile** with **Clip each tail · %** from `0.01` to `25`, **Min/max**, or **Mean ± 3 std**). The **Color map** button on the histogram chooses the color map. In single-image views the controls are at the right of the image; where two images are shown side by side they sit above each image.
 
 These settings change the display only. Calculations always use the original detector values at full resolution.
 
@@ -50,7 +50,7 @@ Images, cakes and patterns share the same gestures.
 | Zoom out one step | Right click |
 | Restore the full view | Right double-click, or **F** |
 
-The pattern and the cake have two small icons in the corner below the y-axis: rectangle zoom and X-range zoom. With X-range zoom, a drag selects a horizontal range and the intensity axis fits the visible data. The same choice is available in Settings.
+The pattern and the cake have two small icons in the corner below the y-axis: rectangle zoom and X-range zoom. With X-range zoom, a drag selects a horizontal range; the pattern fits its intensity axis to the visible data, while the cake preserves its azimuth range. The pattern zoom default is also available in **Settings → General → Pattern drag zoom**.
 
 Detector zoom and pan carry over between Calibration, Mask, Integration and Map. Detector pixels stay square when you resize the window.
 

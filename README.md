@@ -1,12 +1,19 @@
 # Dioptas
 
 Dioptas is a desktop application for calibration, masking, integration and
-exploration of powder X-ray diffraction images, with phase references, pattern
-overlays, Batch processing and linked scan maps.
+exploration of powder X-ray diffraction images, with detector distortion
+correction, intensity corrections (including 2D sample X-ray fluorescence and
+curved windows), phase references with equations of state, pattern overlays,
+multi-detector combination, Batch processing, linked scan maps, and (on
+`develop`) live ZeroMQ streaming.
 
 Development on `develop` uses **Rust, React and Tauri**. Scientific processing
-runs in Rust/Dioptrin over a Tauri-owned stdio connection; the default desktop
-runtime needs no Python installation.
+runs in Rust/Dioptrin (with optional Metal/CUDA GPU acceleration) over a
+Tauri-owned stdio connection; the default desktop runtime needs no Python
+installation.
+
+Browse the [online user manual](https://dioptas.github.io/Dioptas/manual/) for
+worked walkthroughs, mode guides, JupyterLab/Web deployment, and reference pages.
 
 ## Installation
 

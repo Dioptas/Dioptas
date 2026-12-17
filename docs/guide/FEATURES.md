@@ -22,9 +22,10 @@ files** for supported detector files with other names. JPEG, JPEG 2000 and NumPy
 
 The development branch is `develop`, promoted from `codex/rust-desktop` on
 November 11, 2026. The former Qt `develop` is preserved on `legacy/qt`, and
-existing stable releases remain Qt applications. New desktop work targets
-`develop`; the former single-crystal experiment stays separate. The new native
-[SCXRD workflow](../architecture/SCXRD_WORKFLOW.md) provides guided frame-to-export processing;
+existing stable Qt releases remain on 0.13.x. New desktop work targets
+`develop`; the former single-crystal experiment stays separate. The native
+[SCXRD workflow](../architecture/SCXRD_WORKFLOW.md) is currently hidden behind
+the opt-in `VITE_DIOPTAS_SINGLE_CRYSTAL=1` build flag while under rework;
 see its [validation and limitations](../parity/SCXRD_VALIDATION.md). Versioned PhaseSmith
 protocols support inspection, effective-settings export, native checkpoints and
 lossless stage audits; the [matched MgSiO3 comparison](../history/SCXRD_RINT_COMPARISON.md)
@@ -32,8 +33,8 @@ documents the corrected profile/scaling reduction and its supported scope. See t
 [consolidation record](../history/RUST_DESKTOP_CONSOLIDATION.md) for branch history and
 verification.
 
-The desktop uses Dioptrin **0.20.3**, `phasesmith` **0.9.0**, `peritheos` **0.18.0**, and `dioptrin-io` **0.4.4**, locked in `Cargo.lock`. It includes native
-pyFAI-compatible full pixel splitting for both 1D patterns and cakes, zero-interaction automatic calibration, single- and multi-configuration detector distortion correction, automatic tiled-detector gap masking, and optional Metal/CUDA GPU integration. Massif
+The desktop uses Dioptrin **0.21.0**, `phasesmith` **0.9.0**, `peritheos` **0.18.0**, and `dioptrin-io` **0.4.4**, locked in `Cargo.lock`. It includes native
+pyFAI-compatible full pixel splitting for both 1D patterns and cakes, zero-interaction automatic calibration, single- and multi-configuration detector distortion correction (including per-module rigid offsets with in-plane rotation and out-of-plane $\Delta z$), automatic tiled-detector gap masking, outside-image mask drawing, 2D sample X-ray fluorescence and curved detector-mounted window corrections, pure-Rust live ZeroMQ streaming (Karabo Bridge and Metro), and optional Metal/CUDA GPU integration. Massif
 picking retains full-resolution samples and reuses preprocessing across clicks;
 see [Massif performance and numerical checks](../performance/MASSIF_PERFORMANCE.md) and
 [cached integration measurements](../performance/PYFAI_CACHED_PERFORMANCE.md).
@@ -90,14 +91,13 @@ ordinary saved `.dio` projects remain history-free.
 The configuration bar is hidden by default. Enable **Settings → Configurations → Enable configurations** to use it, or press **Shift+C** in the workspace to toggle configurations. The shortcut pauses in text fields, menus, dialogs and Settings. This preference is remembered across restarts. Switching it off hides the toolbar
 and disables combined patterns/cakes while retaining all configurations and the
 active selection. Opening a project with active combination enables the toolbar.
-The next stage adds [native rotations/flips and geometric masks](../parity/NATIVE_GEOMETRY_MASK_PARITY.md)
-through the existing controls, including per-configuration persistence and history.
-The separate [LA Cosmic action](../parity/NATIVE_LACOSMIC_PARITY.md) is now native as well,
+Native [rotations/flips and geometric masks](../parity/NATIVE_GEOMETRY_MASK_PARITY.md) work through the existing controls, including per-configuration persistence and history.
+The separate [LA Cosmic action](../parity/NATIVE_LACOSMIC_PARITY.md) is native as well,
 with Cosmic Removal in the Mask panel, two passes, Undo/Redo and cancellation.
 
-HDF5 files expose an **Image source** selector in Calibration → Calibrate and
-Integration → Image. It lists supported scalar planes/stacks with frame counts
-and dimensions. Switching retains the current frame, clamped to a shorter source,
+HDF5 files expose a **Source** row in Calibration → Calibrate and
+Integration → Image (passive text for a sole dataset, selector when multiple
+datasets exist). Switching retains the current frame, clamped to a shorter source,
 and updates the image and integrated results together. Recognized Eiger/LImA/Lambda
 formats retain their automatic series option. Selected sources belong to each
 configuration and survive native project save/reopen. See [HDF5 source selection](../parity/HDF5_SOURCE_PARITY.md).
@@ -161,26 +161,26 @@ source files. Cancel/Escape preserve the preceding session. **Reset calibration*
 beside Load .poni still resets the detector while retaining the current image.
 Autoprocess stops on an unresolved calibrated size mismatch.
 
-With configuration controls enabled, the top bar provides detector factors,
-**Combine patterns**, **Combined cake** (calibrated 2D cakes), and combined-pattern
-export across modes. Configuration file/folder arrows always browse all
+With configuration controls enabled, the top bar provides toggleable color-coded configuration buttons (collapsing to a dropdown when more than six configurations exist or width is narrow), **Group** assignment (`Off`, `1`, `2`, …), detector **Factor** and overlap edge **Trim**, one-shot **Match now** (Median ratio, Integrated area, Robust Huber, Weighted LSQ) and continuous **Auto match** against a selectable **Reference** detector, **Combine patterns** (with per-detector contribution overlay, combined **As Overlay** capture, automatic phase-line range extension, and combined-pattern export), **Combined cake**, and **Allow fixed reference** for mixing static file configurations with live streams. Configuration file/folder arrows always browse all
 configurations; the Image panel's arrows browse the active detector. Configure
-filename/folder number positions, step sizes and linked filename changes in **Settings → Configurations → Configuration browsing**. The MEC preset supplies the Qt convention;
+filename/folder number positions, step sizes and linked filename changes in **Settings → Configurations → Browse configurations**. The MEC preset supplies the Qt convention;
 all rules remain customizable and persist across restarts. See
 [detector combination and browsing](../parity/DETECTOR_COMBINATION_PARITY.md).
 Combined patterns and cakes run through
-Dioptrin's native shared-grid integration, with independent images, masks and
+Dioptrin's native shared-grid integration (with cached combination plans), with independent images, masks and
 display preferences for each configuration. Combination needs calibrated images
 and solid-angle correction. Combined counting errors use independent pixel variances propagated through
-backgrounds, detector factors and image corrections. See the
+backgrounds, detector factors and image corrections. **Background → Image** includes a **Subtract background** toggle to enable or disable a loaded background without discarding its file or parameters. See the
 [correction and uncertainty ledger](../parity/NATIVE_CORRECTION_UNCERTAINTY_PARITY.md)
 for transfer/plate/slab controls, project ownership, full data-flow tests and
-statistical assumptions. Cylinder, sphere and optional capillary-wall absorption are
+statistical assumptions. Curved detector-mounted vacuum windows, cylinder, sphere and optional capillary-wall absorption, and native 2D sample X-ray fluorescence correction (using embedded XrayDB cross-sections with downstream window/plate/cBN/detector filtering) are
 also native; see the [round-sample qualification](../parity/NATIVE_ROUND_SAMPLE_CORRECTION_PARITY.md)
 for their footprint models and legacy-project recalculation notice.
 Correction [Plot / Back previews](../parity/NATIVE_CORRECTION_PREVIEW_PARITY.md) show the actual
-native divisor map with independent display controls and restore the preceding
+native divisor (or fluorescence signal fraction) map with independent display controls and restore the preceding
 image or Cake view.
+
+Pure-Rust **Live ZeroMQ streaming** (**Settings → General → Show live stream control** → **Integration → Image → Stream…**) supports Karabo Bridge (`REQ`/`SUB`/`PULL`) and Metro (`SUB` over XPUB/SUB with `index` view discovery and `train_id` coalescing) across up to 8 endpoints, with a configurable ring buffer, multi-configuration source routing, live dark capture and toggling, linked multi-detector playback, `.dio` preset persistence, and coordinated **Runs** / **Live** playback in JupyterLab/Web EuXFEL sessions. A unified workspace-top loading bar and unobtrusive circular plot loading/integration indicators provide progress feedback across all modes.
 
 The pattern **2θ** and **Q** buttons also select the cake radial display axis,
 without rebinning its scientific pixels or changing the zoomed interval. A cake
@@ -191,7 +191,7 @@ See [cake axis qualification](../parity/CAKE_Q_AXIS_PARITY.md) for coordinate an
 Integration's **Profile** toggle shows the native azimuthal profile to the left
 of the cake, with intensity horizontally and a shared vertical azimuth axis.
 It appears only in Cake view at the linked detector/cake/pattern radial position.
-**Width (bins)** controls the
+**Bins** controls the
 fractional radial average; its save icon exports azimuth in degrees and intensity
 through the native chooser. Turning Profile on from Image switches to Cake;
 Image mode hides the profile.

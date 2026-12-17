@@ -20,7 +20,7 @@ Pages live in `src/content/docs/`. Start each Markdown page with a `title` and `
 - Explain one user task per page and use the application's exact visible labels, in bold.
 - Describe only behaviour you have confirmed in the running interface or in the code. Where a document under `docs/` and the application disagree, the application is right.
 - Say what a control is for before listing its options. Keep internal names, command names and file paths of the source out of the text.
-- Identify example data in captions: the CeO₂ calibrant image, the nine-image Fe₃O₄ scan, the synthetic rotation scan. Say so when a screenshot only illustrates controls and its data do not belong together.
+- Identify example data in captions: the CeO₂ calibrant image, the synthetic Eiger2 9M exposures, the nine-image Fe₃O₄ scan. Say so when a screenshot only illustrates controls and its data do not belong together.
 - Author internal links as `/Dioptas/manual/…`. They are rebased at build time when `DIOPTAS_MANUAL_BASE` sets another path.
 - Inline math uses `$…$` and display equations `$$…$$`; KaTeX renders at build time.
 
@@ -36,19 +36,16 @@ cargo build --locked --manifest-path backend/Cargo.toml --bin dioptas-processor
 npm run capture:manual
 ```
 
-- `--section start,calibration,distortion,mask,integration,batch,map,scxrd,configurations,settings` captures a subset.
+- `--section start,calibration,distortion,mask,integration,batch,map,configurations,streaming,settings` captures a subset.
 - `--out <folder>` writes somewhere else, for a trial run.
 - `DIOPTAS_NATIVE_PROCESSOR` selects another processor executable.
 - The Distortion correction section needs the synthetic Eiger2 9M exposures. Generate them once with
   `cargo run --release --locked --manifest-path backend/Cargo.toml --example distortion_eiger9m_fixture -- artifacts/distortion-eiger9m-fixture`.
   Without them the section is skipped with a message.
-- The Single Crystal XRD section needs the synthetic rotation scan. Generate it once with
-  `cargo run --locked --manifest-path backend/Cargo.toml --example scxrd_fixture -- artifacts/scxrd-fixture`.
-  Without it the section is skipped with a message.
 
-The script serves the interface with Vite on an ephemeral port, opens no window, and gives the processor a temporary home directory, so your own settings and custom actions are not read or changed. It copies the example data from `tests/data/` to `/tmp/dioptas-manual` first (override with `DIOPTAS_MANUAL_DATA_DIR`) so that no personal folder name appears in a published image, and removes that folder afterwards.
+The script serves the interface with Vite on an ephemeral port, opens no window, and gives the processor a temporary home directory, so your own settings and custom actions are not read or changed. It copies the example data from `tests/data/` into `/tmp/dioptas-manual` first (override with `DIOPTAS_MANUAL_DATA_DIR`, which **must be a disposable directory** because the script clears and removes it before and after capture) so that no personal folder name appears in a published image.
 
-`src/assets/screenshots/capture-record.json` records, for each image, the source commit, viewport, footer status at capture time, a description and the file hash. Refresh a screenshot when the interface it shows changes, and reread the page that uses it: captions quote values from the images.
+`src/assets/screenshots/capture-record.json` records, for each image, its source commit, viewport, footer status at capture time, a description and the file hash. Refresh a screenshot when the interface it shows changes, and reread the page that uses it: captions quote values from the images.
 
 Dioptas has one dark appearance, so there is one capture per screenshot and it is used in both manual themes. This differs from manuals of applications with a light and a dark theme.
 

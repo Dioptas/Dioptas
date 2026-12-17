@@ -21,6 +21,8 @@
   display: grid;
   grid-template-columns: minmax(0, 1fr) 6px;
   align-items: center;
+  flex-shrink: 0;
+  height: auto;
   gap: 5px;
   padding: 4px 7px;
   min-height: 26px;

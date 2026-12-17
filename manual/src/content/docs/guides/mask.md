@@ -15,7 +15,7 @@ A mask marks detector pixels that are left out of integration. Masked pixels are
 
 ## Drawing tools
 
-Shapes are placed with clicks, not by dragging. A left drag still zooms, as in every other plot.
+Shapes are placed with clicks, not by dragging. A left drag still zooms, as in every other plot. You can also place shape centers, corners or vertices outside the detector image boundary—useful when masking edges, corners or a beam-stop holder that extends past the frame.
 
 | Tool | How to use it |
 | --- | --- |
@@ -59,7 +59,7 @@ Tick a plugin to enable it. The gear opens its settings, the question mark expla
 
 ## Automatic tiled-detector gap masking
 
-When you first load an image from a tiled detector (such as Pilatus or Eiger), Dioptas automatically detects inter-module sentinel gaps and masks them. If you do not want the automatic gap mask, click **Undo mask** in the footer immediately after loading.
+When you load an image from a tiled detector (such as Pilatus or Eiger) and no user mask or detector-provided physical mask is already present, Dioptas can automatically detect inter-module sentinel gaps and mask them. When an automatic gap mask is applied, an **Undo mask** button appears in the footer so you can remove it immediately.
 
 ## Display and files
 

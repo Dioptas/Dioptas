@@ -20,6 +20,7 @@ The six tabs are **Image**, **Pattern**, **Overlay**, **Phase**, **Background** 
 | **Browse by** | Order files by **Name** or by **Time** |
 | **File** | The current filename. It can be edited to jump to another file in the folder |
 | **Folder…** | Choose the folder that is browsed |
+| **Stream…** *(opt-in)* | Connect to a live Karabo Bridge or Metro ZeroMQ detector stream (enable in **Settings → General → Show live stream control**; always shown while a stream or saved preset is active). See [Live ZeroMQ streaming](/Dioptas/manual/guides/live-streaming/) |
 | **File Info** | Show the header information of the current file |
 | **Autoprocess** | Watch the folder and load each new image as it arrives. **Watching:** shows the folder being watched |
 
@@ -29,9 +30,9 @@ Below the filename, one line shows the full path, the image size and whether the
 
 ### Files with several frames
 
-For multi-frame files a **Frame** row appears with previous/next arrows, its own **Frame step** and a field for the frame number, counted from 1. Frame steps stop at the first and last frame of the file; the file arrows always open frame 1 of the next file.
+For multi-frame files a **Frame** row appears with previous/next arrows, its own **Step** field (independent of the file **Step**), and a field for the frame number, counted from 1. Frame steps stop at the first and last frame of the file; the file arrows always open frame 1 of the next file.
 
-HDF5 files additionally show an **Image source** selector that lists the image datasets in the file with their frame counts and dimensions. The same selector is in **Calibration → Calibrate**.
+HDF5 files additionally show a **Source** row (as passive text when only one image dataset exists, or as a selector when multiple datasets are present; the same control is in **Calibration → Calibrate**). For HDF5 master files with external or virtual data links (such as Eiger master/data files), if linked companion files are missing or moved, Dioptas opens the **HDF5 source files** dialog so you can locate the companion files.
 
 ### Several files at once: Batch mode
 
@@ -63,7 +64,7 @@ The toolbar below the image holds its display controls.
 
 *The cake of the CeO₂ example: azimuth against 2θ. Rings become vertical lines; the dark curved bands are the detector gaps and the black areas lie outside the detector.*
 
-In cake view, **Profile** adds the azimuthal intensity profile at the clicked radial position to the left of the cake. **Width (bins)** sets how many radial bins it averages, and its save icon exports azimuth and intensity. The cake follows the pattern's 2θ or Q choice.
+In cake view, **Profile** adds the azimuthal intensity profile at the clicked radial position to the left of the cake. **Bins** sets how many radial bins it averages (averaging available nonzero cake bins), the columns icon (**Show profile bin width**) shows the averaging window on the cake, and the save icon exports azimuth in degrees and intensity. The cake follows the pattern's 2θ or Q choice.
 
 Image and cake keep separate intensity settings.
 
