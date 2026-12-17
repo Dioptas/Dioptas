@@ -35,6 +35,7 @@ import {
   integrationAuto,
   profileFitting,
   integrationLines,
+  absenceBiasText,
   flagCounts,
   latticeTone,
   LATTICE_TONES,
@@ -831,6 +832,48 @@ test("Integrate shows a few short rows per lattice and a muted line", () => {
   assert.deepEqual(none.rows[3], ["R_int (mmm)", "—"]);
   assert.equal(none.rows[4][1], "2.9 · 5.0 % complete");
   assert.equal(none.note, "6204 measured · 0 without a found spot");
+  // Signed negative-intensity diagnostic row when negative / min_i_over_sigma are populated.
+  const signed = integrationLines({
+    ...integrationStats,
+    negative: 594,
+    min_i_over_sigma: -4.23,
+  });
+  assert.deepEqual(signed.rows[2], ["I < 0", "594 (11 %) · min -4.2σ"]);
+  const signedEmpty = integrationLines({
+    ...integrationStats,
+    usable: 0,
+    strong: 0,
+    negative: 0,
+    min_i_over_sigma: null,
+  });
+  assert.deepEqual(signedEmpty.rows[2], ["I < 0", "—"]);
+  assert.equal(absenceBiasText(null), null);
+  assert.equal(
+    absenceBiasText({
+      count: 530,
+      positive: 274,
+      negative: 256,
+      meanZeta: 0.021,
+      meanZetaSigma: 0.035,
+      zetaSignificance: 0.6,
+      eta: 0.034,
+      etaSignificance: 0.78,
+    }),
+    "⟨I/σ⟩ +0.02 (0.6σ) · η +0.03 (0.8σ) · n=530",
+  );
+  assert.equal(
+    absenceBiasText({
+      count: 1,
+      positive: 0,
+      negative: 1,
+      meanZeta: -0.5,
+      meanZetaSigma: null,
+      zetaSignificance: null,
+      eta: -1.0,
+      etaSignificance: -1.0,
+    }),
+    "⟨I/σ⟩ -0.50 · η -1.00 (-1.0σ) · n=1",
+  );
   // With profiles: how many use the fitted intensity; a failed fit is said.
   const fitted = integrationLines({ ...integrationStats, profiled: 4100 });
   assert.deepEqual(fitted.rows[1], ["Profile fitted", "4100 of 5635"]);

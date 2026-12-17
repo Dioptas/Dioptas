@@ -328,6 +328,16 @@ export type CrystalEdit =
   /** Leave frames out of every step, or take them back. */
   | { operation: "exclude_frames"; frames: number[]; exclude: boolean };
 export type CrystalImageKind = "raw" | "background" | "corrected";
+export interface ResidualBiasSummary {
+  count: number;
+  positive: number;
+  negative: number;
+  meanZeta: number;
+  meanZetaSigma?: number | null;
+  zetaSignificance?: number | null;
+  eta: number;
+  etaSignificance: number;
+}
 export interface CrystalData {
   protocolTemplate: Record<string, unknown>;
   effectiveProtocol: Record<string, unknown> | null;
@@ -479,6 +489,7 @@ export interface CrystalData {
     multiplicity: number;
     symmetryStatus: string;
     strongAbsenceViolations: number;
+    absenceBias?: ResidualBiasSummary | null;
     absorption: string;
   } | null;
   structure: {
@@ -619,6 +630,8 @@ export interface IntegrationBin {
   limits: [number | null, number | null];
   r_int: number | null;
   reflections: number;
+  negative?: number;
+  min_i_over_sigma?: number | null;
 }
 export interface IntegrationStats {
   /** Crossings in the scan and on the detector, not hidden by masks. */
@@ -630,6 +643,10 @@ export interface IntegrationStats {
   usable: number;
   /** Usable with I/σ > 3. */
   strong: number;
+  /** Usable reflections with negative intensity (I < 0). */
+  negative?: number;
+  /** Smallest I/σ among usable reflections. */
+  min_i_over_sigma?: number | null;
   /** Usable reflections whose intensity is the profile-fitted one. */
   profiled?: number;
   /** Profile fitting: "fitted (N teachers)" or "failed: why". */
@@ -758,6 +775,18 @@ export function integrationLines(s: IntegrationStats) {
       ? ([["Profile fitted", `${s.profiled} of ${s.usable}`]] as [string, string][])
       : []),
     ["I/σ > 3", s.usable ? share(s.strong / s.usable) : "—"],
+    ...(s.negative != null
+      ? ([
+          [
+            "I < 0",
+            !s.usable
+              ? "—"
+              : s.min_i_over_sigma != null && Number.isFinite(s.min_i_over_sigma)
+                ? `${s.negative} (${share(s.negative / s.usable)}) · min ${s.min_i_over_sigma.toFixed(1)}σ`
+                : `${s.negative} (${share(s.negative / s.usable)})`,
+          ],
+        ] as [string, string][])
+      : []),
     [
       "Resolution",
       s.usable ? `${s.d_range[0].toFixed(2)}–${s.d_range[1].toFixed(2)} Å` : "—",
@@ -776,6 +805,24 @@ export function integrationLines(s: IntegrationStats) {
     ...(s.profile?.startsWith("failed") ? ["profiles failed, summation used"] : []),
   ].join(" · ");
   return { rows, note };
+}
+const formatSigned = (v: number, digits = 2) =>
+  `${v >= 0 ? "+" : ""}${v.toFixed(digits)}`;
+/**
+ * Compact readout of the Henn et al. (2026) null-signal bias metrics on
+ * systematically absent reflections: mean I/σ (with z-score) and sign
+ * imbalance η (with significance).
+ */
+export function absenceBiasText(
+  b: ResidualBiasSummary | null | undefined,
+): string | null {
+  if (!b || !b.count) return null;
+  const meanPart =
+    b.zetaSignificance != null && Number.isFinite(b.zetaSignificance)
+      ? `⟨I/σ⟩ ${formatSigned(b.meanZeta)} (${b.zetaSignificance.toFixed(1)}σ)`
+      : `⟨I/σ⟩ ${formatSigned(b.meanZeta)}`;
+  const etaPart = `η ${formatSigned(b.eta)} (${b.etaSignificance.toFixed(1)}σ)`;
+  return `${meanPart} · ${etaPart} · n=${b.count}`;
 }
 /** The most frequent flags of a lattice, e.g. "masked 426 · boundary 97";
  * `counts` picks another tally (the profile flags). */

@@ -155,7 +155,19 @@ impl Crystal {
         };
         // Statistics retain the unmerged source observations and do not delete absences.
         let laue = &assessment.laue[assessment.evidence[0].laue];
-        self.scaling = json!({"fit":fit_summary,"group":self.config.group,"symbol":info.hm_symbol,"hall":info.hall_symbol,"families":merged.family_count,"systematicAbsences":merged.absent_observations,"nonpositiveFamilies":merged.nonpositive_families,"repeatedFamilies":repeats,"rInt":if denominator>0.{Some(numerator/denominator)}else{None},"ccHalf":cc,"multiplicity":rows.len()as f64/families.len().max(1)as f64,"symmetryStatus":laue.status,"strongAbsenceViolations":assessment.evidence[0].strong_violations,"absorption":"not corrected","completeness":null});
+        let absence_bias = assessment.evidence[0].absence_bias.map(|b| {
+            json!({
+                "count": b.count,
+                "positive": b.positive,
+                "negative": b.negative,
+                "meanZeta": b.mean_zeta,
+                "meanZetaSigma": b.mean_zeta_sigma,
+                "zetaSignificance": b.zeta_significance,
+                "eta": b.eta,
+                "etaSignificance": b.eta_significance,
+            })
+        });
+        self.scaling = json!({"fit":fit_summary,"group":self.config.group,"symbol":info.hm_symbol,"hall":info.hall_symbol,"families":merged.family_count,"systematicAbsences":merged.absent_observations,"nonpositiveFamilies":merged.nonpositive_families,"repeatedFamilies":repeats,"rInt":if denominator>0.{Some(numerator/denominator)}else{None},"ccHalf":cc,"multiplicity":rows.len()as f64/families.len().max(1)as f64,"symmetryStatus":laue.status,"strongAbsenceViolations":assessment.evidence[0].strong_violations,"absenceBias":absence_bias,"absorption":"not corrected","completeness":null});
         // Commit scaled values only after every validation succeeds. A rerun starts
         // from freshly integrated original counts, avoiding repeated scale application.
         for (id, row) in ids.into_iter().zip(rows) {

@@ -1001,7 +1001,7 @@ export function SingleCrystalWorkspace({
               <Button
                 className="sc-estimate-button"
                 disabled={!ready || !l.stats.usable}
-                title="Unmerged usable reflections as SHELX HKLF 4, with the cell in a .p4p file beside it"
+                title="Unmerged signed reflections as SHELX HKLF 4 (no intensity cutoff; use OMIT -1000 in SHELXL to preserve negative-intensity diagnostics), with the cell in a .p4p file beside it"
                 onClick={() =>
                   void run(
                     "scxrd_file",

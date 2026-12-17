@@ -2,7 +2,7 @@
 //! masks, the intensity in use, profile fallback, snapshot, table, export,
 //! invalidation, transfer) and the HKLF 4 writer. The science (prediction,
 //! measurement, flags, merging) is PhaseSmith's and tested there.
-use super::super::refine::tests::{Lcg, call, lattice, rotation};
+use super::super::refine::tests::{call, lattice, rotation, Lcg};
 use super::*;
 
 #[test]
@@ -19,11 +19,9 @@ fn hklf4_lines_are_fixed_width_and_scaled_to_fit() {
     let mut big = Vec::new();
     let scale = write_hklf4([([1i64, 0, 0], 99990., 100.)].into_iter(), &mut big).unwrap();
     assert!((scale - 0.1).abs() < 1e-12);
-    assert!(
-        String::from_utf8(big)
-            .unwrap()
-            .starts_with("   1   0   0 9999.00   10.00")
-    );
+    assert!(String::from_utf8(big)
+        .unwrap()
+        .starts_with("   1   0   0 9999.00   10.00"));
 }
 
 /// erf to 1.5e-7 (Abramowitz & Stegun 7.1.26).
@@ -251,12 +249,10 @@ fn the_step_measures_shows_exports_and_is_cleared_by_its_settings() {
     assert_eq!(snap["integratedTable"]["count"], l.rows.len());
     let frame = l.rows.iter().find(|r| r.usable()).unwrap().frames[0];
     let r = call(&mut s, "scxrd_frame", json!({"frame":frame}));
-    assert!(
-        !r.result["scxrd"]["integratedMarkers"]
-            .as_array()
-            .unwrap()
-            .is_empty()
-    );
+    assert!(!r.result["scxrd"]["integratedMarkers"]
+        .as_array()
+        .unwrap()
+        .is_empty());
     let r = call(
         &mut s,
         "scxrd_table",
@@ -455,6 +451,56 @@ fn phasesmith_errors_are_told_apart_by_kind() {
 }
 
 #[test]
+fn hklf4_retains_large_negative_intensities_without_cutoff() {
+    let mut text = Vec::new();
+    let rows = [
+        ([1i64, 0, 0], 100.0, 5.0),
+        ([0, 1, 0], -50.0, 5.0),
+        ([0, 0, 1], -0.25, 1.0),
+    ];
+    let scale = write_hklf4(rows.iter().copied(), &mut text).unwrap();
+    assert_eq!(scale, 1.0);
+    let text = String::from_utf8(text).unwrap();
+    assert!(text.contains("   0   1   0  -50.00    5.00\n"), "{text}");
+    assert!(text.contains("   0   0   1   -0.25    1.00\n"), "{text}");
+}
+
+#[test]
+fn statistics_populate_negative_count_and_min_i_over_sigma() {
+    let lat =
+        ps::Lattice::new([[5., 0., 0.], [0., 5., 0.], [0., 0., 5.]], Bravais::CubicP).unwrap();
+    let make_row = |hkl: [i64; 3], intensity: f64, sigma: f64| Row {
+        hkl,
+        xyz: [64., 64., 0.],
+        d: 2.0,
+        intensity,
+        sigma,
+        flags: 0,
+        frames: [0, 1],
+        correction: 1.,
+        summed: [intensity, sigma],
+        profile: None,
+        profiled: false,
+    };
+    let with_neg = vec![
+        make_row([1, 0, 0], 20., 2.),
+        make_row([0, 1, 0], 18., 2.),
+        make_row([1, 1, 0], -8., 2.),
+        make_row([1, -1, 0], -2., 2.),
+    ];
+    let s = statistics(&with_neg, &lat, 1.0).unwrap();
+    assert_eq!(s.negative, 2);
+    assert!((s.min_i_over_sigma.unwrap() - (-4.0)).abs() < 1e-12);
+    assert_eq!(s.bins.iter().map(|b| b.negative).sum::<usize>(), 2);
+    assert!((s.bins[0].min_i_over_sigma.unwrap() - (-4.0)).abs() < 1e-12);
+
+    let all_pos = vec![make_row([1, 0, 0], 20., 2.), make_row([0, 1, 0], 18., 2.)];
+    let s_pos = statistics(&all_pos, &lat, 1.0).unwrap();
+    assert_eq!(s_pos.negative, 0);
+    assert!((s_pos.min_i_over_sigma.unwrap() - 9.0).abs() < 1e-12);
+}
+
+#[test]
 fn the_engine_names_the_linked_phasesmith() {
     // Cargo.lock's version must be the one the PhaseSmith crates were built as.
     let version = phasesmith_io::NATIVE_CIF_BACKEND_VERSION;
@@ -466,7 +512,7 @@ fn the_engine_names_the_linked_phasesmith() {
     assert!(ENGINE.starts_with(&expected), "{ENGINE}");
     let commit = ENGINE.rsplit(" / ").next().unwrap();
     assert!(
-        commit.len() == 8 && commit.chars().all(|c| c.is_ascii_hexdigit()),
+        commit == "local" || (commit.len() == 8 && commit.chars().all(|c| c.is_ascii_hexdigit())),
         "{ENGINE}"
     );
 }

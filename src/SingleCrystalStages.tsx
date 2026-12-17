@@ -5,6 +5,7 @@ import { Button, Input, Select } from "./ui";
 import { DataTable, TableScroll } from "./DataTable";
 import type { Run } from "./commandContracts";
 import {
+  absenceBiasText,
   crystalFlags,
   crystalTermination,
   workflowDefaults,
@@ -1346,6 +1347,12 @@ export function SingleCrystalStages({
             </dd>
             <dt>Strong absence violations</dt>
             <dd>{data.scaling.strongAbsenceViolations}</dd>
+            {absenceBiasText(data.scaling.absenceBias) && (
+              <>
+                <dt>Absence bias ⟨I/σ⟩ · η</dt>
+                <dd>{absenceBiasText(data.scaling.absenceBias)}</dd>
+              </>
+            )}
             <dt>Intensity-symmetry evidence</dt>
             <dd>
               {(
@@ -1509,8 +1516,9 @@ export function SingleCrystalStages({
         Usable HKLF4 intensities…
       </Button>
       <p>
-        Usable measured reflections only, with a common scale if needed for
-        field widths.
+        Usable measured reflections only, keeping signed negative intensities
+        without cutoff (use <code>OMIT -1000</code> in SHELXL), with a common
+        scale if needed for field widths.
       </p>
       <Button
         variant="secondary"

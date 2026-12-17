@@ -138,6 +138,12 @@ pub(super) struct Bin {
     pub r_int: Option<f64>,
     /// Reflections in groups of two or more.
     pub reflections: usize,
+    /// Observations with negative intensity (`I < 0`).
+    #[serde(default)]
+    pub negative: usize,
+    /// Smallest `I/σ` among observations in this bin.
+    #[serde(default)]
+    pub min_i_over_sigma: Option<f64>,
 }
 
 /// Statistics of one lattice's reflections.
@@ -164,6 +170,12 @@ pub(super) struct Stats {
     /// Laue class used for equivalents.
     pub laue: String,
     pub r_int: Option<f64>,
+    /// Usable reflections with negative intensity (`I < 0`).
+    #[serde(default)]
+    pub negative: usize,
+    /// Smallest `I/σ` among usable reflections (background / σ calibration diagnostic).
+    #[serde(default)]
+    pub min_i_over_sigma: Option<f64>,
     /// Usable reflections per unique reflection measured.
     pub redundancy: f64,
     /// Unique reflections with a usable measurement / unique reflections
@@ -195,6 +207,8 @@ fn bin(b: &ps::MergingBin) -> Bin {
         limits: b.limits,
         r_int: b.r_int,
         reflections: b.multiples,
+        negative: b.negative,
+        min_i_over_sigma: b.min_i_over_sigma,
     }
 }
 
@@ -247,6 +261,8 @@ fn statistics(rows: &[Row], lattice: &ps::Lattice, d_min: f64) -> Result<Stats, 
     let m = ps::merging_statistics(&observations, &lattice.bravais().holohedry(), &options)
         .map_err(err)?;
     stats.r_int = m.overall.r_int;
+    stats.negative = m.overall.negative;
+    stats.min_i_over_sigma = m.overall.min_i_over_sigma;
     stats.redundancy = m.overall.redundancy;
     stats.completeness = m.overall.completeness.unwrap_or(0.);
     stats.unique = m.overall.unique;
@@ -312,7 +328,11 @@ fn median(mut v: Vec<f64>) -> Option<f64> {
     Some(v[v.len() / 2])
 }
 fn odd(n: usize) -> usize {
-    if n.is_multiple_of(2) { n + 1 } else { n }
+    if n.is_multiple_of(2) {
+        n + 1
+    } else {
+        n
+    }
 }
 fn round_up(v: f64) -> f64 {
     (v * 100.).ceil() / 100.

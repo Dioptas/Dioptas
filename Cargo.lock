@@ -3026,8 +3026,7 @@ dependencies = [
 [[package]]
 name = "phasesmith-core"
 version = "0.9.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1e7e753de4d6ddda254d65bef56a99a4c4a582f5c15477229b14903f9ec562ad"
+source = "git+https://github.com/CPrescher/PhaseSmith?rev=b54728f4d3523f4c642ecfa98e0663668ec7d7a7#b54728f4"
 dependencies = [
  "phasesmith-execution",
 ]
@@ -3035,8 +3034,7 @@ dependencies = [
 [[package]]
 name = "phasesmith-crystallography"
 version = "0.9.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4e982b571874854a34d0ff42a5a31589767e9b01eb57020498d471a94c08f57c"
+source = "git+https://github.com/CPrescher/PhaseSmith?rev=b54728f4d3523f4c642ecfa98e0663668ec7d7a7#b54728f4"
 dependencies = [
  "phasesmith-execution",
 ]
@@ -3044,8 +3042,7 @@ dependencies = [
 [[package]]
 name = "phasesmith-engine"
 version = "0.9.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "673b329f977fc07b54bd64e539384deff274518dced17c8acbf89460fe555851"
+source = "git+https://github.com/CPrescher/PhaseSmith?rev=b54728f4d3523f4c642ecfa98e0663668ec7d7a7#b54728f4"
 dependencies = [
  "phasesmith-core",
  "phasesmith-crystallography",
@@ -3055,8 +3052,7 @@ dependencies = [
 [[package]]
 name = "phasesmith-execution"
 version = "0.9.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c32109f1e9843c18b7d3f06a44032ae1698e1130c45691df47f4338dc2238a91"
+source = "git+https://github.com/CPrescher/PhaseSmith?rev=b54728f4d3523f4c642ecfa98e0663668ec7d7a7#b54728f4"
 dependencies = [
  "rayon",
 ]
@@ -3064,8 +3060,7 @@ dependencies = [
 [[package]]
 name = "phasesmith-io"
 version = "0.9.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2bc9ba8d46098d6b8019389d1ac92e70502bd9b6e5e49885c4e9e782c2379bc3"
+source = "git+https://github.com/CPrescher/PhaseSmith?rev=b54728f4d3523f4c642ecfa98e0663668ec7d7a7#b54728f4"
 dependencies = [
  "moyo",
  "phasesmith-core",
@@ -3076,8 +3071,7 @@ dependencies = [
 [[package]]
 name = "phasesmith-model"
 version = "0.9.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "fe15694a755c012581feb2fb8dd03a014e3ccc9116d07e8cc498ddc9b08257f6"
+source = "git+https://github.com/CPrescher/PhaseSmith?rev=b54728f4d3523f4c642ecfa98e0663668ec7d7a7#b54728f4"
 dependencies = [
  "phasesmith-core",
  "phasesmith-engine",
@@ -3086,8 +3080,7 @@ dependencies = [
 [[package]]
 name = "phasesmith-persistence"
 version = "0.9.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d4d936b0edab5b343889fee614d2741f5c903c68772a4a2d463fa5a006e30c5c"
+source = "git+https://github.com/CPrescher/PhaseSmith?rev=b54728f4d3523f4c642ecfa98e0663668ec7d7a7#b54728f4"
 dependencies = [
  "flate2",
  "phasesmith-core",
@@ -3105,8 +3098,7 @@ dependencies = [
 [[package]]
 name = "phasesmith-single-crystal"
 version = "0.9.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f4f62c3712fb072dcf9a0fe710f652c6295a23115e86e5003fff833780aaa585"
+source = "git+https://github.com/CPrescher/PhaseSmith?rev=b54728f4d3523f4c642ecfa98e0663668ec7d7a7#b54728f4"
 dependencies = [
  "nalgebra",
  "ndarray",
@@ -3122,8 +3114,7 @@ dependencies = [
 [[package]]
 name = "phasesmith-workflows"
 version = "0.9.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "dd6e3a019a69bbd4e0b936f676644261aeddf525470c1951860e164ca5c25dba"
+source = "git+https://github.com/CPrescher/PhaseSmith?rev=b54728f4d3523f4c642ecfa98e0663668ec7d7a7#b54728f4"
 dependencies = [
  "nalgebra",
  "phasesmith-core",
