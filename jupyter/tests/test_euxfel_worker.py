@@ -2861,6 +2861,8 @@ class TestEuxfelWorker(unittest.TestCase):
                 # 5) Brand-new session (restart) hits the rolling disk cache for run 10's
                 # metadata, frame index and average with ZERO extra_data.open_run() calls
                 # and ZERO HDF5 ndarray() reads!
+                for dc in session._all_disk_caches():
+                    dc.flush()
                 session2 = ew.EuxfelSession()
                 session2._disk_cache = ew._RollingDiskCache(
                     cache_dir=disk_cache_dir, max_bytes=32 * 1024 * 1024
@@ -2937,6 +2939,7 @@ class TestEuxfelWorker(unittest.TestCase):
             dc.put_array("frame", ["k1"], np.ones((16, 16), dtype=np.float32), {"summed_pulses": 1})
             dc.put_array("frame", ["k2"], np.ones((16, 16), dtype=np.float32), {"summed_pulses": 1})
             dc.put_array("frame", ["k3"], np.ones((16, 16), dtype=np.float32), {"summed_pulses": 1})
+            dc.flush()
             dc._prune(cache_dir)
             # Metadata JSON must survive while older .npz blobs are evicted first.
             self.assertIsNotNone(dc.get_json("run_meta", ["k1"]))
@@ -3214,6 +3217,8 @@ class TestEuxfelWorker(unittest.TestCase):
                 user1._disk_put_array("frame", ["r1000", "shot1"], shot_arr, {"summed_pulses": 1}, shareable=True)
                 # Non-shot frame browsing writes ONLY to personal_dir (never pollutes shared_dir).
                 user1._disk_put_array("frame", ["r1000", "train5"], browse_arr, {"summed_pulses": 1}, shareable=False)
+                user1._shared_cache.flush()
+                user1._disk_cache.flush()
 
                 shared_files = list(shared_dir.glob("*.npz")) + list(shared_dir.glob("*.json"))
                 personal_files = list(personal_dir.glob("*.npz")) + list(personal_dir.glob("*.json"))
@@ -3269,6 +3274,8 @@ class TestEuxfelWorker(unittest.TestCase):
                     shareable=True,
                     run_dirs=[prop_a / "raw" / "r0100"],
                 )
+                for dc in session._all_disk_caches():
+                    dc.flush()
                 self.assertTrue((prop_a / "usr" / "Shared" / "dioptas-cache").is_dir())
                 self.assertEqual(
                     len(list((prop_a / "usr" / "Shared" / "dioptas-cache").glob("*.json"))),
@@ -3284,6 +3291,8 @@ class TestEuxfelWorker(unittest.TestCase):
                     shareable=True,
                     run_dirs=[prop_b / "raw" / "r0200"],
                 )
+                for dc in session._all_disk_caches():
+                    dc.flush()
                 self.assertTrue((prop_b / "usr" / "Shared" / "dioptas-cache").is_dir())
                 self.assertEqual(
                     len(list((prop_b / "usr" / "Shared" / "dioptas-cache").glob("*.json"))),
@@ -3733,6 +3742,8 @@ class TestEuxfelWorker(unittest.TestCase):
                 self.assertTrue(r1["ok"])
                 self.assertEqual(r1["euxfel"]["trainId"], 8010)
                 self.assertEqual(open_calls[0], 1)
+                for dc in s1._all_disk_caches():
+                    dc.flush()
 
                 r2 = s2.handle(req)
                 self.assertTrue(r2["ok"])
@@ -4544,6 +4555,326 @@ class TestEuxfelWorker(unittest.TestCase):
             self.assertEqual(len(runs_fast), 1)
             self.assertNotIn("hasVarex", runs_fast[0])
             self.assertNotIn("hasJungfrau", runs_fast[0])
+
+    def test_wave4_async_disk_cache_race_free_and_fused_dark_parity(self) -> None:
+        # 1) Async _RollingDiskCache: immediate get waits for pending write; clear flushes first.
+        with tempfile.TemporaryDirectory() as tmp:
+            cache = ew._RollingDiskCache(Path(tmp) / "c", max_bytes=10_000_000)
+            arr = np.arange(64, dtype=np.float32).reshape(8, 8)
+            self.assertTrue(cache.put_array("frame", ["k1"], arr, {"used": 1}))
+            self.assertTrue(cache.put_json("run_meta", ["m1"], {"v": 1, "ok": True}))
+            got_arr, got_meta = cache.get_array("frame", ["k1"])
+            np.testing.assert_array_equal(got_arr, arr)
+            self.assertEqual(got_meta["used"], 1)
+            self.assertEqual(cache.get_json("run_meta", ["m1"])["ok"], True)
+            cache.put_json("run_meta", ["m2"], {"v": 1})
+            cache.clear()
+            self.assertIsNone(cache.get_json("run_meta", ["m2"]))
+            cache.shutdown_writer(wait=True)
+
+        # 2) Fused single-chunk row-strip trimmed mean matches multi-chunk streaming bit-for-bit.
+        rng = np.random.default_rng(999)
+        orig_extra = ew.extra_data
+        orig_chunk = ew._DARK_CHUNK_TRAINS
+        ew.extra_data = types.SimpleNamespace(
+            __version__="test",
+            by_id=type("_ById", (), {"__getitem__": staticmethod(lambda ids: ids)})(),
+        )
+        try:
+            for n in (5, 6, 7):
+                big = rng.integers(100, 8000, size=(n, 1024, 1024), dtype=np.uint16)
+                big[0, 50, 50] = 65000
+                big[n - 1, 80, 90] = 0
+                ew._DARK_CHUNK_TRAINS = 16
+                s_fused = ew.EuxfelSession()
+                s_fused.auto_dark = {"enabled": True, "frames": n}
+                s_fused.selected_source = "BIG::px"
+                s_fused.run_obj = _FakeRun(
+                    instrument={"BIG": {"px": _FakeKeyData(list(range(n)), big, (1024, 1024))}},
+                    control={},
+                )
+                got_fused, used_f, _ = s_fused._get_dark_frame({"source": "BIG", "key": "px"})
+                s_fused.cleanup()
+
+                ew._DARK_CHUNK_TRAINS = 2
+                s_stream = ew.EuxfelSession()
+                s_stream.auto_dark = {"enabled": True, "frames": n}
+                s_stream.selected_source = "BIG::px"
+                s_stream.run_obj = _FakeRun(
+                    instrument={"BIG": {"px": _FakeKeyData(list(range(n)), big, (1024, 1024))}},
+                    control={},
+                )
+                got_stream, used_s, _ = s_stream._get_dark_frame({"source": "BIG", "key": "px"})
+                s_stream.cleanup()
+
+                self.assertEqual(used_f, n)
+                self.assertEqual(used_s, n)
+                np.testing.assert_array_equal(got_fused, got_stream)
+        finally:
+            ew._DARK_CHUNK_TRAINS = orig_chunk
+            ew.extra_data = orig_extra
+
+    def test_wave4_review_async_cache_concurrency_and_dark_regressions(self) -> None:
+        import threading
+        import time
+        import weakref
+
+        # H1: coalescing + byte cap + weakref release.
+        with tempfile.TemporaryDirectory() as tmp:
+            dc = ew._RollingDiskCache(Path(tmp) / "h1", max_bytes=100_000_000)
+            block = threading.Event()
+            started = threading.Event()
+            writes: list[int] = []
+            orig_sync = dc._put_json_sync
+
+            def _slow_json(base, target, raw, expected_gen):
+                writes.append(len(raw))
+                if len(writes) == 1:
+                    started.set()
+                    block.wait(timeout=5.0)
+                return orig_sync(base, target, raw, expected_gen)
+
+            dc._put_json_sync = _slow_json
+            try:
+                self.assertTrue(dc.put_json("m", ["first"], {"v": 1}))
+                self.assertTrue(started.wait(timeout=2.0))
+                # Repeated same-key writes coalesce to 1 queued job while writer is blocked.
+                for i in range(50):
+                    self.assertTrue(dc.put_json("m", ["dup"], {"v": i}))
+                self.assertEqual(len(dc._queued), 1)
+                block.set()
+                self.assertTrue(dc.flush(timeout=5.0))
+                self.assertEqual(len(writes), 2)
+                self.assertEqual(dc.get_json("m", ["dup"])["v"], 49)
+            finally:
+                block.set()
+                dc._put_json_sync = orig_sync
+                dc.shutdown_writer(wait=True)
+
+            # Byte bound rejects excess queued distinct arrays.
+            dc2 = ew._RollingDiskCache(Path(tmp) / "h1b", max_bytes=1024 * 1024 * 1024)
+            blk2 = threading.Event()
+            st2 = threading.Event()
+            orig_arr_sync = dc2._put_array_sync
+
+            def _slow_arr(base, target, arr, meta_bytes, expected_gen):
+                st2.set()
+                blk2.wait(timeout=5.0)
+                return orig_arr_sync(base, target, arr, meta_bytes, expected_gen)
+
+            dc2._put_array_sync = _slow_arr
+            try:
+                big = np.ones((2048, 2048), dtype=np.float32)  # 16 MiB
+                big.setflags(write=False)
+                self.assertTrue(dc2.put_array("f", ["a0"], big, {}))
+                self.assertTrue(st2.wait(timeout=2.0))
+                accepted = 1
+                for i in range(1, 15):
+                    a = np.full((2048, 2048), float(i), dtype=np.float32)
+                    a.setflags(write=False)
+                    if dc2.put_array("f", [f"a{i}"], a, {}):
+                        accepted += 1
+                self.assertLessEqual(dc2.pending_bytes(), ew._DISK_CACHE_MAX_PENDING_BYTES)
+                self.assertLess(accepted, 15)
+                blk2.set()
+                self.assertTrue(dc2.flush(timeout=5.0))
+                self.assertEqual(dc2.pending_bytes(), 0)
+            finally:
+                blk2.set()
+                dc2._put_array_sync = orig_arr_sync
+                dc2.shutdown_writer(wait=True)
+
+        # H2: clear() generation barrier prevents delayed write from resurrecting cleared entry.
+        with tempfile.TemporaryDirectory() as tmp:
+            dc = ew._RollingDiskCache(Path(tmp) / "h2", max_bytes=10_000_000)
+            in_write = threading.Event()
+            release = threading.Event()
+            orig_replace = ew.os.replace
+
+            def _delayed_replace(src, dst):
+                if Path(dst).parent == dc.dir:
+                    in_write.set()
+                    release.wait(timeout=5.0)
+                return orig_replace(src, dst)
+
+            ew.os.replace = _delayed_replace
+            try:
+                self.assertTrue(dc.put_json("m", ["k"], {"v": 99}))
+                self.assertTrue(in_write.wait(timeout=2.0))
+                dc.clear(timeout=0.05)
+                release.set()
+                self.assertTrue(dc.flush(timeout=2.0))
+                self.assertIsNone(dc.get_json("m", ["k"]))
+            finally:
+                release.set()
+                ew.os.replace = orig_replace
+                dc.shutdown_writer(wait=True)
+
+        # M1: failed shared-cache write automatically falls back to personal cache.
+        with tempfile.TemporaryDirectory() as tmp:
+            s = ew.EuxfelSession()
+            s._disk_cache = ew._RollingDiskCache(Path(tmp) / "personal", max_bytes=10_000_000)
+            shared = ew._RollingDiskCache(Path(tmp) / "shared", max_bytes=10_000_000, shared=True)
+            s._shared_cache = shared
+            shared._put_json_sync = lambda *a, **kw: False
+            shared._put_array_sync = lambda *a, **kw: False
+            try:
+                done = []
+                s._disk_put_json("run_meta", ["fb"], {"ok": True}, shareable=True, on_complete=done.append)
+                shared.flush(timeout=2.0)
+                s._disk_cache.flush(timeout=2.0)
+                self.assertEqual(done, [True])
+                self.assertEqual(s._disk_get_json("run_meta", ["fb"], shareable=True)["ok"], True)
+
+                arr = np.full((8, 8), 5.0, dtype=np.float32)
+                s._disk_put_array("frame", ["fba"], arr, {"u": 1}, shareable=True)
+                shared.flush(timeout=2.0)
+                s._disk_cache.flush(timeout=2.0)
+                got_a, got_m = s._disk_get_array("frame", ["fba"], shareable=True)
+                np.testing.assert_array_equal(got_a, arr)
+                self.assertEqual(got_m["u"], 1)
+            finally:
+                s.cleanup()
+
+        # M2 + M3: cleanup deletes tmp_dir FIRST and shuts down _shared_caches_by_dir within bound.
+        with tempfile.TemporaryDirectory() as tmp:
+            s = ew.EuxfelSession()
+            s._disk_cache = ew._RollingDiskCache(Path(tmp) / "p", max_bytes=10_000_000)
+            prop_cache = ew._RollingDiskCache(Path(tmp) / "prop_shared", max_bytes=10_000_000, shared=True)
+            s._shared_caches_by_dir["prop"] = prop_cache
+            s.tmp_dir = Path(tmp) / "priv_tmp"
+            s.tmp_dir.mkdir()
+            (s.tmp_dir / "frame_1.npy").write_bytes(b"x")
+            blk_p = threading.Event()
+            st_p = threading.Event()
+            orig_pc = prop_cache._put_json_sync
+            prop_cache._put_json_sync = lambda *a: (st_p.set(), blk_p.wait(timeout=5.0), False)[2]
+            try:
+                prop_cache.put_json("m", ["slow"], {"v": 1})
+                self.assertTrue(st_p.wait(timeout=2.0))
+                t0 = time.monotonic()
+                s.cleanup(cache_timeout=0.05)
+                dt = time.monotonic() - t0
+                self.assertLess(dt, 0.5)
+                self.assertFalse((Path(tmp) / "priv_tmp").exists())
+                self.assertEqual(len(s._shared_caches_by_dir), 0)
+            finally:
+                blk_p.set()
+                prop_cache._put_json_sync = orig_pc
+
+        # M4: mutating a writable array after put_array() must not alter persisted data.
+        with tempfile.TemporaryDirectory() as tmp:
+            dc = ew._RollingDiskCache(Path(tmp) / "m4", max_bytes=10_000_000)
+            blk = threading.Event()
+            st = threading.Event()
+            orig_as = dc._put_array_sync
+            dc._put_array_sync = lambda *a: (st.set(), blk.wait(timeout=5.0), orig_as(*a))[2]
+            try:
+                dc.put_json("m", ["hold"], {"v": 0})
+                self.assertTrue(dc.flush(timeout=2.0))
+                # Enqueue blocker using a dummy first write on a separate key.
+                dc._put_json_sync = lambda *a: (st.set(), blk.wait(timeout=5.0), True)[2]
+                dc.put_json("m", ["blocker"], {"v": 0})
+                self.assertTrue(st.wait(timeout=2.0))
+                mut = np.ones((8, 8), dtype=np.float32)
+                dc.put_array("frame", ["snap"], mut, {})
+                mut[:] = 42.0
+                blk.set()
+                dc._put_array_sync = orig_as
+                self.assertTrue(dc.flush(timeout=5.0))
+                got_snap, _ = dc.get_array("frame", ["snap"])
+                np.testing.assert_array_equal(got_snap, np.ones((8, 8), dtype=np.float32))
+            finally:
+                blk.set()
+                dc._put_array_sync = orig_as
+                dc.shutdown_writer(wait=True)
+
+        # L1: ordered sync=True write is NOT overwritten by older queued async write.
+        with tempfile.TemporaryDirectory() as tmp:
+            dc = ew._RollingDiskCache(Path(tmp) / "l1", max_bytes=10_000_000)
+            blk = threading.Event()
+            st = threading.Event()
+            orig_js = dc._put_json_sync
+            count = [0]
+
+            def _ordered_js(base, target, raw, expected_gen):
+                count[0] += 1
+                if count[0] == 1:
+                    st.set()
+                    blk.wait(timeout=5.0)
+                return orig_js(base, target, raw, expected_gen)
+
+            dc._put_json_sync = _ordered_js
+            try:
+                dc.put_json("m", ["ord"], {"v": "old"})
+                self.assertTrue(st.wait(timeout=2.0))
+                res_box = []
+                th = threading.Thread(
+                    target=lambda: res_box.append(dc.put_json("m", ["ord"], {"v": "new"}, sync=True))
+                )
+                th.start()
+                time.sleep(0.05)
+                blk.set()
+                th.join(timeout=5.0)
+                self.assertEqual(res_box, [True])
+                self.assertEqual(dc.get_json("m", ["ord"])["v"], "new")
+            finally:
+                blk.set()
+                dc._put_json_sync = orig_js
+                dc.shutdown_writer(wait=True)
+
+        # Pre-existing High: multi-chunk large dark (20 x 1000 x 1000 uint16 >= 4M/chunk)
+        # must NOT raise UnboundLocalError on acc_valid!
+        orig_extra = ew.extra_data
+        ew.extra_data = types.SimpleNamespace(
+            __version__="test",
+            by_id=type("_ById", (), {"__getitem__": staticmethod(lambda ids: ids)})(),
+        )
+        try:
+            big20 = np.full((20, 1000, 1000), 100, dtype=np.uint16)
+            big20[0, 0, 0] = 5000
+            big20[19, 0, 0] = 10
+            sess20 = ew.EuxfelSession()
+            sess20.auto_dark = {"enabled": True, "frames": 20}
+            sess20.selected_source = "BIG20::px"
+            sess20.run_obj = _FakeRun(
+                instrument={"BIG20": {"px": _FakeKeyData(list(range(20)), big20, (1000, 1000))}},
+                control={},
+            )
+            got20, used20, _ = sess20._get_dark_frame({"source": "BIG20", "key": "px"})
+            self.assertEqual(used20, 20)
+            self.assertAlmostEqual(float(got20[0, 0]), 100.0, places=5)
+            self.assertAlmostEqual(float(got20[1, 1]), 100.0, places=5)
+            sess20.cleanup()
+
+            # L3: nonfinite float stack runs np.isfinite at most ONCE per chunk.
+            f_calls = [0]
+            orig_isfinite = np.isfinite
+
+            def _counting_isfinite(x, *a, **kw):
+                f_calls[0] += 1
+                return orig_isfinite(x, *a, **kw)
+
+            nf_arr = np.full((5, 1024, 1024), 50.0, dtype=np.float32)
+            nf_arr[0, 10, 10] = np.nan
+            np.isfinite = _counting_isfinite
+            try:
+                sess_nf = ew.EuxfelSession()
+                sess_nf.auto_dark = {"enabled": True, "frames": 5}
+                sess_nf.selected_source = "NF::px"
+                sess_nf.run_obj = _FakeRun(
+                    instrument={"NF": {"px": _FakeKeyData(list(range(5)), nf_arr, (1024, 1024))}},
+                    control={},
+                )
+                got_nf, used_nf, _ = sess_nf._get_dark_frame({"source": "NF", "key": "px"})
+                self.assertEqual(used_nf, 5)
+                self.assertAlmostEqual(float(got_nf[10, 10]), 50.0, places=5)
+                self.assertEqual(f_calls[0], 1)
+                sess_nf.cleanup()
+            finally:
+                np.isfinite = orig_isfinite
+        finally:
+            ew.extra_data = orig_extra
 
 
 if __name__ == "__main__":

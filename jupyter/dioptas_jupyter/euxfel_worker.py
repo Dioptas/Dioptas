@@ -12,7 +12,7 @@ from __future__ import annotations
 
 import atexit
 from collections import OrderedDict
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
 import hashlib
 import json
 import os
@@ -23,6 +23,7 @@ import signal
 import stat
 import sys
 import tempfile
+import threading
 import time
 import warnings
 import zipfile
@@ -141,6 +142,20 @@ _DISK_CACHE_SIZE_TTL_SEC = 15.0
 _DISK_CACHE_PRUNE_INTERVAL_SEC = 60.0
 _DISK_CACHE_STALE_TMP_SEC = 300.0
 _DISK_CACHE_MAX_JSON_BYTES = 8 * 1024 * 1024
+_DISK_CACHE_MAX_PENDING_JOBS = 16
+_DISK_CACHE_MAX_PENDING_BYTES = 128 * 1024 * 1024
+_FUSED_DARK_ALLOWED_DTYPES = (
+    np.uint8,
+    np.int8,
+    np.uint16,
+    np.int16,
+    np.uint32,
+    np.int32,
+    np.uint64,
+    np.int64,
+    np.float32,
+    np.float64,
+)
 _DISK_CACHE_CORRUPT_ERRORS = (
     json.JSONDecodeError,
     UnicodeDecodeError,
@@ -392,6 +407,16 @@ class _RollingDiskCache:
         self._cached_total_bytes: int = 0
         self._total_bytes_checked_at: float = 0.0
         self._last_prune_at: float = 0.0
+        self._accounting_gen: int = 0
+        self._io_lock = threading.Lock()
+        self._io_cond = threading.Condition(self._io_lock)
+        self._worker: threading.Thread | None = None
+        self._queued: OrderedDict[tuple[str, str], dict[str, Any]] = OrderedDict()
+        self._in_flight: dict[str, Any] | None = None
+        self._queued_bytes: int = 0
+        self._clear_gen: int = 0
+        self._clearing: bool = False
+        self._closed: bool = False
         if self.max_bytes <= 0:
             self.max_bytes = 0
             return
@@ -500,12 +525,158 @@ class _RollingDiskCache:
             return None
 
     @staticmethod
-    def _entry_path(base: Path, kind: str, key_parts: Any, ext: str = ".npz") -> Path:
+    def _entry_digest(key_parts: Any) -> str:
         raw = json.dumps(key_parts, sort_keys=True, separators=(",", ":")).encode(
             "utf-8"
         )
-        digest = hashlib.sha256(raw).hexdigest()[:32]
-        return base / f"{kind}_{digest}{ext}"
+        return hashlib.sha256(raw).hexdigest()[:32]
+
+    def pending_bytes(self) -> int:
+        with self._io_lock:
+            return self._queued_bytes
+
+    def _ensure_worker_locked(self) -> None:
+        if self._worker is None or not self._worker.is_alive():
+            self._worker = threading.Thread(
+                target=self._writer_loop,
+                name="dioptas-disk-cache",
+                daemon=True,
+            )
+            self._worker.start()
+
+    def _writer_loop(self) -> None:
+        while True:
+            with self._io_cond:
+                while not self._queued and not self._closed:
+                    self._io_cond.wait()
+                if not self._queued and self._closed:
+                    return
+                key, item = self._queued.popitem(last=False)
+                item["key"] = key
+                self._in_flight = item
+            ok = False
+            try:
+                if item["gen"] == self._clear_gen:
+                    ok = bool(item["fn"](item["gen"]))
+            except Exception:
+                ok = False
+            # Run completion callbacks BEFORE waking flush/sync waiters so any
+            # personal-cache fallback is already enqueued when callers resume.
+            for cb in item["callbacks"]:
+                try:
+                    cb(ok)
+                except Exception:
+                    pass
+            with self._io_cond:
+                item["result"][0] = ok
+                self._queued_bytes = max(0, self._queued_bytes - item["nbytes"])
+                self._in_flight = None
+                for ev in item["events"]:
+                    ev.set()
+                self._io_cond.notify_all()
+
+    def _enqueue_write(
+        self,
+        pending_key: tuple[str, str],
+        fn: Callable[[int], bool],
+        *,
+        nbytes: int = 0,
+        sync: bool = False,
+        on_complete: Callable[[bool], None] | None = None,
+    ) -> bool:
+        ev = threading.Event() if sync else None
+        result_box = [False]
+        with self._io_cond:
+            if sync:
+                # Wait for any active clear barrier before ordering a sync write.
+                while self._clearing and not self._closed:
+                    self._io_cond.wait(timeout=1.0)
+            if self._closed or self._clearing:
+                return False
+            existing = self._queued.get(pending_key)
+            if existing is not None:
+                # Coalesce repeated writes for the same queued key in place.
+                new_total = self._queued_bytes - existing["nbytes"] + nbytes
+                if not sync and new_total > _DISK_CACHE_MAX_PENDING_BYTES and self._queued_bytes > 0:
+                    return False
+                self._queued_bytes = max(0, new_total)
+                existing["fn"] = fn
+                existing["nbytes"] = nbytes
+                existing["gen"] = self._clear_gen
+                if ev is not None:
+                    existing["events"].append(ev)
+                    result_box = existing["result"]
+                if on_complete is not None:
+                    existing["callbacks"].append(on_complete)
+            else:
+                if not sync:
+                    if len(self._queued) >= _DISK_CACHE_MAX_PENDING_JOBS:
+                        return False
+                    if (
+                        self._queued_bytes + nbytes > _DISK_CACHE_MAX_PENDING_BYTES
+                        and self._queued_bytes > 0
+                    ):
+                        return False
+                callbacks = [on_complete] if on_complete is not None else []
+                events = [ev] if ev is not None else []
+                self._queued[pending_key] = {
+                    "fn": fn,
+                    "nbytes": nbytes,
+                    "gen": self._clear_gen,
+                    "events": events,
+                    "callbacks": callbacks,
+                    "result": result_box,
+                }
+                self._queued_bytes += max(0, nbytes)
+            self._ensure_worker_locked()
+            self._io_cond.notify_all()
+        if ev is not None:
+            if not ev.wait(timeout=30.0):
+                return False
+            return bool(result_box[0])
+        return True
+
+    def flush(
+        self,
+        key: tuple[str, str] | None = None,
+        timeout: float = 10.0,
+    ) -> bool:
+        deadline = time.monotonic() + max(0.0, timeout)
+        with self._io_cond:
+            while True:
+                if key is None:
+                    busy = bool(self._queued) or (self._in_flight is not None)
+                else:
+                    busy = (key in self._queued) or (
+                        self._in_flight is not None and self._in_flight.get("key") == key
+                    )
+                if not busy:
+                    return True
+                rem = deadline - time.monotonic()
+                if rem <= 0.0:
+                    return False
+                self._io_cond.wait(timeout=rem)
+
+    def shutdown_writer(self, *, wait: bool = True, timeout: float = 0.25) -> None:
+        if wait:
+            self.flush(timeout=timeout)
+        with self._io_cond:
+            self._closed = True
+            dropped = list(self._queued.values())
+            self._queued.clear()
+            self._queued_bytes = self._in_flight["nbytes"] if self._in_flight is not None else 0
+            worker = self._worker
+            self._io_cond.notify_all()
+        for item in dropped:
+            for cb in item["callbacks"]:
+                try:
+                    cb(False)
+                except Exception:
+                    pass
+            for ev in item["events"]:
+                ev.set()
+        if worker is not None and wait and timeout > 0.0:
+            worker.join(timeout=timeout)
 
     @staticmethod
     def _touch_if_stale(path: Path, mtime: float) -> None:
@@ -549,23 +720,31 @@ class _RollingDiskCache:
                 continue
         raise OSError("Could not create unique cache temp file")
 
-    def _maybe_prune(self, base: Path, written_bytes: int, keep_path: Path) -> None:
+    def _maybe_prune(
+        self, base: Path, written_bytes: int, keep_path: Path, expected_gen: int
+    ) -> None:
         now_mono = time.monotonic()
-        if self._total_bytes_checked_at > 0.0:
-            self._cached_total_bytes += max(0, int(written_bytes))
-        should_prune = (
-            self._total_bytes_checked_at <= 0.0
-            or self._cached_total_bytes > self.max_bytes
-            or (now_mono - self._last_prune_at) >= _DISK_CACHE_PRUNE_INTERVAL_SEC
-        )
+        with self._io_lock:
+            if self._clear_gen != expected_gen:
+                return
+            if self._total_bytes_checked_at > 0.0:
+                self._cached_total_bytes += max(0, int(written_bytes))
+            should_prune = (
+                self._total_bytes_checked_at <= 0.0
+                or self._cached_total_bytes > self.max_bytes
+                or (now_mono - self._last_prune_at) >= _DISK_CACHE_PRUNE_INTERVAL_SEC
+            )
         if should_prune:
-            self._prune(base, keep_path=keep_path)
+            self._prune(base, keep_path=keep_path, expected_gen=expected_gen)
 
     def get_json(self, kind: str, key_parts: Any) -> dict[str, Any] | None:
         base = self._ensure_dir()
         if base is None:
             return None
-        path = self._entry_path(base, kind, key_parts, ext=".json")
+        digest = self._entry_digest(key_parts)
+        if not self.flush(key=(kind, digest)):
+            return None
+        path = base / f"{kind}_{digest}.json"
         try:
             opened = self._open_readonly_nofollow(path, _DISK_CACHE_MAX_JSON_BYTES)
             if opened is None:
@@ -586,25 +765,31 @@ class _RollingDiskCache:
                 pass
             return None
 
-    def put_json(self, kind: str, key_parts: Any, payload: dict[str, Any]) -> bool:
-        base = self._ensure_dir()
-        if base is None:
-            return False
-        try:
-            raw = json.dumps(payload, separators=(",", ":")).encode("utf-8")
-        except Exception:
-            return False
-        if not raw or len(raw) > _DISK_CACHE_MAX_JSON_BYTES or len(raw) > self.max_bytes:
-            return False
-        target = self._entry_path(base, kind, key_parts, ext=".json")
+    def _put_json_sync(
+        self, base: Path, target: Path, raw: bytes, expected_gen: int
+    ) -> bool:
         tmp: Path | None = None
         try:
+            with self._io_lock:
+                if self._clear_gen != expected_gen:
+                    return False
             tmp, fd = self._create_private_tmp(base, ".json")
             with os.fdopen(fd, "wb") as fh:
                 fh.write(raw)
-            os.replace(tmp, target)
-            tmp = None
-            self._maybe_prune(base, len(raw), target)
+            with self._io_lock:
+                if self._clear_gen != expected_gen:
+                    stale = True
+                else:
+                    os.replace(tmp, target)
+                    tmp = None
+                    self._accounting_gen += 1
+                    stale = False
+            if stale:
+                if tmp is not None:
+                    tmp.unlink(missing_ok=True)
+                    tmp = None
+                return False
+            self._maybe_prune(base, len(raw), target, expected_gen)
             return True
         except Exception:
             if tmp is not None:
@@ -614,13 +799,44 @@ class _RollingDiskCache:
                     pass
             return False
 
+    def put_json(
+        self,
+        kind: str,
+        key_parts: Any,
+        payload: dict[str, Any],
+        *,
+        sync: bool = False,
+        on_complete: Callable[[bool], None] | None = None,
+    ) -> bool:
+        base = self._ensure_dir()
+        if base is None:
+            return False
+        try:
+            raw = json.dumps(payload, separators=(",", ":")).encode("utf-8")
+        except Exception:
+            return False
+        if not raw or len(raw) > _DISK_CACHE_MAX_JSON_BYTES or len(raw) > self.max_bytes:
+            return False
+        digest = self._entry_digest(key_parts)
+        target = base / f"{kind}_{digest}.json"
+        return self._enqueue_write(
+            (kind, digest),
+            lambda gen: self._put_json_sync(base, target, raw, gen),
+            nbytes=len(raw),
+            sync=sync,
+            on_complete=on_complete,
+        )
+
     def get_array(
         self, kind: str, key_parts: Any
     ) -> tuple[np.ndarray, dict[str, Any]] | None:
         base = self._ensure_dir()
         if base is None:
             return None
-        path = self._entry_path(base, kind, key_parts, ext=".npz")
+        digest = self._entry_digest(key_parts)
+        if not self.flush(key=(kind, digest)):
+            return None
+        path = base / f"{kind}_{digest}.npz"
         max_file_bytes = min(self.max_bytes, 256 * 1024 * 1024 + _DISK_CACHE_MAX_JSON_BYTES)
         try:
             opened = self._open_readonly_nofollow(path, max_file_bytes)
@@ -645,29 +861,38 @@ class _RollingDiskCache:
                 pass
             return None
 
-    def put_array(
-        self, kind: str, key_parts: Any, arr: np.ndarray, meta: dict[str, Any]
+    def _put_array_sync(
+        self,
+        base: Path,
+        target: Path,
+        arr: np.ndarray,
+        meta_bytes: bytes,
+        expected_gen: int,
     ) -> bool:
-        base = self._ensure_dir()
-        if base is None:
-            return False
-        max_single = min(self.max_bytes // 4, 256 * 1024 * 1024)
-        if arr.nbytes <= 0 or arr.nbytes > max_single:
-            return False
-        target = self._entry_path(base, kind, key_parts, ext=".npz")
         tmp: Path | None = None
         try:
-            meta_arr = np.frombuffer(
-                json.dumps(meta, separators=(",", ":")).encode("utf-8"),
-                dtype=np.uint8,
-            )
+            with self._io_lock:
+                if self._clear_gen != expected_gen:
+                    return False
+            meta_arr = np.frombuffer(meta_bytes, dtype=np.uint8)
             tmp, fd = self._create_private_tmp(base, ".npz")
             with os.fdopen(fd, "wb") as fh:
-                np.savez(fh, arr=np.ascontiguousarray(arr), meta=meta_arr)
+                np.savez(fh, arr=arr, meta=meta_arr)
                 written = fh.tell()
-            os.replace(tmp, target)
-            tmp = None
-            self._maybe_prune(base, written, target)
+            with self._io_lock:
+                if self._clear_gen != expected_gen:
+                    stale = True
+                else:
+                    os.replace(tmp, target)
+                    tmp = None
+                    self._accounting_gen += 1
+                    stale = False
+            if stale:
+                if tmp is not None:
+                    tmp.unlink(missing_ok=True)
+                    tmp = None
+                return False
+            self._maybe_prune(base, written, target, expected_gen)
             return True
         except Exception:
             if tmp is not None:
@@ -677,7 +902,54 @@ class _RollingDiskCache:
                     pass
             return False
 
-    def _prune(self, base: Path, *, keep_path: Path | None = None) -> None:
+    def put_array(
+        self,
+        kind: str,
+        key_parts: Any,
+        arr: np.ndarray,
+        meta: dict[str, Any],
+        *,
+        sync: bool = False,
+        on_complete: Callable[[bool], None] | None = None,
+    ) -> bool:
+        base = self._ensure_dir()
+        if base is None:
+            return False
+        max_single = min(self.max_bytes // 4, 256 * 1024 * 1024)
+        if arr.nbytes <= 0 or arr.nbytes > max_single:
+            return False
+        try:
+            meta_bytes = json.dumps(meta, separators=(",", ":")).encode("utf-8")
+        except Exception:
+            return False
+        # Zero-copy only when caller passed an already-immutable contiguous array;
+        # otherwise take an owned read-only snapshot so later mutations cannot corrupt persistence.
+        if arr.flags.c_contiguous and not arr.flags.writeable:
+            arr_snap = arr
+        else:
+            arr_snap = np.array(arr, copy=True, order="C")
+            arr_snap.setflags(write=False)
+        digest = self._entry_digest(key_parts)
+        target = base / f"{kind}_{digest}.npz"
+        return self._enqueue_write(
+            (kind, digest),
+            lambda gen: self._put_array_sync(base, target, arr_snap, meta_bytes, gen),
+            nbytes=int(arr_snap.nbytes),
+            sync=sync,
+            on_complete=on_complete,
+        )
+
+    def _prune(
+        self,
+        base: Path,
+        *,
+        keep_path: Path | None = None,
+        expected_gen: int | None = None,
+    ) -> None:
+        with self._io_lock:
+            if expected_gen is not None and self._clear_gen != expected_gen:
+                return
+            scan_gen = self._accounting_gen
         try:
             npz_files: list[tuple[float, int, Path]] = []
             json_files: list[tuple[float, int, Path]] = []
@@ -718,15 +990,20 @@ class _RollingDiskCache:
                     for _, size, fpath in group:
                         if total <= self.max_bytes:
                             break
+                        with self._io_lock:
+                            if expected_gen is not None and self._clear_gen != expected_gen:
+                                return
                         try:
                             fpath.unlink(missing_ok=True)
                             total -= size
                         except OSError:
                             continue
             now_mono = time.monotonic()
-            self._cached_total_bytes = max(0, total)
-            self._total_bytes_checked_at = now_mono
-            self._last_prune_at = now_mono
+            with self._io_lock:
+                if (expected_gen is None or self._clear_gen == expected_gen) and self._accounting_gen == scan_gen:
+                    self._cached_total_bytes = max(0, total)
+                    self._total_bytes_checked_at = now_mono
+                    self._last_prune_at = now_mono
         except OSError:
             pass
 
@@ -735,11 +1012,13 @@ class _RollingDiskCache:
         if base is None:
             return 0
         now_mono = time.monotonic()
-        if (
-            self._total_bytes_checked_at > 0.0
-            and (now_mono - self._total_bytes_checked_at) < _DISK_CACHE_SIZE_TTL_SEC
-        ):
-            return self._cached_total_bytes
+        with self._io_lock:
+            if (
+                self._total_bytes_checked_at > 0.0
+                and (now_mono - self._total_bytes_checked_at) < _DISK_CACHE_SIZE_TTL_SEC
+            ):
+                return self._cached_total_bytes
+            scan_gen = self._accounting_gen
         total = 0
         try:
             with os.scandir(base) as it:
@@ -757,40 +1036,71 @@ class _RollingDiskCache:
                         continue
         except OSError:
             return 0
-        self._cached_total_bytes = total
-        self._total_bytes_checked_at = now_mono
-        return total
+        with self._io_lock:
+            if self._accounting_gen == scan_gen:
+                self._cached_total_bytes = total
+                self._total_bytes_checked_at = now_mono
+                return total
+            return self._cached_total_bytes
 
-    def clear(self) -> None:
-        base = self._ensure_dir()
-        if base is None:
-            return
-        now = time.time()
+    def clear(self, *, timeout: float = 10.0) -> None:
+        deadline = time.monotonic() + max(0.0, timeout)
+        with self._io_cond:
+            self._clearing = True
+            self._clear_gen += 1
+            dropped = list(self._queued.values())
+            self._queued.clear()
+            self._queued_bytes = self._in_flight["nbytes"] if self._in_flight is not None else 0
+            self._accounting_gen += 1
+            self._io_cond.notify_all()
+        for item in dropped:
+            for cb in item["callbacks"]:
+                try:
+                    cb(False)
+                except Exception:
+                    pass
+            for ev in item["events"]:
+                ev.set()
+        with self._io_cond:
+            while self._in_flight is not None:
+                rem = deadline - time.monotonic()
+                if rem <= 0.0:
+                    break
+                self._io_cond.wait(timeout=rem)
         try:
-            with os.scandir(base) as it:
-                for entry in it:
-                    name = entry.name
-                    if name.startswith(".tmp_"):
-                        try:
-                            st = entry.stat(follow_symlinks=False)
-                            if (now - st.st_mtime) > _DISK_CACHE_STALE_TMP_SEC:
-                                Path(entry.path).unlink(missing_ok=True)
-                        except OSError:
-                            pass
-                        continue
-                    if name.startswith("."):
-                        continue
-                    if name.endswith(".npz") or name.endswith(".json"):
-                        try:
-                            Path(entry.path).unlink(missing_ok=True)
-                        except OSError:
-                            pass
-        except OSError:
-            pass
-        now_mono = time.monotonic()
-        self._cached_total_bytes = 0
-        self._total_bytes_checked_at = now_mono
-        self._last_prune_at = now_mono
+            base = self._ensure_dir()
+            if base is not None:
+                now = time.time()
+                try:
+                    with os.scandir(base) as it:
+                        for entry in it:
+                            name = entry.name
+                            if name.startswith(".tmp_"):
+                                try:
+                                    st = entry.stat(follow_symlinks=False)
+                                    if (now - st.st_mtime) > _DISK_CACHE_STALE_TMP_SEC:
+                                        Path(entry.path).unlink(missing_ok=True)
+                                except OSError:
+                                    pass
+                                continue
+                            if name.startswith("."):
+                                continue
+                            if name.endswith(".npz") or name.endswith(".json"):
+                                try:
+                                    Path(entry.path).unlink(missing_ok=True)
+                                except OSError:
+                                    pass
+                except OSError:
+                    pass
+        finally:
+            now_mono = time.monotonic()
+            with self._io_cond:
+                self._cached_total_bytes = 0
+                self._total_bytes_checked_at = now_mono
+                self._last_prune_at = now_mono
+                self._accounting_gen += 1
+                self._clearing = False
+                self._io_cond.notify_all()
 
 
 _ShmDiskCache = _RollingDiskCache
@@ -2984,6 +3294,10 @@ class EuxfelSession:
         self._run_cache[entry.key] = entry
         self._run_cache.move_to_end(entry.key)
         if entry.snapshot is not None and not entry.persisted_meta:
+            def _mark_persisted(ok: bool, _entry: _RunCacheEntry = entry) -> None:
+                if ok:
+                    _entry.persisted_meta = True
+
             self._disk_put_json(
                 "run_meta",
                 [
@@ -3002,11 +3316,24 @@ class EuxfelSession:
                 },
                 shareable=True,
                 run_dirs=entry.run_dirs,
+                on_complete=_mark_persisted,
             )
-            entry.persisted_meta = True
         pinned.add(id(entry.run_obj))
         self._enforce_cache_budgets(pin_run_objs=pinned)
         return entry
+
+    def _all_disk_caches(self) -> list[_RollingDiskCache]:
+        seen: set[int] = set()
+        out: list[_RollingDiskCache] = []
+        for c in (
+            self._disk_cache,
+            self._shared_cache,
+            *self._shared_caches_by_dir.values(),
+        ):
+            if c is not None and id(c) not in seen:
+                seen.add(id(c))
+                out.append(c)
+        return out
 
     def _total_cache_memory_bytes(self) -> int:
         seen: set[int] = set()
@@ -3016,6 +3343,8 @@ class EuxfelSession:
             total += entry.memory_bytes()
         if self._active_run_entry is not None and id(self._active_run_entry) not in seen:
             total += self._active_run_entry.memory_bytes()
+        for dc in self._all_disk_caches():
+            total += dc.pending_bytes()
         return total
 
     def _enforce_cache_budgets(
@@ -3145,7 +3474,12 @@ class EuxfelSession:
         if shareable:
             shared = self._resolve_shared_cache(run_dirs=run_dirs)
             if shared is not None:
-                return shared.get_json(kind, key_parts)
+                s_hit = shared.get_json(kind, key_parts)
+                if s_hit is not None:
+                    return s_hit
+                # A failed shared write enqueues its personal fallback before
+                # waking shared.get_json(), so re-check personal cache once.
+                return self._disk_cache.get_json(kind, key_parts)
         return None
 
     def _disk_put_json(
@@ -3156,12 +3490,27 @@ class EuxfelSession:
         *,
         shareable: bool = False,
         run_dirs: list[Path] | None = None,
+        on_complete: Callable[[bool], None] | None = None,
     ) -> None:
         if shareable:
             shared = self._resolve_shared_cache(run_dirs=run_dirs)
-            if shared is not None and shared.put_json(kind, key_parts, payload):
-                return
-        self._disk_cache.put_json(kind, key_parts, payload)
+            if shared is not None:
+                def _on_shared_done(ok: bool) -> None:
+                    if ok:
+                        if on_complete is not None:
+                            on_complete(True)
+                    else:
+                        fb_ok = self._disk_cache.put_json(
+                            kind, key_parts, payload, on_complete=on_complete
+                        )
+                        if not fb_ok and on_complete is not None:
+                            on_complete(False)
+
+                if shared.put_json(kind, key_parts, payload, on_complete=_on_shared_done):
+                    return
+        fb_ok = self._disk_cache.put_json(kind, key_parts, payload, on_complete=on_complete)
+        if not fb_ok and on_complete is not None:
+            on_complete(False)
 
     def _disk_get_array(
         self,
@@ -3177,7 +3526,10 @@ class EuxfelSession:
         if shareable:
             shared = self._resolve_shared_cache(run_dirs=run_dirs)
             if shared is not None:
-                return shared.get_array(kind, key_parts)
+                s_hit = shared.get_array(kind, key_parts)
+                if s_hit is not None:
+                    return s_hit
+                return self._disk_cache.get_array(kind, key_parts)
         return None
 
     def _disk_put_array(
@@ -3189,12 +3541,27 @@ class EuxfelSession:
         *,
         shareable: bool = False,
         run_dirs: list[Path] | None = None,
+        on_complete: Callable[[bool], None] | None = None,
     ) -> None:
         if shareable:
             shared = self._resolve_shared_cache(run_dirs=run_dirs)
-            if shared is not None and shared.put_array(kind, key_parts, arr, meta):
-                return
-        self._disk_cache.put_array(kind, key_parts, arr, meta)
+            if shared is not None:
+                def _on_shared_done(ok: bool) -> None:
+                    if ok:
+                        if on_complete is not None:
+                            on_complete(True)
+                    else:
+                        fb_ok = self._disk_cache.put_array(
+                            kind, key_parts, arr, meta, on_complete=on_complete
+                        )
+                        if not fb_ok and on_complete is not None:
+                            on_complete(False)
+
+                if shared.put_array(kind, key_parts, arr, meta, on_complete=_on_shared_done):
+                    return
+        fb_ok = self._disk_cache.put_array(kind, key_parts, arr, meta, on_complete=on_complete)
+        if not fb_ok and on_complete is not None:
+            on_complete(False)
 
     def _disk_cache_scope(self) -> list[Any] | None:
         entry = self._active_run_entry
@@ -3685,7 +4052,9 @@ class EuxfelSession:
             return {"ok": True, "activeConfig": self.active_config}
         return {"ok": False, "error": f"Unknown sync_config action: {action}"}
 
-    def cleanup(self) -> None:
+    def cleanup(self, *, cache_timeout: float = 0.25) -> None:
+        # 1) Release run handles and delete private /dev/shm temp files FIRST so
+        #    slow GPFS cache writes can never cause the host kill deadline to leak them.
         closed_ids: set[int] = set()
         for entry in list(self._run_cache.values()):
             if id(entry.run_obj) not in closed_ids:
@@ -3706,6 +4075,12 @@ class EuxfelSession:
         self.tmp_dir = None
         self.last_temp_file = None
         self._temp_files.clear()
+        # 2) Shut down all disk cache writers (including proposal-specific shared caches)
+        #    with a bounded wait compatible with host graceful shutdown.
+        caches = self._all_disk_caches()
+        self._shared_caches_by_dir.clear()
+        for dc in caches:
+            dc.shutdown_writer(wait=True, timeout=cache_timeout)
 
     def _write_frame_npy(self, arr: np.ndarray) -> str:
         arr = np.ascontiguousarray(arr)
@@ -4555,6 +4930,8 @@ class EuxfelSession:
                         if seeded_frame.base is not None
                         else seeded_frame
                     )
+                    if owned_full.flags.c_contiguous:
+                        owned_full.setflags(write=False)
                     self._frame_cache[fkey] = (owned_full, summed_pulses)
                     disk_scope = self._disk_cache_scope()
                     if disk_scope is not None:
@@ -4778,22 +5155,31 @@ class EuxfelSession:
                     elif acc_valid is not None:
                         acc_valid += int(c_valid)
 
-            def _accumulate_trimmed_chunk(chunk_arr: np.ndarray) -> None:
-                nonlocal used
+            def _accumulate_trimmed_chunk(
+                chunk_arr: np.ndarray,
+                *,
+                finite_mask: np.ndarray | None = None,
+            ) -> None:
+                nonlocal used, acc_valid
                 chunk_n = int(chunk_arr.shape[0])
                 is_float = bool(np.issubdtype(chunk_arr.dtype, np.floating))
-                has_nonfinite = is_float and not bool(np.isfinite(chunk_arr).all())
-                if has_nonfinite:
-                    finite = np.isfinite(chunk_arr)
-                    c_valid = np.count_nonzero(finite, axis=0).astype(np.uint32, copy=False)
+                if finite_mask is not None:
+                    has_nonfinite = True
+                else:
+                    has_nonfinite = is_float and not bool(np.isfinite(chunk_arr).all())
+                    finite_mask = np.isfinite(chunk_arr) if has_nonfinite else None
+                if has_nonfinite and finite_mask is not None:
+                    c_valid = np.count_nonzero(finite_mask, axis=0).astype(
+                        np.uint32, copy=False
+                    )
                     c_sum = np.sum(
-                        np.where(finite, chunk_arr, 0.0), axis=0, dtype=np.float64
+                        np.where(finite_mask, chunk_arr, 0.0), axis=0, dtype=np.float64
                     )
                     c_min = np.min(
-                        np.where(finite, chunk_arr, np.inf), axis=0
+                        np.where(finite_mask, chunk_arr, np.inf), axis=0
                     ).astype(np.float64, copy=False)
                     c_max = np.max(
-                        np.where(finite, chunk_arr, -np.inf), axis=0
+                        np.where(finite_mask, chunk_arr, -np.inf), axis=0
                     ).astype(np.float64, copy=False)
                     _merge_chunk_stats(c_sum, c_min, c_max, c_valid)
                 elif chunk_arr.size >= 4_000_000:
@@ -4842,6 +5228,50 @@ class EuxfelSession:
                     _merge_chunk_stats(c_sum, c_min, c_max, chunk_n)
                 used += chunk_n
 
+            def _compute_fused_single_chunk(
+                chunk_arr: np.ndarray,
+            ) -> tuple[np.ndarray | None, np.ndarray | None]:
+                """Fused single-pass row-strip trimmed mean directly to float32.
+                Matches the streaming float64 path for typical real detector ranges
+                (floating-point summation order can differ at extreme dynamic range)
+                without allocating three 66 MiB float64 intermediates.
+                Returns `(dark2d_or_none, finite_mask_if_nonfinite)`."""
+                if (
+                    chunk_arr.ndim != 3
+                    or chunk_arr.size < 4_000_000
+                    or chunk_arr.dtype.type not in _FUSED_DARK_ALLOWED_DTYPES
+                ):
+                    return None, None
+                is_float = bool(np.issubdtype(chunk_arr.dtype, np.floating))
+                if is_float:
+                    finite_mask = np.isfinite(chunk_arr)
+                    if not bool(finite_mask.all()):
+                        return None, finite_mask
+                    del finite_mask
+                n_frames = int(chunk_arr.shape[0])
+                h, w = int(chunk_arr.shape[1]), int(chunk_arr.shape[2])
+                if n_frames <= 0 or h <= 0 or w <= 0:
+                    return None, None
+                n_workers = min(8, os.cpu_count() or 4, h)
+                step = (h + n_workers - 1) // n_workers
+                out_f32 = np.empty((h, w), dtype=np.float32)
+
+                def _fused_strip(r0: int) -> None:
+                    r1 = min(h, r0 + step)
+                    sub_s = chunk_arr[:, r0:r1, :]
+                    sc = sub_s.sum(axis=0, dtype=np.float64)
+                    if n_frames >= 3:
+                        sc -= sub_s.max(axis=0).astype(np.float64, copy=False)
+                        sc -= sub_s.min(axis=0).astype(np.float64, copy=False)
+                        sc /= float(n_frames - 2)
+                    else:
+                        sc /= float(n_frames)
+                    out_f32[r0:r1, :] = sc
+
+                list(_get_dark_executor().map(_fused_strip, range(0, h, step)))
+                return out_f32, None
+
+            fused_dark: np.ndarray | None = None
             preloaded = self._probed_dark_planes.pop(
                 (self.selected_source, tuple(selected_tids)), None
             )
@@ -4851,9 +5281,14 @@ class EuxfelSession:
                 and int(preloaded.shape[0]) == len(selected_tids)
             ):
                 expected_shape = (int(preloaded.shape[1]), int(preloaded.shape[2]))
-                _accumulate_trimmed_chunk(preloaded)
+                fused_dark, pre_mask = _compute_fused_single_chunk(preloaded)
+                if fused_dark is not None:
+                    used = int(preloaded.shape[0])
+                else:
+                    _accumulate_trimmed_chunk(preloaded, finite_mask=pre_mask)
                 del preloaded
             else:
+                single_shot = len(selected_tids) <= _DARK_CHUNK_TRAINS
                 for start_i in range(0, len(selected_tids), _DARK_CHUNK_TRAINS):
                     chunk_tids = selected_tids[start_i : start_i + _DARK_CHUNK_TRAINS]
                     sub = kd.select_trains(extra_data.by_id[chunk_tids])
@@ -4875,33 +5310,44 @@ class EuxfelSession:
                         expected_shape = plane_shape
                     elif expected_shape != plane_shape:
                         return None
-                    _accumulate_trimmed_chunk(chunk_planes)
+                    c_mask: np.ndarray | None = None
+                    if single_shot and used == 0:
+                        fused_dark, c_mask = _compute_fused_single_chunk(chunk_planes)
+                        if fused_dark is not None:
+                            used = int(chunk_planes.shape[0])
+                            continue
+                    _accumulate_trimmed_chunk(chunk_planes, finite_mask=c_mask)
 
-            if used <= 0 or acc_sum is None or acc_min is None or acc_max is None:
-                return None
-
-            if acc_valid is None:
-                if used >= 3:
-                    dark2d = ((acc_sum - acc_max - acc_min) / float(used - 2)).astype(
-                        np.float32
-                    )
-                else:
-                    dark2d = (acc_sum / float(used)).astype(np.float32)
+            if fused_dark is not None:
+                dark2d = fused_dark
             else:
-                with np.errstate(divide="ignore", invalid="ignore"):
-                    out = np.full(acc_sum.shape, np.nan, dtype=np.float64)
-                    m3 = acc_valid >= 3
-                    if np.any(m3):
-                        out[m3] = (acc_sum[m3] - acc_max[m3] - acc_min[m3]) / (
-                            acc_valid[m3] - 2
+                if used <= 0 or acc_sum is None or acc_min is None or acc_max is None:
+                    return None
+
+                if acc_valid is None:
+                    if used >= 3:
+                        dark2d = ((acc_sum - acc_max - acc_min) / float(used - 2)).astype(
+                            np.float32
                         )
-                    m12 = (acc_valid == 1) | (acc_valid == 2)
-                    if np.any(m12):
-                        out[m12] = acc_sum[m12] / acc_valid[m12]
-                dark2d = out.astype(np.float32)
+                    else:
+                        dark2d = (acc_sum / float(used)).astype(np.float32)
+                else:
+                    with np.errstate(divide="ignore", invalid="ignore"):
+                        out = np.full(acc_sum.shape, np.nan, dtype=np.float64)
+                        m3 = acc_valid >= 3
+                        if np.any(m3):
+                            out[m3] = (acc_sum[m3] - acc_max[m3] - acc_min[m3]) / (
+                                acc_valid[m3] - 2
+                            )
+                        m12 = (acc_valid == 1) | (acc_valid == 2)
+                        if np.any(m12):
+                            out[m12] = acc_sum[m12] / acc_valid[m12]
+                    dark2d = out.astype(np.float32)
         finally:
             self._clear_probed_dark_for_source(self.selected_source)
 
+        if dark2d.flags.c_contiguous:
+            dark2d.setflags(write=False)
         result = (dark2d, used, basis)
         if len(self._dark_cache) >= _DARK_CACHE_MAX:
             oldest = next(iter(self._dark_cache))
@@ -5215,6 +5661,8 @@ class EuxfelSession:
         else:
             dark_scale = 1.0
 
+        if avg2d.flags.c_contiguous:
+            avg2d.setflags(write=False)
         result = (
             avg2d,
             used_planes,
@@ -5324,6 +5772,8 @@ class EuxfelSession:
                     # into multi-pulse train blocks) so toggling Auto Dark or stepping
                     # back doesn't re-read 16+ MB from GPFS/dCache.
                     owned_frame = frame2d.copy() if frame2d.base is not None else frame2d
+                    if owned_frame.flags.c_contiguous:
+                        owned_frame.setflags(write=False)
                     if len(self._frame_cache) >= _FRAME_CACHE_MAX:
                         oldest = next(iter(self._frame_cache))
                         del self._frame_cache[oldest]
@@ -7736,6 +8186,10 @@ class EuxfelSession:
             self._last_cache_hit = saved_last_hit
             self._unpin_run_obj(old_run)
             if standalone:
+                # Ensure all background disk-cache writes are published before reporting
+                # prefetched=True to the host / foreground worker process (M5).
+                for dc in self._all_disk_caches():
+                    dc.flush()
                 # Close any cached handles in the dedicated prefetch worker so it
                 # doesn't hold extra GPFS file descriptors or RAM between runs.
                 for entry in list(self._run_cache.values()):

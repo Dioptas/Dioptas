@@ -95,7 +95,8 @@ mod orientation_conversion_tests {
     fn from_npy_bytes_matches_image_open_for_f32_and_u16() {
         let dir = tempfile::tempdir().unwrap();
         let write_npy = |path: &Path, descr: &str, h: usize, w: usize, payload: &[u8]| {
-            let dict = format!("{{'descr': '{descr}', 'fortran_order': False, 'shape': ({h}, {w}), }}");
+            let dict =
+                format!("{{'descr': '{descr}', 'fortran_order': False, 'shape': ({h}, {w}), }}");
             let pad = (16 - ((10 + dict.len() + 1) % 16)) % 16;
             let header_len = dict.len() + pad + 1;
             let mut out = Vec::with_capacity(10 + header_len + payload.len());
@@ -117,8 +118,18 @@ mod orientation_conversion_tests {
             .unwrap()
             .unwrap();
         assert_eq!(got_f32.source_shape, ref_f32.source_shape);
-        assert_eq!(got_f32.values.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
-                   ref_f32.values.iter().map(|v| v.to_bits()).collect::<Vec<_>>());
+        assert_eq!(
+            got_f32
+                .values
+                .iter()
+                .map(|v| v.to_bits())
+                .collect::<Vec<_>>(),
+            ref_f32
+                .values
+                .iter()
+                .map(|v| v.to_bits())
+                .collect::<Vec<_>>()
+        );
 
         let u16_vals: Vec<u16> = vec![0, 1, 200, 65535, 12, 34];
         let u16_bytes: Vec<u8> = u16_vals.iter().flat_map(|v| v.to_le_bytes()).collect();
@@ -129,8 +140,18 @@ mod orientation_conversion_tests {
             .unwrap()
             .unwrap();
         assert_eq!(got_u16.source_shape, ref_u16.source_shape);
-        assert_eq!(got_u16.values.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
-                   ref_u16.values.iter().map(|v| v.to_bits()).collect::<Vec<_>>());
+        assert_eq!(
+            got_u16
+                .values
+                .iter()
+                .map(|v| v.to_bits())
+                .collect::<Vec<_>>(),
+            ref_u16
+                .values
+                .iter()
+                .map(|v| v.to_bits())
+                .collect::<Vec<_>>()
+        );
 
         // Unsupported bytes fall back cleanly (return None).
         assert!(Image::from_npy_bytes(b"NOT_NPY", p_u16).is_none());
@@ -265,96 +286,79 @@ impl Image {
             return None;
         }
         let raw = &bytes[data_start..];
-        let (pixels, source_dtype) = match descr {
+        let (pixels, values, source_dtype) = match descr {
             "<f4" => {
-                if raw.len() != count.checked_mul(4)? {
-                    return None;
-                }
-                let mut v = vec![0f32; count];
-                if count >= 1_000_000 {
-                    crate::worker_pool::install(|| {
-                        v.par_iter_mut()
-                            .zip(raw.par_chunks_exact(4))
-                            .for_each(|(d, b)| *d = f32::from_le_bytes([b[0], b[1], b[2], b[3]]));
-                    });
-                } else {
-                    for (d, b) in v.iter_mut().zip(raw.chunks_exact(4)) {
-                        *d = f32::from_le_bytes([b[0], b[1], b[2], b[3]]);
-                    }
-                }
-                (PixelBuffer::F32(v), "F32".to_owned())
+                let (p, v) = decode_and_orient::<f32, 4>(
+                    raw,
+                    shape,
+                    0.0f32,
+                    |b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]),
+                    |x| x as f64,
+                )?;
+                (PixelBuffer::F32(p), v, "F32".to_owned())
             }
             "<f8" => {
-                if raw.len() != count.checked_mul(8)? {
-                    return None;
-                }
-                let mut v = vec![0f64; count];
-                for (d, b) in v.iter_mut().zip(raw.chunks_exact(8)) {
-                    *d = f64::from_le_bytes(b.try_into().unwrap());
-                }
-                (PixelBuffer::F64(v), "F64".to_owned())
+                let (p, v) = decode_and_orient::<f64, 8>(
+                    raw,
+                    shape,
+                    0.0f64,
+                    |b| f64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]),
+                    |x| x,
+                )?;
+                (PixelBuffer::F64(p), v, "F64".to_owned())
             }
             "<u2" => {
-                if raw.len() != count.checked_mul(2)? {
-                    return None;
-                }
-                let mut v = vec![0u16; count];
-                for (d, b) in v.iter_mut().zip(raw.chunks_exact(2)) {
-                    *d = u16::from_le_bytes([b[0], b[1]]);
-                }
-                (PixelBuffer::U16(v), "U16".to_owned())
+                let (p, v) = decode_and_orient::<u16, 2>(
+                    raw,
+                    shape,
+                    0u16,
+                    |b| u16::from_le_bytes([b[0], b[1]]),
+                    |x| x as f64,
+                )?;
+                (PixelBuffer::U16(p), v, "U16".to_owned())
             }
             "<i2" => {
-                if raw.len() != count.checked_mul(2)? {
-                    return None;
-                }
-                let mut v = vec![0i16; count];
-                for (d, b) in v.iter_mut().zip(raw.chunks_exact(2)) {
-                    *d = i16::from_le_bytes([b[0], b[1]]);
-                }
-                (PixelBuffer::I16(v), "I16".to_owned())
+                let (p, v) = decode_and_orient::<i16, 2>(
+                    raw,
+                    shape,
+                    0i16,
+                    |b| i16::from_le_bytes([b[0], b[1]]),
+                    |x| x as f64,
+                )?;
+                (PixelBuffer::I16(p), v, "I16".to_owned())
             }
             "<u4" => {
-                if raw.len() != count.checked_mul(4)? {
-                    return None;
-                }
-                let mut v = vec![0u32; count];
-                for (d, b) in v.iter_mut().zip(raw.chunks_exact(4)) {
-                    *d = u32::from_le_bytes([b[0], b[1], b[2], b[3]]);
-                }
-                (PixelBuffer::U32(v), "U32".to_owned())
+                let (p, v) = decode_and_orient::<u32, 4>(
+                    raw,
+                    shape,
+                    0u32,
+                    |b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]),
+                    |x| x as f64,
+                )?;
+                (PixelBuffer::U32(p), v, "U32".to_owned())
             }
             "<i4" => {
-                if raw.len() != count.checked_mul(4)? {
-                    return None;
-                }
-                let mut v = vec![0i32; count];
-                for (d, b) in v.iter_mut().zip(raw.chunks_exact(4)) {
-                    *d = i32::from_le_bytes([b[0], b[1], b[2], b[3]]);
-                }
-                (PixelBuffer::I32(v), "I32".to_owned())
+                let (p, v) = decode_and_orient::<i32, 4>(
+                    raw,
+                    shape,
+                    0i32,
+                    |b| i32::from_le_bytes([b[0], b[1], b[2], b[3]]),
+                    |x| x as f64,
+                )?;
+                (PixelBuffer::I32(p), v, "I32".to_owned())
             }
             "|u1" => {
-                if raw.len() != count {
-                    return None;
-                }
-                (PixelBuffer::U8(raw.to_vec()), "U8".to_owned())
+                let (p, v) = decode_and_orient::<u8, 1>(raw, shape, 0u8, |b| b[0], |x| x as f64)?;
+                (PixelBuffer::U8(p), v, "U8".to_owned())
             }
             "|i1" => {
-                if raw.len() != count {
-                    return None;
-                }
-                (
-                    PixelBuffer::I8(raw.iter().map(|&b| b as i8).collect()),
-                    "I8".to_owned(),
-                )
+                let (p, v) =
+                    decode_and_orient::<i8, 1>(raw, shape, 0i8, |b| b[0] as i8, |x| x as f64)?;
+                (PixelBuffer::I8(p), v, "I8".to_owned())
             }
             _ => return None,
         };
-        let values = match oriented_values(&pixels, shape) {
-            Ok(v) => Arc::new(v),
-            Err(e) => return Some(Err(e)),
-        };
+        let values = Arc::new(values);
         Some(Ok(Self {
             reader: None,
             buffer: Arc::new(FrameBuffer::default()),
@@ -1708,6 +1712,59 @@ fn metadata_shape(metadata: Option<dioptrin_io::wrapped::Metadata<'_>>) -> [usiz
     }
 }
 
+/// Decode little-endian / 1-byte raw `.npy` rows directly into both the forward
+/// `Vec<T>` pixel buffer and the vertically flipped `Vec<f64>` working plane in
+/// a single L1-hot row pass (parallelized across row bands for >= 1M pixels).
+fn decode_and_orient<T: Copy + Send + Sync, const N: usize>(
+    raw: &[u8],
+    [h, w]: [usize; 2],
+    zero: T,
+    parse: impl Fn(&[u8]) -> T + Sync,
+    to_f64: impl Fn(T) -> f64 + Sync,
+) -> Option<(Vec<T>, Vec<f64>)> {
+    let count = h.checked_mul(w)?;
+    if raw.len() != count.checked_mul(N)? {
+        return None;
+    }
+    let mut pixels = vec![zero; count];
+    let mut values = vec![0.0_f64; count];
+    let row_bytes = w * N;
+    let write_band = |src_band: &[u8], pix_band: &mut [T], val_band: &mut [f64]| {
+        for ((src_row, pix_row), val_row) in src_band
+            .chunks_exact(row_bytes)
+            .zip(pix_band.chunks_exact_mut(w))
+            .zip(val_band.chunks_exact_mut(w).rev())
+        {
+            for ((b, p), v) in src_row
+                .chunks_exact(N)
+                .zip(pix_row.iter_mut())
+                .zip(val_row.iter_mut())
+            {
+                let elem = parse(b);
+                *p = elem;
+                *v = to_f64(elem);
+            }
+        }
+    };
+    if count >= 1_000_000 {
+        let workers = crate::worker_pool::threads();
+        let rows_per_band = h.div_ceil(workers);
+        let band_elems = rows_per_band * w;
+        let band_bytes = rows_per_band * row_bytes;
+        crate::worker_pool::install(|| {
+            raw.par_chunks(band_bytes)
+                .zip(pixels.par_chunks_mut(band_elems))
+                .zip(values.par_rchunks_mut(band_elems))
+                .for_each(|((src_band, pix_band), val_band)| {
+                    write_band(src_band, pix_band, val_band);
+                });
+        });
+    } else {
+        write_band(raw, &mut pixels, &mut values);
+    }
+    Some((pixels, values))
+}
+
 fn parse_canonical_npy_header(header: &str) -> Option<(&str, [usize; 2])> {
     fn parse_quoted(s: &str) -> Option<(&str, &str)> {
         let s = s.trim_start();
@@ -1948,5 +2005,98 @@ mod tests {
         huge_hdr.extend_from_slice(&(70_000u32).to_le_bytes());
         huge_hdr.resize(70_012, b' ');
         assert!(Image::from_npy_bytes(&huge_hdr, PathBuf::from("huge.npy")).is_none());
+    }
+
+    #[test]
+    fn wave4_parallel_from_npy_bytes_matches_image_open_odd_shape() {
+        let dir = tempfile::tempdir().unwrap();
+        let [h, w] = [1025usize, 1027usize]; // 1,052,675 pixels >= 1M parallel threshold
+        let count = h * w;
+        let payload_f32: Vec<u8> = (0..count)
+            .flat_map(|i| (((i % 4096) as f32) * 0.25 - 10.0).to_le_bytes())
+            .collect();
+        let header_f32 =
+            format!("{{'descr': '<f4', 'fortran_order': False, 'shape': ({h}, {w}), }}");
+        let bytes_f32 = build_npy_bytes((1, 0), &header_f32, &payload_f32);
+        let p_f32 = dir.path().join("big_f32.npy");
+        std::fs::write(&p_f32, &bytes_f32).unwrap();
+        let ref_img = Image::open(&p_f32, &json!({})).unwrap();
+        let got_img = Image::from_npy_bytes(&bytes_f32, p_f32).unwrap().unwrap();
+        assert_eq!(got_img.shape, [h, w]);
+        assert_eq!(got_img.values.len(), ref_img.values.len());
+        for idx in 0..count {
+            assert_eq!(
+                got_img.values[idx].to_bits(),
+                ref_img.values[idx].to_bits(),
+                "value mismatch at {idx}"
+            );
+        }
+        match (got_img.original_pixels(), ref_img.original_pixels()) {
+            (PixelBuffer::F32(g), PixelBuffer::F32(r)) => assert_eq!(g, r),
+            _ => panic!("expected F32 pixel buffer"),
+        }
+
+        // Also check <u2 odd shape across the entire plane.
+        let payload_u16: Vec<u8> = (0..count)
+            .flat_map(|i| ((i % 65535) as u16).to_le_bytes())
+            .collect();
+        let header_u16 =
+            format!("{{'descr': '<u2', 'fortran_order': False, 'shape': ({h}, {w}), }}");
+        let bytes_u16 = build_npy_bytes((1, 0), &header_u16, &payload_u16);
+        let p_u16 = dir.path().join("big_u16.npy");
+        std::fs::write(&p_u16, &bytes_u16).unwrap();
+        let ref_u16 = Image::open(&p_u16, &json!({})).unwrap();
+        let got_u16 = Image::from_npy_bytes(&bytes_u16, p_u16).unwrap().unwrap();
+        assert_eq!(
+            got_u16
+                .values
+                .iter()
+                .map(|v| v.to_bits())
+                .collect::<Vec<_>>(),
+            ref_u16
+                .values
+                .iter()
+                .map(|v| v.to_bits())
+                .collect::<Vec<_>>()
+        );
+        match (got_u16.original_pixels(), ref_u16.original_pixels()) {
+            (PixelBuffer::U16(g), PixelBuffer::U16(r)) => assert_eq!(g, r),
+            _ => panic!("expected U16 pixel buffer"),
+        }
+
+        // Verify all 8 canonical dtypes on a single-row [1, 16] image plus signed -0.0.
+        let s_shape = [1usize, 16usize];
+        let s_hdr =
+            |d: &str| format!("{{'descr': '{d}', 'fortran_order': False, 'shape': (1, 16)}}");
+        let f32_signed_zero: Vec<u8> = (0..16)
+            .flat_map(|i| (if i == 0 { -0.0f32 } else { i as f32 }).to_le_bytes())
+            .collect();
+        let f64_bytes: Vec<u8> = (0..16)
+            .flat_map(|i| (if i == 0 { -0.0f64 } else { i as f64 * 0.5 }).to_le_bytes())
+            .collect();
+        for (descr, payload) in [
+            ("<f4", f32_signed_zero),
+            ("<f8", f64_bytes),
+            ("<u2", (0u16..16).flat_map(u16::to_le_bytes).collect()),
+            ("<i2", (-8i16..8).flat_map(i16::to_le_bytes).collect()),
+            ("<u4", (0u32..16).flat_map(u32::to_le_bytes).collect()),
+            ("<i4", (-8i32..8).flat_map(i32::to_le_bytes).collect()),
+            ("|u1", (0u8..16).collect()),
+            ("|i1", (-8i8..8).map(|v| v as u8).collect()),
+        ] {
+            let b = build_npy_bytes((1, 0), &s_hdr(descr), &payload);
+            let p = dir
+                .path()
+                .join(format!("single_{}.npy", descr.replace(['<', '|'], "")));
+            std::fs::write(&p, &b).unwrap();
+            let r = Image::open(&p, &json!({})).unwrap();
+            let g = Image::from_npy_bytes(&b, p).unwrap().unwrap();
+            assert_eq!(g.shape, s_shape);
+            assert_eq!(
+                g.values.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                r.values.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                "dtype mismatch for {descr}"
+            );
+        }
     }
 }
