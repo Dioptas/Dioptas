@@ -118,7 +118,7 @@ _ALLOWED_DATA_TYPES = ("all", "proc", "raw")
 _MAX_PP_WINDOW = 50
 _MAX_PP_OFFSET = 1000
 _MAX_DARK_FRAMES = 100
-_DARK_CHUNK_TRAINS = 8
+_DARK_CHUNK_TRAINS = 16
 _DARK_MEDIAN_MAX_BYTES = 256 * 1024 * 1024
 _DARK_CACHE_MAX = 4
 _AVG_CHUNK_TRAINS = 8
@@ -858,6 +858,110 @@ def _close_unretained_files(objs: list[Any], retained_obj: Any) -> None:
                 pass
 
 
+def _fast_union_runs(primary: Any, secondary: Any) -> Any:
+    """Union two EXtra-data DataCollections while caching `FileAccess.metadata()`
+    so `same_run()` does not re-read HDF5 METADATA datasets hundreds of times."""
+    patched: list[Any] = []
+    seen_ids: set[int] = set()
+    try:
+        for dc in (primary, secondary):
+            for fa in getattr(dc, "files", ()):
+                fid = id(fa)
+                if fid in seen_ids:
+                    continue
+                seen_ids.add(fid)
+                if "metadata" in getattr(fa, "__dict__", {}):
+                    continue
+                meta_fn = getattr(type(fa), "metadata", None)
+                if not callable(meta_fn):
+                    continue
+                try:
+                    cached_meta = fa.metadata()
+                except Exception:
+                    continue
+                fa.metadata = lambda _m=cached_meta: _m
+                patched.append(fa)
+        return primary.union(secondary)
+    finally:
+        for fa in patched:
+            try:
+                delattr(fa, "metadata")
+            except Exception:
+                pass
+
+
+def _call_extra_data_open_run(prop_int: int, run_int: int, data_type: str) -> Any:
+    """Call `extra_data.open_run(..., aliases=None)` when supported (skips YAML alias I/O)."""
+    try:
+        return extra_data.open_run(
+            proposal=prop_int, run=run_int, data=data_type, aliases=None
+        )
+    except TypeError:
+        return extra_data.open_run(proposal=prop_int, run=run_int, data=data_type)
+
+
+def _dir_has_h5_fast(run_dir: Path) -> bool:
+    """Return True if `run_dir` is a live directory containing at least one `.h5` file."""
+    return _count_h5_files_fast(run_dir) > 0
+
+
+def _open_run_dirs_fast(
+    prop_dir: Path, run_int: int, data_type: str
+) -> Any | None:
+    """Open `raw`/`proc`/`all` directly via `RunDirectory` and `_fast_union_runs`,
+    skipping `find_proposal()`, alias YAML loading, and repeated HDF5 METADATA reads."""
+    if getattr(extra_data, "__version__", "") == "test":
+        return None
+    run_directory_cls = getattr(extra_data, "RunDirectory", None)
+    if not callable(run_directory_cls):
+        return None
+    rname = f"r{run_int:04d}"
+    raw_dir = prop_dir / "raw" / rname
+    proc_dir = prop_dir / "proc" / rname
+    if data_type == "raw":
+        if not _dir_has_h5_fast(raw_dir):
+            return None
+        return run_directory_cls(str(raw_dir))
+    if data_type == "proc":
+        if not _dir_has_h5_fast(proc_dir):
+            return None
+        return run_directory_cls(str(proc_dir))
+    if data_type != "all":
+        return None
+    raw_ok = _dir_has_h5_fast(raw_dir)
+    proc_ok = _dir_has_h5_fast(proc_dir)
+    if proc_ok and not raw_ok:
+        return run_directory_cls(str(proc_dir))
+    if raw_ok and not proc_ok:
+        return run_directory_cls(str(raw_dir))
+    if not (raw_ok and proc_ok):
+        return None
+    raw_dc: Any = None
+    raw_extra: Any = None
+    proc_dc: Any = None
+    merged: Any = None
+    try:
+        raw_dc = run_directory_cls(str(raw_dir))
+        proc_dc = run_directory_cls(str(proc_dir))
+        overlap = raw_dc.all_sources & proc_dc.all_sources
+        if overlap:
+            raw_extra = raw_dc.deselect([(src, "*") for src in overlap])
+        else:
+            raw_extra = raw_dc
+        if getattr(raw_extra, "files", ()):
+            merged = _fast_union_runs(proc_dc, raw_extra)
+            merged.is_single_run = True
+        else:
+            merged = proc_dc
+        _close_unretained_files([raw_dc, raw_extra, proc_dc], merged)
+        return merged
+    except Exception:
+        temp_objs = [o for o in (raw_dc, raw_extra, proc_dc, merged) if o is not None]
+        if temp_objs:
+            _close_unretained_files(temp_objs, None)
+        return None
+
+
 def _attach_sibling_raw_pp_controls(
     run_obj: Any,
     prop_int: int | None = None,
@@ -907,7 +1011,7 @@ def _attach_sibling_raw_pp_controls(
             else:
                 if root:
                     return run_obj
-                raw_run = extra_data.open_run(proposal=prop_int, run=run_int, data="raw")
+                raw_run = _call_extra_data_open_run(prop_int, run_int, "raw")
         else:
             return run_obj
 
@@ -918,7 +1022,7 @@ def _attach_sibling_raw_pp_controls(
         pp_srcs = [s for s in raw_ctrl_srcs if _is_pulse_picker_candidate(s)]
         chosen_srcs = pp_srcs if pp_srcs else raw_ctrl_srcs[:25]
         raw_ctrl = raw_run.select([(s, "*") for s in chosen_srcs])
-        merged = run_obj.union(raw_ctrl)
+        merged = _fast_union_runs(run_obj, raw_ctrl)
         _close_unretained_files([raw_run, raw_ctrl], merged)
         return merged
     except Exception:
@@ -939,8 +1043,23 @@ def _open_extra_data_run(
     """Open an EXtra-data run, handling processed-only or raw-only runs when data='all'."""
     if root and not _validate_run_subdirs_within_root(prop_dir, run_int, data_type, root):
         raise PermissionError("Path is outside the allowed root directory.")
+    if prop_dir is not None:
+        try:
+            fast_dc = _open_run_dirs_fast(prop_dir, run_int, data_type)
+        except Exception:
+            fast_dc = None
+        if fast_dc is not None:
+            if data_type == "proc" and attach_proc_controls:
+                fast_dc = _attach_sibling_raw_pp_controls(
+                    fast_dc,
+                    prop_int=prop_int,
+                    run_int=run_int,
+                    prop_dir=prop_dir,
+                    root=root,
+                )
+            return fast_dc
     if data_type != "all":
-        run_obj = extra_data.open_run(proposal=prop_int, run=run_int, data=data_type)
+        run_obj = _call_extra_data_open_run(prop_int, run_int, data_type)
         if data_type == "proc" and attach_proc_controls:
             run_obj = _attach_sibling_raw_pp_controls(
                 run_obj, prop_int=prop_int, run_int=run_int, prop_dir=prop_dir, root=root
@@ -951,17 +1070,17 @@ def _open_extra_data_run(
         raw_exists = (prop_dir / "raw" / rname).is_dir()
         proc_exists = (prop_dir / "proc" / rname).is_dir()
         if proc_exists and not raw_exists:
-            return extra_data.open_run(proposal=prop_int, run=run_int, data="proc")
+            return _call_extra_data_open_run(prop_int, run_int, "proc")
         if raw_exists and not proc_exists:
-            return extra_data.open_run(proposal=prop_int, run=run_int, data="raw")
+            return _call_extra_data_open_run(prop_int, run_int, "raw")
     try:
-        return extra_data.open_run(proposal=prop_int, run=run_int, data="all")
+        return _call_extra_data_open_run(prop_int, run_int, "all")
     except FileNotFoundError as first_err:
         for fallback in ("proc", "raw"):
             if root and not _validate_run_subdirs_within_root(prop_dir, run_int, fallback, root):
                 continue
             try:
-                return extra_data.open_run(proposal=prop_int, run=run_int, data=fallback)
+                return _call_extra_data_open_run(prop_int, run_int, fallback)
             except FileNotFoundError:
                 continue
         raise first_err
@@ -2166,7 +2285,7 @@ class EuxfelSession:
         self._prop_dir_cache: dict[int, Path | None] = {}
         self._last_cache_hit: bool = False
         self._transient_pins: dict[int, int] = {}
-        self._sibling_runs_cache: tuple[tuple[str, str], tuple[float, ...], float, list[dict[str, Any]]] | None = None
+        self._sibling_runs_cache: tuple[tuple[str, str], tuple[float, ...], float, list[dict[str, Any]], bool] | None = None
         self.shot_checks_by_tid: dict[int, dict[str, Any]] = {}
         self.pp_no_shots: bool = False
         self.pulse_mode: str = "step"  # "step" | "mean" | "sum"
@@ -3993,7 +4112,7 @@ class EuxfelSession:
                 }
                 for tid, _ in raw_centers
             ]
-        # Seed `_frame_cache` with an owned copy of the first shot frame if we read it at full res.
+        # Seed `_frame_cache` (and Tier-2 disk cache) with an owned copy of the first shot frame if we read it at full res.
         if result:
             first_tid = int(result[0]["tid"])
             cached_full = full_by_tid.get(first_tid)
@@ -4005,6 +4124,15 @@ class EuxfelSession:
                     del self._frame_cache[oldest]
                 owned_full = cached_full.copy() if cached_full.base is not None else cached_full
                 self._frame_cache[fkey] = (owned_full, 1)
+                disk_scope = self._disk_cache_scope()
+                if disk_scope is not None:
+                    self._disk_put_array(
+                        "frame",
+                        [disk_scope, self.selected_source, first_tid, pulse_key, self.pulse_mode],
+                        owned_full,
+                        {"summed_pulses": 1},
+                        shareable=True,
+                    )
         self._shot_check_cache[cache_key] = result
         return result
 
@@ -4203,20 +4331,49 @@ class EuxfelSession:
             multi_chunk = len(planes) > 1
             stack = np.concatenate(planes, axis=0) if multi_chunk else planes[0]
             planes.clear()
-            owned_stack = multi_chunk or (stack.base is None and bool(stack.flags.writeable))
+            n_frames = int(stack.shape[0])
             is_float = bool(np.issubdtype(stack.dtype, np.floating))
             has_nan = is_float and bool(np.isnan(stack).any())
-            if stack.shape[0] >= 3:
+            if n_frames >= 3:
                 if has_nan:
-                    with warnings.catch_warnings():
-                        warnings.simplefilter("ignore", RuntimeWarning)
-                        dark2d = np.nanmedian(
-                            stack, axis=0, overwrite_input=owned_stack
-                        ).astype(np.float32)
+                    # Fast NaN-safe outlier-rejecting trimmed mean using fmax/fmin
+                    # (zero RuntimeWarnings on all-NaN dead pixels).
+                    valid = np.count_nonzero(~np.isnan(stack), axis=0)
+                    s = np.nansum(stack, axis=0, dtype=np.float64)
+                    hi = np.fmax.reduce(stack, axis=0)
+                    lo = np.fmin.reduce(stack, axis=0)
+                    with np.errstate(divide="ignore", invalid="ignore"):
+                        out = np.full(s.shape, np.nan, dtype=np.float64)
+                        m4 = valid >= 4
+                        if np.any(m4):
+                            out[m4] = (s[m4] - hi[m4] - lo[m4]) / (valid[m4] - 2)
+                        m3 = valid == 3
+                        if np.any(m3):
+                            out[m3] = (s[m3] - hi[m3]) * 0.5
+                        m12 = (valid == 1) | (valid == 2)
+                        if np.any(m12):
+                            out[m12] = s[m12] / valid[m12]
+                    dark2d = out.astype(np.float32)
                 else:
-                    dark2d = np.median(
-                        stack, axis=0, overwrite_input=owned_stack
-                    ).astype(np.float32)
+                    sum_dtype = (
+                        np.float32
+                        if (
+                            stack.dtype in (np.uint8, np.int8, np.uint16, np.int16)
+                            and n_frames <= 128
+                        )
+                        else np.float64
+                    )
+                    s = stack.sum(axis=0, dtype=sum_dtype)
+                    hi = stack.max(axis=0)
+                    if n_frames >= 4:
+                        lo = stack.min(axis=0)
+                        dark2d = ((s - hi - lo) / sum_dtype(n_frames - 2)).astype(
+                            np.float32, copy=False
+                        )
+                    else:
+                        dark2d = ((s - hi) * sum_dtype(0.5)).astype(
+                            np.float32, copy=False
+                        )
             else:
                 if has_nan:
                     with warnings.catch_warnings():
@@ -5077,12 +5234,33 @@ class EuxfelSession:
         return reply
 
     def _store_sibling_runs_cache(
-        self, prop_dir: Path, data_type: str, runs: list[dict[str, Any]]
+        self,
+        prop_dir: Path,
+        data_type: str,
+        runs: list[dict[str, Any]],
+        *,
+        scan_detectors: bool = True,
     ) -> None:
         key = (str(prop_dir), data_type)
         subs = ("raw", "proc") if data_type == "all" else (data_type,)
         parent_mtimes = tuple(_dir_mtime(prop_dir / sub) for sub in subs)
-        self._sibling_runs_cache = (key, parent_mtimes, time.monotonic(), runs)
+        if (
+            not scan_detectors
+            and self._sibling_runs_cache is not None
+            and self._sibling_runs_cache[0] == key
+            and self._sibling_runs_cache[1] == parent_mtimes
+            and self._sibling_runs_cache[4]
+        ):
+            # Keep the richer detector-scanned RAM cache entry if it still matches.
+            pass
+        else:
+            self._sibling_runs_cache = (
+                key,
+                parent_mtimes,
+                time.monotonic(),
+                runs,
+                bool(scan_detectors),
+            )
         if any(m > 0.0 for m in parent_mtimes):
             try:
                 real_prop = os.path.realpath(prop_dir)
@@ -5095,14 +5273,20 @@ class EuxfelSession:
                     last_mtimes = [
                         _dir_mtime(prop_dir / sub / last_name) for sub in subs
                     ]
+            cache_kind = "sibling_runs" if scan_detectors else "sibling_runs_fast"
             self._disk_cache.put_json(
-                "sibling_runs",
+                cache_kind,
                 [real_prop, data_type, list(parent_mtimes)],
                 {"v": 1, "runs": runs, "last_mtimes": last_mtimes},
             )
 
     def _get_cached_proposal_runs(
-        self, prop_dir: Path, data_type: str, force_refresh: bool = False
+        self,
+        prop_dir: Path,
+        data_type: str,
+        force_refresh: bool = False,
+        *,
+        scan_detectors: bool = True,
     ) -> list[dict[str, Any]]:
         key = (str(prop_dir), data_type)
         subs = ("raw", "proc") if data_type == "all" else (data_type,)
@@ -5114,6 +5298,7 @@ class EuxfelSession:
             and self._sibling_runs_cache[0] == key
             and self._sibling_runs_cache[1] == parent_mtimes
             and (now - self._sibling_runs_cache[2]) < _SIBLING_RUNS_TTL_SEC
+            and (self._sibling_runs_cache[4] or not scan_detectors)
         ):
             return self._sibling_runs_cache[3]
         try:
@@ -5122,29 +5307,48 @@ class EuxfelSession:
             real_prop = str(prop_dir)
         disk_key = [real_prop, data_type, list(parent_mtimes)]
         if not force_refresh and any(m > 0.0 for m in parent_mtimes):
-            cached = self._disk_cache.get_json("sibling_runs", disk_key)
-            if (
-                isinstance(cached, dict)
-                and cached.get("v") == 1
-                and isinstance(cached.get("runs"), list)
-            ):
-                runs_c = cached["runs"]
-                # Verify the newest run's own mtime so newly arriving HDF5 files inside
-                # the latest run directory immediately refresh its detector tags.
-                last_mtimes_ok = True
-                if runs_c:
-                    last_name = str(runs_c[-1].get("name") or "")
-                    cur_last = (
-                        [_dir_mtime(prop_dir / sub / last_name) for sub in subs]
-                        if last_name
-                        else []
-                    )
-                    last_mtimes_ok = cur_last == cached.get("last_mtimes")
-                if last_mtimes_ok:
-                    self._sibling_runs_cache = (key, parent_mtimes, now, runs_c)
-                    return runs_c
-        runs = _list_proposal_runs(prop_dir, data_type)
-        self._store_sibling_runs_cache(prop_dir, data_type, runs)
+            candidates = (
+                (("sibling_runs", True),)
+                if scan_detectors
+                else (("sibling_runs", True), ("sibling_runs_fast", False))
+            )
+            for cache_kind, has_det in candidates:
+                cached = self._disk_cache.get_json(cache_kind, disk_key)
+                if (
+                    isinstance(cached, dict)
+                    and cached.get("v") == 1
+                    and isinstance(cached.get("runs"), list)
+                ):
+                    runs_c = cached["runs"]
+                    # Verify the newest run's own mtime so newly arriving HDF5 files inside
+                    # the latest run directory immediately refresh its detector tags.
+                    last_mtimes_ok = True
+                    if runs_c:
+                        last_name = str(runs_c[-1].get("name") or "")
+                        cur_last = (
+                            [_dir_mtime(prop_dir / sub / last_name) for sub in subs]
+                            if last_name
+                            else []
+                        )
+                        last_mtimes_ok = cur_last == cached.get("last_mtimes")
+                    if last_mtimes_ok:
+                        self._sibling_runs_cache = (
+                            key,
+                            parent_mtimes,
+                            now,
+                            runs_c,
+                            has_det,
+                        )
+                        return runs_c
+        if scan_detectors:
+            runs = _list_proposal_runs(prop_dir, data_type)
+        else:
+            runs = _list_proposal_runs(
+                prop_dir, data_type, scan_budget_s=0.0, min_guaranteed=0
+            )
+        self._store_sibling_runs_cache(
+            prop_dir, data_type, runs, scan_detectors=scan_detectors
+        )
         return runs
 
     def open_run(self, req: dict[str, Any]) -> dict[str, Any]:
@@ -5360,10 +5564,12 @@ class EuxfelSession:
                 if not cand.is_dir() and eff_dir_dtype == "all":
                     cand = prop_dir / "raw" / f"r{run_int:04d}"
                 new_run_dir: Path | None = cand
-                new_sibling_runs = self._get_cached_proposal_runs(prop_dir, eff_dir_dtype)
+                new_sibling_runs = self._get_cached_proposal_runs(
+                    prop_dir, eff_dir_dtype, scan_detectors=False
+                )
                 if not any(r.get("run") == run_int for r in new_sibling_runs):
                     new_sibling_runs = self._get_cached_proposal_runs(
-                        prop_dir, eff_dir_dtype, force_refresh=True
+                        prop_dir, eff_dir_dtype, force_refresh=True, scan_detectors=False
                     )
             else:
                 new_run_dir = None
@@ -5567,7 +5773,7 @@ class EuxfelSession:
                         cand = new_proposal_dir / "raw" / f"r{new_run_number:04d}"
                     new_run_dir = cand
                     new_sibling_runs = self._get_cached_proposal_runs(
-                        new_proposal_dir, "all"
+                        new_proposal_dir, "all", scan_detectors=False
                     )
             else:
                 try:
@@ -5603,7 +5809,7 @@ class EuxfelSession:
                                     cand = new_proposal_dir / "raw" / f"r{new_run_number:04d}"
                                 new_run_dir = cand
                                 new_sibling_runs = self._get_cached_proposal_runs(
-                                    new_proposal_dir, "all"
+                                    new_proposal_dir, "all", scan_detectors=False
                                 )
                         else:
                             _close_run_obj(alt_all_run)

@@ -560,7 +560,7 @@ impl Distribution {
         if mode == "minmax" || self.min == self.max {
             return Some((self.min, self.max));
         }
-        let quantile = |p: f64| {
+        let bracket = |p: f64| {
             let rank = (self.count - 1) as f64 * p / 100.;
             let index = rank.floor() as u64;
             let next = (index + 1).min(self.count - 1);
@@ -593,17 +593,50 @@ impl Distribution {
             } else {
                 (self.low + (last + 2) as f64 / 256. * (self.high - self.low)).sinh()
             };
-            let mut candidates: Vec<_> = values
-                .iter()
-                .copied()
-                .filter(|v| v.is_finite() && gap != Some(*v) && *v >= low && *v <= high)
-                .filter(|v| {
-                    let bucket = (((v.asinh() - self.low) / (self.high - self.low) * 256.)
-                        as usize)
-                        .min(255);
-                    bucket >= first && bucket <= last
-                })
-                .collect();
+            (rank, index, first, last, below, low, high)
+        };
+        let lo_b = bracket(clipping);
+        let hi_b = bracket(100. - clipping);
+        let span = self.high - self.low;
+        let collect_pair = |chunk: &[f64]| -> (Vec<f64>, Vec<f64>) {
+            let mut c_lo = Vec::new();
+            let mut c_hi = Vec::new();
+            for &v in chunk {
+                if !v.is_finite() || gap == Some(v) {
+                    continue;
+                }
+                let in_lo = v >= lo_b.5 && v <= lo_b.6;
+                let in_hi = v >= hi_b.5 && v <= hi_b.6;
+                if !(in_lo || in_hi) {
+                    continue;
+                }
+                let bucket = (((v.asinh() - self.low) / span * 256.) as usize).min(255);
+                if in_lo && bucket >= lo_b.2 && bucket <= lo_b.3 {
+                    c_lo.push(v);
+                }
+                if in_hi && bucket >= hi_b.2 && bucket <= hi_b.3 {
+                    c_hi.push(v);
+                }
+            }
+            (c_lo, c_hi)
+        };
+        let (mut cand_lo, mut cand_hi) = if values.len() >= 1_000_000 {
+            let workers = crate::worker_pool::threads();
+            let chunk_size = values.len().div_ceil(workers);
+            crate::worker_pool::install(|| {
+                let parts: Vec<_> = values.par_chunks(chunk_size).map(collect_pair).collect();
+                let mut all_lo = Vec::with_capacity(parts.iter().map(|p| p.0.len()).sum());
+                let mut all_hi = Vec::with_capacity(parts.iter().map(|p| p.1.len()).sum());
+                for (p_lo, p_hi) in parts {
+                    all_lo.extend(p_lo);
+                    all_hi.extend(p_hi);
+                }
+                (all_lo, all_hi)
+            })
+        } else {
+            collect_pair(values)
+        };
+        let finish = |candidates: &mut [f64], rank: f64, index: u64, below: u64| {
             let local = (index - below) as usize;
             let (_, value, right) = candidates.select_nth_unstable_by(local, f64::total_cmp);
             let next = right
@@ -614,25 +647,46 @@ impl Distribution {
             let fraction = rank - index as f64;
             *value * (1. - fraction) + next * fraction
         };
-        Some((quantile(clipping), quantile(100. - clipping)))
+        Some((
+            finish(&mut cand_lo, lo_b.0, lo_b.1, lo_b.4),
+            finish(&mut cand_hi, hi_b.0, hi_b.1, hi_b.4),
+        ))
     }
 }
 fn distribution(values: &[f64]) -> Distribution {
     distribution_filtered(values, None)
 }
 fn distribution_filtered(values: &[f64], gap: Option<f64>) -> Distribution {
-    let mut low = f64::INFINITY;
-    let mut high = f64::NEG_INFINITY;
-    let mut count = 0u64;
-    for value in values
-        .iter()
-        .copied()
-        .filter(|v| v.is_finite() && gap != Some(*v))
-    {
-        low = low.min(value);
-        high = high.max(value);
-        count += 1;
-    }
+    let scan_bounds = |chunk: &[f64]| -> (f64, f64, u64) {
+        let mut low = f64::INFINITY;
+        let mut high = f64::NEG_INFINITY;
+        let mut count = 0u64;
+        for value in chunk
+            .iter()
+            .copied()
+            .filter(|v| v.is_finite() && gap != Some(*v))
+        {
+            low = low.min(value);
+            high = high.max(value);
+            count += 1;
+        }
+        (low, high, count)
+    };
+    let (low, high, count) = if values.len() >= 1_000_000 {
+        let workers = crate::worker_pool::threads();
+        let chunk_size = values.len().div_ceil(workers);
+        crate::worker_pool::install(|| {
+            values
+                .par_chunks(chunk_size)
+                .map(scan_bounds)
+                .reduce(
+                    || (f64::INFINITY, f64::NEG_INFINITY, 0u64),
+                    |(l1, h1, c1), (l2, h2, c2)| (l1.min(l2), h1.max(h2), c1 + c2),
+                )
+        })
+    } else {
+        scan_bounds(values)
+    };
     let (min, max) = (low, high);
     let (low, high) = histogram_range(low, high, count);
     let buckets = |values: &[f64]| {

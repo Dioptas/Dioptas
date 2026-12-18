@@ -12,7 +12,7 @@ pub(super) struct ExternalFrameCacheEntry {
     processing_factor_bits: u64,
     processing_planes: [Option<Arc<Vec<f64>>>; 4],
     image: Image,
-    image_raster: Raster,
+    image_raster: Option<Raster>,
     processed_values: Option<Arc<Vec<f64>>>,
     processed_raster: Option<Raster>,
     effective_mask: Arc<Vec<u8>>,
@@ -27,7 +27,10 @@ pub(super) struct ExternalFrameCacheEntry {
 impl ExternalFrameCacheEntry {
     fn approx_bytes(&self) -> usize {
         self.image.values.len() * std::mem::size_of::<f64>()
-            + self.image_raster.buffer.bytes.len()
+            + self
+                .image_raster
+                .as_ref()
+                .map_or(0, |r| r.buffer.bytes.len())
             + self
                 .processed_values
                 .as_ref()
@@ -118,7 +121,7 @@ impl Session {
                 Some(&e.image),
                 e.processed_values.as_ref(),
                 [
-                    Some(&e.image_raster),
+                    e.image_raster.as_ref(),
                     e.processed_raster.as_ref(),
                     e.mask_raster.as_ref(),
                     e.cake.as_ref(),
@@ -134,7 +137,7 @@ impl Session {
     }
 
     pub(super) fn store_external_frame_cache(&mut self, fh: [u8; 32]) {
-        if let (Some(img), Some(img_raster)) = (self.image.clone(), self.image_raster.clone()) {
+        if let Some(img) = self.image.clone() {
             let new_entry = ExternalFrameCacheEntry {
                 config_id: self.project.active_id,
                 file_hash: fh,
@@ -145,7 +148,7 @@ impl Session {
                 processing_factor_bits: self.processing.factor.to_bits(),
                 processing_planes: self.processing.cache_planes(),
                 image: img,
-                image_raster: img_raster,
+                image_raster: self.image_raster.clone(),
                 processed_values: self.processed_values.clone(),
                 processed_raster: self.processed_raster.clone(),
                 effective_mask: self.effective_mask.clone(),
@@ -295,7 +298,7 @@ impl Session {
         if let Some(idx) = target_config
             && idx != original_selected
         {
-            self.select_configuration(idx)?;
+            self.select_configuration_for_replace(idx)?;
         }
         let load_res = (|| -> Result<(), String> {
             self.control.check()?;
@@ -365,9 +368,28 @@ impl Session {
                     self.calibration.picks.clear();
                     self.calibration.rms = None;
                     self.calibration_history = History::default();
-                    self.image_raster = Some(entry.image_raster.clone());
+                    self.image_raster = if silent {
+                        entry.image_raster.clone()
+                    } else {
+                        Some(
+                            entry
+                                .image_raster
+                                .clone()
+                                .unwrap_or_else(|| Raster::image(&image.values, image.shape)),
+                        )
+                    };
                     self.processed_values = entry.processed_values.clone();
-                    self.processed_raster = entry.processed_raster.clone();
+                    self.processed_raster = if silent {
+                        entry.processed_raster.clone()
+                    } else if entry.processed_raster.is_some() {
+                        entry.processed_raster.clone()
+                    } else if self.processing.active()
+                        && let Some(pv) = entry.processed_values.as_ref()
+                    {
+                        Some(Raster::image(pv, image.shape))
+                    } else {
+                        None
+                    };
                     self.effective_mask = entry.effective_mask.clone();
                     self.mask_raster = entry.mask_raster.clone();
                     self.cake = entry.cake.clone();
@@ -421,8 +443,9 @@ impl Session {
                 self.reset_image_coordinates(candidate.source_shape);
             }
             self.assign_image_detector(&candidate)?;
-            candidate.orient(&self.settings.transformations, &self.control)?;
-            self.settings.geometry.sync_shape(candidate.shape)?;
+            let oriented_shape =
+                crate::transform::shape(candidate.source_shape, &self.settings.transformations);
+            self.settings.geometry.sync_shape(oriented_shape)?;
             candidate.path = PathBuf::from(display_path);
             candidate.frame = frame.min(frames - 1);
             candidate.frames = frames;
@@ -433,8 +456,8 @@ impl Session {
             if let Some(info) = args["file_info"].as_str() {
                 candidate.file_info = Arc::new(info.to_owned());
             }
-            self.publish_image(candidate)?;
-            self.calculate(defer)?;
+            self.publish_image_inner(candidate, silent)?;
+            self.calculate_products_inner(defer, true, silent)?;
             if let Some(fh) = file_hash {
                 if !defer {
                     self.store_external_frame_cache(fh);

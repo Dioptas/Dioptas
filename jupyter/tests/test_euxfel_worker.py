@@ -3664,6 +3664,188 @@ class TestEuxfelWorker(unittest.TestCase):
                 ew._find_proposal_dir = orig_find
                 ew.extra_data = orig_extra
 
+    def test_verify_shot_centers_persists_disk_cache_for_lazy_reopen(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            prop_dir = tmp_path / "p011658"
+            raw_dir = prop_dir / "raw" / "r0700"
+            raw_dir.mkdir(parents=True)
+            (raw_dir / "RAW-R0700-VAREX01-S00000.h5").write_bytes(b"h5data")
+            cache_dir = tmp_path / "cache"
+
+            n_trains = 16
+            tids = list(range(8000, 8000 + n_trains))
+            rng = np.random.default_rng(42)
+            frames = rng.normal(100.0, 2.0, size=(n_trains, 32, 32)).astype(np.uint16)
+            frames[10] = (frames[10].astype(np.float32) + 80.0).astype(np.uint16)
+            ppu_vals = [5.0] * 10 + [35.0] + [65.0] * (n_trains - 11)
+
+            fake_run = _FakeRun(
+                instrument={
+                    "HED_EXP_VAREX/CAM/1:daqOutput": {
+                        "data.image.pixels": _FakeKeyData(tids, frames, (32, 32)),
+                    }
+                },
+                control={
+                    "HED_XTD6_PPU/MDL/PPU_TRIGGER": {
+                        "rotor.targetPosition.value": _FakeKeyData(tids, ppu_vals, ()),
+                    }
+                },
+            )
+            open_calls = [0]
+
+            def _open_run(proposal=None, run=None, data="all"):
+                open_calls[0] += 1
+                return fake_run
+
+            orig_find = ew._find_proposal_dir
+            orig_extra = ew.extra_data
+            orig_env_enabled = os.environ.get("DIOPTAS_EUXFEL_DISK_CACHE")
+            orig_env_cache = os.environ.get("DIOPTAS_EUXFEL_DISK_CACHE_DIR")
+            orig_env_shared = os.environ.get("DIOPTAS_EUXFEL_SHARED_CACHE")
+            os.environ["DIOPTAS_EUXFEL_DISK_CACHE"] = "1"
+            os.environ["DIOPTAS_EUXFEL_DISK_CACHE_DIR"] = str(cache_dir)
+            os.environ["DIOPTAS_EUXFEL_SHARED_CACHE"] = "0"
+            ew._find_proposal_dir = lambda p: prop_dir if int(p) == 11658 else None
+            ew.extra_data = types.SimpleNamespace(
+                __version__="test",
+                open_run=_open_run,
+                by_id=type("_ById", (), {"__getitem__": staticmethod(lambda ids: ids)})(),
+            )
+            s1 = ew.EuxfelSession()
+            s2 = ew.EuxfelSession()
+            try:
+                req = {
+                    "op": "open_run",
+                    "proposal": 11658,
+                    "run": 700,
+                    "data": "raw",
+                    "source": "HED_EXP_VAREX/CAM/1:daqOutput::data.image.pixels",
+                    "pulsePicker": {
+                        "enabled": True,
+                        "channel": "HED_XTD6_PPU/MDL/PPU_TRIGGER::rotor.targetPosition.value",
+                        "offset": 0,
+                        "window": 0,
+                        "check": True,
+                    },
+                }
+                r1 = s1.handle(req)
+                self.assertTrue(r1["ok"])
+                self.assertEqual(r1["euxfel"]["trainId"], 8010)
+                self.assertEqual(open_calls[0], 1)
+
+                r2 = s2.handle(req)
+                self.assertTrue(r2["ok"])
+                self.assertEqual(r2["euxfel"]["trainId"], 8010)
+                # Second fresh session must serve from Tier-2 disk cache without materializing extra_data.open_run.
+                self.assertEqual(open_calls[0], 1)
+                self.assertIsInstance(s2.run_obj, ew._LazyRunCollection)
+                self.assertFalse(s2.run_obj.is_materialized())
+                np.testing.assert_array_equal(np.load(r1["dataPath"]), np.load(r2["dataPath"]))
+            finally:
+                s1.cleanup()
+                s2.cleanup()
+                ew._find_proposal_dir = orig_find
+                ew.extra_data = orig_extra
+                if orig_env_enabled is None:
+                    os.environ.pop("DIOPTAS_EUXFEL_DISK_CACHE", None)
+                else:
+                    os.environ["DIOPTAS_EUXFEL_DISK_CACHE"] = orig_env_enabled
+                if orig_env_cache is None:
+                    os.environ.pop("DIOPTAS_EUXFEL_DISK_CACHE_DIR", None)
+                else:
+                    os.environ["DIOPTAS_EUXFEL_DISK_CACHE_DIR"] = orig_env_cache
+                if orig_env_shared is None:
+                    os.environ.pop("DIOPTAS_EUXFEL_SHARED_CACHE", None)
+                else:
+                    os.environ["DIOPTAS_EUXFEL_SHARED_CACHE"] = orig_env_shared
+
+    def test_trimmed_mean_dark_rejects_spikes_uint16_and_float_nan(self) -> None:
+        import warnings as _warnings
+
+        tids = list(range(9000, 9006))
+        u16_stack = np.full((6, 16, 16), 100, dtype=np.uint16)
+        u16_stack[2, 4, 5] = 50000  # positive spike
+        u16_stack[3, 8, 9] = 1  # negative spike
+
+        f32_stack = np.full((6, 16, 16), 10.0, dtype=np.float32)
+        f32_stack[:, 0, 0] = np.nan  # permanently dead all-NaN pixel
+        f32_stack[1, 1, 1] = np.nan  # single-frame NaN leaving 5 valid
+        f32_stack[2, 1, 1] = 2000.0  # spike on pixel with 1 NaN
+        f32_stack[0:3, 2, 2] = np.nan  # 3 valid frames
+        f32_stack[4, 2, 2] = 999.0  # spike on pixel with 3 valid frames
+        f32_stack[0:4, 3, 3] = np.nan  # 2 valid frames
+        f32_stack[0:5, 4, 4] = np.nan  # 1 valid frame
+
+        orig_extra = ew.extra_data
+        ew.extra_data = types.SimpleNamespace(
+            __version__="test",
+            by_id=type("_ById", (), {"__getitem__": staticmethod(lambda ids: ids)})(),
+        )
+        session = ew.EuxfelSession()
+        try:
+            session.auto_dark = {"enabled": True, "frames": 6}
+            session.run_obj = _FakeRun(
+                instrument={
+                    "U16": {"data": _FakeKeyData(tids, u16_stack, (16, 16))},
+                    "F32": {"data": _FakeKeyData(tids, f32_stack, (16, 16))},
+                },
+                control={},
+            )
+            session.selected_source = "U16::data"
+            d_u16, used_u16, _ = session._get_dark_frame({"source": "U16", "key": "data"})
+            self.assertEqual(used_u16, 6)
+            self.assertAlmostEqual(float(d_u16[4, 5]), 100.0, delta=0.5)
+            self.assertAlmostEqual(float(d_u16[8, 9]), 100.0, delta=0.5)
+
+            session.selected_source = "F32::data"
+            with _warnings.catch_warnings(record=True) as caught:
+                _warnings.simplefilter("always", RuntimeWarning)
+                d_f32, used_f32, _ = session._get_dark_frame({"source": "F32", "key": "data"})
+            self.assertEqual([w for w in caught if issubclass(w.category, RuntimeWarning)], [])
+            self.assertEqual(used_f32, 6)
+            self.assertTrue(np.isnan(d_f32[0, 0]))
+            self.assertAlmostEqual(float(d_f32[1, 1]), 10.0, delta=1e-4)
+            self.assertAlmostEqual(float(d_f32[2, 2]), 10.0, delta=1e-4)
+            self.assertAlmostEqual(float(d_f32[3, 3]), 10.0, delta=1e-4)
+            self.assertAlmostEqual(float(d_f32[4, 4]), 10.0, delta=1e-4)
+        finally:
+            session.cleanup()
+            ew.extra_data = orig_extra
+
+    def test_fast_union_runs_caches_metadata_and_restores(self) -> None:
+        class _CountingFA:
+            def __init__(self, tag: str) -> None:
+                self.tag = tag
+                self.calls = 0
+
+            def metadata(self) -> dict[str, object]:
+                self.calls += 1
+                return {"runNumber": 700, "tag": self.tag}
+
+        class _MockDC:
+            def __init__(self, files: list[_CountingFA]) -> None:
+                self.files = files
+
+            def union(self, other: "_MockDC") -> "_MockDC":
+                # Simulate extra_data checking metadata many times across both collections.
+                for _ in range(5):
+                    for fa in self.files + other.files:
+                        _ = fa.metadata()
+                return _MockDC(self.files + other.files)
+
+        fa1 = _CountingFA("a")
+        fa2 = _CountingFA("b")
+        merged = ew._fast_union_runs(_MockDC([fa1]), _MockDC([fa2]))
+        self.assertEqual(len(merged.files), 2)
+        self.assertEqual(fa1.calls, 1)
+        self.assertEqual(fa2.calls, 1)
+        self.assertNotIn("metadata", fa1.__dict__)
+        self.assertNotIn("metadata", fa2.__dict__)
+        # Subsequent direct call invokes the restored class method.
+        _ = fa1.metadata()
+        self.assertEqual(fa1.calls, 2)
+
 
 if __name__ == "__main__":
     unittest.main()

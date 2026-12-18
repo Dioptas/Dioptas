@@ -140,6 +140,16 @@ impl Session {
         }
     }
     pub(super) fn select_configuration(&mut self, index: usize) -> Result<(), String> {
+        self.select_configuration_inner(index, true)
+    }
+    pub(super) fn select_configuration_for_replace(&mut self, index: usize) -> Result<(), String> {
+        self.select_configuration_inner(index, false)
+    }
+    fn select_configuration_inner(
+        &mut self,
+        index: usize,
+        materialize: bool,
+    ) -> Result<(), String> {
         if index >= self.project.configurations.len() {
             return Err("Choose an existing configuration.".into());
         }
@@ -167,31 +177,33 @@ impl Session {
         self.project.configurations[index] = None;
         self.revision = revision;
         // Materialize rasters/integration deferred by background live updates or auto-match.
-        if let Some(image) = &self.image
-            && self.image_raster.is_none()
-        {
-            self.image_raster = Some(crate::display::Raster::image(&image.values, image.shape));
-        }
-        let refreshed_processing = if self.image.is_some()
-            && (self.processed_values.is_none()
-                || (self.processing.active() && self.processed_raster.is_none()))
-        {
-            self.prepare_processing()?;
-            true
-        } else {
-            false
-        };
-        if self.image.is_some()
-            && (refreshed_processing || (self.settings.use_mask && self.mask_raster.is_none()))
-        {
-            self.refresh_masks(&self.control.clone())?;
-        }
-        if self.image.is_some()
-            && self.settings.calibrated
-            && self.patterns.raw.is_none()
-            && !self.combination_patterns_active()
-        {
-            self.calculate(false)?;
+        if materialize {
+            if let Some(image) = &self.image
+                && self.image_raster.is_none()
+            {
+                self.image_raster = Some(crate::display::Raster::image(&image.values, image.shape));
+            }
+            let refreshed_processing = if self.image.is_some()
+                && (self.processed_values.is_none()
+                    || (self.processing.active() && self.processed_raster.is_none()))
+            {
+                self.prepare_processing()?;
+                true
+            } else {
+                false
+            };
+            if self.image.is_some()
+                && (refreshed_processing || (self.settings.use_mask && self.mask_raster.is_none()))
+            {
+                self.refresh_masks(&self.control.clone())?;
+            }
+            if self.image.is_some()
+                && self.settings.calibrated
+                && self.patterns.raw.is_none()
+                && !self.combination_patterns_active()
+            {
+                self.calculate(false)?;
+            }
         }
         // Inspection belongs to the restored configuration, including its
         // geometry and image generation; keep valid clicks when switching.
