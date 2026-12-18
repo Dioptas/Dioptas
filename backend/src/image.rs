@@ -90,6 +90,51 @@ mod orientation_conversion_tests {
             shape,
         );
     }
+
+    #[test]
+    fn from_npy_bytes_matches_image_open_for_f32_and_u16() {
+        let dir = tempfile::tempdir().unwrap();
+        let write_npy = |path: &Path, descr: &str, h: usize, w: usize, payload: &[u8]| {
+            let dict = format!("{{'descr': '{descr}', 'fortran_order': False, 'shape': ({h}, {w}), }}");
+            let pad = (16 - ((10 + dict.len() + 1) % 16)) % 16;
+            let header_len = dict.len() + pad + 1;
+            let mut out = Vec::with_capacity(10 + header_len + payload.len());
+            out.extend_from_slice(b"\x93NUMPY\x01\x00");
+            out.extend_from_slice(&(header_len as u16).to_le_bytes());
+            out.extend_from_slice(dict.as_bytes());
+            out.resize(out.len() + pad, b' ');
+            out.push(b'\n');
+            out.extend_from_slice(payload);
+            std::fs::write(path, &out).unwrap();
+            out
+        };
+        let f32_vals: Vec<f32> = vec![1.5, -2.25, 3.0, 4.75, 5.5, 6.0];
+        let f32_bytes: Vec<u8> = f32_vals.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let p_f32 = dir.path().join("t.npy");
+        let raw_f32 = write_npy(&p_f32, "<f4", 2, 3, &f32_bytes);
+        let ref_f32 = Image::open(&p_f32, &serde_json::json!({})).unwrap();
+        let got_f32 = Image::from_npy_bytes(&raw_f32, p_f32.clone())
+            .unwrap()
+            .unwrap();
+        assert_eq!(got_f32.source_shape, ref_f32.source_shape);
+        assert_eq!(got_f32.values.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                   ref_f32.values.iter().map(|v| v.to_bits()).collect::<Vec<_>>());
+
+        let u16_vals: Vec<u16> = vec![0, 1, 200, 65535, 12, 34];
+        let u16_bytes: Vec<u8> = u16_vals.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let p_u16 = dir.path().join("u.npy");
+        let raw_u16 = write_npy(&p_u16, "<u2", 2, 3, &u16_bytes);
+        let ref_u16 = Image::open(&p_u16, &serde_json::json!({})).unwrap();
+        let got_u16 = Image::from_npy_bytes(&raw_u16, p_u16.clone())
+            .unwrap()
+            .unwrap();
+        assert_eq!(got_u16.source_shape, ref_u16.source_shape);
+        assert_eq!(got_u16.values.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                   ref_u16.values.iter().map(|v| v.to_bits()).collect::<Vec<_>>());
+
+        // Unsupported bytes fall back cleanly (return None).
+        assert!(Image::from_npy_bytes(b"NOT_NPY", p_u16).is_none());
+    }
 }
 
 #[derive(Clone)]
@@ -182,6 +227,160 @@ impl Image {
         let mut image = Self::prepare(path, options)?;
         image.read(image.frame)?;
         Ok(image)
+    }
+
+    /// Decode a C-contiguous 2D canonical little-endian / 1-byte `.npy` buffer
+    /// directly in memory (avoiding a second disk read and full HDF5/reader setup).
+    /// Returns `None` for non-`.npy` or unsupported/non-canonical headers so the
+    /// caller falls back to `Image::prepare`.
+    pub fn from_npy_bytes(bytes: &[u8], display_path: PathBuf) -> Option<Result<Self, String>> {
+        const MAX_NPY_HEADER_LEN: usize = 64 * 1024;
+        if bytes.len() < 10 || &bytes[..6] != b"\x93NUMPY" {
+            return None;
+        }
+        let (header_start, header_len) = match (bytes[6], bytes[7]) {
+            (1, 0) => (10usize, u16::from_le_bytes([bytes[8], bytes[9]]) as usize),
+            (2, 0) | (3, 0) => {
+                if bytes.len() < 12 {
+                    return None;
+                }
+                (
+                    12usize,
+                    u32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]) as usize,
+                )
+            }
+            _ => return None,
+        };
+        if header_len == 0 || header_len > MAX_NPY_HEADER_LEN {
+            return None;
+        }
+        let data_start = header_start.checked_add(header_len)?;
+        if data_start > bytes.len() {
+            return None;
+        }
+        let header = std::str::from_utf8(&bytes[header_start..data_start]).ok()?;
+        let (descr, shape) = parse_canonical_npy_header(header)?;
+        let count = shape[0].checked_mul(shape[1])?;
+        if shape[0] == 0 || shape[1] == 0 || count > 64 * 1024 * 1024 {
+            return None;
+        }
+        let raw = &bytes[data_start..];
+        let (pixels, source_dtype) = match descr {
+            "<f4" => {
+                if raw.len() != count.checked_mul(4)? {
+                    return None;
+                }
+                let mut v = vec![0f32; count];
+                if count >= 1_000_000 {
+                    crate::worker_pool::install(|| {
+                        v.par_iter_mut()
+                            .zip(raw.par_chunks_exact(4))
+                            .for_each(|(d, b)| *d = f32::from_le_bytes([b[0], b[1], b[2], b[3]]));
+                    });
+                } else {
+                    for (d, b) in v.iter_mut().zip(raw.chunks_exact(4)) {
+                        *d = f32::from_le_bytes([b[0], b[1], b[2], b[3]]);
+                    }
+                }
+                (PixelBuffer::F32(v), "F32".to_owned())
+            }
+            "<f8" => {
+                if raw.len() != count.checked_mul(8)? {
+                    return None;
+                }
+                let mut v = vec![0f64; count];
+                for (d, b) in v.iter_mut().zip(raw.chunks_exact(8)) {
+                    *d = f64::from_le_bytes(b.try_into().unwrap());
+                }
+                (PixelBuffer::F64(v), "F64".to_owned())
+            }
+            "<u2" => {
+                if raw.len() != count.checked_mul(2)? {
+                    return None;
+                }
+                let mut v = vec![0u16; count];
+                for (d, b) in v.iter_mut().zip(raw.chunks_exact(2)) {
+                    *d = u16::from_le_bytes([b[0], b[1]]);
+                }
+                (PixelBuffer::U16(v), "U16".to_owned())
+            }
+            "<i2" => {
+                if raw.len() != count.checked_mul(2)? {
+                    return None;
+                }
+                let mut v = vec![0i16; count];
+                for (d, b) in v.iter_mut().zip(raw.chunks_exact(2)) {
+                    *d = i16::from_le_bytes([b[0], b[1]]);
+                }
+                (PixelBuffer::I16(v), "I16".to_owned())
+            }
+            "<u4" => {
+                if raw.len() != count.checked_mul(4)? {
+                    return None;
+                }
+                let mut v = vec![0u32; count];
+                for (d, b) in v.iter_mut().zip(raw.chunks_exact(4)) {
+                    *d = u32::from_le_bytes([b[0], b[1], b[2], b[3]]);
+                }
+                (PixelBuffer::U32(v), "U32".to_owned())
+            }
+            "<i4" => {
+                if raw.len() != count.checked_mul(4)? {
+                    return None;
+                }
+                let mut v = vec![0i32; count];
+                for (d, b) in v.iter_mut().zip(raw.chunks_exact(4)) {
+                    *d = i32::from_le_bytes([b[0], b[1], b[2], b[3]]);
+                }
+                (PixelBuffer::I32(v), "I32".to_owned())
+            }
+            "|u1" => {
+                if raw.len() != count {
+                    return None;
+                }
+                (PixelBuffer::U8(raw.to_vec()), "U8".to_owned())
+            }
+            "|i1" => {
+                if raw.len() != count {
+                    return None;
+                }
+                (
+                    PixelBuffer::I8(raw.iter().map(|&b| b as i8).collect()),
+                    "I8".to_owned(),
+                )
+            }
+            _ => return None,
+        };
+        let values = match oriented_values(&pixels, shape) {
+            Ok(v) => Arc::new(v),
+            Err(e) => return Some(Err(e)),
+        };
+        Some(Ok(Self {
+            reader: None,
+            buffer: Arc::new(FrameBuffer::default()),
+            combined_pixels: Some(Arc::new(pixels)),
+            path: display_path,
+            frame: 0,
+            frames: 1,
+            shape,
+            source_shape: shape,
+            source_values: values.clone(),
+            source_orientation: vec![],
+            transformations: vec![],
+            values,
+            source_dtype,
+            derived: false,
+            source_variance: None,
+            ordinary_decodes: 1,
+            combined: false,
+            parallel_pixels: false,
+            file_info: Arc::new(String::new()),
+            options: serde_json::json!({}),
+            sources: Vec::new(),
+            source_discovery_error: None,
+            automatic_source: false,
+            file_identity: None,
+        }))
     }
 
     /// Construct an `Image` directly from an in-memory row-major `f32` detector plane
@@ -1509,6 +1708,100 @@ fn metadata_shape(metadata: Option<dioptrin_io::wrapped::Metadata<'_>>) -> [usiz
     }
 }
 
+fn parse_canonical_npy_header(header: &str) -> Option<(&str, [usize; 2])> {
+    fn parse_quoted(s: &str) -> Option<(&str, &str)> {
+        let s = s.trim_start();
+        let quote = s.as_bytes().first().copied()?;
+        if quote != b'\'' && quote != b'"' {
+            return None;
+        }
+        let inner = &s[1..];
+        let end = inner.find(quote as char)?;
+        Some((&inner[..end], &inner[end + 1..]))
+    }
+    let mut rest = header.trim();
+    rest = rest.strip_prefix('{')?.strip_suffix('}')?.trim();
+    let mut descr: Option<&str> = None;
+    let mut fortran_ok = false;
+    let mut seen_fortran = false;
+    let mut shape: Option<[usize; 2]> = None;
+
+    loop {
+        rest = rest.trim_start();
+        if rest.is_empty() {
+            break;
+        }
+        let (key, after_key) = parse_quoted(rest)?;
+        rest = after_key.trim_start().strip_prefix(':')?.trim_start();
+        match key {
+            "descr" => {
+                if descr.is_some() {
+                    return None;
+                }
+                let (val, after_val) = parse_quoted(rest)?;
+                descr = Some(val);
+                rest = after_val;
+            }
+            "fortran_order" => {
+                if seen_fortran {
+                    return None;
+                }
+                seen_fortran = true;
+                let after_val = rest.strip_prefix("False")?;
+                // Ensure token boundary (no trailing ident chars like `Falsehood`).
+                if after_val
+                    .chars()
+                    .next()
+                    .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_')
+                {
+                    return None;
+                }
+                fortran_ok = true;
+                rest = after_val;
+            }
+            "shape" => {
+                if shape.is_some() {
+                    return None;
+                }
+                let after_open = rest.strip_prefix('(')?;
+                let close = after_open.find(')')?;
+                let tuple_body = after_open[..close].trim();
+                let mut parts = tuple_body.split(',');
+                let r_str = parts.next()?.trim();
+                let c_str = parts.next()?.trim();
+                if parts.next().is_some() {
+                    return None;
+                }
+                if r_str.is_empty()
+                    || c_str.is_empty()
+                    || !r_str.bytes().all(|b| b.is_ascii_digit())
+                    || !c_str.bytes().all(|b| b.is_ascii_digit())
+                {
+                    return None;
+                }
+                let rows = r_str.parse::<usize>().ok()?;
+                let cols = c_str.parse::<usize>().ok()?;
+                if rows == 0 || cols == 0 {
+                    return None;
+                }
+                shape = Some([rows, cols]);
+                rest = &after_open[close + 1..];
+            }
+            _ => return None,
+        }
+        rest = rest.trim_start();
+        if rest.is_empty() {
+            break;
+        }
+        rest = rest.strip_prefix(',')?;
+    }
+
+    if !fortran_ok {
+        return None;
+    }
+    Some((descr?, shape?))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1571,5 +1864,89 @@ mod tests {
                 .reuse_same_file(&path, &json!({"dataset": "/b_secondary", "frame": 1}))
                 .is_some()
         );
+    }
+
+    fn build_npy_bytes(version: (u8, u8), header: &str, payload: &[u8]) -> Vec<u8> {
+        let mut h = header.to_owned();
+        let prefix = if version.0 == 1 { 10 } else { 12 };
+        let pad = (64 - ((prefix + h.len() + 1) % 64)) % 64;
+        h.extend(std::iter::repeat_n(' ', pad));
+        h.push('\n');
+        let mut out = Vec::with_capacity(prefix + h.len() + payload.len());
+        out.extend_from_slice(b"\x93NUMPY");
+        out.push(version.0);
+        out.push(version.1);
+        if version.0 == 1 {
+            out.extend_from_slice(&(h.len() as u16).to_le_bytes());
+        } else {
+            out.extend_from_slice(&(h.len() as u32).to_le_bytes());
+        }
+        out.extend_from_slice(h.as_bytes());
+        out.extend_from_slice(payload);
+        out
+    }
+
+    #[test]
+    fn from_npy_bytes_validates_versions_and_rejects_malformed_or_noncanonical_headers() {
+        let payload_f32: Vec<u8> = [1.0f32, 2.0, 3.0, 4.0]
+            .into_iter()
+            .flat_map(f32::to_le_bytes)
+            .collect();
+        let canon = "{'descr': '<f4', 'fortran_order': False, 'shape': (2, 2), }";
+        for ver in [(1, 0), (2, 0), (3, 0)] {
+            let bytes = build_npy_bytes(ver, canon, &payload_f32);
+            let img = Image::from_npy_bytes(&bytes, PathBuf::from("test.npy"))
+                .expect("canonical header should parse")
+                .expect("valid payload should decode");
+            assert_eq!(img.shape, [2, 2]);
+            assert_eq!(img.source_dtype, "F32");
+            // Row-flipped on read: bottom row [3, 4] becomes first row.
+            assert_eq!(img.values[0], 3.0);
+            assert_eq!(img.values[3], 2.0);
+        }
+
+        // Canonical |i1 works.
+        let payload_i8 = [0xFEu8, 0x01, 0x02, 0x7F];
+        let b_i8 = build_npy_bytes(
+            (1, 0),
+            "{'descr': '|i1', 'fortran_order': False, 'shape': (2, 2)}",
+            &payload_i8,
+        );
+        let img_i8 = Image::from_npy_bytes(&b_i8, PathBuf::from("i8.npy"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(img_i8.source_dtype, "I8");
+        assert_eq!(img_i8.values[2], -2.0);
+
+        // Non-canonical / malformed / unsupported headers must return None (fallback).
+        for bad in [
+            "{'descr': 'f4', 'fortran_order': False, 'shape': (2, 2)}",
+            "{'descr': '>f4', 'fortran_order': False, 'shape': (2, 2)}",
+            "{'descr': '<f4', 'fortran_order': True, 'shape': (2, 2)}",
+            "{'descr': '<f4', 'fortran_order': Falsehood, 'shape': (2, 2)}",
+            "{'descr': '<f4', 'descr': '<f4', 'fortran_order': False, 'shape': (2, 2)}",
+            "{'descr': '<f4', 'fortran_order': False, 'shape': (2, 2), 'extra': 1}",
+            "{'descr': '<f4', 'fortran_order': False, 'shape': (2,,2)}",
+            "{'descr': '<f4', 'fortran_order': False, 'shape': (4,)}",
+            "{'descr': '<f4', 'fortran_order': False, 'shape': (0, 2)}",
+            "{'descr': '<f4', 'fortran_order': False}",
+            "not a dict",
+        ] {
+            let bytes = build_npy_bytes((1, 0), bad, &payload_f32);
+            assert!(
+                Image::from_npy_bytes(&bytes, PathBuf::from("bad.npy")).is_none(),
+                "expected fallback for header: {bad}"
+            );
+        }
+
+        // Truncated payload must return None.
+        let truncated = build_npy_bytes((1, 0), canon, &payload_f32[..12]);
+        assert!(Image::from_npy_bytes(&truncated, PathBuf::from("trunc.npy")).is_none());
+
+        // Oversized header_len (> 64 KiB) must return None.
+        let mut huge_hdr = Vec::from(&b"\x93NUMPY\x02\x00"[..]);
+        huge_hdr.extend_from_slice(&(70_000u32).to_le_bytes());
+        huge_hdr.resize(70_012, b' ');
+        assert!(Image::from_npy_bytes(&huge_hdr, PathBuf::from("huge.npy")).is_none());
     }
 }

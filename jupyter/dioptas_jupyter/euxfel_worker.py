@@ -10,7 +10,9 @@ pulse-picker transition filtering with configurable train offset and window.
 
 from __future__ import annotations
 
+import atexit
 from collections import OrderedDict
+from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import json
 import os
@@ -119,7 +121,8 @@ _MAX_PP_WINDOW = 50
 _MAX_PP_OFFSET = 1000
 _MAX_DARK_FRAMES = 100
 _DARK_CHUNK_TRAINS = 16
-_DARK_MEDIAN_MAX_BYTES = 256 * 1024 * 1024
+_DARK_BUFFER_MAX_BYTES = 256 * 1024 * 1024
+_DARK_MEDIAN_MAX_BYTES = _DARK_BUFFER_MAX_BYTES  # Backwards-compatible alias for tests.
 _DARK_CACHE_MAX = 4
 _AVG_CHUNK_TRAINS = 8
 _AVG_CHUNK_MAX_BYTES = 128 * 1024 * 1024
@@ -234,6 +237,28 @@ class _LazyRunCollection:
             _close_run_obj(real)
 
 
+_DARK_EXECUTOR: ThreadPoolExecutor | None = None
+
+
+def _get_dark_executor() -> ThreadPoolExecutor:
+    global _DARK_EXECUTOR
+    if _DARK_EXECUTOR is None:
+        _DARK_EXECUTOR = ThreadPoolExecutor(
+            max_workers=min(8, os.cpu_count() or 4),
+            thread_name_prefix="dioptas-dark",
+        )
+        atexit.register(_shutdown_dark_executor)
+    return _DARK_EXECUTOR
+
+
+def _shutdown_dark_executor() -> None:
+    global _DARK_EXECUTOR
+    ex = _DARK_EXECUTOR
+    _DARK_EXECUTOR = None
+    if ex is not None:
+        ex.shutdown(wait=False)
+
+
 class _RunCacheEntry:
     """Cached EXtra-data run collection plus all derived metadata and array caches."""
 
@@ -249,11 +274,15 @@ class _RunCacheEntry:
         "pp_priority",
         "pp_other",
         "persisted_meta",
+        "sources_complete",
+        "pp_complete",
         "frame_index_cache",
         "dark_cache",
         "average_cache",
         "shot_check_cache",
         "frame_cache",
+        "first_shot_tid_cache",
+        "probed_dark_planes",
     )
 
     def __init__(
@@ -268,6 +297,8 @@ class _RunCacheEntry:
         pp_other: list[str],
         *,
         persisted_meta: bool = False,
+        sources_complete: bool = True,
+        pp_complete: bool = True,
     ) -> None:
         self.key = key
         self.run_obj = run_obj
@@ -280,6 +311,8 @@ class _RunCacheEntry:
         self.pp_priority = list(pp_priority)
         self.pp_other = list(pp_other)
         self.persisted_meta = persisted_meta
+        self.sources_complete = bool(sources_complete)
+        self.pp_complete = bool(pp_complete)
         self.frame_index_cache: dict[
             tuple[Any, ...],
             tuple[
@@ -299,6 +332,10 @@ class _RunCacheEntry:
         self.frame_cache: OrderedDict[tuple[Any, ...], tuple[np.ndarray, int]] = (
             OrderedDict()
         )
+        self.first_shot_tid_cache: dict[tuple[str, int], int | None] = {}
+        self.probed_dark_planes: OrderedDict[tuple[str, tuple[int, ...]], np.ndarray] = (
+            OrderedDict()
+        )
 
     def memory_bytes(self) -> int:
         total = 0
@@ -308,6 +345,8 @@ class _RunCacheEntry:
             total += int(arr.nbytes)
         for arr, _, _, _, _ in self.average_cache.values():
             total += int(arr.nbytes)
+        for arr in self.probed_dark_planes.values():
+            total += int(arr.nbytes)
         return total
 
     def clear_arrays(self) -> None:
@@ -316,6 +355,8 @@ class _RunCacheEntry:
         self.average_cache.clear()
         self.shot_check_cache.clear()
         self.frame_cache.clear()
+        self.first_shot_tid_cache.clear()
+        self.probed_dark_planes.clear()
 
 
 class _RollingDiskCache:
@@ -879,8 +920,11 @@ def _fast_union_runs(primary: Any, secondary: Any) -> Any:
                     cached_meta = fa.metadata()
                 except Exception:
                     continue
-                fa.metadata = lambda _m=cached_meta: _m
-                patched.append(fa)
+                try:
+                    fa.metadata = lambda _m=cached_meta: _m
+                    patched.append(fa)
+                except (AttributeError, TypeError):
+                    continue
         return primary.union(secondary)
     finally:
         for fa in patched:
@@ -898,6 +942,29 @@ def _call_extra_data_open_run(prop_int: int, run_int: int, data_type: str) -> An
         )
     except TypeError:
         return extra_data.open_run(proposal=prop_int, run=run_int, data=data_type)
+
+
+def _probe_run_dir_h5(run_dir: Path) -> bool | None:
+    """Return True if live dir has `.h5` files, False if absent/empty live dir,
+    or None if archived or unreadable (caller should fall back to `open_run`)."""
+    try:
+        exists = run_dir.exists()
+    except OSError:
+        return None
+    if not exists:
+        return False
+    if _is_archived_path(run_dir):
+        return None
+    try:
+        if not run_dir.is_dir():
+            return False
+        with os.scandir(run_dir) as it:
+            for entry in it:
+                if entry.name.endswith(".h5"):
+                    return True
+        return False
+    except OSError:
+        return None
 
 
 def _dir_has_h5_fast(run_dir: Path) -> bool:
@@ -919,17 +986,19 @@ def _open_run_dirs_fast(
     raw_dir = prop_dir / "raw" / rname
     proc_dir = prop_dir / "proc" / rname
     if data_type == "raw":
-        if not _dir_has_h5_fast(raw_dir):
+        if _probe_run_dir_h5(raw_dir) is not True:
             return None
         return run_directory_cls(str(raw_dir))
     if data_type == "proc":
-        if not _dir_has_h5_fast(proc_dir):
+        if _probe_run_dir_h5(proc_dir) is not True:
             return None
         return run_directory_cls(str(proc_dir))
     if data_type != "all":
         return None
-    raw_ok = _dir_has_h5_fast(raw_dir)
-    proc_ok = _dir_has_h5_fast(proc_dir)
+    raw_ok = _probe_run_dir_h5(raw_dir)
+    proc_ok = _probe_run_dir_h5(proc_dir)
+    if raw_ok is None or proc_ok is None:
+        return None
     if proc_ok and not raw_ok:
         return run_directory_cls(str(proc_dir))
     if raw_ok and not proc_ok:
@@ -1910,22 +1979,24 @@ def _list_proposal_runs(
             (raw_used and raw_archived) or (proc_used and proc_archived)
         )
 
-        runs.append(
-            {
-                "run": num,
-                "name": f"r{num:04d}",
-                "path": preferred_path,
-                "hasProc": has_proc,
-                "hasRaw": has_raw,
-                "archived": run_archived,
-                "modifiedMs": int(newest_mtime * 1000) if newest_mtime is not None else None,
-                "hasVarex": bool(varex_units),
-                "hasJungfrau": bool(jf_units),
-                "jungfrauCount": len(jf_units),
-                "jungfrauCalibrated": jf_calibrated,
-                "detectors": detectors,
-            }
-        )
+        run_entry: dict[str, Any] = {
+            "run": num,
+            "name": f"r{num:04d}",
+            "path": preferred_path,
+            "hasProc": has_proc,
+            "hasRaw": has_raw,
+            "archived": run_archived,
+            "modifiedMs": int(newest_mtime * 1000) if newest_mtime is not None else None,
+            "jungfrauCount": len(jf_units),
+            "jungfrauCalibrated": jf_calibrated,
+            "detectors": detectors,
+        }
+        raw_det_ok = data_type == "proc" or r_path is None or r_scanned
+        proc_det_ok = data_type == "raw" or p_path is None or p_scanned
+        if (raw_det_ok and proc_det_ok) or varex_units or jf_units:
+            run_entry["hasVarex"] = bool(varex_units)
+            run_entry["hasJungfrau"] = bool(jf_units)
+        runs.append(run_entry)
     return runs
 
 
@@ -2013,20 +2084,114 @@ def _find_fast_pp_summary(
         return {"ppEdges": 0, "hasShots": None, "firstShotFrame": None, "ppChannel": chan}
 
 
+def _discover_pp_channels(
+    run: Any,
+    *,
+    all_instr: list[str] | None = None,
+    locked_pp_channels: set[str] | list[str] | tuple[str, ...] | None = None,
+    allow_locked_shortcut: bool = True,
+) -> tuple[list[str], list[str], bool]:
+    """Discover pulse-picker scalar control channels.
+
+    When `allow_locked_shortcut` is True and every channel in `locked_pp_channels`
+    is present and scalar in `run`, skips scanning all control keys and returns
+    `pp_complete=False`.
+    """
+    pp_priority: list[str] = []
+    pp_other: list[str] = []
+    control_srcs = sorted(getattr(run, "control_sources", ()))
+    if all_instr is None:
+        all_instr = sorted(getattr(run, "instrument_sources", ()))
+    wanted_pp = [
+        ch
+        for ch in dict.fromkeys(str(c or "") for c in (locked_pp_channels or ()))
+        if ch and "::" in ch
+    ]
+    pp_locked_ok = False
+    if allow_locked_shortcut and wanted_pp:
+        all_found = True
+        found_chans: list[str] = []
+        for ch in wanted_pp:
+            l_src, l_key = ch.split("::", 1)
+            if l_src not in control_srcs and l_src not in all_instr:
+                all_found = False
+                break
+            try:
+                l_kd = run[l_src, l_key]
+                l_es = getattr(l_kd, "entry_shape", None)
+                if l_es is not None and len(l_es) == 0:
+                    found_chans.append(ch)
+                else:
+                    all_found = False
+                    break
+            except Exception:
+                all_found = False
+                break
+        if all_found and found_chans:
+            pp_priority.extend(found_chans)
+            pp_locked_ok = True
+    pp_complete = not pp_locked_ok
+    if not pp_locked_ok:
+        pp_control_srcs = [s for s in control_srcs if _is_pulse_picker_candidate(s)]
+        # Avoid calling keys_for_source() across hundreds of unrelated motors/gauges
+        # on GPFS; only sample non-matching control sources if no PP source matched.
+        probe_srcs = pp_control_srcs if pp_control_srcs else control_srcs[:25]
+        for src in probe_srcs:
+            try:
+                keys = sorted(run.keys_for_source(src))
+            except Exception:
+                continue
+            src_matches_pp = _is_pulse_picker_candidate(src)
+            for key in keys:
+                if _is_pp_ignored_key(key):
+                    continue
+                chan = f"{src}::{key}"
+                key_matches_pp = src_matches_pp or _is_pulse_picker_candidate(key)
+                if not key_matches_pp and len(pp_other) >= 40:
+                    continue
+                try:
+                    kd = run[src, key]
+                    entry_shape = getattr(kd, "entry_shape", None)
+                except Exception:
+                    continue
+                if entry_shape is not None and len(entry_shape) == 0:
+                    if key_matches_pp:
+                        pp_priority.append(chan)
+                    elif len(pp_other) < 40:
+                        pp_other.append(chan)
+    pp_priority.sort(key=_pp_channel_rank)
+    return pp_priority, pp_other, pp_complete
+
+
 def _discover_sources_from_run(
     run: Any,
     *,
     data_type: str = "all",
     include_pp: bool = True,
-) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[str], list[str]]:
+    xrd_only: bool = False,
+    extra_instrument_sources: set[str] | frozenset[str] | None = None,
+    locked_pp_channel: str = "",
+    locked_pp_channels: set[str] | list[str] | tuple[str, ...] | None = None,
+    allow_pp_shortcut: bool = True,
+    return_completeness: bool = False,
+) -> Any:
     """Fast EXtra-data source & pulse-picker discovery.
 
-    Returns `(active_sources, empty_xrd_sources, pp_priority, pp_other)`.
+    When `xrd_only=True`, only XRD instrument sources (plus any
+    `extra_instrument_sources`) are probed via HDF5; other cameras are emitted as
+    zero-I/O `__lazy_other__::` placeholders so the dropdown remains complete and
+    upgrades transparently if selected. When `allow_pp_shortcut=True` and every
+    requested locked PP channel exists in the run and is scalar, scanning all PPU
+    control keys is skipped (`pp_complete=False`).
+
+    Returns `(active_sources, empty_xrd_sources, pp_priority, pp_other)`, or a
+    6-tuple appending `(sources_complete, pp_complete)` when `return_completeness=True`.
     """
     active_sources: list[dict[str, Any]] = []
     empty_xrd_sources: list[dict[str, Any]] = []
     pp_priority: list[str] = []
     pp_other: list[str] = []
+    extra_instr = set(extra_instrument_sources or ())
 
     all_instr = sorted(getattr(run, "instrument_sources", ()))
     primary_instr: list[str] = []
@@ -2039,13 +2204,32 @@ def _discover_sources_from_run(
         else:
             primary_instr.append(src)
 
-    def _scan_instrument_list(src_list: list[str]) -> None:
+    def _scan_instrument_list(src_list: list[str], *, only_xrd: bool = False) -> None:
+        lazy_placeholders: list[dict[str, Any]] = []
         for src in src_list:
+            detector_kind, category, friendly_label = _classify_detector_source(src, "")
+            if only_xrd and category != "xrd" and src not in extra_instr:
+                lazy_placeholders.append(
+                    {
+                        "dataset": f"__lazy_other__::{src}",
+                        "source": src,
+                        "key": "",
+                        "label": friendly_label,
+                        "detector": detector_kind,
+                        "category": category,
+                        "shape": [0, 0],
+                        "pulsesPerEntry": 1,
+                        "frames": 1,
+                        "dtype": "",
+                        "calibrated": False,
+                        "lazyOther": True,
+                    }
+                )
+                continue
             try:
                 keys = sorted(run.keys_for_source(src))
             except Exception:
                 continue
-            detector_kind, category, friendly_label = _classify_detector_source(src, "")
             for key in keys:
                 chan = f"{src}::{key}"
                 is_non_image = _is_non_image_key(key)
@@ -2133,43 +2317,36 @@ def _discover_sources_from_run(
                         active_sources.append(info)
                     elif category == "xrd":
                         empty_xrd_sources.append(info)
+        if only_xrd and active_sources:
+            active_sources.extend(lazy_placeholders)
 
-    _scan_instrument_list(primary_instr)
+    _scan_instrument_list(primary_instr, only_xrd=xrd_only)
+    if xrd_only and not active_sources:
+        # No active XRD sources found: fall back to scanning all primary sources.
+        _scan_instrument_list(primary_instr, only_xrd=False)
     if not active_sources and not empty_xrd_sources and deferred_instr:
         # Fallback if a custom 2D camera matched the non-detector regex.
-        _scan_instrument_list(deferred_instr)
+        _scan_instrument_list(deferred_instr, only_xrd=False)
 
+    pp_complete = True
     if include_pp:
-        control_srcs = sorted(getattr(run, "control_sources", ()))
-        pp_control_srcs = [s for s in control_srcs if _is_pulse_picker_candidate(s)]
-        # Avoid calling keys_for_source() across hundreds of unrelated motors/gauges
-        # on GPFS; only sample non-matching control sources if no PP source matched.
-        probe_srcs = pp_control_srcs if pp_control_srcs else control_srcs[:25]
-        for src in probe_srcs:
-            try:
-                keys = sorted(run.keys_for_source(src))
-            except Exception:
-                continue
-            src_matches_pp = _is_pulse_picker_candidate(src)
-            for key in keys:
-                if _is_pp_ignored_key(key):
-                    continue
-                chan = f"{src}::{key}"
-                key_matches_pp = src_matches_pp or _is_pulse_picker_candidate(key)
-                if not key_matches_pp and len(pp_other) >= 40:
-                    continue
-                try:
-                    kd = run[src, key]
-                    entry_shape = getattr(kd, "entry_shape", None)
-                except Exception:
-                    continue
-                if entry_shape is not None and len(entry_shape) == 0:
-                    if key_matches_pp:
-                        pp_priority.append(chan)
-                    elif len(pp_other) < 40:
-                        pp_other.append(chan)
+        wanted_pp_list: list[str] = list(locked_pp_channels or ())
+        if locked_pp_channel:
+            wanted_pp_list.append(locked_pp_channel)
+        pp_priority_extra, pp_other, pp_complete = _discover_pp_channels(
+            run,
+            all_instr=all_instr,
+            locked_pp_channels=wanted_pp_list,
+            allow_locked_shortcut=allow_pp_shortcut,
+        )
+        for ch in pp_priority_extra:
+            if ch not in pp_priority:
+                pp_priority.append(ch)
+        pp_priority.sort(key=_pp_channel_rank)
 
-    pp_priority.sort(key=_pp_channel_rank)
+    sources_complete = not (
+        xrd_only and any(s.get("lazyOther") for s in active_sources)
+    )
 
     def _source_rank(s: dict[str, Any]) -> tuple[int, int, str]:
         # Prioritize Jungfrau and Varex (both XRD) above other XRD and diagnostic cameras.
@@ -2204,6 +2381,8 @@ def _discover_sources_from_run(
                 if len(parts) >= 2 and parts[1]:
                     item["label"] = f"{lbl} [{parts[1]}]"
 
+    if return_completeness:
+        return active_sources, empty_xrd_sources, pp_priority, pp_other, sources_complete, pp_complete
     return active_sources, empty_xrd_sources, pp_priority, pp_other
 
 
@@ -2270,6 +2449,10 @@ class EuxfelSession:
                 dict[int, dict[str, Any]],
             ],
         ] = {}
+        self._first_shot_tid_cache: dict[tuple[str, int], int | None] = {}
+        self._probed_dark_planes: OrderedDict[tuple[str, tuple[int, ...]], np.ndarray] = (
+            OrderedDict()
+        )
         self._run_cache: OrderedDict[tuple[Any, ...], _RunCacheEntry] = OrderedDict()
         self._active_run_entry: _RunCacheEntry | None = None
         self._run_cache_max: int = _RUN_CACHE_MAX
@@ -2334,6 +2517,8 @@ class EuxfelSession:
             "_shot_check_cache": self._shot_check_cache,
             "_frame_cache": self._frame_cache,
             "_frame_index_cache": self._frame_index_cache,
+            "_first_shot_tid_cache": self._first_shot_tid_cache,
+            "_probed_dark_planes": self._probed_dark_planes,
             "_last_cache_hit": self._last_cache_hit,
             "active_config": self.active_config,
             "_browse_run_cursor": dict(self._browse_run_cursor),
@@ -2381,6 +2566,8 @@ class EuxfelSession:
         self._shot_check_cache = snap["_shot_check_cache"]
         self._frame_cache = snap["_frame_cache"]
         self._frame_index_cache = snap.get("_frame_index_cache", {})
+        self._first_shot_tid_cache = snap.get("_first_shot_tid_cache", {})
+        self._probed_dark_planes = snap.get("_probed_dark_planes", OrderedDict())
         self._last_cache_hit = bool(snap.get("_last_cache_hit", False))
         self.active_config = snap["active_config"]
         self._browse_run_cursor = dict(snap.get("_browse_run_cursor", {}))
@@ -2511,8 +2698,15 @@ class EuxfelSession:
             return False
         cfg_src = str(cfg.get("selected_source") or "")
         if cfg_src and not any(s["dataset"] == cfg_src for s in self.sources):
+            if cfg_src.startswith("__lazy_other__::"):
+                return False
             if not (self._loaded_data_type == "raw" and self.data_type == "all"):
                 return False
+        if cfg_src and any(
+            s["dataset"] == cfg_src and (s.get("lazyProc") or s.get("lazyOther"))
+            for s in self.sources
+        ):
+            return False
         return True
 
     def _clear_active_detector_fields(self) -> None:
@@ -2617,12 +2811,16 @@ class EuxfelSession:
             self._shot_check_cache = entry.shot_check_cache
             self._frame_cache = entry.frame_cache
             self._frame_index_cache = entry.frame_index_cache
+            self._first_shot_tid_cache = entry.first_shot_tid_cache
+            self._probed_dark_planes = entry.probed_dark_planes
         else:
             self._dark_cache = OrderedDict()
             self._average_cache = OrderedDict()
             self._shot_check_cache = {}
             self._frame_cache = OrderedDict()
             self._frame_index_cache = {}
+            self._first_shot_tid_cache = {}
+            self._probed_dark_planes = OrderedDict()
 
     def _pin_run_obj(self, obj: Any) -> None:
         if obj is not None:
@@ -2759,6 +2957,13 @@ class EuxfelSession:
                         pp_priority=disk_meta.get("pp_priority") or [],
                         pp_other=disk_meta.get("pp_other") or [],
                         persisted_meta=True,
+                        sources_complete=bool(disk_meta.get("sources_complete", True)),
+                        pp_complete=bool(
+                            disk_meta.get(
+                                "pp_complete",
+                                disk_meta.get("sources_complete", True),
+                            )
+                        ),
                     )
         return None
 
@@ -2792,6 +2997,8 @@ class EuxfelSession:
                     "empty_sources": entry.empty_sources,
                     "pp_priority": entry.pp_priority,
                     "pp_other": entry.pp_other,
+                    "sources_complete": entry.sources_complete,
+                    "pp_complete": entry.pp_complete,
                 },
                 shareable=True,
                 run_dirs=entry.run_dirs,
@@ -2850,9 +3057,11 @@ class EuxfelSession:
             active_list.append(self._active_run_entry)
 
         for entries, attr in (
+            (non_active, "probed_dark_planes"),
             (non_active, "frame_cache"),
             (non_active, "dark_cache"),
             (non_active, "average_cache"),
+            (active_list, "probed_dark_planes"),
             (active_list, "frame_cache"),
             (active_list, "dark_cache"),
             (active_list, "average_cache"),
@@ -2860,10 +3069,14 @@ class EuxfelSession:
             for entry in entries:
                 cache_dict = getattr(entry, attr)
                 while cache_dict and total > self._cache_max_bytes:
-                    if entry is self._active_run_entry and len(cache_dict) <= 1:
+                    if (
+                        attr != "probed_dark_planes"
+                        and entry is self._active_run_entry
+                        and len(cache_dict) <= 1
+                    ):
                         break
                     _, val = cache_dict.popitem(last=False)
-                    arr = val[0]
+                    arr = val if attr == "probed_dark_planes" else val[0]
                     total -= int(arr.nbytes)
                 if total <= self._cache_max_bytes:
                     return
@@ -3091,6 +3304,8 @@ class EuxfelSession:
             "_shot_check_cache": self._shot_check_cache,
             "_frame_cache": self._frame_cache,
             "_frame_index_cache": self._frame_index_cache,
+            "_first_shot_tid_cache": self._first_shot_tid_cache,
+            "_probed_dark_planes": self._probed_dark_planes,
         }
         base_run_obj = self.run_obj
         base_entry = self._active_run_entry
@@ -3099,7 +3314,9 @@ class EuxfelSession:
         base_sources = self.sources
         base_empty_sources = self.empty_sources
         base_pp_channels = self.pp_channels
-        real_active = [s for s in base_sources if not s.get("lazyProc")]
+        real_active = [
+            s for s in base_sources if not s.get("lazyProc") and not s.get("lazyOther")
+        ]
         companions: list[dict[str, Any]] = []
         warnings: list[str] = []
         cur_run_dir = str(self.run_dir) if self.run_dir else None
@@ -3271,6 +3488,8 @@ class EuxfelSession:
                         self._shot_check_cache = saved_active["_shot_check_cache"]
                         self._frame_cache = saved_active["_frame_cache"]
                         self._frame_index_cache = saved_active["_frame_index_cache"]
+                        self._first_shot_tid_cache = saved_active["_first_shot_tid_cache"]
+                        self._probed_dark_planes = saved_active["_probed_dark_planes"]
 
                     self._apply_saved_config_fields(cfg)
                     if require_same_run:
@@ -3282,6 +3501,8 @@ class EuxfelSession:
                     self.locked_label = str(src_meta.get("label") or self.selected_source)
                     self.locked_calibrated = bool(src_meta.get("calibrated", False))
                     ch = str(self.pp_config.get("channel") or "")
+                    if ch and ch not in self.pp_channels:
+                        self._ensure_pp_channels_for([ch])
                     if ch and ch not in self.pp_channels:
                         self.pp_config["enabled"] = False
                         self.pp_config["channel"] = (
@@ -3369,6 +3590,8 @@ class EuxfelSession:
             self._shot_check_cache = saved_active["_shot_check_cache"]
             self._frame_cache = saved_active["_frame_cache"]
             self._frame_index_cache = saved_active["_frame_index_cache"]
+            self._first_shot_tid_cache = saved_active["_first_shot_tid_cache"]
+            self._probed_dark_planes = saved_active["_probed_dark_planes"]
 
         return companions, warnings
 
@@ -3507,6 +3730,93 @@ class EuxfelSession:
         self.last_temp_file = out_path
         return str(out_path)
 
+    def _ensure_pp_channels_for(self, wanted_channels: list[str] | set[str]) -> bool:
+        """If the active run entry used locked PPU discovery (`pp_complete=False`)
+        and any requested channel is missing, expand PPU discovery before disabling."""
+        entry = self._active_run_entry
+        if entry is None or entry.pp_complete or self.run_obj is None:
+            return False
+        missing = [
+            ch
+            for ch in wanted_channels
+            if ch and "::" in ch and ch not in self.pp_channels
+        ]
+        if not missing:
+            return False
+        pp_priority, pp_other, pp_complete = _discover_pp_channels(
+            self.run_obj,
+            allow_locked_shortcut=False,
+        )
+        merged_priority = list(pp_priority)
+        for ch in entry.pp_priority:
+            if ch not in merged_priority:
+                merged_priority.append(ch)
+        merged_priority.sort(key=_pp_channel_rank)
+        self.pp_channels = merged_priority + pp_other[:120]
+        entry.pp_priority = list(merged_priority)
+        entry.pp_other = list(pp_other)
+        entry.pp_complete = bool(pp_complete)
+        entry.persisted_meta = False
+        self._store_cached_run(entry)
+        return True
+
+    def _cached_entry_satisfies_request(
+        self,
+        entry: _RunCacheEntry,
+        *,
+        force_full_discover: bool,
+        requested_source: str,
+        detector_lock: bool,
+        companion_sources: set[str] | list[str],
+        pp_enabled: bool,
+        requested_pp_channel: str,
+        companion_pp_channels: set[str] | list[str],
+    ) -> tuple[bool, bool]:
+        """Return `(sources_ok, pp_ok)` indicating whether `entry` satisfies the
+        current request without expanding incomplete source or PP discovery."""
+        if entry.sources_complete:
+            sources_ok = True
+        elif force_full_discover or not detector_lock:
+            sources_ok = False
+        else:
+            real_datasets = {
+                s["dataset"]
+                for s in entry.active_sources
+                if not s.get("lazyProc") and not s.get("lazyOther")
+            }
+            has_real_xrd = any(
+                s.get("category") == "xrd"
+                and not s.get("lazyProc")
+                and not s.get("lazyOther")
+                for s in entry.active_sources
+            )
+            needed_srcs = {
+                s
+                for s in [requested_source, *companion_sources]
+                if s and not s.startswith("__lazy_")
+            }
+            if requested_source and requested_source.startswith("__lazy_other__::"):
+                sources_ok = False
+            else:
+                sources_ok = has_real_xrd and all(s in real_datasets for s in needed_srcs)
+
+        if entry.pp_complete:
+            pp_ok = True
+        elif force_full_discover:
+            pp_ok = False
+        else:
+            known_pp = set(entry.pp_priority) | set(entry.pp_other[:120])
+            needed_pp = [
+                ch
+                for ch in [
+                    requested_pp_channel if (pp_enabled or requested_pp_channel) else "",
+                    *companion_pp_channels,
+                ]
+                if ch and "::" in ch
+            ]
+            pp_ok = all(ch in known_pp for ch in needed_pp)
+        return sources_ok, pp_ok
+
     def _discover_sources_and_channels(self, run: Any) -> None:
         active, empty_xrd, pp_priority, pp_other = _discover_sources_from_run(
             run, data_type=self.data_type, include_pp=True
@@ -3539,6 +3849,8 @@ class EuxfelSession:
 
         pp_enabled = bool(self.pp_config.get("enabled") and self.pp_config.get("channel"))
         pp_ch = str(self.pp_config.get("channel") or "") if pp_enabled else ""
+        if pp_enabled and "::" in pp_ch and pp_ch not in self.pp_channels:
+            self._ensure_pp_channels_for([pp_ch])
         if pp_enabled and ("::" not in pp_ch or pp_ch not in self.pp_channels):
             self.pp_config["enabled"] = False
             pp_enabled = False
@@ -3580,7 +3892,7 @@ class EuxfelSession:
             disk_idx = self._disk_get_json("frame_idx", disk_idx_key, shareable=True)
             if (
                 isinstance(disk_idx, dict)
-                and disk_idx.get("v") == 1
+                and disk_idx.get("v") == 2
                 and isinstance(disk_idx.get("entries"), list)
             ):
                 try:
@@ -3605,6 +3917,11 @@ class EuxfelSession:
                     self.total_shots = total_shots_d
                     self.pp_no_shots = pp_no_shots_d
                     self.shot_checks_by_tid = checks_d
+                    if pp_enabled and pp_ch and "first_shot_tid" in disk_idx:
+                        fst = disk_idx["first_shot_tid"]
+                        self._first_shot_tid_cache[(pp_ch, pp_offset)] = (
+                            None if fst is None else int(fst)
+                        )
                     if len(self._frame_index_cache) >= 32:
                         oldest_idx = next(iter(self._frame_index_cache))
                         del self._frame_index_cache[oldest_idx]
@@ -3660,6 +3977,9 @@ class EuxfelSession:
                     raw_centers, closed_tids = _detect_pulse_picker_transitions_detail(
                         pp_tids, pp_vals, offset=offset, window=0, channel=ch
                     )
+                    self._first_shot_tid_cache[(ch, offset)] = (
+                        int(raw_centers[0][0]) if raw_centers else None
+                    )
                     verified_shots = self._verify_shot_centers(
                         kd,
                         source_tids,
@@ -3695,8 +4015,19 @@ class EuxfelSession:
                                 self.shot_checks_by_tid[t] = info
                     self.total_shots = len(verified_shots)
                 else:
+                    unexpanded = (
+                        detect_pulse_picker_transitions(
+                            pp_tids, pp_vals, offset=offset, window=0, channel=ch
+                        )
+                        if window > 0
+                        else None
+                    )
                     transitions = detect_pulse_picker_transitions(
                         pp_tids, pp_vals, offset=offset, window=window, channel=ch
+                    )
+                    base_transitions = unexpanded if unexpanded is not None else transitions
+                    self._first_shot_tid_cache[(ch, offset)] = (
+                        int(base_transitions[0][0]) if base_transitions else None
                     )
                     shot_map = dict(transitions)
                     self.total_shots = max((s for _, s in transitions), default=0)
@@ -3747,18 +4078,23 @@ class EuxfelSession:
             dict(self.shot_checks_by_tid),
         )
         if disk_idx_key is not None:
+            payload_idx: dict[str, Any] = {
+                "v": 2,
+                "entries": [list(e) for e in entries],
+                "total_shots": self.total_shots,
+                "pp_no_shots": self.pp_no_shots,
+                "shot_checks": {
+                    str(k): v for k, v in self.shot_checks_by_tid.items()
+                },
+            }
+            if pp_enabled and pp_ch and (pp_ch, pp_offset) in self._first_shot_tid_cache:
+                payload_idx["first_shot_tid"] = self._first_shot_tid_cache[
+                    (pp_ch, pp_offset)
+                ]
             self._disk_put_json(
                 "frame_idx",
                 disk_idx_key,
-                {
-                    "v": 1,
-                    "entries": [list(e) for e in entries],
-                    "total_shots": self.total_shots,
-                    "pp_no_shots": self.pp_no_shots,
-                    "shot_checks": {
-                        str(k): v for k, v in self.shot_checks_by_tid.items()
-                    },
-                },
+                payload_idx,
                 shareable=True,
             )
 
@@ -3875,7 +4211,11 @@ class EuxfelSession:
                         interval_mid_by_edge[k] = (mid_idx, next_edge_idx)
             return sorted(t for t in want if t not in frames_by_tid)
 
-        def _load_tids(sorted_needed: list[int]) -> bool:
+        def _load_tids(
+            sorted_needed: list[int],
+            *,
+            capture_dark_tids: list[int] | None = None,
+        ) -> bool:
             if not sorted_needed:
                 return True
             try:
@@ -3894,17 +4234,98 @@ class EuxfelSession:
                     f = self._subsample_2d(arr[i])
                     if f is not None:
                         frames_by_tid[tid] = f
-                        if arr[i].ndim == 2 and tid_counts[tid] == 1:
+                        if tid_counts[tid] == 1 and arr[i].ndim in (2, 3, 4):
                             full_by_tid[tid] = arr[i]
                         else:
                             full_by_tid.pop(tid, None)
+                if (
+                    capture_dark_tids
+                    and (arr.ndim == 3 or (arr.ndim == 4 and arr.shape[1] == 1))
+                    and arr.shape[0] == len(sub_tids)
+                    and len(sub_tids) == len(set(sub_tids))
+                    and len(sub_tids) >= len(capture_dark_tids)
+                ):
+                    idx_map = {t: i for i, t in enumerate(sub_tids)}
+                    idxs = [idx_map.get(t) for t in capture_dark_tids]
+                    if all(i is not None for i in idxs):
+                        i0 = idxs[0]
+                        if idxs == list(range(i0, i0 + len(capture_dark_tids))):
+                            dark_slice = arr[i0 : i0 + len(capture_dark_tids)]
+                        else:
+                            dark_slice = arr[idxs]
+                        if dark_slice.ndim == 4:
+                            dark_slice = dark_slice.reshape(
+                                -1, dark_slice.shape[2], dark_slice.shape[3]
+                            )
+                        # Always store an owned contiguous copy of only the dark planes
+                        # so we never retain the larger probe+dark parent array in RAM.
+                        owned_dark = np.array(dark_slice, copy=True, order="C")
+                        d_key = (self.selected_source, tuple(capture_dark_tids))
+                        while len(self._probed_dark_planes) >= 2:
+                            self._probed_dark_planes.popitem(last=False)
+                        self._probed_dark_planes[d_key] = owned_dark
                 return True
             except Exception:
                 return False
 
         initial_edges = list(range(min(n_edges, _MAX_SHOT_CHECK_PROBED_EDGES)))
         probed_edge_set: set[int] = set(initial_edges)
-        if not _load_tids(_tids_for_edges(initial_edges, ref_tids)):
+        probe_only_tids = _tids_for_edges(initial_edges, list(ref_tids))
+        dark_tids_to_share: list[int] = []
+        extra_init_tids = list(ref_tids)
+        src_meta_probe = next(
+            (s for s in self.sources if s["dataset"] == self.selected_source), None
+        )
+        single_pulse_2d = int((src_meta_probe or {}).get("pulsesPerEntry", 1)) == 1
+        if (
+            self.auto_dark.get("enabled")
+            and not self.average_run
+            and first_idx >= 4
+            and single_pulse_2d
+        ):
+            n_dark_req = _clamp_int(self.auto_dark.get("frames", 10), 1, _MAX_DARK_FRAMES, 10)
+            if n_dark_req <= 16:
+                dark_end = first_idx - 2
+                dark_start = max(0, dark_end - n_dark_req)
+                cand_dark = valid_tids[dark_start:dark_end]
+                if cand_dark and all(train_counts.get(t, 0) == 1 for t in cand_dark):
+                    contig_hi = min(len(valid_tids), first_idx + 3)
+                    cand_extra = list(ref_tids) + valid_tids[dark_start:contig_hi]
+                    cand_combined = _tids_for_edges(initial_edges, cand_extra)
+                    p_shape = (src_meta_probe or {}).get("shape") or [0, 0]
+                    try:
+                        p_itemsize = np.dtype(str((src_meta_probe or {}).get("dtype") or "float32")).itemsize
+                    except Exception:
+                        p_itemsize = 4
+                    est_bytes = (
+                        len(cand_combined)
+                        * int(p_shape[0])
+                        * int(p_shape[1])
+                        * int(p_itemsize)
+                        if len(p_shape) == 2 and int(p_shape[0]) > 0 and int(p_shape[1]) > 0
+                        else _DARK_BUFFER_MAX_BYTES
+                    )
+                    if est_bytes <= _DARK_BUFFER_MAX_BYTES // 2:
+                        dark_tids_to_share = cand_dark
+                        extra_init_tids = cand_extra
+
+        init_ok = False
+        if dark_tids_to_share:
+            init_ok = _load_tids(
+                _tids_for_edges(initial_edges, extra_init_tids),
+                capture_dark_tids=dark_tids_to_share,
+            )
+            if not init_ok:
+                # Combined probe+dark read failed (e.g. corrupt/OOM dark slice):
+                # fall back to probe-only read instead of failing shot verification.
+                dark_tids_to_share = []
+                frames_by_tid.clear()
+                full_by_tid.clear()
+                init_ok = _load_tids(probe_only_tids)
+        else:
+            init_ok = _load_tids(probe_only_tids)
+
+        if not init_ok:
             return [
                 {"tid": tid, "verified": False, "inferred": False, "shift": 0, "snr": 0.0}
                 for tid, _ in raw_centers
@@ -4118,21 +4539,32 @@ class EuxfelSession:
             cached_full = full_by_tid.get(first_tid)
             if cached_full is not None:
                 pulse_key = 0 if self.pulse_mode == "step" else None
-                fkey = (self.selected_source, first_tid, pulse_key, self.pulse_mode)
-                if len(self._frame_cache) >= _FRAME_CACHE_MAX:
-                    oldest = next(iter(self._frame_cache))
-                    del self._frame_cache[oldest]
-                owned_full = cached_full.copy() if cached_full.base is not None else cached_full
-                self._frame_cache[fkey] = (owned_full, 1)
-                disk_scope = self._disk_cache_scope()
-                if disk_scope is not None:
-                    self._disk_put_array(
-                        "frame",
-                        [disk_scope, self.selected_source, first_tid, pulse_key, self.pulse_mode],
-                        owned_full,
-                        {"summed_pulses": 1},
-                        shareable=True,
+                try:
+                    seeded_frame, summed_pulses = self._reduce_frame_array(
+                        cached_full, pulse_key, self.pulse_mode
                     )
+                except ValueError:
+                    seeded_frame, summed_pulses = None, 0
+                if seeded_frame is not None:
+                    fkey = (self.selected_source, first_tid, pulse_key, self.pulse_mode)
+                    if len(self._frame_cache) >= _FRAME_CACHE_MAX:
+                        oldest = next(iter(self._frame_cache))
+                        del self._frame_cache[oldest]
+                    owned_full = (
+                        seeded_frame.copy()
+                        if seeded_frame.base is not None
+                        else seeded_frame
+                    )
+                    self._frame_cache[fkey] = (owned_full, summed_pulses)
+                    disk_scope = self._disk_cache_scope()
+                    if disk_scope is not None:
+                        self._disk_put_array(
+                            "frame",
+                            [disk_scope, self.selected_source, first_tid, pulse_key, self.pulse_mode],
+                            owned_full,
+                            {"summed_pulses": summed_pulses},
+                            shareable=True,
+                        )
         self._shot_check_cache[cache_key] = result
         return result
 
@@ -4159,6 +4591,15 @@ class EuxfelSession:
         ch = str(self.pp_config.get("channel") or "")
         if not ch or "::" not in ch or ch not in self.pp_channels or not self.run_obj:
             return None
+        offset = _clamp_int(
+            self.pp_config.get("offset", 0),
+            -_MAX_PP_OFFSET,
+            _MAX_PP_OFFSET,
+            0,
+        )
+        cache_key = (ch, offset)
+        if cache_key in self._first_shot_tid_cache:
+            return self._first_shot_tid_cache[cache_key]
         try:
             pp_src, pp_key = ch.split("::", 1)
             pp_kd = self.run_obj[pp_src, pp_key]
@@ -4167,20 +4608,48 @@ class EuxfelSession:
             transitions = detect_pulse_picker_transitions(
                 pp_tids,
                 pp_vals,
-                offset=_clamp_int(
-                    self.pp_config.get("offset", 0),
-                    -_MAX_PP_OFFSET,
-                    _MAX_PP_OFFSET,
-                    0,
-                ),
+                offset=offset,
                 window=0,
                 channel=ch,
             )
-            if transitions:
-                return int(transitions[0][0])
+            result = int(transitions[0][0]) if transitions else None
+            self._first_shot_tid_cache[cache_key] = result
+            return result
         except Exception:
             return None
-        return None
+
+    def _clear_probed_dark_for_source(self, source: str) -> None:
+        for k in [k for k in self._probed_dark_planes if k[0] == source]:
+            self._probed_dark_planes.pop(k, None)
+
+    @staticmethod
+    def _reduce_frame_array(
+        arr: np.ndarray, pulse_idx: int | None, pulse_mode: str
+    ) -> tuple[np.ndarray, int]:
+        """Reduce a single train array to `(frame2d, summed_pulses)` with exact
+        dtype semantics shared between `_read_frame` and probe-seeding."""
+        if arr.ndim == 2:
+            return arr, 1
+        if arr.ndim == 3:
+            if arr.shape[0] == 0:
+                raise ValueError("Train contains 0 frames.")
+            if pulse_idx is None:
+                if pulse_mode == "sum":
+                    return np.sum(arr, axis=0, dtype=np.float32), int(arr.shape[0])
+                return np.mean(arr, axis=0, dtype=np.float32), 1
+            p = min(max(0, pulse_idx), arr.shape[0] - 1)
+            return arr[p], 1
+        if arr.ndim == 4:
+            if arr.shape[0] == 0 or arr.shape[1] == 0:
+                raise ValueError("Train contains 0 frames.")
+            block = arr.reshape(-1, arr.shape[-2], arr.shape[-1])
+            if pulse_idx is None:
+                if pulse_mode == "sum":
+                    return np.sum(block, axis=0, dtype=np.float32), int(block.shape[0])
+                return np.mean(block, axis=0, dtype=np.float32), 1
+            p = min(max(0, pulse_idx), block.shape[0] - 1)
+            return block[p], 1
+        raise ValueError(f"Unsupported detector array shape {arr.shape}")
 
     def _get_dark_frame(
         self, src_meta: dict[str, Any]
@@ -4192,16 +4661,18 @@ class EuxfelSession:
         pp_off = _clamp_int(
             self.pp_config.get("offset", 0), -_MAX_PP_OFFSET, _MAX_PP_OFFSET, 0
         )
-        cache_key = (self.selected_source, n_dark, pp_ch, pp_off)
+        estimator_tag = "trimmed_mean_v1"
+        cache_key = (self.selected_source, n_dark, pp_ch, pp_off, estimator_tag)
         cached = self._dark_cache.get(cache_key)
         if cached is not None:
+            self._clear_probed_dark_for_source(self.selected_source)
             if isinstance(self._dark_cache, OrderedDict):
                 self._dark_cache.move_to_end(cache_key)
             return cached
 
         disk_scope = self._disk_cache_scope()
         disk_key = (
-            [disk_scope, self.selected_source, n_dark, pp_ch, pp_off]
+            [disk_scope, self.selected_source, n_dark, pp_ch, pp_off, estimator_tag]
             if disk_scope is not None
             else None
         )
@@ -4211,6 +4682,7 @@ class EuxfelSession:
                 try:
                     arr_d, meta_d = disk_hit
                     if arr_d.ndim == 2:
+                        self._clear_probed_dark_for_source(self.selected_source)
                         result = (
                             arr_d,
                             int(meta_d.get("used", 0)),
@@ -4225,174 +4697,211 @@ class EuxfelSession:
                 except Exception:
                     pass
 
-        kd = self.run_obj[src_meta["source"], src_meta["key"]]
-        source_tids = [int(t) for t in kd.train_ids]
-        raw_counts = _fast_data_counts(kd, source_tids)
-        if raw_counts:
-            source_tids = [tid for tid in source_tids if tid in raw_counts]
-        if not source_tids:
-            return None
-
-        first_shot_tid = self._first_shot_train_id()
-        basis = "first"
-        selected_tids: list[int] = []
-        if first_shot_tid is not None:
-            cut = next(
-                (i for i, tid in enumerate(source_tids) if tid >= first_shot_tid),
-                len(source_tids),
-            )
-            if cut == 0:
-                # No pre-shot dark trains exist; never subtract a known shot frame.
+        try:
+            kd = self.run_obj[src_meta["source"], src_meta["key"]]
+            source_tids = [int(t) for t in kd.train_ids]
+            raw_counts = _fast_data_counts(kd, source_tids)
+            if raw_counts:
+                source_tids = [tid for tid in source_tids if tid in raw_counts]
+            if not source_tids:
                 return None
-            basis = "pre-shot"
-            # Leave a 2-train guard right before the shot when enough pre-shot trains exist.
-            end = cut - 2 if cut > 2 else cut
-            start = max(0, end - n_dark)
-            selected_tids = source_tids[start:end]
-        else:
+
+            first_shot_tid = self._first_shot_train_id()
             basis = "first"
-            selected_tids = source_tids[: min(n_dark, len(source_tids))]
-
-        if not selected_tids:
-            return None
-
-        # Prefer pixelwise median for bounded dark stacks (keeping native dtype
-        # so default 10-frame Varex uint16 fits comfortably inside 256 MiB and
-        # avoids unnecessary copies); transparently spill to NaN-safe streaming
-        # chunked mean when the stack exceeds `_DARK_MEDIAN_MAX_BYTES`.
-        planes: list[np.ndarray] | None = []
-        planes_bytes = 0
-        acc: np.ndarray | None = None
-        acc_count: np.ndarray | None = None
-        used = 0
-        expected_shape: tuple[int, int] | None = None
-
-        def _accumulate_chunk(chunk_arr: np.ndarray) -> None:
-            nonlocal acc, acc_count
-            is_float = bool(np.issubdtype(chunk_arr.dtype, np.floating))
-            has_chunk_nan = is_float and bool(np.isnan(chunk_arr).any())
-            if has_chunk_nan:
-                if acc_count is None:
-                    acc_count = np.full(expected_shape, used, dtype=np.int64)
-                chunk_sum = np.nansum(chunk_arr, axis=0, dtype=np.float64)
-                acc_count += np.count_nonzero(~np.isnan(chunk_arr), axis=0)
+            selected_tids: list[int] = []
+            if first_shot_tid is not None:
+                cut = next(
+                    (i for i, tid in enumerate(source_tids) if tid >= first_shot_tid),
+                    len(source_tids),
+                )
+                if cut == 0:
+                    # No pre-shot dark trains exist; never subtract a known shot frame.
+                    return None
+                basis = "pre-shot"
+                # Leave a 2-train guard right before the shot when enough pre-shot trains exist.
+                end = cut - 2 if cut > 2 else cut
+                start = max(0, end - n_dark)
+                selected_tids = source_tids[start:end]
             else:
-                chunk_sum = np.sum(chunk_arr, axis=0, dtype=np.float64)
-                if acc_count is not None:
-                    acc_count += int(chunk_arr.shape[0])
-            if acc is None:
-                acc = np.array(chunk_sum, dtype=np.float64, copy=True)
-            else:
-                acc += chunk_sum
+                basis = "first"
+                selected_tids = source_tids[: min(n_dark, len(source_tids))]
 
-        for start_i in range(0, len(selected_tids), _DARK_CHUNK_TRAINS):
-            chunk_tids = selected_tids[start_i : start_i + _DARK_CHUNK_TRAINS]
-            sub = kd.select_trains(extra_data.by_id[chunk_tids])
-            arr = np.asarray(sub.ndarray())
-            if arr.size == 0:
-                continue
-            if arr.ndim == 2:
-                chunk_planes = arr[np.newaxis, :, :]
-            elif arr.ndim == 3:
-                chunk_planes = arr
-            elif arr.ndim == 4:
-                chunk_planes = arr.reshape(-1, arr.shape[2], arr.shape[3])
-            else:
-                return None
-            if chunk_planes.shape[0] == 0:
-                continue
-            plane_shape = (int(chunk_planes.shape[1]), int(chunk_planes.shape[2]))
-            if expected_shape is None:
-                expected_shape = plane_shape
-            elif expected_shape != plane_shape:
+            if not selected_tids:
                 return None
 
-            chunk_n = int(chunk_planes.shape[0])
-            chunk_bytes = int(chunk_planes.nbytes)
-            if planes is not None and (planes_bytes + chunk_bytes) <= _DARK_MEDIAN_MAX_BYTES:
-                planes.append(chunk_planes)
-                planes_bytes += chunk_bytes
-            else:
-                if planes is not None:
-                    prior_planes = planes
-                    planes = None
-                    used = 0
-                    for p in prior_planes:
-                        _accumulate_chunk(p)
-                        used += int(p.shape[0])
-                    prior_planes.clear()
-                _accumulate_chunk(chunk_planes)
-            used += chunk_n
+            # Unified streaming outlier-rejecting trimmed-mean dark estimator:
+            # for valid >= 3, computes (sum - max - min) / (valid - 2), which is the
+            # exact median for valid == 3 and symmetric 1-min/1-max trimmed mean for
+            # valid >= 4. Streaming (acc_sum, acc_min, acc_max, acc_valid) guarantees
+            # identical results regardless of chunk size, preloading, or buffer cap.
+            acc_sum: np.ndarray | None = None
+            acc_min: np.ndarray | None = None
+            acc_max: np.ndarray | None = None
+            acc_valid: np.ndarray | None = None
+            used = 0
+            expected_shape: tuple[int, int] | None = None
 
-        if used <= 0:
-            return None
-
-        if planes is not None:
-            multi_chunk = len(planes) > 1
-            stack = np.concatenate(planes, axis=0) if multi_chunk else planes[0]
-            planes.clear()
-            n_frames = int(stack.shape[0])
-            is_float = bool(np.issubdtype(stack.dtype, np.floating))
-            has_nan = is_float and bool(np.isnan(stack).any())
-            if n_frames >= 3:
-                if has_nan:
-                    # Fast NaN-safe outlier-rejecting trimmed mean using fmax/fmin
-                    # (zero RuntimeWarnings on all-NaN dead pixels).
-                    valid = np.count_nonzero(~np.isnan(stack), axis=0)
-                    s = np.nansum(stack, axis=0, dtype=np.float64)
-                    hi = np.fmax.reduce(stack, axis=0)
-                    lo = np.fmin.reduce(stack, axis=0)
-                    with np.errstate(divide="ignore", invalid="ignore"):
-                        out = np.full(s.shape, np.nan, dtype=np.float64)
-                        m4 = valid >= 4
-                        if np.any(m4):
-                            out[m4] = (s[m4] - hi[m4] - lo[m4]) / (valid[m4] - 2)
-                        m3 = valid == 3
-                        if np.any(m3):
-                            out[m3] = (s[m3] - hi[m3]) * 0.5
-                        m12 = (valid == 1) | (valid == 2)
-                        if np.any(m12):
-                            out[m12] = s[m12] / valid[m12]
-                    dark2d = out.astype(np.float32)
-                else:
-                    sum_dtype = (
-                        np.float32
-                        if (
-                            stack.dtype in (np.uint8, np.int8, np.uint16, np.int16)
-                            and n_frames <= 128
-                        )
-                        else np.float64
-                    )
-                    s = stack.sum(axis=0, dtype=sum_dtype)
-                    hi = stack.max(axis=0)
-                    if n_frames >= 4:
-                        lo = stack.min(axis=0)
-                        dark2d = ((s - hi - lo) / sum_dtype(n_frames - 2)).astype(
-                            np.float32, copy=False
+            def _merge_chunk_stats(
+                c_sum: np.ndarray,
+                c_min: np.ndarray,
+                c_max: np.ndarray,
+                c_valid: np.ndarray | int,
+                *,
+                take_ownership: bool = False,
+            ) -> None:
+                nonlocal acc_sum, acc_min, acc_max, acc_valid
+                if acc_sum is None:
+                    if take_ownership:
+                        acc_sum = c_sum
+                        acc_min = c_min
+                        acc_max = c_max
+                    else:
+                        acc_sum = np.array(c_sum, dtype=np.float64, copy=True)
+                        acc_min = np.array(c_min, dtype=np.float64, copy=True)
+                        acc_max = np.array(c_max, dtype=np.float64, copy=True)
+                    if isinstance(c_valid, np.ndarray):
+                        acc_valid = (
+                            c_valid
+                            if take_ownership
+                            else np.array(c_valid, dtype=np.uint32, copy=True)
                         )
                     else:
-                        dark2d = ((s - hi) * sum_dtype(0.5)).astype(
-                            np.float32, copy=False
-                        )
-            else:
-                if has_nan:
-                    with warnings.catch_warnings():
-                        warnings.simplefilter("ignore", RuntimeWarning)
-                        dark2d = np.nanmean(
-                            stack, axis=0, dtype=np.float64
-                        ).astype(np.float32)
+                        acc_valid = None
                 else:
-                    dark2d = np.mean(stack, axis=0, dtype=np.float64).astype(np.float32)
-        else:
-            if acc is None:
+                    acc_sum += c_sum
+                    np.minimum(acc_min, c_min, out=acc_min)
+                    np.maximum(acc_max, c_max, out=acc_max)
+                    if isinstance(c_valid, np.ndarray):
+                        if acc_valid is None:
+                            acc_valid = np.full(acc_sum.shape, used, dtype=np.uint32)
+                        acc_valid += c_valid
+                    elif acc_valid is not None:
+                        acc_valid += int(c_valid)
+
+            def _accumulate_trimmed_chunk(chunk_arr: np.ndarray) -> None:
+                nonlocal used
+                chunk_n = int(chunk_arr.shape[0])
+                is_float = bool(np.issubdtype(chunk_arr.dtype, np.floating))
+                has_nonfinite = is_float and not bool(np.isfinite(chunk_arr).all())
+                if has_nonfinite:
+                    finite = np.isfinite(chunk_arr)
+                    c_valid = np.count_nonzero(finite, axis=0).astype(np.uint32, copy=False)
+                    c_sum = np.sum(
+                        np.where(finite, chunk_arr, 0.0), axis=0, dtype=np.float64
+                    )
+                    c_min = np.min(
+                        np.where(finite, chunk_arr, np.inf), axis=0
+                    ).astype(np.float64, copy=False)
+                    c_max = np.max(
+                        np.where(finite, chunk_arr, -np.inf), axis=0
+                    ).astype(np.float64, copy=False)
+                    _merge_chunk_stats(c_sum, c_min, c_max, c_valid)
+                elif chunk_arr.size >= 4_000_000:
+                    h, w = int(chunk_arr.shape[1]), int(chunk_arr.shape[2])
+                    n_workers = min(8, os.cpu_count() or 4, h)
+                    step = (h + n_workers - 1) // n_workers
+                    if acc_sum is None:
+                        c_sum_out = np.empty((h, w), dtype=np.float64)
+                        c_min_out = np.empty((h, w), dtype=np.float64)
+                        c_max_out = np.empty((h, w), dtype=np.float64)
+
+                        def _init_strip(r0: int) -> None:
+                            r1 = min(h, r0 + step)
+                            sub_s = chunk_arr[:, r0:r1, :]
+                            c_sum_out[r0:r1, :] = sub_s.sum(axis=0, dtype=np.float64)
+                            c_min_out[r0:r1, :] = sub_s.min(axis=0)
+                            c_max_out[r0:r1, :] = sub_s.max(axis=0)
+
+                        list(_get_dark_executor().map(_init_strip, range(0, h, step)))
+                        _merge_chunk_stats(
+                            c_sum_out, c_min_out, c_max_out, chunk_n, take_ownership=True
+                        )
+                    else:
+                        def _merge_strip(r0: int) -> None:
+                            r1 = min(h, r0 + step)
+                            sub_s = chunk_arr[:, r0:r1, :]
+                            acc_sum[r0:r1, :] += sub_s.sum(axis=0, dtype=np.float64)
+                            np.minimum(
+                                acc_min[r0:r1, :],
+                                sub_s.min(axis=0),
+                                out=acc_min[r0:r1, :],
+                            )
+                            np.maximum(
+                                acc_max[r0:r1, :],
+                                sub_s.max(axis=0),
+                                out=acc_max[r0:r1, :],
+                            )
+
+                        list(_get_dark_executor().map(_merge_strip, range(0, h, step)))
+                        if acc_valid is not None:
+                            acc_valid += chunk_n
+                else:
+                    c_sum = np.sum(chunk_arr, axis=0, dtype=np.float64)
+                    c_min = np.min(chunk_arr, axis=0).astype(np.float64, copy=False)
+                    c_max = np.max(chunk_arr, axis=0).astype(np.float64, copy=False)
+                    _merge_chunk_stats(c_sum, c_min, c_max, chunk_n)
+                used += chunk_n
+
+            preloaded = self._probed_dark_planes.pop(
+                (self.selected_source, tuple(selected_tids)), None
+            )
+            if (
+                preloaded is not None
+                and preloaded.ndim == 3
+                and int(preloaded.shape[0]) == len(selected_tids)
+            ):
+                expected_shape = (int(preloaded.shape[1]), int(preloaded.shape[2]))
+                _accumulate_trimmed_chunk(preloaded)
+                del preloaded
+            else:
+                for start_i in range(0, len(selected_tids), _DARK_CHUNK_TRAINS):
+                    chunk_tids = selected_tids[start_i : start_i + _DARK_CHUNK_TRAINS]
+                    sub = kd.select_trains(extra_data.by_id[chunk_tids])
+                    arr = np.asarray(sub.ndarray())
+                    if arr.size == 0:
+                        continue
+                    if arr.ndim == 2:
+                        chunk_planes = arr[np.newaxis, :, :]
+                    elif arr.ndim == 3:
+                        chunk_planes = arr
+                    elif arr.ndim == 4:
+                        chunk_planes = arr.reshape(-1, arr.shape[2], arr.shape[3])
+                    else:
+                        return None
+                    if chunk_planes.shape[0] == 0:
+                        continue
+                    plane_shape = (int(chunk_planes.shape[1]), int(chunk_planes.shape[2]))
+                    if expected_shape is None:
+                        expected_shape = plane_shape
+                    elif expected_shape != plane_shape:
+                        return None
+                    _accumulate_trimmed_chunk(chunk_planes)
+
+            if used <= 0 or acc_sum is None or acc_min is None or acc_max is None:
                 return None
-            if acc_count is not None:
-                with np.errstate(divide="ignore", invalid="ignore"):
-                    dark2d = np.where(acc_count > 0, acc / acc_count, np.nan).astype(
+
+            if acc_valid is None:
+                if used >= 3:
+                    dark2d = ((acc_sum - acc_max - acc_min) / float(used - 2)).astype(
                         np.float32
                     )
+                else:
+                    dark2d = (acc_sum / float(used)).astype(np.float32)
             else:
-                dark2d = (acc / float(used)).astype(np.float32)
+                with np.errstate(divide="ignore", invalid="ignore"):
+                    out = np.full(acc_sum.shape, np.nan, dtype=np.float64)
+                    m3 = acc_valid >= 3
+                    if np.any(m3):
+                        out[m3] = (acc_sum[m3] - acc_max[m3] - acc_min[m3]) / (
+                            acc_valid[m3] - 2
+                        )
+                    m12 = (acc_valid == 1) | (acc_valid == 2)
+                    if np.any(m12):
+                        out[m12] = acc_sum[m12] / acc_valid[m12]
+                dark2d = out.astype(np.float32)
+        finally:
+            self._clear_probed_dark_for_source(self.selected_source)
+
         result = (dark2d, used, basis)
         if len(self._dark_cache) >= _DARK_CACHE_MAX:
             oldest = next(iter(self._dark_cache))
@@ -4403,7 +4912,7 @@ class EuxfelSession:
                 "dark",
                 disk_key,
                 dark2d,
-                {"used": used, "basis": basis},
+                {"used": used, "basis": basis, "estimator": estimator_tag},
                 shareable=True,
             )
         self._enforce_cache_budgets()
@@ -4807,37 +5316,9 @@ class EuxfelSession:
                     kd = self.run_obj[src_meta["source"], src_meta["key"]]
                     sub = kd.select_trains(extra_data.by_id[[tid]])
                     arr = np.asarray(sub.ndarray())
-                    summed_pulses = 1
-
-                    if arr.ndim == 2:
-                        frame2d = arr
-                    elif arr.ndim == 3:
-                        if arr.shape[0] == 0:
-                            raise ValueError(f"Train {tid} contains 0 frames.")
-                        if pulse_idx is None:
-                            if self.pulse_mode == "sum":
-                                frame2d = np.sum(arr, axis=0, dtype=np.float32)
-                                summed_pulses = int(arr.shape[0])
-                            else:
-                                frame2d = np.mean(arr, axis=0, dtype=np.float32)
-                        else:
-                            p = min(max(0, pulse_idx), arr.shape[0] - 1)
-                            frame2d = arr[p]
-                    elif arr.ndim == 4:
-                        if arr.shape[0] == 0 or arr.shape[1] == 0:
-                            raise ValueError(f"Train {tid} contains 0 frames.")
-                        block = arr.reshape(-1, arr.shape[-2], arr.shape[-1])
-                        if pulse_idx is None:
-                            if self.pulse_mode == "sum":
-                                frame2d = np.sum(block, axis=0, dtype=np.float32)
-                                summed_pulses = int(block.shape[0])
-                            else:
-                                frame2d = np.mean(block, axis=0, dtype=np.float32)
-                        else:
-                            p = min(max(0, pulse_idx), block.shape[0] - 1)
-                            frame2d = block[p]
-                    else:
-                        raise ValueError(f"Unsupported detector array shape {arr.shape}")
+                    frame2d, summed_pulses = self._reduce_frame_array(
+                        arr, pulse_idx, self.pulse_mode
+                    )
 
                     # Cache up to _FRAME_CACHE_MAX owned 2D planes (never retain views
                     # into multi-pulse train blocks) so toggling Auto Dark or stepping
@@ -5054,8 +5535,8 @@ class EuxfelSession:
                     {
                         "run": r["run"],
                         "name": r["name"],
-                        "hasVarex": bool(r.get("hasVarex", False)),
-                        "hasJungfrau": bool(r.get("hasJungfrau", False)),
+                        **({"hasVarex": bool(r["hasVarex"])} if r.get("hasVarex") is not None else {}),
+                        **({"hasJungfrau": bool(r["hasJungfrau"])} if r.get("hasJungfrau") is not None else {}),
                     }
                     for r in self.sibling_runs
                 ],
@@ -5648,15 +6129,156 @@ class EuxfelSession:
             else ("all" if fallback_opened else new_data_type)
         )
         run_entry: _RunCacheEntry | None = cached_entry
+        force_full_discover = bool(req.get("_forceFullDiscover", False))
+        req_src_disc = str(req.get("source") or self.selected_source or "")
+        req_det_disc = str(req.get("detector") or "").strip().lower()
+        eff_lock_disc = (
+            bool(req["detectorLock"]) if "detectorLock" in req else self.detector_lock
+        )
+        req_src_cat = (
+            _classify_detector_source(req_src_disc.split("::", 1)[0], "")[1]
+            if req_src_disc and not req_src_disc.startswith("__lazy_")
+            else ""
+        )
+        want_xrd_fast = (
+            not force_full_discover
+            and eff_lock_disc
+            and (
+                req_det_disc in ("varex", "jungfrau", "xrd")
+                or (not req_det_disc and req_src_cat == "xrd")
+            )
+        )
+        companion_sources_disc: list[str] = []
+        companion_pp_disc: list[str] = []
+        extra_instr_disc: set[str] = set()
+        for c_idx, c_state in self.config_states.items():
+            if c_idx == self.active_config or c_idx in self._suspended_configs:
+                continue
+            c_src = str(c_state.get("selected_source") or "")
+            if c_src:
+                companion_sources_disc.append(c_src)
+            if c_src and "::" in c_src and not c_src.startswith("__lazy_"):
+                c_instr = c_src.split("::", 1)[0]
+                if _classify_detector_source(c_instr, "")[1] != "xrd":
+                    extra_instr_disc.add(c_instr)
+            c_pp = c_state.get("pp_config")
+            if isinstance(c_pp, dict):
+                c_pp_ch = str(c_pp.get("channel") or "")
+                if c_pp_ch and "::" in c_pp_ch:
+                    companion_pp_disc.append(c_pp_ch)
+        if req_src_disc and "::" in req_src_disc and not req_src_disc.startswith("__lazy_"):
+            r_instr = req_src_disc.split("::", 1)[0]
+            if _classify_detector_source(r_instr, "")[1] != "xrd":
+                extra_instr_disc.add(r_instr)
+        pp_req_early = req.get("pulsePicker") if isinstance(req.get("pulsePicker"), dict) else {}
+        pp_enabled_disc = (
+            bool(pp_req_early["enabled"])
+            if "enabled" in pp_req_early
+            else bool(self.pp_config.get("enabled"))
+        )
+        req_pp_ch_disc = str(pp_req_early.get("channel") or "")
+        eff_pp_ch_disc = req_pp_ch_disc or str(self.pp_config.get("channel") or "")
+        locked_pp_list_disc: list[str] = []
+        if not force_full_discover:
+            if (pp_enabled_disc or req_pp_ch_disc) and eff_pp_ch_disc:
+                locked_pp_list_disc.append(eff_pp_ch_disc)
+            locked_pp_list_disc.extend(companion_pp_disc)
+        allow_pp_shortcut_disc = (not force_full_discover) and bool(locked_pp_list_disc)
+        sources_complete = True
+        pp_complete = True
+
+        def _reuse_or_upgrade_cached(
+            c_entry: _RunCacheEntry,
+            c_dtype: str,
+        ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[str], list[str], bool, bool]:
+            s_ok, p_ok = self._cached_entry_satisfies_request(
+                c_entry,
+                force_full_discover=force_full_discover,
+                requested_source=str(req.get("source") or self.selected_source or ""),
+                detector_lock=eff_lock_disc,
+                companion_sources=companion_sources_disc,
+                pp_enabled=pp_enabled_disc,
+                requested_pp_channel=eff_pp_ch_disc,
+                companion_pp_channels=companion_pp_disc,
+            )
+            if s_ok and p_ok:
+                return (
+                    list(c_entry.active_sources),
+                    list(c_entry.empty_sources),
+                    list(c_entry.pp_priority),
+                    list(c_entry.pp_other),
+                    c_entry.sources_complete,
+                    c_entry.pp_complete,
+                )
+            if not s_ok:
+                u_act, u_emp, u_pp_p, u_pp_o, u_sc, u_pc = _discover_sources_from_run(
+                    c_entry.run_obj,
+                    data_type=c_dtype,
+                    include_pp=True,
+                    xrd_only=False,
+                    extra_instrument_sources=extra_instr_disc,
+                    locked_pp_channels=locked_pp_list_disc,
+                    allow_pp_shortcut=(allow_pp_shortcut_disc and p_ok),
+                    return_completeness=True,
+                )
+                c_entry.active_sources = [s for s in u_act if not s.get("lazyProc")]
+                c_entry.empty_sources = list(u_emp)
+                c_entry.pp_priority = list(u_pp_p)
+                c_entry.pp_other = list(u_pp_o)
+                c_entry.sources_complete = bool(u_sc)
+                c_entry.pp_complete = bool(u_pc)
+                c_entry.persisted_meta = False
+                return u_act, u_emp, u_pp_p, u_pp_o, bool(u_sc), bool(u_pc)
+            # Only PP channels need expansion.
+            u_pp_p, u_pp_o, u_pc = _discover_pp_channels(
+                c_entry.run_obj,
+                allow_locked_shortcut=False,
+            )
+            merged_pri = list(u_pp_p)
+            for ch in c_entry.pp_priority:
+                if ch not in merged_pri:
+                    merged_pri.append(ch)
+            merged_pri.sort(key=_pp_channel_rank)
+            c_entry.pp_priority = list(merged_pri)
+            c_entry.pp_other = list(u_pp_o)
+            c_entry.pp_complete = bool(u_pc)
+            c_entry.persisted_meta = False
+            return (
+                list(c_entry.active_sources),
+                list(c_entry.empty_sources),
+                merged_pri,
+                list(u_pp_o),
+                c_entry.sources_complete,
+                bool(u_pc),
+            )
+
         try:
             if cached_entry is not None:
-                active = list(cached_entry.active_sources)
-                empty_xrd = list(cached_entry.empty_sources)
-                pp_priority = list(cached_entry.pp_priority)
-                pp_other = list(cached_entry.pp_other)
+                (
+                    active,
+                    empty_xrd,
+                    pp_priority,
+                    pp_other,
+                    sources_complete,
+                    pp_complete,
+                ) = _reuse_or_upgrade_cached(cached_entry, loaded_data_type)
             else:
-                active, empty_xrd, pp_priority, pp_other = _discover_sources_from_run(
-                    run_obj, data_type=loaded_data_type, include_pp=True
+                (
+                    active,
+                    empty_xrd,
+                    pp_priority,
+                    pp_other,
+                    sources_complete,
+                    pp_complete,
+                ) = _discover_sources_from_run(
+                    run_obj,
+                    data_type=loaded_data_type,
+                    include_pp=True,
+                    xrd_only=want_xrd_fast,
+                    extra_instrument_sources=extra_instr_disc,
+                    locked_pp_channels=locked_pp_list_disc,
+                    allow_pp_shortcut=allow_pp_shortcut_disc,
+                    return_completeness=True,
                 )
             # If the raw-only fast-path didn't contain the target source/detector,
             # transparently fall back to opening the full data="all" collection.
@@ -5689,10 +6311,14 @@ class EuxfelSession:
                         cache_hit = True
                         opened_fast_raw = False
                         loaded_data_type = new_data_type
-                        active = list(all_cached.active_sources)
-                        empty_xrd = list(all_cached.empty_sources)
-                        pp_priority = list(all_cached.pp_priority)
-                        pp_other = list(all_cached.pp_other)
+                        (
+                            active,
+                            empty_xrd,
+                            pp_priority,
+                            pp_other,
+                            sources_complete,
+                            pp_complete,
+                        ) = _reuse_or_upgrade_cached(all_cached, new_data_type)
                     else:
                         run_obj = _open_extra_data_run(
                             new_proposal,
@@ -5706,10 +6332,22 @@ class EuxfelSession:
                         cache_hit = False
                         opened_fast_raw = False
                         loaded_data_type = new_data_type
-                        active, empty_xrd, pp_priority, pp_other = (
-                            _discover_sources_from_run(
-                                run_obj, data_type=new_data_type, include_pp=True
-                            )
+                        (
+                            active,
+                            empty_xrd,
+                            pp_priority,
+                            pp_other,
+                            sources_complete,
+                            pp_complete,
+                        ) = _discover_sources_from_run(
+                            run_obj,
+                            data_type=new_data_type,
+                            include_pp=True,
+                            xrd_only=want_xrd_fast,
+                            extra_instrument_sources=extra_instr_disc,
+                            locked_pp_channels=locked_pp_list_disc,
+                            allow_pp_shortcut=allow_pp_shortcut_disc,
+                            return_completeness=True,
                         )
                 elif proc_run_dir is not None:
                     # Keep processed detectors visible in the dropdown as lazy entries
@@ -5763,10 +6401,14 @@ class EuxfelSession:
                 cache_hit = True
                 fallback_opened = True
                 loaded_data_type = "all"
-                active = list(alt_cached.active_sources)
-                empty_xrd = list(alt_cached.empty_sources)
-                pp_priority = list(alt_cached.pp_priority)
-                pp_other = list(alt_cached.pp_other)
+                (
+                    active,
+                    empty_xrd,
+                    pp_priority,
+                    pp_other,
+                    sources_complete,
+                    pp_complete,
+                ) = _reuse_or_upgrade_cached(alt_cached, "all")
                 if new_proposal_dir is not None:
                     cand = new_proposal_dir / "proc" / f"r{new_run_number:04d}"
                     if not cand.is_dir():
@@ -5854,6 +6496,8 @@ class EuxfelSession:
                     empty_sources=empty_xrd,
                     pp_priority=pp_priority,
                     pp_other=pp_other,
+                    sources_complete=sources_complete,
+                    pp_complete=pp_complete,
                 )
 
         requested_source = req.get("source")
@@ -5864,7 +6508,9 @@ class EuxfelSession:
             else self.detector_lock
         )
         strict_source = bool(req.get("strictSource", effective_lock))
-        real_active = [s for s in active if not s.get("lazyProc")]
+        real_active = [
+            s for s in active if not s.get("lazyProc") and not s.get("lazyOther")
+        ]
 
         def _evict_new_cache_entries(
             prev_entries: dict[tuple[Any, ...], int],
@@ -6114,6 +6760,8 @@ class EuxfelSession:
             self.empty_sources = empty_xrd
             self.pp_channels = pp_priority + pp_other[:120]
             current_channel = str(self.pp_config.get("channel") or "")
+            if current_channel and current_channel not in self.pp_channels:
+                self._ensure_pp_channels_for([current_channel])
             if current_channel and current_channel not in self.pp_channels:
                 self.pp_config["enabled"] = False
                 self.pp_config["channel"] = pp_priority[0] if pp_priority else ""
@@ -6536,7 +7184,11 @@ class EuxfelSession:
             try:
                 if cfg is not None and not self._config_matches_loaded_run(cfg):
                     is_lazy_placeholder = bool(
-                        isinstance(source, str) and source.startswith("__lazy_proc__::")
+                        isinstance(source, str)
+                        and (
+                            source.startswith("__lazy_proc__::")
+                            or source.startswith("__lazy_other__::")
+                        )
                     )
                     reopened = self._reopen_saved_config_run(
                         cfg,
@@ -6582,10 +7234,106 @@ class EuxfelSession:
                     src_meta = next(
                         (s for s in self.sources if s["dataset"] == source), None
                     )
-                    # Transparently upgrade from raw-only fast-path when user selects
-                    # a calibrated proc detector in data="all".
+                    # Transparently upgrade from raw-only fast-path or lazyOther XRD-only discovery
+                    # when user selects a calibrated proc detector or non-XRD camera.
+                    is_lazy_other = bool(src_meta is not None and src_meta.get("lazyOther"))
+                    is_lazy_proc = bool(src_meta is not None and src_meta.get("lazyProc"))
+                    if is_lazy_other and self.run_obj is not None:
+                        # Atomically expand lazyOther placeholders in-place (works for
+                        # both proposal and path-opened runs; preserves lazyProc entries).
+                        target_instr = str(src_meta.get("source") or "")
+                        (
+                            full_active,
+                            full_empty,
+                            full_pp_pri,
+                            full_pp_oth,
+                            full_sc,
+                            full_pc,
+                        ) = _discover_sources_from_run(
+                            self.run_obj,
+                            data_type=self._loaded_data_type,
+                            include_pp=True,
+                            xrd_only=False,
+                            return_completeness=True,
+                        )
+                        resolved = next(
+                            (s for s in full_active if s["source"] == target_instr),
+                            None,
+                        )
+                        if resolved is None:
+                            return {
+                                "ok": False,
+                                "error": f"No 2D frames found for {target_instr}.",
+                            }
+                        merged_active = list(full_active)
+                        if self._loaded_data_type == "raw" and self.data_type == "all":
+                            existing_ds = {s["dataset"] for s in merged_active}
+                            for s in self.sources:
+                                if s.get("lazyProc") and s["dataset"] not in existing_ds:
+                                    merged_active.append(s)
+                        snap_lazy = self._snapshot_state()
+                        prev_entry = self._active_run_entry
+                        prev_entry_fields = (
+                            (
+                                list(prev_entry.active_sources),
+                                list(prev_entry.empty_sources),
+                                list(prev_entry.pp_priority),
+                                list(prev_entry.pp_other),
+                                prev_entry.sources_complete,
+                                prev_entry.pp_complete,
+                                prev_entry.persisted_meta,
+                            )
+                            if prev_entry is not None
+                            else None
+                        )
+                        try:
+                            self.sources = merged_active
+                            self.empty_sources = full_empty
+                            self.pp_channels = full_pp_pri + full_pp_oth[:120]
+                            self.selected_source = resolved["dataset"]
+                            self.locked_label = str(
+                                resolved.get("label") or resolved["dataset"]
+                            )
+                            self.locked_calibrated = bool(
+                                resolved.get("calibrated", False)
+                            )
+                            self._rebuild_frame_index()
+                            reply = self._read_frame(int(req.get("frame", 0)))
+                            if prev_entry is not None:
+                                prev_entry.active_sources = [
+                                    s for s in merged_active if not s.get("lazyProc")
+                                ]
+                                prev_entry.empty_sources = list(full_empty)
+                                prev_entry.pp_priority = list(full_pp_pri)
+                                prev_entry.pp_other = list(full_pp_oth)
+                                prev_entry.sources_complete = bool(full_sc)
+                                prev_entry.pp_complete = bool(full_pc)
+                                prev_entry.persisted_meta = False
+                                self._store_cached_run(prev_entry)
+                            self._browse_run_cursor.pop(self.active_config, None)
+                            self._save_active_config()
+                            return reply
+                        except Exception:
+                            self._restore_state(snap_lazy)
+                            if prev_entry is not None and prev_entry_fields is not None:
+                                (
+                                    prev_entry.active_sources,
+                                    prev_entry.empty_sources,
+                                    prev_entry.pp_priority,
+                                    prev_entry.pp_other,
+                                    prev_entry.sources_complete,
+                                    prev_entry.pp_complete,
+                                    prev_entry.persisted_meta,
+                                ) = prev_entry_fields
+                            raise
+                    needs_full_discover = (
+                        src_meta is None
+                        and self._active_run_entry is not None
+                        and not self._active_run_entry.sources_complete
+                    )
                     if (
-                        (src_meta is not None and src_meta.get("lazyProc"))
+                        is_lazy_proc
+                        or needs_full_discover
                         or (src_meta is None and self._loaded_data_type != self.data_type)
                     ) and self.proposal is not None and self.run_number is not None:
                         prev_calibrated = self.locked_calibrated
@@ -6609,6 +7357,7 @@ class EuxfelSession:
                             "averageRun": self.average_run,
                             "strictSource": False,
                             "_disableRawFast": True,
+                            "_forceFullDiscover": needs_full_discover,
                             "_syncCompanions": False,
                         }
                         if src_meta is not None and src_meta.get("lazyProc"):

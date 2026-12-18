@@ -61,14 +61,14 @@ impl Plane {
     }
 }
 #[derive(Clone)]
-struct Cached {
+pub(crate) struct Cached {
     generation: u64,
     factor: f64,
     polarization_bits: u64,
     mask: Option<Arc<Vec<u8>>>,
     geometry: Option<Geometry>,
     values: Arc<Vec<f64>>,
-    variance: Arc<Vec<f64>>,
+    pub(crate) variance: Arc<Vec<f64>>,
 }
 /// Copied run references store one pulse. File backgrounds retain the
 /// ordinary user-controlled scale and have no detector binding.
@@ -755,6 +755,15 @@ impl Processing {
     #[cfg(feature = "dioptrin")]
     pub fn variance(&self) -> Option<Arc<Vec<f64>>> {
         self.cache.as_ref().map(|c| c.variance.clone())
+    }
+    pub(crate) fn clone_cache(&self) -> Option<Cached> {
+        self.cache.clone()
+    }
+    pub(crate) fn restore_cache(&mut self, cached: Option<Cached>, generation: u64) {
+        self.cache = cached.map(|mut c| {
+            c.generation = generation;
+            c
+        });
     }
     pub fn project_transfer(&self, source: &str) -> Option<(&str, [usize; 2], &[f64])> {
         let plane = if source == "original" {

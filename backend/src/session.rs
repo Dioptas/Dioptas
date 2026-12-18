@@ -1087,7 +1087,9 @@ impl Session {
                 self.worker_pool = Some(pool);
                 return Ok(self.snapshot(false));
             }
-            "state" => return Ok(self.snapshot(true)),
+            "state" => {
+                return Ok(self.snapshot(true));
+            }
             "cake_profile" | "save_cake_profile" => {
                 return self.cake_profile(args, action == "save_cake_profile");
             }
@@ -3840,6 +3842,9 @@ impl Session {
                 self.processed_raster = if lazy_raster {
                     None
                 } else if Arc::ptr_eq(&values, &image.values) {
+                    if self.image_raster.is_none() {
+                        self.image_raster = Some(Raster::image(&image.values, image.shape));
+                    }
                     self.image_raster.clone()
                 } else {
                     Some(Raster::image(&values, image.shape))
@@ -3874,10 +3879,35 @@ impl Session {
                 .then_some(self.settings.geometry.wavelength * 1e10),
         })
     }
-    fn snapshot(&self, include_image: bool) -> Reply {
+    pub(super) fn ensure_visible_rasters(&mut self, skip_raw_image: bool) {
+        let Some(image) = &self.image else {
+            return;
+        };
+        let has_distinct_processed = self
+            .processed_values
+            .as_ref()
+            .is_some_and(|pv| !Arc::ptr_eq(pv, &image.values));
+        if has_distinct_processed {
+            if self.processed_raster.is_none() {
+                let pv = self.processed_values.as_ref().unwrap();
+                self.processed_raster = Some(Raster::image(pv, image.shape));
+            }
+            if !skip_raw_image && self.image_raster.is_none() {
+                self.image_raster = Some(Raster::image(&image.values, image.shape));
+            }
+        } else {
+            if self.image_raster.is_none() {
+                self.image_raster = Some(Raster::image(&image.values, image.shape));
+            }
+            if self.processed_values.is_some() && self.processed_raster.is_none() {
+                self.processed_raster = self.image_raster.clone();
+            }
+        }
+    }
+    fn snapshot(&mut self, include_image: bool) -> Reply {
         self.snapshot_products(include_image, true)
     }
-    fn pattern_reply(&self, include_linked: bool) -> Reply {
+    fn pattern_reply(&mut self, include_linked: bool) -> Reply {
         let mut reply = self.snapshot_with_series(false, false, false);
         reply.buffers.clear();
         for key in ["image", "rawImage", "mask", "cake", "rings", "batch", "map"] {
@@ -3889,11 +3919,11 @@ impl Session {
         reply.result["patternOnly"] = json!(true);
         reply
     }
-    fn snapshot_products(&self, include_image: bool, include_rings: bool) -> Reply {
+    fn snapshot_products(&mut self, include_image: bool, include_rings: bool) -> Reply {
         self.snapshot_with_options(include_image, include_rings, true, false)
     }
     fn snapshot_with_series(
-        &self,
+        &mut self,
         include_image: bool,
         include_rings: bool,
         include_series: bool,
@@ -3901,12 +3931,15 @@ impl Session {
         self.snapshot_with_options(include_image, include_rings, include_series, false)
     }
     fn snapshot_with_options(
-        &self,
+        &mut self,
         include_image: bool,
         include_rings: bool,
         include_series: bool,
         skip_raw_image: bool,
     ) -> Reply {
+        if include_image {
+            self.ensure_visible_rasters(skip_raw_image);
+        }
         let mut trace = crate::frame_trace::FrameTrace::new(
             "snapshot",
             self.image.as_ref().map_or(0, |i| i.frame as u64),
@@ -4060,14 +4093,22 @@ impl Session {
         if let Some(image) = &self.image {
             result["nativeSource"] = json!({"dtype":image.source_dtype,"storedOrientationPreserved":true,"scientificRowOrder":"bottom-up","frame":image.frame,"frames":image.frames,"ordinaryDecodes":image.ordinary_decodes,"loadPath":if image.parallel_pixels{"parallel-hdf5"}else if image.combined{"combined-hdf5"}else{"native-reader"}});
         }
-        if include_image && let Some(raster) = &self.image_raster {
-            let processed = self.processed_raster.as_ref().unwrap_or(raster);
-            if !skip_raw_image || processed.buffer.id == raster.buffer.id {
+        if include_image {
+            if let Some(processed) = &self.processed_raster {
+                if let Some(raster) = &self.image_raster
+                    && (!skip_raw_image || processed.buffer.id == raster.buffer.id)
+                {
+                    result["rawImage"] = raster.metadata.clone();
+                    buffers.push(raster.buffer.clone());
+                }
+                result["image"] = processed.metadata.clone();
+                buffers.push(processed.buffer.clone());
+            } else if let Some(raster) = &self.image_raster {
                 result["rawImage"] = raster.metadata.clone();
                 buffers.push(raster.buffer.clone());
+                result["image"] = raster.metadata.clone();
+                buffers.push(raster.buffer.clone());
             }
-            result["image"] = processed.metadata.clone();
-            buffers.push(processed.buffer.clone());
         }
         if let Some(raster) = &self.mask_raster {
             result["mask"] = raster.metadata.clone();
@@ -6503,5 +6544,194 @@ mod external_frame_cache_tests {
         assert_eq!(sel1.result["ok"], true);
         assert!(session.image_raster.is_some());
         let _ = session.live_stream.disconnect(true);
+    }
+
+    #[test]
+    fn open_external_frame_skip_raw_image_defers_raw_raster_when_processing_active() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("frame.npy");
+        write_npy_f32(&path, 8, 8, 10.0);
+        let mut s = Session::new(dir.path().into());
+        s.settings.calibrated = true;
+        s.settings.geometry.auto_assign = false;
+        // Enable scale/offset processing so processed_values != image.values.
+        s.processing.factor = 2.0;
+        s.processing.scale = 1.0;
+        s.processing.offset = 5.0;
+        s.processing.restore_background("bg".into(), [8, 8], vec![1.0; 64], true);
+        assert!(s.processing.active());
+
+        let reply = s.invoke(&Request {
+            id: 1,
+            action: "open_external_frame".into(),
+            payload: json!({
+                "data_path": path,
+                "display_path": "p011658 / r0700",
+                "frame": 0,
+                "frames": 1,
+                "sources": [],
+                "selected_source": "VAREX",
+                "file_info": "test",
+                "defer_integration": true,
+                "skip_raw_image": true,
+            }),
+            cached_buffers: vec![],
+        });
+        assert_eq!(reply.result["ok"], true, "{}", reply.result);
+        assert!(reply.result.get("image").is_some());
+        assert!(reply.result.get("rawImage").is_none());
+        assert!(s.image_raster.is_none());
+        assert!(s.processed_raster.is_some());
+
+        // Requesting full state materializes image_raster lazily.
+        let st = s.invoke(&Request {
+            id: 2,
+            action: "state".into(),
+            payload: json!({}),
+            cached_buffers: vec![],
+        });
+        assert_eq!(st.result["ok"], true);
+        assert!(s.image_raster.is_some());
+        assert!(st.result.get("rawImage").is_some());
+    }
+
+    #[test]
+    fn wave3_silent_active_load_state_returns_both_processed_and_raw_rasters() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("frame_s.npy");
+        write_npy_f32(&path, 8, 8, 20.0);
+        let mut s = Session::new(dir.path().into());
+        s.settings.calibrated = true;
+        s.settings.geometry.auto_assign = false;
+        s.processing.factor = 2.0;
+        s.processing.restore_background("bg".into(), [8, 8], vec![2.0; 64], true);
+
+        let reply = s.invoke(&Request {
+            id: 1,
+            action: "open_external_frame".into(),
+            payload: json!({
+                "data_path": path,
+                "display_path": "p011658 / r0701",
+                "frame": 0,
+                "frames": 1,
+                "sources": [],
+                "selected_source": "VAREX",
+                "file_info": "test",
+                "defer_integration": true,
+                "silent": true,
+            }),
+            cached_buffers: vec![],
+        });
+        assert_eq!(reply.result["ok"], true, "{}", reply.result);
+        assert!(s.image_raster.is_none());
+        assert!(s.processed_raster.is_none());
+
+        let st = s.invoke(&Request {
+            id: 2,
+            action: "state".into(),
+            payload: json!({}),
+            cached_buffers: vec![],
+        });
+        assert_eq!(st.result["ok"], true);
+        let img_id = st.result["image"]["bufferId"].as_str().unwrap();
+        let raw_id = st.result["rawImage"]["bufferId"].as_str().unwrap();
+        assert_ne!(img_id, raw_id);
+        assert!(s.image_raster.is_some());
+        assert!(s.processed_raster.is_some());
+    }
+
+    #[test]
+    fn wave3_skip_raw_then_disable_processing_materializes_visible_rasters() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("frame_d.npy");
+        write_npy_f32(&path, 8, 8, 15.0);
+        let mut s = Session::new(dir.path().into());
+        s.settings.calibrated = true;
+        s.settings.geometry.auto_assign = false;
+        s.processing.restore_background("bg".into(), [8, 8], vec![3.0; 64], true);
+
+        let reply = s.invoke(&Request {
+            id: 1,
+            action: "open_external_frame".into(),
+            payload: json!({
+                "data_path": path,
+                "display_path": "p011658 / r0702",
+                "frame": 0,
+                "frames": 1,
+                "sources": [],
+                "selected_source": "VAREX",
+                "file_info": "test",
+                "defer_integration": true,
+                "skip_raw_image": true,
+            }),
+            cached_buffers: vec![],
+        });
+        assert_eq!(reply.result["ok"], true);
+        assert!(s.image_raster.is_none());
+        assert!(s.processed_raster.is_some());
+
+        let toggled = s.invoke(&Request {
+            id: 2,
+            action: "integration_image_background".into(),
+            payload: json!({ "enabled": false }),
+            cached_buffers: vec![],
+        });
+        assert_eq!(toggled.result["ok"], true, "{}", toggled.result);
+        assert!(toggled.result.get("image").is_some());
+        assert!(toggled.result.get("rawImage").is_some());
+    }
+
+    #[cfg(feature = "dioptrin")]
+    #[test]
+    fn wave3_external_frame_cache_hit_restores_processing_variance() {
+        let dir = tempfile::tempdir().unwrap();
+        let path_a = dir.path().join("a.npy");
+        let path_b = dir.path().join("b.npy");
+        write_npy_f32(&path_a, 8, 8, 10.0);
+        write_npy_f32(&path_b, 8, 8, 250.0);
+
+        let mut s = Session::new(dir.path().into());
+        s.settings.calibrated = true;
+        s.settings.geometry.auto_assign = false;
+        s.processing.restore_background("bg".into(), [8, 8], vec![2.0; 64], true);
+
+        let open = |s: &mut Session, id: u64, path: &Path| {
+            let r = s.invoke(&Request {
+                id,
+                action: "open_external_frame".into(),
+                payload: json!({
+                    "data_path": path,
+                    "display_path": path.to_string_lossy(),
+                    "frame": 0,
+                    "frames": 1,
+                    "sources": [],
+                    "selected_source": "VAREX",
+                    "file_info": "test",
+                    "defer_integration": false,
+                }),
+                cached_buffers: vec![],
+            });
+            assert_eq!(r.result["ok"], true, "{}", r.result);
+        };
+
+        open(&mut s, 1, &path_a);
+        let var_a = s
+            .processing
+            .variance()
+            .expect("frame A should populate processing variance");
+        open(&mut s, 2, &path_b);
+        let var_b = s
+            .processing
+            .variance()
+            .expect("frame B should populate processing variance");
+        assert_ne!(var_a[0], var_b[0]);
+
+        // Cache hit back to A must restore A's exact variance (not leave B's).
+        open(&mut s, 3, &path_a);
+        let var_a_hit = s
+            .processing
+            .variance()
+            .expect("cache hit for frame A must restore processing variance");
+        assert_eq!(var_a_hit.as_slice(), var_a.as_slice());
     }
 }

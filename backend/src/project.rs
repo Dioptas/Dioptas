@@ -140,15 +140,16 @@ impl Session {
         }
     }
     pub(super) fn select_configuration(&mut self, index: usize) -> Result<(), String> {
-        self.select_configuration_inner(index, true)
+        self.select_configuration_with_options(index, true, false)
     }
     pub(super) fn select_configuration_for_replace(&mut self, index: usize) -> Result<(), String> {
-        self.select_configuration_inner(index, false)
+        self.select_configuration_with_options(index, false, false)
     }
-    fn select_configuration_inner(
+    pub(super) fn select_configuration_with_options(
         &mut self,
         index: usize,
         materialize: bool,
+        skip_raw_image: bool,
     ) -> Result<(), String> {
         if index >= self.project.configurations.len() {
             return Err("Choose an existing configuration.".into());
@@ -178,20 +179,16 @@ impl Session {
         self.revision = revision;
         // Materialize rasters/integration deferred by background live updates or auto-match.
         if materialize {
-            if let Some(image) = &self.image
-                && self.image_raster.is_none()
-            {
-                self.image_raster = Some(crate::display::Raster::image(&image.values, image.shape));
-            }
             let refreshed_processing = if self.image.is_some()
                 && (self.processed_values.is_none()
                     || (self.processing.active() && self.processed_raster.is_none()))
             {
-                self.prepare_processing()?;
+                self.prepare_processing_inner(true)?;
                 true
             } else {
                 false
             };
+            self.ensure_visible_rasters(skip_raw_image);
             if self.image.is_some()
                 && (refreshed_processing || (self.settings.use_mask && self.mask_raster.is_none()))
             {

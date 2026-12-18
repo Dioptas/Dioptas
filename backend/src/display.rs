@@ -598,6 +598,56 @@ impl Distribution {
         let lo_b = bracket(clipping);
         let hi_b = bracket(100. - clipping);
         let span = self.high - self.low;
+        let finish = |candidates: &mut [f64], rank: f64, index: u64, below: u64| {
+            let local = (index - below) as usize;
+            let (_, value, right) = candidates.select_nth_unstable_by(local, f64::total_cmp);
+            let next = right
+                .iter()
+                .min_by(|a, b| a.total_cmp(b))
+                .copied()
+                .unwrap_or(*value);
+            let fraction = rank - index as f64;
+            *value * (1. - fraction) + next * fraction
+        };
+        if lo_b.3 >= hi_b.2 {
+            // Overlapping histogram brackets: collect one shared candidate vector
+            // instead of duplicating nearly the whole image twice on constant arrays.
+            let min_bucket = lo_b.2.min(hi_b.2);
+            let max_bucket = lo_b.3.max(hi_b.3);
+            let min_bound = lo_b.5.min(hi_b.5);
+            let max_bound = lo_b.6.max(hi_b.6);
+            let collect_union = |chunk: &[f64]| -> Vec<f64> {
+                let mut out = Vec::new();
+                for &v in chunk {
+                    if !v.is_finite() || gap == Some(v) || v < min_bound || v > max_bound {
+                        continue;
+                    }
+                    let bucket = (((v.asinh() - self.low) / span * 256.) as usize).min(255);
+                    if bucket >= min_bucket && bucket <= max_bucket {
+                        out.push(v);
+                    }
+                }
+                out
+            };
+            let mut union_cand = if values.len() >= 1_000_000 {
+                let workers = crate::worker_pool::threads();
+                let chunk_size = values.len().div_ceil(workers);
+                crate::worker_pool::install(|| {
+                    let parts: Vec<_> = values.par_chunks(chunk_size).map(collect_union).collect();
+                    let mut all = Vec::with_capacity(parts.iter().map(Vec::len).sum());
+                    for p in parts {
+                        all.extend(p);
+                    }
+                    all
+                })
+            } else {
+                collect_union(values)
+            };
+            let union_below = lo_b.4.min(hi_b.4);
+            let lo_val = finish(&mut union_cand, lo_b.0, lo_b.1, union_below);
+            let hi_val = finish(&mut union_cand, hi_b.0, hi_b.1, union_below);
+            return Some((lo_val, hi_val));
+        }
         let collect_pair = |chunk: &[f64]| -> (Vec<f64>, Vec<f64>) {
             let mut c_lo = Vec::new();
             let mut c_hi = Vec::new();
@@ -635,17 +685,6 @@ impl Distribution {
             })
         } else {
             collect_pair(values)
-        };
-        let finish = |candidates: &mut [f64], rank: f64, index: u64, below: u64| {
-            let local = (index - below) as usize;
-            let (_, value, right) = candidates.select_nth_unstable_by(local, f64::total_cmp);
-            let next = right
-                .iter()
-                .min_by(|a, b| a.total_cmp(b))
-                .copied()
-                .unwrap_or(*value);
-            let fraction = rank - index as f64;
-            *value * (1. - fraction) + next * fraction
         };
         Some((
             finish(&mut cand_lo, lo_b.0, lo_b.1, lo_b.4),
@@ -980,5 +1019,18 @@ mod statistics_tests {
         let raster_limits = raster.metadata["limits"].as_array().unwrap();
         assert!((raster_limits[0].as_f64().unwrap() - expected[0]).abs() < 1e-12);
         assert!((raster_limits[1].as_f64().unwrap() - expected[1]).abs() < 1e-12);
+    }
+
+    #[test]
+    fn overlapping_histogram_brackets_match_direct_sort_quantiles() {
+        // Nearly constant float image forces lo_b and hi_b into overlapping buckets.
+        let mut values: Vec<f64> = (0..5000).map(|i| 100.0 + (i % 7) as f64 * 1e-6).collect();
+        values[0] = 50.0;
+        values[4999] = 150.0;
+        let mut sorted = values.clone();
+        let expected = padded_levels(percentile(&mut sorted, 2.5), percentile(&mut sorted, 97.5));
+        let fast = levels(&values, [50, 100], "percentile", 2.5, true).unwrap();
+        assert!((fast[0] - expected[0]).abs() < 1e-12);
+        assert!((fast[1] - expected[1]).abs() < 1e-12);
     }
 }

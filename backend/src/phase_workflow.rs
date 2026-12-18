@@ -627,7 +627,7 @@ impl Session {
         }
         changed
     }
-    pub(super) fn phase_response(&self) -> Reply {
+    pub(super) fn phase_response(&mut self) -> Reply {
         let mut reply = self.snapshot(false);
         reply.buffers.clear();
         for key in [

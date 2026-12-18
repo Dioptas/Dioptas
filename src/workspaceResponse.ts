@@ -120,6 +120,9 @@ export function applyWorkspaceResponse(
       result.image,
       ports.detector.source.current,
     );
+    if (!result.rawImage && sourceChanged) {
+      ports.detector.rawSource.current = null;
+    }
     ports.detector.source.current = result.image;
     ports.detector.invalidateHover(
       !retainClick || resetImageView,

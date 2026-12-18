@@ -2,6 +2,7 @@
 use super::*;
 const EXTERNAL_FRAME_CACHE_MAX: usize = 8;
 const EXTERNAL_FRAME_CACHE_MAX_BYTES: usize = 512 * 1024 * 1024;
+const MAX_INMEM_EXTERNAL_BYTES: u64 = 256 * 1024 * 1024;
 pub(super) struct ExternalFrameCacheEntry {
     config_id: u64,
     file_hash: [u8; 32],
@@ -11,6 +12,7 @@ pub(super) struct ExternalFrameCacheEntry {
     processing_details: Value,
     processing_factor_bits: u64,
     processing_planes: [Option<Arc<Vec<f64>>>; 4],
+    processing_cache: Option<crate::processing::Cached>,
     image: Image,
     image_raster: Option<Raster>,
     processed_values: Option<Arc<Vec<f64>>>,
@@ -36,6 +38,10 @@ impl ExternalFrameCacheEntry {
                 .as_ref()
                 .map_or(0, |v| v.len() * std::mem::size_of::<f64>())
             + self
+                .processing_cache
+                .as_ref()
+                .map_or(0, |c| c.variance.len() * std::mem::size_of::<f64>())
+            + self
                 .processed_raster
                 .as_ref()
                 .map_or(0, |r| r.buffer.bytes.len())
@@ -46,15 +52,28 @@ impl ExternalFrameCacheEntry {
                 .map_or(0, |v| v.len() * std::mem::size_of::<f64>())
     }
 }
-pub(super) fn hash_file_blake3(path: &Path) -> Option<[u8; 32]> {
-    let bytes = std::fs::read(path).ok()?;
+pub(super) fn hash_bytes_blake3(bytes: &[u8]) -> [u8; 32] {
     let mut hasher = blake3::Hasher::new();
     if bytes.len() >= 1_000_000 {
         crate::worker_pool::install(|| {
-            hasher.update_rayon(bytes.as_slice());
+            hasher.update_rayon(bytes);
         });
     } else {
-        hasher.update(bytes.as_slice());
+        hasher.update(bytes);
+    }
+    *hasher.finalize().as_bytes()
+}
+pub(super) fn hash_file_blake3(path: &Path) -> Option<[u8; 32]> {
+    use std::io::Read;
+    let mut file = std::fs::File::open(path).ok()?;
+    let mut hasher = blake3::Hasher::new();
+    let mut buf = vec![0u8; 1024 * 1024];
+    loop {
+        let n = file.read(&mut buf).ok()?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
     }
     Some(*hasher.finalize().as_bytes())
 }
@@ -133,6 +152,13 @@ impl Session {
             None,
             [self.combination.cake.as_ref(), None, None, None],
         );
+        for e in &self.external_frame_cache {
+            if let Some(c) = &e.processing_cache
+                && pixels.insert(Arc::as_ptr(&c.variance))
+            {
+                detector += c.variance.capacity() * size_of::<f64>();
+            }
+        }
         json!({"detector":detector,"raster":raster,"planArrays":self.engine.plan_array_bytes()+self.combination_plans.plan_array_bytes()})
     }
 
@@ -147,6 +173,7 @@ impl Session {
                 processing_details: self.processing.details(),
                 processing_factor_bits: self.processing.factor.to_bits(),
                 processing_planes: self.processing.cache_planes(),
+                processing_cache: self.processing.clone_cache(),
                 image: img,
                 image_raster: self.image_raster.clone(),
                 processed_values: self.processed_values.clone(),
@@ -195,6 +222,7 @@ impl Session {
                 "defer_integration",
                 "configuration_index",
                 "silent",
+                "skip_raw_image",
             ],
         )?;
         let data_path = args["data_path"]
@@ -216,6 +244,11 @@ impl Session {
         let silent = args
             .get("silent")
             .map(|v| boolean(v, "Silent"))
+            .transpose()?
+            .unwrap_or(false);
+        let skip_raw_image = args
+            .get("skip_raw_image")
+            .map(|v| boolean(v, "Skip raw image"))
             .transpose()?
             .unwrap_or(false);
         let target_config = args
@@ -303,8 +336,23 @@ impl Session {
         let load_res = (|| -> Result<(), String> {
             self.control.check()?;
             let can_lookup_cache = !self.settings.auto_save && !self.settings.geometry.auto_assign;
+            let path_ref = Path::new(data_path);
+            let is_npy_ext = path_ref
+                .extension()
+                .is_some_and(|e| e.eq_ignore_ascii_case("npy"));
+            let file_len = std::fs::metadata(path_ref).ok().map(|m| m.len());
+            let file_bytes = if (can_lookup_cache || is_npy_ext)
+                && file_len.is_some_and(|len| len <= MAX_INMEM_EXTERNAL_BYTES)
+            {
+                std::fs::read(path_ref).ok()
+            } else {
+                None
+            };
             let file_hash = if can_lookup_cache {
-                hash_file_blake3(Path::new(data_path))
+                match file_bytes.as_deref() {
+                    Some(bytes) => Some(hash_bytes_blake3(bytes)),
+                    None => hash_file_blake3(path_ref),
+                }
             } else {
                 None
             };
@@ -333,7 +381,7 @@ impl Session {
                             .as_ref()
                             .is_some_and(|old| old.source_shape == e.image.source_shape)
                 }) {
-                    let entry = self.external_frame_cache.remove(pos).unwrap();
+                    let mut entry = self.external_frame_cache.remove(pos).unwrap();
                     self.last_external_file_hash = None;
                     let mut image = entry.image.clone();
                     image.path = PathBuf::from(display_path);
@@ -364,32 +412,15 @@ impl Session {
                     }
                     self.image_generation += 1;
                     self.scientific_generation += 1;
+                    self.processing
+                        .restore_cache(entry.processing_cache.clone(), self.image_generation);
                     self.retain_inspection(image.shape);
                     self.calibration.picks.clear();
                     self.calibration.rms = None;
                     self.calibration_history = History::default();
-                    self.image_raster = if silent {
-                        entry.image_raster.clone()
-                    } else {
-                        Some(
-                            entry
-                                .image_raster
-                                .clone()
-                                .unwrap_or_else(|| Raster::image(&image.values, image.shape)),
-                        )
-                    };
                     self.processed_values = entry.processed_values.clone();
-                    self.processed_raster = if silent {
-                        entry.processed_raster.clone()
-                    } else if entry.processed_raster.is_some() {
-                        entry.processed_raster.clone()
-                    } else if self.processing.active()
-                        && let Some(pv) = entry.processed_values.as_ref()
-                    {
-                        Some(Raster::image(pv, image.shape))
-                    } else {
-                        None
-                    };
+                    self.processed_raster = entry.processed_raster.clone();
+                    self.image_raster = entry.image_raster.clone();
                     self.effective_mask = entry.effective_mask.clone();
                     self.mask_raster = entry.mask_raster.clone();
                     self.cake = entry.cake.clone();
@@ -414,6 +445,15 @@ impl Session {
                             .into_owned()
                     };
                     self.image = Some(image);
+                    if !silent {
+                        self.ensure_visible_rasters(skip_raw_image);
+                        if entry.processed_raster.is_none() && self.processed_raster.is_some() {
+                            entry.processed_raster = self.processed_raster.clone();
+                        }
+                        if entry.image_raster.is_none() && self.image_raster.is_some() {
+                            entry.image_raster = self.image_raster.clone();
+                        }
+                    }
                     if let Some(raw_curve) = entry.raw_curve.as_ref() {
                         self.patterns.ingest(
                             raw_curve.as_ref().clone(),
@@ -433,8 +473,20 @@ impl Session {
                     return Ok(());
                 }
             }
-            let mut candidate = Image::prepare(Path::new(data_path), &json!({}))?;
-            candidate.read(0)?;
+            let mut candidate = {
+                let parsed = file_bytes
+                    .as_deref()
+                    .and_then(|b| Image::from_npy_bytes(b, PathBuf::from(display_path)));
+                drop(file_bytes);
+                match parsed {
+                    Some(res) => res?,
+                    None => {
+                        let mut c = Image::prepare(Path::new(data_path), &json!({}))?;
+                        c.read(0)?;
+                        c
+                    }
+                }
+            };
             let coordinates_changed = self
                 .image
                 .as_ref()
@@ -456,7 +508,8 @@ impl Session {
             if let Some(info) = args["file_info"].as_str() {
                 candidate.file_info = Arc::new(info.to_owned());
             }
-            self.publish_image_inner(candidate, silent)?;
+            let lazy_raw = silent || (skip_raw_image && self.processing.active());
+            self.publish_image_inner(candidate, lazy_raw)?;
             self.calculate_products_inner(defer, true, silent)?;
             if let Some(fh) = file_hash {
                 if !defer {
@@ -471,7 +524,8 @@ impl Session {
             Ok(())
         })();
         if switched {
-            let restore = self.select_configuration(original_selected);
+            let restore =
+                self.select_configuration_with_options(original_selected, !silent, skip_raw_image);
             if load_res.is_ok() {
                 restore?;
             }
@@ -483,6 +537,6 @@ impl Session {
             self.combination.last_match_error = None;
             return Ok(Reply::metadata(json!({ "ok": true, "silent": true })));
         }
-        Ok(self.snapshot(true))
+        Ok(self.snapshot_with_options(true, true, true, skip_raw_image))
     }
 }

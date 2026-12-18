@@ -2132,6 +2132,9 @@ async fn run_euxfel_step(
     if defer_integration {
         ext_payload["defer_integration"] = json!(true);
     }
+    if skip_raw_image {
+        ext_payload["skip_raw_image"] = json!(true);
+    }
     if let Some(products) = requested_products {
         ext_payload["requested_products"] = products;
     }
