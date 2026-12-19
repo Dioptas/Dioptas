@@ -173,7 +173,7 @@ fn display_bytes(values: &[f64]) -> Vec<u8> {
         .expect("display byte length overflow");
     let mut bytes: Vec<u8> = Vec::with_capacity(total);
     let convert = |source: &[f64], target: &mut [MaybeUninit<u8>]| {
-        for (value, out) in source.iter().zip(target.chunks_exact_mut(4)) {
+        for (value, out) in source.iter().zip(target.as_chunks_mut::<4>().0.iter_mut()) {
             let le = (*value as f32).to_le_bytes();
             for (slot, b) in out.iter_mut().zip(le) {
                 slot.write(b);
@@ -986,8 +986,13 @@ pub fn encode_bf16_full_parallel(src_f32le: &[u8]) -> Vec<u8> {
     let out_len = count * 2;
     let mut out: Vec<u8> = Vec::with_capacity(out_len);
     let convert_chunk = |src: &[u8], dst: &mut [MaybeUninit<u8>]| {
-        for (in_b, out_b) in src.chunks_exact(4).zip(dst.chunks_exact_mut(2)) {
-            let bits = u32::from_le_bytes([in_b[0], in_b[1], in_b[2], in_b[3]]);
+        for (in_b, out_b) in src
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(dst.as_chunks_mut::<2>().0.iter_mut())
+        {
+            let bits = u32::from_le_bytes(*in_b);
             let le = f32_bits_to_bf16(bits).to_le_bytes();
             out_b[0].write(le[0]);
             out_b[1].write(le[1]);

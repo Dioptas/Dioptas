@@ -4455,8 +4455,8 @@ mod tests {
         let (w, h) = (2048usize, 2048usize);
         let count = w * h;
         let mut raw = vec![0u8; count * 4];
-        for (i, chunk) in raw.chunks_exact_mut(4).enumerate() {
-            chunk.copy_from_slice(&(i as f32).to_le_bytes());
+        for (i, chunk) in raw.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            *chunk = (i as f32).to_le_bytes();
         }
         let header = json!({
             "result": { "ok": true, "image": { "bufferId": "big-prog", "dtype": "f32le", "width": w, "height": h } },

@@ -1730,11 +1730,13 @@ fn decode_and_orient<T: Copy + Send + Sync, const N: usize>(
                 .zip(val_band.chunks_exact_mut(w).rev())
             {
                 for ((b, p), v) in src_row
-                    .chunks_exact(N)
+                    .as_chunks::<N>()
+                    .0
+                    .iter()
                     .zip(pix_row.iter_mut())
                     .zip(val_row.iter_mut())
                 {
-                    let elem = parse(b);
+                    let elem = parse(b.as_slice());
                     p.write(elem);
                     v.write(to_f64(elem));
                 }

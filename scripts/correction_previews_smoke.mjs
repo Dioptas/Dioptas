@@ -603,9 +603,11 @@ try {
       await button("Dismiss error").click();
       await type("Plate").click();
       assert.equal(await plot().isEnabled(), false);
+      const beforePlate = latestRevision;
       await page
         .getByRole("checkbox", { name: "Apply plate absorption", exact: true })
         .check();
+      await poll(() => latestRevision).toBeGreaterThan(beforePlate);
       await ready();
       await preloadReady();
       await plot().click();
