@@ -131,8 +131,7 @@ impl EuxfelWorker {
         if config.enabled {
             cmd.env("DIOPTAS_EUXFEL_ENABLE", "1");
         }
-        let mut child = cmd
-            .spawn()
+        let mut child = dioptas_backend::child_process::spawn_in_process_group(cmd)
             .map_err(|e| format!("Cannot start EXtra-data worker: {e}"))?;
         let stdin = child.stdin.take().ok_or("Missing worker stdin")?;
         let stdout = BufReader::new(child.stdout.take().ok_or("Missing worker stdout")?);
@@ -175,22 +174,19 @@ impl Drop for EuxfelWorker {
             }
             thread::sleep(Duration::from_millis(25));
         }
-        // Send SIGTERM before SIGKILL on Unix so blocked GPFS reads still invoke Python's SIGTERM cleanup.
+        // Send SIGTERM to the worker's entire process group before SIGKILL on Unix
+        // so blocked GPFS reads and companion children invoke cleanup and exit cleanly.
         #[cfg(unix)]
         {
-            let pid = self.child.id().to_string();
-            let _ = Command::new("kill")
-                .args(["-TERM", &pid])
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status();
+            let pid = self.child.id();
+            dioptas_backend::child_process::signal_process_group(pid, true);
             for _ in 0..12 {
                 if matches!(self.child.try_wait(), Ok(Some(_))) {
                     return;
                 }
                 thread::sleep(Duration::from_millis(25));
             }
+            dioptas_backend::child_process::signal_process_group(pid, false);
         }
         let _ = self.child.kill();
         let _ = self.child.wait();
@@ -2901,5 +2897,47 @@ mod tests {
             ),
             "superseded generation must be rejected"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn euxfel_worker_spawn_does_not_inherit_non_cloexec_fd() {
+        use std::os::fd::AsRawFd;
+        let script = std::env::temp_dir().join(format!(
+            "dioptas_fd_probe_{}_{}.py",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::write(
+            &script,
+            r#"import json, os, sys
+req = json.loads(sys.stdin.readline())
+fd = int(req['fd'])
+try:
+    os.fstat(fd)
+    inherited = True
+except OSError:
+    inherited = False
+print(json.dumps({'ok': True, 'inherited': inherited, 'pgid': os.getpgrp(), 'pid': os.getpid()}), flush=True)
+"#,
+        )
+        .unwrap();
+        let file = std::fs::File::open("/dev/null").unwrap();
+        let raw_fd = file.as_raw_fd();
+        let cfg = EuxfelConfig {
+            python: Some(PathBuf::from("python3")),
+            worker_script: Some(script.clone()),
+            enabled: false,
+        };
+        let mut worker = EuxfelWorker::spawn(&cfg).expect("spawn probe worker");
+        let reply = worker.call(&json!({"fd": raw_fd})).expect("probe reply");
+        assert_eq!(reply["ok"], true);
+        assert_eq!(reply["inherited"], false);
+        assert_eq!(reply["pgid"], reply["pid"]);
+        drop(worker);
+        let _ = std::fs::remove_file(&script);
     }
 }

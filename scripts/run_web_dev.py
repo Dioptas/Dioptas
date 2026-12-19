@@ -720,7 +720,12 @@ def main(argv: list[str] | None = None) -> int:
         or web_bin is None
         or (
             not args.no_build
-            and _is_stale(web_bin, REPO_ROOT / "web-server" / "src", REPO_ROOT / "contract" / "src")
+            and _is_stale(
+                web_bin,
+                REPO_ROOT / "web-server" / "src",
+                REPO_ROOT / "backend" / "src",
+                REPO_ROOT / "contract" / "src",
+            )
         )
     )
     if need_server:
@@ -764,6 +769,40 @@ def main(argv: list[str] | None = None) -> int:
         subprocess.run(cargo_cmd, cwd=REPO_ROOT, env=env, check=True)
         built_proc = target_dir / args.profile / f"dioptas-processor{exe_suffix}"
         proc_bin = _publish_binary(built_proc, shared_dir / f"dioptas-processor{exe_suffix}")
+
+    kern_name = (
+        "dioptas_euxfel_kernels.dll"
+        if sys.platform == "win32"
+        else "libdioptas_euxfel_kernels.dylib"
+        if sys.platform == "darwin"
+        else "libdioptas_euxfel_kernels.so"
+    )
+    kern_published = shared_dir / kern_name
+    kern_built = target_dir / args.profile / kern_name
+    kern_ref = kern_published if kern_published.is_file() else (kern_built if kern_built.is_file() else None)
+    need_kern = (
+        not args.no_build
+        and (
+            build_all
+            or args.build_processor
+            or kern_ref is None
+            or _is_stale(kern_ref, REPO_ROOT / "euxfel-kernels" / "src")
+        )
+    )
+    if need_kern:
+        kern_cmd = [
+            shutil.which("cargo") or "cargo",
+            "build",
+            "--locked",
+            "-p",
+            "dioptas-euxfel-kernels",
+        ]
+        if args.profile == "release":
+            kern_cmd.append("--release")
+        print(f"==> {' '.join(kern_cmd)} (CARGO_TARGET_DIR={target_dir})", flush=True)
+        subprocess.run(kern_cmd, cwd=REPO_ROOT, env=env, check=True)
+        if kern_built.is_file():
+            _publish_binary(kern_built, kern_published)
 
     if args.build_only:
         print(f"Published shared build:\n  frontend:  {dist_dir / 'index.html'}\n  server:    {web_bin}\n  processor: {proc_bin}", flush=True)
@@ -883,11 +922,17 @@ def main(argv: list[str] | None = None) -> int:
             str(port),
             "--dist",
             str(dist_dir),
-            "--processor",
-            str(proc_bin),
             "--start-dir",
             resolved_start_dir,
         ]
+        force_subproc = os.environ.get("DIOPTAS_WEB_SUBPROCESS_PROCESSOR", "").lower() in (
+            "1",
+            "true",
+        ) or bool(os.environ.get("DIOPTAS_NATIVE_PROCESSOR"))
+        if force_subproc:
+            cmd.extend(["--processor", str(proc_bin)])
+        else:
+            cmd.append("--in-process-processor")
         resources = REPO_ROOT / "resources"
         if resources.is_dir():
             cmd.extend(["--resource-dir", str(resources)])

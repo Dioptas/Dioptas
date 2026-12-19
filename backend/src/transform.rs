@@ -91,13 +91,12 @@ pub fn apply<T: Copy + Send + Sync>(
     if data.len() >= 1_000_000 {
         use rayon::prelude::*;
         const TILE: usize = 32;
-        let mut result = vec![data[0]; data.len()];
+        let mut result: Vec<T> = Vec::with_capacity(data.len());
         let src = data.as_slice();
+        let spare = &mut result.spare_capacity_mut()[..data.len()];
         crate::worker_pool::install(|| {
-            result
-                .par_chunks_mut(TILE * out_w)
-                .enumerate()
-                .try_for_each(|(band_idx, band)| -> Result<(), String> {
+            spare.par_chunks_mut(TILE * out_w).enumerate().try_for_each(
+                |(band_idx, band)| -> Result<(), String> {
                     control.check()?;
                     let r0 = band_idx * TILE;
                     let r_end = (r0 + TILE).min(out_h);
@@ -110,13 +109,20 @@ pub fn apply<T: Copy + Send + Sync>(
                             let dst_row = &mut band[br * out_w + c0..br * out_w + c_end];
                             for (dc, dst) in dst_row.iter_mut().enumerate() {
                                 let c = c0 + dc;
-                                *dst = src[(src_row_base + c as isize * cols) as usize];
+                                dst.write(src[(src_row_base + c as isize * cols) as usize]);
                             }
                         }
                     }
                     Ok(())
-                })
+                },
+            )
         })?;
+        // SAFETY: `try_for_each` returned `Ok(())`, so every band `0..out_h`
+        // and every column `0..out_w` (total `out_h * out_w == data.len()`)
+        // was written exactly once into `spare`.
+        unsafe {
+            result.set_len(data.len());
+        }
         return Ok(Arc::new(result));
     }
     let mut result = Vec::with_capacity(data.len());

@@ -9,6 +9,7 @@ description = "Web and JupyterLab server host for Dioptas backed by the native R
 
 [dependencies]
 axum = { version = "0.8", features = ["ws"] }
+dioptas-backend = { path = "../backend" }
 dioptas-contract = { path = "../contract" }
 flate2 = "1"
 futures-util = "0.3"

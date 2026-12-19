@@ -65,14 +65,15 @@ jobs:
           cargo --version
           cmake --version
           python3 --version
-      - name: Build release dioptas-processor and dioptas-web
+      - name: Build release dioptas-processor, dioptas-web, and euxfel kernels
         run: |
           cargo build --release --locked -p dioptas-backend --bin dioptas-processor
           cargo build --release --locked -p dioptas-web --bin dioptas-web
+          cargo build --release --locked -p dioptas-euxfel-kernels
           strip target/release/dioptas-processor target/release/dioptas-web
       - name: Run Rust & Python unit tests
         run: |
-          cargo test --locked -p dioptas-contract -p dioptas-web
+          cargo test --locked -p dioptas-contract -p dioptas-web -p dioptas-euxfel-kernels
           python3 -m pip install --no-cache-dir numpy build wheel
           python3 -m unittest discover -s jupyter/tests -v
       - name: Stage assets and build manylinux_2_28_x86_64 wheel

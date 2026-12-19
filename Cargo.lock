@@ -871,10 +871,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "dioptas-euxfel-kernels"
+version = "0.1.0"
+
+[[package]]
 name = "dioptas-web"
 version = "0.15.0"
 dependencies = [
  "axum",
+ "dioptas-backend",
  "dioptas-contract",
  "flate2",
  "futures-util",

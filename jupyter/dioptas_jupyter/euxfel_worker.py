@@ -13,6 +13,7 @@ from __future__ import annotations
 import atexit
 from collections import OrderedDict
 from concurrent.futures import Future, ThreadPoolExecutor, wait as _futures_wait
+import ctypes
 import errno
 import hashlib
 import json
@@ -23,6 +24,7 @@ import secrets
 import shutil
 import signal
 import stat
+import subprocess
 import sys
 import tempfile
 import threading
@@ -130,7 +132,23 @@ _COMBINED_PROBE_DARK_MAX_BYTES = 384 * 1024 * 1024
 _COMBINED_PROBE_DARK_NONFUSIBLE_MAX_BYTES = 128 * 1024 * 1024
 _PARALLEL_SUB_MIN_PIXELS = 2_000_000
 _SHM_MMAP_MIN_PIXELS = _PARALLEL_SUB_MIN_PIXELS
-_MAX_TEMP_FILES_BYTES = 512 * 1024 * 1024
+def _safe_env_int(name: str, default: int, lo: int, hi: int) -> int:
+    raw = os.environ.get(name)
+    if raw is None:
+        return default
+    try:
+        return max(lo, min(hi, int(raw)))
+    except ValueError:
+        return default
+
+
+_MAX_TEMP_FILES_BYTES = _safe_env_int(
+    "DIOPTAS_EUXFEL_TEMP_MAX_BYTES",
+    512 * 1024 * 1024,
+    16 * 1024 * 1024,
+    4 * 1024 * 1024 * 1024,
+)
+_DARK_WORKERS_MAX = _safe_env_int("DIOPTAS_EUXFEL_DARK_WORKERS", 8, 1, 32)
 _SHM_MMAP_MIN_HEADROOM_BYTES = 256 * 1024 * 1024
 _DIRECT_NPY_CANONICAL_DTYPES = frozenset(
     ("<f4", "<f8", "<u2", "<i2", "<u4", "<i4", "|u1", "|i1")
@@ -139,18 +157,21 @@ _DIRECT_NPY_CANONICAL_DTYPES = frozenset(
 
 def _run_parallel_strips(h: int, strip_fn: Callable[[int, int], None]) -> None:
     """Run `strip_fn(r0, r1)` across row strips, draining all futures before returning or raising."""
-    n_workers = min(8, os.cpu_count() or 4, h)
+    n_workers = min(_DARK_WORKERS_MAX, os.cpu_count() or 4, h)
     if n_workers <= 1:
         strip_fn(0, h)
         return
     step = (h + n_workers - 1) // n_workers
     ex = _get_dark_executor()
-    futs = [ex.submit(strip_fn, r0, min(h, r0 + step)) for r0 in range(0, h, step)]
+    futs: list[Future[None]] = []
     try:
+        for r0 in range(0, h, step):
+            futs.append(ex.submit(strip_fn, r0, min(h, r0 + step)))
         for f in futs:
             f.result()
     finally:
-        _futures_wait(futs)
+        if futs:
+            _futures_wait(futs)
 
 
 def _run_mapped_write(
@@ -233,12 +254,261 @@ def _write_canonical_npy(
             raise
 
 
+_NATIVE_DARK_KERNELS_LOCK = threading.Lock()
+_NATIVE_DARK_KERNELS_LOADED = False
+_NATIVE_DARK_KERNELS: dict[str, Any] | None = None
+_NATIVE_DARK_ABI_VERSION = 1
+
+
+def _load_native_dark_kernels() -> dict[str, Any] | None:
+    """Lazily and atomically load `libdioptas_euxfel_kernels` with ABI verification."""
+    global _NATIVE_DARK_KERNELS_LOADED, _NATIVE_DARK_KERNELS
+    if os.environ.get("DIOPTAS_EUXFEL_NATIVE_DARK") == "0":
+        return None
+    if _NATIVE_DARK_KERNELS_LOADED:
+        return _NATIVE_DARK_KERNELS
+    with _NATIVE_DARK_KERNELS_LOCK:
+        if _NATIVE_DARK_KERNELS_LOADED:
+            return _NATIVE_DARK_KERNELS
+        if sys.byteorder != "little":
+            _NATIVE_DARK_KERNELS = None
+            _NATIVE_DARK_KERNELS_LOADED = True
+            return None
+        lib_name = (
+            "dioptas_euxfel_kernels.dll"
+            if sys.platform == "win32"
+            else "libdioptas_euxfel_kernels.dylib"
+            if sys.platform == "darwin"
+            else "libdioptas_euxfel_kernels.so"
+        )
+        here = Path(__file__).resolve()
+        candidates: list[Path] = []
+        env_path = os.environ.get("DIOPTAS_EUXFEL_KERNELS_LIB")
+        if env_path:
+            candidates.append(Path(env_path))
+        candidates.append(here.parent / "_bin" / lib_name)
+        # Repository layout: jupyter/dioptas_jupyter/euxfel_worker.py -> target/release/
+        if len(here.parents) >= 3:
+            candidates.append(here.parents[2] / "target" / "release" / lib_name)
+            candidates.append(here.parents[2] / "target" / "debug" / lib_name)
+        argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_size_t,
+            ctypes.c_size_t,
+            ctypes.c_size_t,
+            ctypes.c_size_t,
+            ctypes.c_size_t,
+            ctypes.c_void_p,
+        ]
+        dtype_to_sym = {
+            "<u2": "dioptas_trimmed_dark_u16",
+            "<i2": "dioptas_trimmed_dark_i16",
+            "<u4": "dioptas_trimmed_dark_u32",
+            "<i4": "dioptas_trimmed_dark_i32",
+            "<f4": "dioptas_trimmed_dark_f32",
+            "<f8": "dioptas_trimmed_dark_f64",
+        }
+        resolved: dict[str, Any] | None = None
+        for cand in candidates:
+            if not cand.is_file():
+                continue
+            try:
+                lib = ctypes.CDLL(str(cand))
+                abi_fn = getattr(lib, "dioptas_euxfel_kernels_abi_version")
+                abi_fn.argtypes = []
+                abi_fn.restype = ctypes.c_uint32
+                if int(abi_fn()) != _NATIVE_DARK_ABI_VERSION:
+                    continue
+                table: dict[str, Any] = {}
+                for dt_str, sym in dtype_to_sym.items():
+                    fn = getattr(lib, sym)
+                    fn.argtypes = argtypes
+                    fn.restype = ctypes.c_int
+                    table[dt_str] = fn
+                # Keep CDLL handle referenced inside table so library stays loaded.
+                table["__lib__"] = lib
+                resolved = table
+                break
+            except (OSError, AttributeError):
+                continue
+        _NATIVE_DARK_KERNELS = resolved
+        _NATIVE_DARK_KERNELS_LOADED = True
+        return resolved
+
+
+def _close_companions_parallel(
+    workers: list[Any], *, total_budget: float = 0.35
+) -> None:
+    """Close multiple companion workers together under a single shared deadline."""
+    if not workers:
+        return
+    start = time.monotonic()
+    eof_deadline = start + min(0.20, total_budget * 0.6)
+    term_deadline = start + total_budget
+    for cw in workers:
+        try:
+            if hasattr(cw, "initiate_close"):
+                cw.initiate_close()
+            else:
+                cw.close(timeout=0.05)
+        except Exception:
+            pass
+    remaining = [cw for cw in workers if hasattr(cw, "poll") and cw.poll() is None]
+    while remaining and time.monotonic() < eof_deadline:
+        time.sleep(0.01)
+        remaining = [cw for cw in remaining if cw.poll() is None]
+    if remaining:
+        for cw in remaining:
+            try:
+                cw.terminate_if_running()
+            except Exception:
+                pass
+        while remaining and time.monotonic() < term_deadline:
+            time.sleep(0.01)
+            remaining = [cw for cw in remaining if cw.poll() is None]
+    for cw in workers:
+        try:
+            if hasattr(cw, "finalize_close"):
+                cw.finalize_close()
+        except Exception:
+            pass
+
+
+class _CompanionWorker:
+    """Persistent child `euxfel_worker.py` process for parallel multi-detector loading."""
+
+    def __init__(self, extra_env: dict[str, str] | None = None) -> None:
+        env = os.environ.copy()
+        env["DIOPTAS_EUXFEL_IS_COMPANION_WORKER"] = "1"
+        env["DIOPTAS_EUXFEL_PARALLEL_COMPANIONS"] = "0"
+        env["DIOPTAS_EUXFEL_ENABLE"] = "1"
+        # Session-wide resource budgeting: keep parent + up to 3 companions bounded.
+        env.setdefault("DIOPTAS_EUXFEL_DARK_WORKERS", "2")
+        env.setdefault("DIOPTAS_EUXFEL_RUN_CACHE_MAX", "4")
+        env.setdefault("DIOPTAS_EUXFEL_TEMP_MAX_BYTES", str(128 * 1024 * 1024))
+        env.setdefault("DIOPTAS_EUXFEL_FRAME_CACHE_MAX", "4")
+        if extra_env:
+            env.update(extra_env)
+        self._proc = subprocess.Popen(
+            [sys.executable, str(Path(__file__).resolve())],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            text=True,
+            bufsize=1,
+            env=env,
+        )
+        self._lock = threading.Lock()
+        self._seq = 0
+        self._inflight: Future[dict[str, Any]] | None = None
+        self._executor = ThreadPoolExecutor(
+            max_workers=1, thread_name_prefix="dioptas-companion"
+        )
+        self._closed = False
+        self._finalized = False
+
+    def is_alive(self) -> bool:
+        return not self._closed and self._proc.poll() is None
+
+    def is_busy(self) -> bool:
+        fut = self._inflight
+        return fut is not None and not fut.done()
+
+    def poll(self) -> int | None:
+        return self._proc.poll()
+
+    def _call_sync(self, req: dict[str, Any]) -> dict[str, Any]:
+        with self._lock:
+            if self._closed or self._proc.poll() is not None:
+                return {"ok": False, "error": "Companion worker is closed."}
+            assert self._proc.stdin is not None and self._proc.stdout is not None
+            self._seq += 1
+            cid = self._seq
+            wire = dict(req)
+            wire["_cid"] = cid
+            try:
+                self._proc.stdin.write(json.dumps(wire) + "\n")
+                self._proc.stdin.flush()
+                line = self._proc.stdout.readline()
+                if not line:
+                    return {"ok": False, "error": "Companion worker exited unexpectedly."}
+                data = json.loads(line)
+                if not isinstance(data, dict):
+                    return {"ok": False, "error": "Invalid companion reply."}
+                reply_cid = data.pop("_cid", None)
+                if reply_cid != cid:
+                    return {
+                        "ok": False,
+                        "error": f"Companion correlation mismatch: expected {cid}, got {reply_cid}",
+                        "_protocolError": True,
+                    }
+                return data
+            except OSError as exc:
+                return {"ok": False, "error": str(exc)}
+            except Exception as exc:
+                return {"ok": False, "error": str(exc)}
+
+    def start_request(self, req: dict[str, Any]) -> Future[dict[str, Any]]:
+        if self._closed or self.is_busy():
+            failed: Future[dict[str, Any]] = Future()
+            failed.set_result({"ok": False, "error": "Companion worker is busy or closed."})
+            return failed
+        fut = self._executor.submit(self._call_sync, req)
+        self._inflight = fut
+        return fut
+
+    def initiate_close(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        try:
+            if self._proc.stdin is not None:
+                self._proc.stdin.close()
+        except OSError:
+            pass
+
+    def terminate_if_running(self) -> None:
+        if self._proc.poll() is None:
+            try:
+                self._proc.terminate()
+            except OSError:
+                pass
+
+    def finalize_close(self) -> None:
+        if self._finalized:
+            return
+        self._finalized = True
+        if self._proc.poll() is None:
+            try:
+                self._proc.kill()
+            except OSError:
+                pass
+            try:
+                self._proc.wait(timeout=0.1)
+            except Exception:
+                pass
+        else:
+            try:
+                self._proc.wait(timeout=0.05)
+            except Exception:
+                pass
+        try:
+            if self._proc.stdout is not None:
+                self._proc.stdout.close()
+        except OSError:
+            pass
+        self._executor.shutdown(wait=False, cancel_futures=True)
+
+    def close(self, timeout: float = 0.25) -> None:
+        _close_companions_parallel([self], total_budget=max(0.05, timeout))
+
+
 def _compute_fused_trimmed_dark(
     chunk_arr: np.ndarray,
 ) -> tuple[np.ndarray | None, np.ndarray | None]:
     """Fused single-pass row-strip trimmed mean directly to read-only float32.
-    Handles both all-finite and nonfinite floating-point stacks inside each
-    row strip to keep intermediate peak RAM bounded and scan `np.isfinite` once.
+    Uses the native Rust SIMD kernel when available for aligned C-contiguous
+    real stacks (GIL released) and falls back to row-strip NumPy otherwise.
     Returns `(dark2d_or_none, None)`."""
     if (
         chunk_arr.ndim != 3
@@ -252,6 +522,44 @@ def _compute_fused_trimmed_dark(
     if n_frames <= 0 or h <= 0 or w <= 0:
         return None, None
     out_f32 = np.empty((h, w), dtype=np.float32)
+
+    force_native = os.environ.get("DIOPTAS_EUXFEL_NATIVE_DARK") == "force"
+    allow_native = (
+        chunk_arr.flags.c_contiguous
+        and chunk_arr.flags.aligned
+        and out_f32.flags.c_contiguous
+        and out_f32.flags.aligned
+        and (not is_float or force_native)
+    )
+    kernels = _load_native_dark_kernels() if allow_native else None
+    kernel_fn = kernels.get(chunk_arr.dtype.str) if kernels is not None else None
+    if kernel_fn is not None:
+        status = [0]
+
+        def _native_strip(
+            r0: int,
+            r1: int,
+            _src: np.ndarray = chunk_arr,
+            _dst: np.ndarray = out_f32,
+        ) -> None:
+            rc = int(
+                kernel_fn(
+                    _src.ctypes.data,
+                    n_frames,
+                    h,
+                    w,
+                    r0,
+                    r1,
+                    _dst.ctypes.data,
+                )
+            )
+            if rc != 0:
+                status[0] = rc
+
+        _run_parallel_strips(h, _native_strip)
+        if status[0] == 0:
+            out_f32.setflags(write=False)
+            return out_f32, None
 
     def _fused_strip(r0: int, r1: int) -> None:
         sub_s = chunk_arr[:, r0:r1, :]
@@ -282,6 +590,10 @@ def _compute_fused_trimmed_dark(
                         out_s[m12] = c_sum[m12] / c_valid[m12]
                 out_f32[r0:r1, :] = out_s
                 return
+            if n_frames == 3:
+                # Exact median avoids catastrophic cancellation on huge outliers.
+                out_f32[r0:r1, :] = np.median(sub_s, axis=0)
+                return
         sc = sub_s.sum(axis=0, dtype=np.float64)
         if n_frames >= 3:
             sc -= sub_s.max(axis=0).astype(np.float64, copy=False)
@@ -299,7 +611,7 @@ _AVG_CHUNK_TRAINS = 8
 _AVG_CHUNK_MAX_BYTES = 128 * 1024 * 1024
 _AVERAGE_CACHE_MAX = 4
 _MAX_SHOT_CHECK_PROBED_EDGES = 2
-_FRAME_CACHE_MAX = 16
+_FRAME_CACHE_MAX = _safe_env_int("DIOPTAS_EUXFEL_FRAME_CACHE_MAX", 16, 1, 64)
 _MAX_TEMP_FILES = 16
 _SIBLING_RUNS_TTL_SEC = 15.0
 _INSPECT_CACHE_TTL_SEC = 5.0
@@ -429,7 +741,7 @@ def _get_dark_executor() -> ThreadPoolExecutor:
     global _DARK_EXECUTOR
     if _DARK_EXECUTOR is None:
         _DARK_EXECUTOR = ThreadPoolExecutor(
-            max_workers=min(8, os.cpu_count() or 4),
+            max_workers=min(_DARK_WORKERS_MAX, os.cpu_count() or 4),
             thread_name_prefix="dioptas-dark",
         )
         atexit.register(_shutdown_dark_executor)
@@ -2883,6 +3195,9 @@ class EuxfelSession:
         self._temp_file_sizes: dict[Path, int] = {}
         self._temp_files_bytes: int = 0
         self._dark_miss_token: tuple[Any, Any] | None = None
+        self._companion_workers: dict[int, Any] = {}
+        self._companion_worker_factory: Callable[[dict[str, str]], Any] | None = None
+        self._cleanup_in_progress: bool = False
         self.active_config: int = 0
         self.config_states: dict[int, dict[str, Any]] = {}
         self._suspended_configs: set[int] = set()
@@ -3778,7 +4093,92 @@ class EuxfelSession:
             "hit": self._last_cache_hit if hit is None else bool(hit),
         }
 
+    def _close_all_companions(self, *, total_budget: float = 0.35) -> None:
+        workers = list(self._companion_workers.values())
+        self._companion_workers.clear()
+        _close_companions_parallel(workers, total_budget=total_budget)
+
+    def _retire_companion_worker(self, cfg_idx: int) -> None:
+        cw = self._companion_workers.pop(cfg_idx, None)
+        if cw is not None:
+            _close_companions_parallel([cw], total_budget=0.25)
+
+    def _build_companion_state_meta(self) -> dict[str, Any]:
+        return {
+            "selectedSource": self.selected_source,
+            "lockedLabel": self.locked_label,
+            "lockedCalibrated": bool(self.locked_calibrated),
+            "runDir": str(self.run_dir) if self.run_dir else None,
+            "data": self.data_type,
+            "pulseMode": self.pulse_mode,
+            "pulsePicker": dict(self.pp_config),
+            "autoDark": dict(self.auto_dark),
+            "frameCount": len(self.frame_entries),
+            "proposal": self.proposal,
+            "runNumber": self.run_number,
+        }
+
+    def _apply_companion_state_from_reply(
+        self, cfg_idx: int, reply: dict[str, Any], fallback_cfg: dict[str, Any]
+    ) -> None:
+        meta = reply.get("euxfel") or {}
+        cstate = reply.get("companionState") or {}
+        src = str(
+            cstate.get("selectedSource")
+            or reply.get("selectedSource")
+            or meta.get("selectedSource")
+            or fallback_cfg.get("selected_source")
+            or ""
+        )
+        self._browse_run_cursor.pop(cfg_idx, None)
+        self.config_states[cfg_idx] = {
+            "selected_source": src,
+            "detector_lock": bool(fallback_cfg.get("detector_lock", True)),
+            "locked_label": str(
+                cstate.get("lockedLabel")
+                or meta.get("lockedLabel")
+                or fallback_cfg.get("locked_label")
+                or src
+            ),
+            "locked_calibrated": bool(
+                cstate["lockedCalibrated"]
+                if "lockedCalibrated" in cstate
+                else fallback_cfg.get("locked_calibrated", False)
+            ),
+            "auto_dark": dict(
+                cstate.get("autoDark")
+                or fallback_cfg.get("auto_dark")
+                or {"enabled": False, "frames": 10}
+            ),
+            "pulse_mode": str(
+                cstate.get("pulseMode")
+                or meta.get("pulseMode")
+                or fallback_cfg.get("pulse_mode")
+                or "step"
+            ),
+            "average_run": False,
+            "pp_config": dict(
+                cstate.get("pulsePicker")
+                or meta.get("pulsePicker")
+                or fallback_cfg.get("pp_config")
+                or {}
+            ),
+            "current_frame": int(reply.get("frame") or 0),
+            "proposal": cstate.get("proposal") if "proposal" in cstate else self.proposal,
+            "run_number": cstate.get("runNumber") if "runNumber" in cstate else self.run_number,
+            "data_type": str(
+                cstate.get("data")
+                or meta.get("data")
+                or fallback_cfg.get("data_type")
+                or self.data_type
+            ),
+            "run_dir": cstate.get("runDir") or fallback_cfg.get("run_dir"),
+        }
+
     def clear_cache(self) -> dict[str, Any]:
+        # Close companion workers BEFORE clearing the shared disk cache so no
+        # companion RAM cache or background disk writer survives clear_cache().
+        self._close_all_companions(total_budget=0.35)
         pinned = self._pinned_run_obj_ids()
         for key in list(self._run_cache.keys()):
             entry = self._run_cache.get(key)
@@ -3808,6 +4208,34 @@ class EuxfelSession:
         self._last_cache_hit = False
         return {"ok": True, "cache": self._cache_stats(hit=False)}
 
+    def _get_companion_worker(self, cfg_idx: int) -> Any | None:
+        factory = self._companion_worker_factory
+        if factory is None and (
+            os.environ.get("DIOPTAS_EUXFEL_IS_COMPANION_WORKER") == "1"
+            or os.environ.get("DIOPTAS_EUXFEL_PARALLEL_COMPANIONS") == "0"
+            or getattr(extra_data, "__version__", "") == "test"
+        ):
+            return None
+        existing = self._companion_workers.get(cfg_idx)
+        if existing is not None and existing.is_alive():
+            if hasattr(existing, "is_busy") and existing.is_busy():
+                return None
+            return existing
+        if existing is not None:
+            self._retire_companion_worker(cfg_idx)
+        if len(self._companion_workers) >= 3:
+            # Evict an idle worker belonging to the now-active config if present.
+            if self.active_config in self._companion_workers:
+                self._retire_companion_worker(self.active_config)
+            else:
+                return None
+        extra_env: dict[str, str] = {}
+        if self._disk_cache.dir is not None:
+            extra_env["DIOPTAS_EUXFEL_DISK_CACHE_DIR"] = str(self._disk_cache.dir)
+        worker = factory(extra_env) if factory is not None else _CompanionWorker(extra_env=extra_env)
+        self._companion_workers[cfg_idx] = worker
+        return worker
+
     def _sync_companion_configs(
         self,
         target_tid: int,
@@ -3817,6 +4245,7 @@ class EuxfelSession:
         require_same_run: bool,
         target_pulse: int | None = None,
         no_write_npy: bool = False,
+        preflight_futures: dict[int, tuple[Future[dict[str, Any]], dict[str, Any]]] | None = None,
     ) -> tuple[list[dict[str, Any]], list[str]]:
         self._save_active_config()
         other_indices = [
@@ -3933,6 +4362,7 @@ class EuxfelSession:
                 alt_missing.add(alt_dtype)
                 return None
 
+        shared_deadline = time.monotonic() + 15.0
         try:
             for cfg_idx in other_indices:
                 cfg = self.config_states.get(cfg_idx)
@@ -3941,6 +4371,100 @@ class EuxfelSession:
                 cfg_src = str(cfg.get("selected_source") or "")
                 if not cfg_src:
                     continue
+                if preflight_futures and cfg_idx in preflight_futures:
+                    fut, pf_cfg = preflight_futures.pop(cfg_idx)
+                    rem = max(0.05, shared_deadline - time.monotonic())
+                    try:
+                        pf_reply = fut.result(timeout=rem)
+                    except Exception:
+                        # Retire timed-out/failed companion so requests cannot pile up.
+                        self._retire_companion_worker(cfg_idx)
+                        pf_reply = {"ok": False}
+                    if pf_reply.get("_protocolError"):
+                        self._retire_companion_worker(cfg_idx)
+                        pf_reply = {"ok": False}
+                    if pf_reply.get("ok") and not no_write_npy:
+                        pf_meta = pf_reply.get("euxfel") or {}
+                        pf_cstate = pf_reply.get("companionState") or {}
+                        pf_tid = int(pf_meta.get("trainId") or 0)
+                        pf_pulse = pf_meta.get("pulseIndex")
+                        pf_shot = pf_meta.get("shotIndex")
+                        pf_frame = int(pf_reply.get("frame") or 0)
+                        pf_total = int(pf_cstate.get("frameCount") or pf_reply.get("frames") or 0)
+                        pf_src = str(
+                            pf_cstate.get("selectedSource")
+                            or pf_reply.get("selectedSource")
+                            or pf_meta.get("selectedSource")
+                            or ""
+                        )
+                        if pf_src == cfg_src:
+                            # Fast 0-RTT accept only when train, pulse, and shot match
+                            # exactly. Any offset (including flaky ±2 Varex trains or
+                            # multi-pulse offsets) is verified by running the exact
+                            # `_find_frame_for_train` matcher on the already-open worker.
+                            exact_tid_match = (
+                                target_tid > 0
+                                and pf_tid == target_tid
+                                and (
+                                    target_pulse is None
+                                    or pf_pulse is None
+                                    or pf_pulse == target_pulse
+                                )
+                                and (
+                                    target_shot is None
+                                    or pf_shot is None
+                                    or pf_shot == target_shot
+                                )
+                            )
+                            exact_fallback_match = target_tid == 0 and pf_frame == min(
+                                fallback_frame, max(0, pf_total - 1) if pf_total > 0 else fallback_frame
+                            )
+                            if exact_tid_match or exact_fallback_match:
+                                pf_reply["configIndex"] = cfg_idx
+                                companions.append(pf_reply)
+                                self._apply_companion_state_from_reply(cfg_idx, pf_reply, pf_cfg)
+                                continue
+                            cw = self._companion_workers.get(cfg_idx)
+                            if cw is not None and cw.is_alive():
+                                rem2 = max(0.05, shared_deadline - time.monotonic())
+                                match_req = {
+                                    "op": "sync_match_frame",
+                                    "targetTid": int(target_tid),
+                                    "targetShot": target_shot,
+                                    "fallbackFrame": int(fallback_frame),
+                                    "targetPulse": target_pulse,
+                                    "targetSource": str(saved_active["selected_source"] or ""),
+                                    "preflightFrame": pf_frame,
+                                }
+                                try:
+                                    m_fut = cw.start_request(match_req)
+                                    m_reply = m_fut.result(timeout=rem2)
+                                except Exception:
+                                    self._retire_companion_worker(cfg_idx)
+                                    m_reply = {"ok": False}
+                                if m_reply.get("_protocolError"):
+                                    self._retire_companion_worker(cfg_idx)
+                                    m_reply = {"ok": False}
+                                if m_reply.get("ok"):
+                                    if m_reply.get("noMatch"):
+                                        lbl = str(
+                                            m_reply.get("lockedLabel")
+                                            or pf_cstate.get("lockedLabel")
+                                            or cfg_src
+                                        )
+                                        warnings.append(
+                                            f"Config {cfg_idx + 1} ({lbl}): no match for train {target_tid}"
+                                        )
+                                        continue
+                                    if m_reply.get("reusePreflight"):
+                                        pf_reply["configIndex"] = cfg_idx
+                                        companions.append(pf_reply)
+                                        self._apply_companion_state_from_reply(cfg_idx, pf_reply, pf_cfg)
+                                        continue
+                                    m_reply["configIndex"] = cfg_idx
+                                    companions.append(m_reply)
+                                    self._apply_companion_state_from_reply(cfg_idx, m_reply, pf_cfg)
+                                    continue
                 if require_same_run:
                     same_prop_run = (
                         self.proposal is not None
@@ -4189,6 +4713,11 @@ class EuxfelSession:
             rem_idx = int(req.get("removedIndex", self.active_config))
             new_idx = int(req.get("newIndex", 0))
             self._save_active_config()
+            self._retire_companion_worker(rem_idx)
+            self._companion_workers = {
+                (k - 1 if k > rem_idx else k): v
+                for k, v in self._companion_workers.items()
+            }
             self.config_states.pop(rem_idx, None)
             shifted: dict[int, dict[str, Any]] = {}
             for k, v in self.config_states.items():
@@ -4220,12 +4749,14 @@ class EuxfelSession:
             return {"ok": True, "activeConfig": self.active_config}
         if action == "clear_config":
             idx = int(req.get("index", self.active_config))
+            self._retire_companion_worker(idx)
             self.config_states.pop(idx, None)
             self._browse_run_cursor.pop(idx, None)
             if idx == self.active_config:
                 self._clear_active_detector_fields()
             return {"ok": True, "activeConfig": self.active_config}
         if action == "clear_all":
+            self._close_all_companions(total_budget=0.35)
             self.config_states.clear()
             self._suspended_configs.clear()
             self._browse_run_cursor.clear()
@@ -4235,8 +4766,11 @@ class EuxfelSession:
         return {"ok": False, "error": f"Unknown sync_config action: {action}"}
 
     def cleanup(self, *, cache_timeout: float = 0.25) -> None:
-        # 1) Release run handles and delete private /dev/shm temp files FIRST so
-        #    slow GPFS cache writes can never cause the host kill deadline to leak them.
+        if self._cleanup_in_progress:
+            return
+        self._cleanup_in_progress = True
+        # 1) Release parent run handles and delete private /dev/shm temp files FIRST so
+        #    slow companions or GPFS cache writes can never cause the host kill deadline to leak them.
         closed_ids: set[int] = set()
         for entry in list(self._run_cache.values()):
             if id(entry.run_obj) not in closed_ids:
@@ -4263,7 +4797,9 @@ class EuxfelSession:
         self._temp_file_sizes.clear()
         self._temp_files_bytes = 0
         self._dark_miss_token = None
-        # 2) Shut down all disk cache writers (including proposal-specific shared caches)
+        # 2) Close all companion workers in parallel under one shared deadline compatible with host shutdown.
+        self._close_all_companions(total_budget=0.35)
+        # 3) Shut down all disk cache writers (including proposal-specific shared caches)
         #    with a bounded wait compatible with host graceful shutdown.
         caches = self._all_disk_caches()
         self._shared_caches_by_dir.clear()
@@ -7077,6 +7613,54 @@ class EuxfelSession:
         sources_complete = True
         pp_complete = True
 
+        preflight_futures: dict[int, tuple[Future[dict[str, Any]], dict[str, Any]]] = {}
+        if (
+            req.get("_syncCompanions", True)
+            and not req.get("_noWriteNpy", False)
+            and not req.get("_skipRender", False)
+            and not req.get("averageRun", self.average_run)
+            and new_proposal is not None
+            and new_run_number is not None
+            and not new_opened_by_path
+        ):
+            for c_idx, c_state in self.config_states.items():
+                if c_idx == self.active_config or c_idx in self._suspended_configs:
+                    continue
+                c_src = str(c_state.get("selected_source") or "")
+                if (
+                    not c_src
+                    or c_src.startswith("__lazy_")
+                    or c_state.get("average_run")
+                ):
+                    continue
+                try:
+                    cw = self._get_companion_worker(c_idx)
+                    if cw is None:
+                        continue
+                    c_req: dict[str, Any] = {
+                        "op": "open_run",
+                        "proposal": int(new_proposal),
+                        "run": int(new_run_number),
+                        "data": str(c_state.get("data_type") or new_data_type or "all"),
+                        "source": c_src,
+                        "detectorLock": bool(c_state.get("detector_lock", True)),
+                        "autoDark": dict(
+                            c_state.get("auto_dark") or {"enabled": False, "frames": 10}
+                        ),
+                        "pulsePicker": dict(c_state.get("pp_config") or {}),
+                        "pulseMode": str(c_state.get("pulse_mode") or "step"),
+                        "averageRun": False,
+                        "_syncCompanions": False,
+                        "_returnCompanionState": True,
+                    }
+                    if root is not None:
+                        c_req["root"] = str(root)
+                    preflight_futures[c_idx] = (cw.start_request(c_req), dict(c_state))
+                except Exception:
+                    # Companion startup failure must never abort primary open.
+                    self._retire_companion_worker(c_idx)
+                    continue
+
         def _reuse_or_upgrade_cached(
             c_entry: _RunCacheEntry,
             c_dtype: str,
@@ -7686,6 +8270,9 @@ class EuxfelSession:
                     else self._read_frame(target_frame)
                 )
         except Exception:
+            for pf_idx in list(preflight_futures.keys()):
+                self._retire_companion_worker(pf_idx)
+            preflight_futures.clear()
             self._unpin_run_obj(old_run)
             if run_obj is not old_run:
                 self._close_if_uncached(run_obj)
@@ -7727,6 +8314,7 @@ class EuxfelSession:
                 require_same_run=False,
                 target_pulse=ex_meta.get("pulseIndex"),
                 no_write_npy=bool(req.get("_noWriteNpy", False)),
+                preflight_futures=preflight_futures or None,
             )
             if companions:
                 reply["companionFrames"] = companions
@@ -7734,6 +8322,12 @@ class EuxfelSession:
                 reply["companionWarnings"] = warnings
                 if isinstance(reply.get("euxfel"), dict):
                     reply["euxfel"]["companionWarnings"] = warnings
+        if preflight_futures:
+            for pf_idx in list(preflight_futures.keys()):
+                self._retire_companion_worker(pf_idx)
+            preflight_futures.clear()
+        if req.get("_returnCompanionState"):
+            reply["companionState"] = self._build_companion_state_meta()
         if isinstance(reply.get("euxfel"), dict):
             reply["euxfel"]["cache"] = self._cache_stats()
         return reply
@@ -7808,6 +8402,7 @@ class EuxfelSession:
             if id(self.run_obj) not in closed_ids:
                 _close_run_obj(self.run_obj)
             self.run_obj = None
+        self._close_all_companions(total_budget=0.35)
         self.config_states.clear()
         self._browse_run_cursor.clear()
         self._bind_run_entry(None)
@@ -8024,6 +8619,44 @@ class EuxfelSession:
             return self._handle_restore_session(req)
         if op == "clear_cache":
             return self.clear_cache()
+        if op == "sync_match_frame":
+            if not self.run_obj or not self.frame_entries:
+                return {
+                    "ok": True,
+                    "noMatch": True,
+                    "lockedLabel": self.locked_label,
+                    "companionState": self._build_companion_state_meta(),
+                }
+            target_tid = int(req.get("targetTid") or 0)
+            target_shot = req.get("targetShot")
+            fallback_frame = int(req.get("fallbackFrame") or 0)
+            target_pulse = req.get("targetPulse")
+            target_source = str(req.get("targetSource") or "")
+            preflight_frame = req.get("preflightFrame")
+            matched_idx = self._find_frame_for_train(
+                target_tid,
+                target_shot,
+                fallback_frame,
+                target_pulse=target_pulse,
+                target_source=target_source,
+            )
+            if matched_idx is None:
+                return {
+                    "ok": True,
+                    "noMatch": True,
+                    "lockedLabel": self.locked_label,
+                    "companionState": self._build_companion_state_meta(),
+                }
+            if preflight_frame is not None and matched_idx == int(preflight_frame):
+                return {
+                    "ok": True,
+                    "reusePreflight": True,
+                    "frame": matched_idx,
+                    "companionState": self._build_companion_state_meta(),
+                }
+            matched_reply = self._read_frame(matched_idx)
+            matched_reply["companionState"] = self._build_companion_state_meta()
+            return matched_reply
         if op == "probe":
             return {
                 "ok": True,
@@ -9051,22 +9684,34 @@ class EuxfelSession:
 
 
 def main() -> None:
-    if hasattr(signal, "SIGTERM"):
-        signal.signal(signal.SIGTERM, lambda _sig, _frame: sys.exit(0))
     session = EuxfelSession()
+    if hasattr(signal, "SIGTERM"):
+        def _handle_sigterm(_sig: int, _frame: Any) -> None:
+            if session._cleanup_in_progress:
+                return
+            sys.exit(0)
+        signal.signal(signal.SIGTERM, _handle_sigterm)
     try:
         for line in sys.stdin:
             line = line.strip()
             if not line:
                 continue
+            cid = None
             try:
                 req = json.loads(line)
+                cid = req.get("_cid")
                 reply = session.handle(req)
+                if cid is not None and isinstance(reply, dict):
+                    reply["_cid"] = cid
             except Exception as exc:
                 reply = {"ok": False, "error": str(exc)}
+                if cid is not None:
+                    reply["_cid"] = cid
             sys.stdout.write(json.dumps(reply) + "\n")
             sys.stdout.flush()
     finally:
+        if hasattr(signal, "SIGTERM"):
+            signal.signal(signal.SIGTERM, signal.SIG_IGN)
         session.cleanup()
 
 

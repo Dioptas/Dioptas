@@ -66,7 +66,7 @@ function createFakeWebSocketClass(onCreate) {
   };
 }
 
-test("resolveWebSocketUrl keeps progressive off by default and opts in with ?progressive=1", () => {
+test("resolveWebSocketUrl enables progressive by default and opts out with ?progressive=0", () => {
   const prevWindow = globalThis.window;
   try {
     globalThis.window = {
@@ -78,16 +78,16 @@ test("resolveWebSocketUrl keeps progressive off by default and opts in with ?pro
     const defaultUrl = new URL(resolveWebSocketUrl());
     assert.equal(defaultUrl.protocol, "wss:");
     assert.equal(defaultUrl.searchParams.get("bf16"), "1");
-    assert.equal(defaultUrl.searchParams.get("progressive"), null);
+    assert.equal(defaultUrl.searchParams.get("progressive"), "1");
 
     globalThis.window = {
       location: {
-        href: "https://host.example/user/alice/proxy/8080/?token=abc&progressive=1",
-        search: "?token=abc&progressive=1",
+        href: "https://host.example/user/alice/proxy/8080/?token=abc&progressive=0",
+        search: "?token=abc&progressive=0",
       },
     };
-    const optInUrl = new URL(resolveWebSocketUrl());
-    assert.equal(optInUrl.searchParams.get("progressive"), "1");
+    const optOutUrl = new URL(resolveWebSocketUrl());
+    assert.equal(optOutUrl.searchParams.get("progressive"), null);
   } finally {
     globalThis.window = prevWindow;
   }
@@ -262,16 +262,60 @@ test("upscaleBlockMeanPreview bilinearly upsamples 2x2 means and isolates NaN bl
   assert.ok(oddOut.every((v) => Number.isFinite(v)));
 });
 
-test("adaptive progressive mode enables on slow links, uses hysteresis, and respects URL overrides", () => {
+test("upscaleBlockMeanPreview supports 4x4 block-mean previews (bf16-p4m)", () => {
+  const f32ToBf16 = (v) => {
+    const buf = new ArrayBuffer(4);
+    new DataView(buf).setFloat32(0, v, true);
+    return new DataView(buf).getUint32(0, true) >>> 16;
+  };
+  // 2x2 preview representing an 8x8 image with blockSize=4
+  const preview = new Uint16Array([
+    f32ToBf16(0),
+    f32ToBf16(100),
+    f32ToBf16(200),
+    f32ToBf16(300),
+  ]);
+  const dst = new ArrayBuffer(8 * 8 * 4);
+  upscaleBlockMeanPreview(new DataView(preview.buffer), 8, 8, dst, 4);
+  const out = new Float32Array(dst);
+  assert.equal(out[0], 0);
+  assert.equal(out[7], 100);
+  assert.equal(out[7 * 8], 200);
+  assert.equal(out[7 * 8 + 7], 300);
+  // NaN isolation for block (0, 1) at columns 4..7, rows 0..3.
+  const nanPreview = new Uint16Array([
+    f32ToBf16(40),
+    0x7fc0,
+    f32ToBf16(40),
+    f32ToBf16(40),
+  ]);
+  const nanDst = new ArrayBuffer(8 * 8 * 4);
+  upscaleBlockMeanPreview(new DataView(nanPreview.buffer), 8, 8, nanDst, 4);
+  const nanOut = new Float32Array(nanDst);
+  assert.equal(nanOut[0], 40);
+  assert.equal(nanOut[3], 40);
+  assert.ok(Number.isNaN(nanOut[4]));
+  assert.ok(Number.isNaN(nanOut[7]));
+
+  // Odd 7x5 output stays finite and in bounds.
+  const oddDst = new ArrayBuffer(7 * 5 * 4);
+  upscaleBlockMeanPreview(new DataView(preview.buffer), 7, 5, oddDst, 4);
+  const oddOut = new Float32Array(oddDst);
+  assert.equal(oddOut.length, 35);
+  assert.ok(oddOut.every((v) => Number.isFinite(v)));
+});
+
+test("adaptive progressive mode starts enabled for pattern-first streaming, uses hysteresis, and respects URL overrides", () => {
   const prevWindow = globalThis.window;
   try {
     resetAdaptiveProgressiveState();
     globalThis.window = {
       location: { href: "http://127.0.0.1:8080/", search: "" },
     };
-    assert.equal(shouldRequestProgressive(), false);
+    assert.equal(shouldRequestProgressive(), true);
 
-    // Fast LAN transfer (4 MiB in 50 ms = 80 MB/s) keeps progressive off.
+    // Fast LAN transfers (4 MiB in 50 ms = 80 MB/s) push EMA >= 25 MB/s and turn auto-progressive off.
+    recordChunkedThroughput(4 * 1024 * 1024, 50);
     recordChunkedThroughput(4 * 1024 * 1024, 50);
     assert.equal(shouldRequestProgressive(), false);
 

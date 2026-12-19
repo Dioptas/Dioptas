@@ -291,7 +291,6 @@ impl Image {
                 let (p, v) = decode_and_orient::<f32, 4>(
                     raw,
                     shape,
-                    0.0f32,
                     |b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]),
                     |x| x as f64,
                 )?;
@@ -301,7 +300,6 @@ impl Image {
                 let (p, v) = decode_and_orient::<f64, 8>(
                     raw,
                     shape,
-                    0.0f64,
                     |b| f64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]),
                     |x| x,
                 )?;
@@ -311,7 +309,6 @@ impl Image {
                 let (p, v) = decode_and_orient::<u16, 2>(
                     raw,
                     shape,
-                    0u16,
                     |b| u16::from_le_bytes([b[0], b[1]]),
                     |x| x as f64,
                 )?;
@@ -321,7 +318,6 @@ impl Image {
                 let (p, v) = decode_and_orient::<i16, 2>(
                     raw,
                     shape,
-                    0i16,
                     |b| i16::from_le_bytes([b[0], b[1]]),
                     |x| x as f64,
                 )?;
@@ -331,7 +327,6 @@ impl Image {
                 let (p, v) = decode_and_orient::<u32, 4>(
                     raw,
                     shape,
-                    0u32,
                     |b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]),
                     |x| x as f64,
                 )?;
@@ -341,19 +336,17 @@ impl Image {
                 let (p, v) = decode_and_orient::<i32, 4>(
                     raw,
                     shape,
-                    0i32,
                     |b| i32::from_le_bytes([b[0], b[1], b[2], b[3]]),
                     |x| x as f64,
                 )?;
                 (PixelBuffer::I32(p), v, "I32".to_owned())
             }
             "|u1" => {
-                let (p, v) = decode_and_orient::<u8, 1>(raw, shape, 0u8, |b| b[0], |x| x as f64)?;
+                let (p, v) = decode_and_orient::<u8, 1>(raw, shape, |b| b[0], |x| x as f64)?;
                 (PixelBuffer::U8(p), v, "U8".to_owned())
             }
             "|i1" => {
-                let (p, v) =
-                    decode_and_orient::<i8, 1>(raw, shape, 0i8, |b| b[0] as i8, |x| x as f64)?;
+                let (p, v) = decode_and_orient::<i8, 1>(raw, shape, |b| b[0] as i8, |x| x as f64)?;
                 (PixelBuffer::I8(p), v, "I8".to_owned())
             }
             _ => return None,
@@ -1718,49 +1711,60 @@ fn metadata_shape(metadata: Option<dioptrin_io::wrapped::Metadata<'_>>) -> [usiz
 fn decode_and_orient<T: Copy + Send + Sync, const N: usize>(
     raw: &[u8],
     [h, w]: [usize; 2],
-    zero: T,
     parse: impl Fn(&[u8]) -> T + Sync,
     to_f64: impl Fn(T) -> f64 + Sync,
 ) -> Option<(Vec<T>, Vec<f64>)> {
+    use std::mem::MaybeUninit;
     let count = h.checked_mul(w)?;
     if raw.len() != count.checked_mul(N)? {
         return None;
     }
-    let mut pixels = vec![zero; count];
-    let mut values = vec![0.0_f64; count];
+    let mut pixels: Vec<T> = Vec::with_capacity(count);
+    let mut values: Vec<f64> = Vec::with_capacity(count);
     let row_bytes = w * N;
-    let write_band = |src_band: &[u8], pix_band: &mut [T], val_band: &mut [f64]| {
-        for ((src_row, pix_row), val_row) in src_band
-            .chunks_exact(row_bytes)
-            .zip(pix_band.chunks_exact_mut(w))
-            .zip(val_band.chunks_exact_mut(w).rev())
-        {
-            for ((b, p), v) in src_row
-                .chunks_exact(N)
-                .zip(pix_row.iter_mut())
-                .zip(val_row.iter_mut())
+    let write_band =
+        |src_band: &[u8], pix_band: &mut [MaybeUninit<T>], val_band: &mut [MaybeUninit<f64>]| {
+            for ((src_row, pix_row), val_row) in src_band
+                .chunks_exact(row_bytes)
+                .zip(pix_band.chunks_exact_mut(w))
+                .zip(val_band.chunks_exact_mut(w).rev())
             {
-                let elem = parse(b);
-                *p = elem;
-                *v = to_f64(elem);
+                for ((b, p), v) in src_row
+                    .chunks_exact(N)
+                    .zip(pix_row.iter_mut())
+                    .zip(val_row.iter_mut())
+                {
+                    let elem = parse(b);
+                    p.write(elem);
+                    v.write(to_f64(elem));
+                }
             }
+        };
+    {
+        let pix_spare = &mut pixels.spare_capacity_mut()[..count];
+        let val_spare = &mut values.spare_capacity_mut()[..count];
+        if count >= 1_000_000 {
+            let workers = crate::worker_pool::threads();
+            let rows_per_band = h.div_ceil(workers);
+            let band_elems = rows_per_band * w;
+            let band_bytes = rows_per_band * row_bytes;
+            crate::worker_pool::install(|| {
+                raw.par_chunks(band_bytes)
+                    .zip(pix_spare.par_chunks_mut(band_elems))
+                    .zip(val_spare.par_rchunks_mut(band_elems))
+                    .for_each(|((src_band, pix_band), val_band)| {
+                        write_band(src_band, pix_band, val_band);
+                    });
+            });
+        } else {
+            write_band(raw, pix_spare, val_spare);
         }
-    };
-    if count >= 1_000_000 {
-        let workers = crate::worker_pool::threads();
-        let rows_per_band = h.div_ceil(workers);
-        let band_elems = rows_per_band * w;
-        let band_bytes = rows_per_band * row_bytes;
-        crate::worker_pool::install(|| {
-            raw.par_chunks(band_bytes)
-                .zip(pixels.par_chunks_mut(band_elems))
-                .zip(values.par_rchunks_mut(band_elems))
-                .for_each(|((src_band, pix_band), val_band)| {
-                    write_band(src_band, pix_band, val_band);
-                });
-        });
-    } else {
-        write_band(raw, &mut pixels, &mut values);
+    }
+    // SAFETY: `raw.len() == h * w * N` and every chunk covers an exact number of
+    // complete rows; `write_band` writes every element in both `pixels` and `values`.
+    unsafe {
+        pixels.set_len(count);
+        values.set_len(count);
     }
     Some((pixels, values))
 }

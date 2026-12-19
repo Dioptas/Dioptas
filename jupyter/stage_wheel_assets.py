@@ -6,6 +6,7 @@ from __future__ import annotations
 import argparse
 import os
 import shutil
+import sys
 from pathlib import Path
 
 JUPYTER_DIR = Path(__file__).resolve().parent
@@ -59,6 +60,16 @@ def main() -> None:
     bin_dst.mkdir(parents=True, exist_ok=True)
     shutil.copy2(web_bin, bin_dst / web_bin.name)
     shutil.copy2(proc_bin, bin_dst / proc_bin.name)
+    kern_name = (
+        "dioptas_euxfel_kernels.dll"
+        if sys.platform == "win32"
+        else "libdioptas_euxfel_kernels.dylib"
+        if sys.platform == "darwin"
+        else "libdioptas_euxfel_kernels.so"
+    )
+    kern_lib = target_dir / kern_name
+    if kern_lib.is_file():
+        shutil.copy2(kern_lib, bin_dst / kern_lib.name)
     copy_tree(dist_dir, PKG_DIR / "_dist")
 
     for resources_src in (

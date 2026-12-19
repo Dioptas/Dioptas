@@ -44,7 +44,15 @@ class TestInstallCli(unittest.TestCase):
             [
                 ["/usr/local/bin/npm", "run", "build"],
                 ["/usr/local/bin/npm", "run", "backend:prepare", "--", "--debug"],
-                ["/usr/local/bin/cargo", "build", "--locked", "-p", "dioptas-web"],
+                [
+                    "/usr/local/bin/cargo",
+                    "build",
+                    "--locked",
+                    "-p",
+                    "dioptas-web",
+                    "-p",
+                    "dioptas-euxfel-kernels",
+                ],
             ],
         )
         self.assertEqual(plan.stage_cmds, [])
@@ -77,6 +85,8 @@ class TestInstallCli(unittest.TestCase):
                     "--release",
                     "-p",
                     "dioptas-web",
+                    "-p",
+                    "dioptas-euxfel-kernels",
                 ],
             ],
         )
@@ -179,6 +189,8 @@ class TestInstallCli(unittest.TestCase):
                 "--release",
                 "-p",
                 "dioptas-web",
+                "-p",
+                "dioptas-euxfel-kernels",
             ],
         )
 

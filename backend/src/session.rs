@@ -154,6 +154,7 @@ pub struct Session {
     scxrd_undo: Vec<single_crystal::Crystal>,
     scxrd_redo: Vec<single_crystal::Crystal>,
     root: PathBuf,
+    transport: &'static str,
     worker_count: Option<usize>,
     worker_pool: Option<Arc<rayon::ThreadPool>>,
     settings: Settings,
@@ -239,11 +240,15 @@ struct LivePlaneContext<'a> {
 
 impl Session {
     pub fn new(root: PathBuf) -> Self {
+        Self::new_with_transport(root, "stdio")
+    }
+    pub fn new_with_transport(root: PathBuf, transport: &'static str) -> Self {
         Self {
             scxrd: Default::default(),
             scxrd_undo: Vec::new(),
             scxrd_redo: Vec::new(),
             root,
+            transport,
             worker_count: crate::worker_pool::initial(),
             worker_pool: None,
             settings: Settings::default(),
@@ -1069,7 +1074,7 @@ impl Session {
         match action {
             "__host__" => {
                 return Ok(Reply::metadata(
-                    json!({"ok": true, "protocol": 2, "transport": "stdio", "runtime": "rust", "pid": std::process::id(), "qtApplication": false,
+                    json!({"ok": true, "protocol": 2, "transport": self.transport, "runtime": "rust", "pid": std::process::id(), "qtApplication": false,
                 "engine": if cfg!(feature="dioptrin") { Some("dioptrin") } else { None },
                 "capabilities": ["requested-products", "image-input", "hdf5-image-sources", "frame-navigation", "binary-rasters", "display-statistics", "mask-brush", "mask-history", "mask-plugins", "calibration-peaks", "calibration-history", "uniform-poni", "manual-pyfai-geometry", "xy-export", "project-format-2", "configuration-management", "image-transformations", "geometric-masks", "mask-lacosmic","detector-definitions","detector-orientations","distortion-splines","fit2d-geometry"]}),
                 ));

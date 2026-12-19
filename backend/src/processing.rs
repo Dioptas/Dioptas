@@ -1375,88 +1375,81 @@ impl Processing {
                 );
             }
 
-            let mut values = vec![0.0_f64; n];
-            let mut variance = vec![0.0_f64; n];
-            let process_chunk =
-                |start: usize, src_c: &[f64], val_c: &mut [f64], var_c: &mut [f64]| -> bool {
-                    let len = src_c.len();
-                    if let Some(iv) = input_var_slice {
-                        var_c.copy_from_slice(&iv[start..start + len]);
-                        val_c.copy_from_slice(src_c);
+            use std::mem::MaybeUninit;
+            let mut values: Vec<f64> = Vec::with_capacity(n);
+            let mut variance: Vec<f64> = Vec::with_capacity(n);
+            let s2 = bg_scale * bg_scale;
+            let f2 = factor * factor;
+            let process_chunk = |start: usize,
+                                 src_c: &[f64],
+                                 val_c: &mut [MaybeUninit<f64>],
+                                 var_c: &mut [MaybeUninit<f64>]|
+             -> bool {
+                let len = src_c.len();
+                let mut nonfinite = false;
+                for i in 0..len {
+                    let s = src_c[i];
+                    let mut v = s;
+                    let mut vr = if let Some(iv) = input_var_slice {
+                        iv[start + i]
                     } else {
-                        for i in 0..len {
-                            let s = src_c[i];
-                            val_c[i] = s;
-                            var_c[i] = s.max(0.0);
-                        }
-                    }
+                        s.max(0.0)
+                    };
                     if let Some(bg) = bg_slice {
-                        let bg_c = &bg[start..start + len];
+                        let b = bg[start + i];
+                        v -= bg_scale * b + offset;
                         if bg_poisson {
-                            let s2 = bg_scale * bg_scale;
-                            for i in 0..len {
-                                let b = bg_c[i];
-                                val_c[i] -= bg_scale * b + offset;
-                                var_c[i] += s2 * b.max(0.0);
-                            }
-                        } else {
-                            for i in 0..len {
-                                val_c[i] -= bg_scale * bg_c[i] + offset;
-                            }
+                            vr += s2 * b.max(0.0);
                         }
                     }
                     if let Some(fl) = flat_slice {
-                        let fl_c = &fl[start..start + len];
-                        for i in 0..len {
-                            let f = fl_c[i];
-                            val_c[i] /= f;
-                            var_c[i] /= f * f;
-                        }
+                        let f = fl[start + i];
+                        v /= f;
+                        vr /= f * f;
                     }
                     if let Some(tr) = transfer_slice {
-                        let tr_c = &tr[start..start + len];
-                        for i in 0..len {
-                            let g = tr_c[i];
-                            val_c[i] *= g;
-                            var_c[i] *= g * g;
-                        }
+                        let g = tr[start + i];
+                        v *= g;
+                        vr *= g * g;
                     }
                     if fused_final {
-                        let mut nonfinite = false;
                         if factor != 1.0 {
-                            let f2 = factor * factor;
-                            for i in 0..len {
-                                let v = val_c[i] * factor;
-                                let vr = var_c[i] * f2;
-                                val_c[i] = v;
-                                var_c[i] = vr;
-                                nonfinite |= !v.is_finite() || !vr.is_finite();
-                            }
-                        } else {
-                            for i in 0..len {
-                                nonfinite |= !val_c[i].is_finite() || !var_c[i].is_finite();
-                            }
+                            v *= factor;
+                            vr *= f2;
                         }
-                        return nonfinite;
+                        nonfinite |= !v.is_finite() || !vr.is_finite();
                     }
-                    false
-                };
-
-            let nonfinite_fused = if n >= PROCESSING_PARALLEL_MIN {
-                crate::worker_pool::install(|| {
-                    values
-                        .par_chunks_mut(PROCESSING_CHUNK_SIZE)
-                        .zip(variance.par_chunks_mut(PROCESSING_CHUNK_SIZE))
-                        .zip(src.par_chunks(PROCESSING_CHUNK_SIZE))
-                        .enumerate()
-                        .map(|(idx, ((val_c, var_c), src_c))| {
-                            process_chunk(idx * PROCESSING_CHUNK_SIZE, src_c, val_c, var_c)
-                        })
-                        .reduce(|| false, |a, b| a || b)
-                })
-            } else {
-                process_chunk(0, src, &mut values, &mut variance)
+                    val_c[i].write(v);
+                    var_c[i].write(vr);
+                }
+                nonfinite
             };
+
+            let nonfinite_fused = {
+                let val_spare = &mut values.spare_capacity_mut()[..n];
+                let var_spare = &mut variance.spare_capacity_mut()[..n];
+                if n >= PROCESSING_PARALLEL_MIN {
+                    crate::worker_pool::install(|| {
+                        val_spare
+                            .par_chunks_mut(PROCESSING_CHUNK_SIZE)
+                            .zip(var_spare.par_chunks_mut(PROCESSING_CHUNK_SIZE))
+                            .zip(src.par_chunks(PROCESSING_CHUNK_SIZE))
+                            .enumerate()
+                            .map(|(idx, ((val_c, var_c), src_c))| {
+                                process_chunk(idx * PROCESSING_CHUNK_SIZE, src_c, val_c, var_c)
+                            })
+                            .reduce(|| false, |a, b| a || b)
+                    })
+                } else {
+                    process_chunk(0, src, val_spare, var_spare)
+                }
+            };
+            // SAFETY: every chunk covered by `par_chunks_mut` / `process_chunk`
+            // writes every index `0..len` across the entire slice `0..n`.
+            unsafe {
+                values.set_len(n);
+                variance.set_len(n);
+            }
             if nonfinite_fused {
                 return Err("Processing produced nonfinite intensities or variances; check correction parameters.".into());
             }

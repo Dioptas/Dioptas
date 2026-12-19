@@ -518,14 +518,15 @@ impl SessionPool {
             let mut map = self.sessions.lock().unwrap();
             map.drain().map(|(_, v)| v).collect()
         };
-        for live in sessions {
+        let tasks = sessions.into_iter().map(|live| async move {
             Self::checkpoint_session(&live).await;
             let _ = tokio::task::spawn_blocking(move || {
                 live.processor.close();
                 live.euxfel.close_worker();
             })
             .await;
-        }
+        });
+        futures_util::future::join_all(tasks).await;
     }
 }
 
@@ -676,9 +677,11 @@ fn collect_f32_rasters(
 
 /// Convert large `f32` display raster buffers in a `dioptas-processor` packet to
 /// BFloat16 (`bf16`, top 16 bits of IEEE-754 float32) on the web wire.
-/// When `progressive` is true, large 2D rasters emit Pass 1 inline as a 2x2
-/// block-mean preview (`bf16-p2m`, 1/4 of pixels) and return `ProgressiveRasterSpec`
-/// entries for Pass 2 (full 1x1 `bf16`). Desktop Tauri IPC never runs this path.
+/// When `progressive` is true, large 2D rasters emit Pass 1 inline as a block-mean
+/// preview (`bf16-p4m` 4x4 for >= 4M px so a 2880x2880 frame + pattern fits in one
+/// unchunked frame, `bf16-p2m` 2x2 for smaller rasters) and return
+/// `ProgressiveRasterSpec` entries for Pass 2 (full 1x1 `bf16`). Desktop Tauri IPC
+/// never runs this path.
 fn encode_bf16_packet_with_mode(
     packet: &[u8],
     progressive: bool,
@@ -747,10 +750,16 @@ fn encode_bf16_packet_with_mode(
             any_encoded = true;
             let p1_start = out_payload.len();
             let row_bytes = w * 4;
-            for r in (0..h).step_by(2) {
-                let r_end = (r + 2).min(h);
-                for c in (0..w).step_by(2) {
-                    let c_end = (c + 2).min(w);
+            let block = if w.saturating_mul(h) >= 4_000_000 {
+                4usize
+            } else {
+                2usize
+            };
+            let wire_encoding = if block == 4 { "bf16-p4m" } else { "bf16-p2m" };
+            for r in (0..h).step_by(block) {
+                let r_end = (r + block).min(h);
+                for c in (0..w).step_by(block) {
+                    let c_end = (c + block).min(w);
                     let mut sum = 0.0f32;
                     let mut finite_count = 0u32;
                     let mut first_bits = 0u32;
@@ -787,7 +796,7 @@ fn encode_bf16_packet_with_mode(
             let p1_len = out_payload.len() - p1_start;
             if let Some(obj) = entry.as_object_mut() {
                 obj.insert("length".into(), json!(p1_len));
-                obj.insert("wireEncoding".into(), json!("bf16-p2m"));
+                obj.insert("wireEncoding".into(), json!(wire_encoding));
                 obj.insert("width".into(), json!(w));
                 obj.insert("height".into(), json!(h));
             }
@@ -969,8 +978,8 @@ async fn send_reply_frames(out_tx: &mpsc::Sender<Message>, frames: Vec<Vec<u8>>)
     }
 }
 
-async fn send_reply_frames_cancellable(
-    out_tx: &mpsc::Sender<Message>,
+async fn send_progressive_frames_cancellable(
+    prog_tx: &mpsc::Sender<(u64, Message)>,
     frames: Vec<Vec<u8>>,
     generation: &std::sync::atomic::AtomicU64,
     expected_gen: u64,
@@ -979,7 +988,11 @@ async fn send_reply_frames_cancellable(
         if generation.load(std::sync::atomic::Ordering::Acquire) != expected_gen {
             return false;
         }
-        if out_tx.send(Message::Binary(frame.into())).await.is_err() {
+        if prog_tx
+            .send((expected_gen, Message::Binary(frame.into())))
+            .await
+            .is_err()
+        {
             return false;
         }
     }
@@ -1649,9 +1662,10 @@ async fn send_encoded_reply(
     use_progressive: bool,
     pass_gen: u64,
     out_tx: &mpsc::Sender<Message>,
-    progressive_gen: &std::sync::atomic::AtomicU64,
-    progressive_msg_id: &std::sync::atomic::AtomicU64,
-    progressive_send_lock: &tokio::sync::Mutex<()>,
+    prog_tx: &mpsc::Sender<(u64, Message)>,
+    progressive_gen: &Arc<std::sync::atomic::AtomicU64>,
+    progressive_msg_id: &Arc<std::sync::atomic::AtomicU64>,
+    progressive_send_lock: &Arc<tokio::sync::Mutex<()>>,
     trace: bool,
 ) {
     let raw_bytes = packet.len();
@@ -1701,18 +1715,26 @@ async fn send_encoded_reply(
         );
     }
     if !progressive_specs.is_empty() {
-        // Serialize progressive sends per socket so chunked passes
-        // from concurrent replies can never interleave on `out_tx`.
-        let _send_guard = progressive_send_lock.lock().await;
-        let pass = 2u8;
-        if progressive_gen.load(std::sync::atomic::Ordering::Acquire) != pass_gen {
-            if trace {
-                eprintln!(
-                    "[dioptas-web] progressive pass={} cancelled (superseded)",
-                    pass
-                );
+        // Dispatch Pass 2 onto the low-priority progressive channel in the
+        // background so Pass 1 returns immediately, releases inflight permits,
+        // and lets small primary replies (patterns, clicks, previews) preempt
+        // large full-res image chunks on the WebSocket writer.
+        let prog_tx = prog_tx.clone();
+        let progressive_gen = progressive_gen.clone();
+        let progressive_msg_id = progressive_msg_id.clone();
+        let progressive_send_lock = progressive_send_lock.clone();
+        tokio::spawn(async move {
+            let _send_guard = progressive_send_lock.lock().await;
+            let pass = 2u8;
+            if progressive_gen.load(std::sync::atomic::Ordering::Acquire) != pass_gen {
+                if trace {
+                    eprintln!(
+                        "[dioptas-web] progressive pass={} cancelled (superseded)",
+                        pass
+                    );
+                }
+                return;
             }
-        } else {
             for spec in &progressive_specs {
                 if progressive_gen.load(std::sync::atomic::Ordering::Acquire) != pass_gen {
                     break;
@@ -1730,7 +1752,13 @@ async fn send_encoded_reply(
                     break;
                 };
                 let p_chunks = p_frames.len();
-                if !send_reply_frames_cancellable(out_tx, p_frames, progressive_gen, pass_gen).await
+                if !send_progressive_frames_cancellable(
+                    &prog_tx,
+                    p_frames,
+                    &progressive_gen,
+                    pass_gen,
+                )
+                .await
                 {
                     break;
                 }
@@ -1744,7 +1772,7 @@ async fn send_encoded_reply(
                     );
                 }
             }
-        }
+        });
     }
 }
 
@@ -2423,7 +2451,9 @@ async fn handle_socket(
 
     let (mut ws_tx, mut ws_rx) = socket.split();
     let (out_tx, mut out_rx) = mpsc::channel::<Message>(64);
+    let (prog_tx, mut prog_rx) = mpsc::channel::<(u64, Message)>(4);
     let progressive_gen = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let progressive_gen_writer = progressive_gen.clone();
     let progressive_msg_id = Arc::new(std::sync::atomic::AtomicU64::new(0x4000_0000));
     let progressive_send_lock = Arc::new(tokio::sync::Mutex::new(()));
     let inflight_permits = Arc::new(tokio::sync::Semaphore::new(WS_MAX_INFLIGHT_REQUESTS));
@@ -2436,8 +2466,19 @@ async fn handle_socket(
         ping.tick().await;
         loop {
             tokio::select! {
+                biased;
                 maybe_msg = out_rx.recv() => {
                     let Some(msg) = maybe_msg else { break };
+                    if ws_tx.send(msg).await.is_err() {
+                        break;
+                    }
+                    ping.reset();
+                }
+                maybe_prog = prog_rx.recv() => {
+                    let Some((prog_gen, msg)) = maybe_prog else { continue };
+                    if progressive_gen_writer.load(std::sync::atomic::Ordering::Acquire) != prog_gen {
+                        continue;
+                    }
                     if ws_tx.send(msg).await.is_err() {
                         break;
                     }
@@ -2618,6 +2659,7 @@ async fn handle_socket(
                         let euxfel_bridge = euxfel_bridge.clone();
                         let session = session.clone();
                         let out_tx = out_tx.clone();
+                        let prog_tx = prog_tx.clone();
                         let progressive_gen = progressive_gen.clone();
                         let progressive_msg_id = progressive_msg_id.clone();
                         let progressive_send_lock = progressive_send_lock.clone();
@@ -2830,6 +2872,7 @@ async fn handle_socket(
                                 use_progressive,
                                 my_gen,
                                 &out_tx,
+                                &prog_tx,
                                 &progressive_gen,
                                 &progressive_msg_id,
                                 &progressive_send_lock,
@@ -2973,6 +3016,7 @@ async fn handle_socket(
                     let progressive_msg_id = progressive_msg_id.clone();
                     let progressive_send_lock = progressive_send_lock.clone();
                     let out_tx = out_tx.clone();
+                    let prog_tx = prog_tx.clone();
                     let action_name = req.action.clone();
                     let trace = std::env::var_os("DIOPTAS_WEB_TRACE").is_some();
                     let Ok(permit) = inflight_permits.clone().acquire_owned().await else {
@@ -3019,6 +3063,7 @@ async fn handle_socket(
                             use_progressive,
                             pass_gen.unwrap_or(0),
                             &out_tx,
+                            &prog_tx,
                             &progressive_gen,
                             &progressive_msg_id,
                             &progressive_send_lock,
@@ -3095,6 +3140,7 @@ async fn handle_socket(
                 let live_for_task = live.clone();
                 let euxfel_bridge_for_task = euxfel_bridge.clone();
                 let out_tx = out_tx.clone();
+                let prog_tx = prog_tx.clone();
                 let progressive_gen = progressive_gen.clone();
                 let progressive_msg_id = progressive_msg_id.clone();
                 let progressive_send_lock = progressive_send_lock.clone();
@@ -3369,6 +3415,7 @@ async fn handle_socket(
                         use_progressive,
                         my_gen,
                         &out_tx,
+                        &prog_tx,
                         &progressive_gen,
                         &progressive_msg_id,
                         &progressive_send_lock,
@@ -3394,6 +3441,7 @@ async fn handle_socket(
     tokio::spawn(async move {
         SessionPool::checkpoint_session(&live_checkpoint).await;
     });
+    drop(prog_tx);
     drop(out_tx);
     writer.abort();
 }
@@ -3404,6 +3452,8 @@ struct CliArgs {
     unix_socket: Option<PathBuf>,
     dist: Option<PathBuf>,
     processor: Option<PathBuf>,
+    subprocess_processor: bool,
+    in_process_processor: bool,
     resource_dir: Option<PathBuf>,
     root: Option<PathBuf>,
     start_dir: Option<PathBuf>,
@@ -3426,6 +3476,8 @@ fn parse_args() -> Result<CliArgs, String> {
         unix_socket: None,
         dist: None,
         processor: None,
+        subprocess_processor: false,
+        in_process_processor: false,
         resource_dir: None,
         root: None,
         start_dir: None,
@@ -3461,6 +3513,8 @@ fn parse_args() -> Result<CliArgs, String> {
                     args.next().ok_or("--processor requires a value")?,
                 ));
             }
+            "--subprocess-processor" => cli.subprocess_processor = true,
+            "--in-process-processor" => cli.in_process_processor = true,
             "--resource-dir" => {
                 cli.resource_dir = Some(PathBuf::from(
                     args.next().ok_or("--resource-dir requires a value")?,
@@ -3515,7 +3569,9 @@ fn parse_args() -> Result<CliArgs, String> {
                      \x20 --port <PORT>                  Bind port (default: 8080)\n\
                      \x20 --unix-socket <PATH>           Bind a private Unix domain socket (Unix only)\n\
                      \x20 --dist <DIR>                   Directory containing built dist/index.html\n\
-                     \x20 --processor <PATH>             Path to dioptas-processor binary\n\
+                     \x20 --processor <PATH>             Path to dioptas-processor binary (implies subprocess mode unless --in-process-processor)\n\
+                     \x20 --subprocess-processor         Run dioptas-processor in a subprocess instead of in-process\n\
+                     \x20 --in-process-processor         Force in-process native backend inside dioptas-web\n\
                      \x20 --resource-dir <DIR>           Packaged resource directory for dioptas-processor (or DIOPTAS_RESOURCE_DIR)\n\
                      \x20 --root <DIR>                   Optional root jail for /api/fs and WS command paths (or DIOPTAS_WEB_ROOT)\n\
                      \x20 --start-dir <DIR>              Initial directory for the server file browser\n\
@@ -3535,6 +3591,28 @@ fn parse_args() -> Result<CliArgs, String> {
         }
     }
     Ok(cli)
+}
+
+fn resolve_in_process_mode(
+    cli_subprocess: bool,
+    cli_in_process: bool,
+    cli_explicit_processor: bool,
+    env_subprocess: Option<&std::ffi::OsStr>,
+    env_in_process: Option<&std::ffi::OsStr>,
+    env_native_processor: Option<&std::ffi::OsStr>,
+) -> bool {
+    let is_true =
+        |v: Option<&std::ffi::OsStr>| v.is_some_and(|s| s == "1" || s.eq_ignore_ascii_case("true"));
+    if cli_subprocess || is_true(env_subprocess) {
+        return false;
+    }
+    if cli_in_process || is_true(env_in_process) {
+        return true;
+    }
+    if cli_explicit_processor || env_native_processor.is_some() {
+        return false;
+    }
+    true
 }
 
 fn source_root() -> PathBuf {
@@ -3683,6 +3761,14 @@ async fn main() {
 
     let root_dir = source_root();
     let dist_dir = resolve_dist(cli.dist, &root_dir);
+    let in_process = resolve_in_process_mode(
+        cli.subprocess_processor,
+        cli.in_process_processor,
+        cli.processor.is_some(),
+        std::env::var_os("DIOPTAS_WEB_SUBPROCESS_PROCESSOR").as_deref(),
+        std::env::var_os("DIOPTAS_WEB_IN_PROCESS_PROCESSOR").as_deref(),
+        std::env::var_os("DIOPTAS_NATIVE_PROCESSOR").as_deref(),
+    );
     let processor_binary = cli
         .processor
         .unwrap_or_else(|| resolve_default_processor(&root_dir));
@@ -3813,6 +3899,7 @@ async fn main() {
             binary: processor_binary,
             resource_dir,
             source_root: Some(root_dir),
+            in_process,
         },
         fs: fs_api::FsConfig {
             root: web_root,
@@ -4367,6 +4454,71 @@ mod tests {
         let req_off: WsRequest =
             serde_json::from_str(r#"{"id":3,"action":"open_image","progressive":false}"#).unwrap();
         assert_eq!(req_off.progressive, Some(false));
+    }
+
+    #[test]
+    fn progressive_encoding_uses_p4m_for_large_rasters_under_two_mib() {
+        let (w, h) = (2048usize, 2048usize);
+        let count = w * h;
+        let mut raw = vec![0u8; count * 4];
+        for (i, chunk) in raw.chunks_exact_mut(4).enumerate() {
+            chunk.copy_from_slice(&(i as f32).to_le_bytes());
+        }
+        let header = json!({
+            "result": { "ok": true, "image": { "bufferId": "big-prog", "dtype": "f32le", "width": w, "height": h } },
+            "buffers": [{ "id": "big-prog", "length": raw.len() }]
+        })
+        .to_string()
+        .into_bytes();
+        let mut packet = (header.len() as u32).to_le_bytes().to_vec();
+        packet.extend_from_slice(&header);
+        packet.extend_from_slice(&raw);
+
+        let (p1_pkt, specs) =
+            encode_bf16_packet_with_mode(&packet, true).expect("expected p4m encoding");
+        assert_eq!(specs.len(), 1);
+        let p1_hdr_len = u32::from_le_bytes(p1_pkt[..4].try_into().unwrap()) as usize;
+        let p1_hdr: Value = serde_json::from_slice(&p1_pkt[4..4 + p1_hdr_len]).unwrap();
+        assert_eq!(p1_hdr["buffers"][0]["wireEncoding"], "bf16-p4m");
+        let p1_bytes = &p1_pkt[4 + p1_hdr_len..];
+        assert_eq!(p1_bytes.len(), (w.div_ceil(4) * h.div_ceil(4)) * 2);
+        assert!(p1_pkt.len() < MAX_WS_CHUNK_BYTES);
+    }
+
+    #[test]
+    fn processor_mode_precedence_respects_explicit_processor_flag() {
+        use std::ffi::OsStr;
+        // Default: in-process
+        assert!(resolve_in_process_mode(
+            false, false, false, None, None, None
+        ));
+        // --processor <PATH> alone selects subprocess
+        assert!(!resolve_in_process_mode(
+            false, false, true, None, None, None
+        ));
+        // DIOPTAS_NATIVE_PROCESSOR alone selects subprocess
+        assert!(!resolve_in_process_mode(
+            false,
+            false,
+            false,
+            None,
+            None,
+            Some(OsStr::new("/tmp/p"))
+        ));
+        // --in-process-processor overrides --processor
+        assert!(resolve_in_process_mode(false, true, true, None, None, None));
+        // --subprocess-processor wins over everything
+        assert!(!resolve_in_process_mode(
+            true, true, false, None, None, None
+        ));
+        assert!(!resolve_in_process_mode(
+            false,
+            true,
+            false,
+            Some(OsStr::new("1")),
+            None,
+            None
+        ));
     }
 
     #[test]

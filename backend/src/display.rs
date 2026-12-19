@@ -158,23 +158,39 @@ impl Raster {
 }
 
 fn display_bytes(values: &[f64]) -> Vec<u8> {
-    let mut bytes = vec![0; values.len() * 4];
-    let convert = |source: &[f64], target: &mut [u8]| {
-        for (value, out) in source.iter().zip(target.as_chunks_mut::<4>().0) {
-            out.copy_from_slice(&(*value as f32).to_le_bytes());
+    use std::mem::MaybeUninit;
+    let total = values
+        .len()
+        .checked_mul(4)
+        .expect("display byte length overflow");
+    let mut bytes: Vec<u8> = Vec::with_capacity(total);
+    let convert = |source: &[f64], target: &mut [MaybeUninit<u8>]| {
+        for (value, out) in source.iter().zip(target.chunks_exact_mut(4)) {
+            let le = (*value as f32).to_le_bytes();
+            for (slot, b) in out.iter_mut().zip(le) {
+                slot.write(b);
+            }
         }
     };
-    if values.len() >= 1_000_000 {
-        let workers = crate::worker_pool::threads();
-        let chunk = values.len().div_ceil(workers);
-        crate::worker_pool::install(|| {
-            values
-                .par_chunks(chunk)
-                .zip(bytes.par_chunks_mut(chunk * 4))
-                .for_each(|(source, target)| convert(source, target))
-        });
-    } else {
-        convert(values, &mut bytes);
+    {
+        let spare = &mut bytes.spare_capacity_mut()[..total];
+        if values.len() >= 1_000_000 {
+            let workers = crate::worker_pool::threads();
+            let chunk = values.len().div_ceil(workers);
+            crate::worker_pool::install(|| {
+                values
+                    .par_chunks(chunk)
+                    .zip(spare.par_chunks_mut(chunk * 4))
+                    .for_each(|(source, target)| convert(source, target))
+            });
+        } else {
+            convert(values, spare);
+        }
+    }
+    // SAFETY: `total == values.len() * 4` and every 4-byte chunk is fully written
+    // in `convert` before returning.
+    unsafe {
+        bytes.set_len(total);
     }
     bytes
 }
@@ -715,13 +731,10 @@ fn distribution_filtered(values: &[f64], gap: Option<f64>) -> Distribution {
         let workers = crate::worker_pool::threads();
         let chunk_size = values.len().div_ceil(workers);
         crate::worker_pool::install(|| {
-            values
-                .par_chunks(chunk_size)
-                .map(scan_bounds)
-                .reduce(
-                    || (f64::INFINITY, f64::NEG_INFINITY, 0u64),
-                    |(l1, h1, c1), (l2, h2, c2)| (l1.min(l2), h1.max(h2), c1 + c2),
-                )
+            values.par_chunks(chunk_size).map(scan_bounds).reduce(
+                || (f64::INFINITY, f64::NEG_INFINITY, 0u64),
+                |(l1, h1, c1), (l2, h2, c2)| (l1.min(l2), h1.max(h2), c1 + c2),
+            )
         })
     } else {
         scan_bounds(values)

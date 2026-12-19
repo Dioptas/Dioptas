@@ -5,6 +5,9 @@ use std::{collections::HashSet, sync::Arc};
 pub use command_contract::MAX_REQUEST_BYTES;
 pub use dioptas_contract::{command_contract, wire_contract};
 
+pub const MAX_PACKET_HEADER_BYTES: usize = 256 * 1024 * 1024;
+pub const MAX_PACKET_BUFFER_BYTES: usize = 1024 * 1024 * 1024;
+
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Request {
@@ -254,6 +257,75 @@ impl PacketParts<'_> {
             }
         }
         Ok(())
+    }
+    pub fn validate_limits(&self) -> Result<usize, String> {
+        let header_payload = self
+            .header
+            .len()
+            .checked_sub(4)
+            .ok_or("Invalid response header prefix")?;
+        if header_payload > MAX_PACKET_HEADER_BYTES {
+            return Err("Oversized processing header".into());
+        }
+        let buffers_len = self.buffers.iter().try_fold(0usize, |acc, b| {
+            acc.checked_add(b.bytes.len())
+                .filter(|v| *v <= MAX_PACKET_BUFFER_BYTES)
+                .ok_or_else(|| "Oversized processing buffers".to_string())
+        })?;
+        self.header
+            .len()
+            .checked_add(buffers_len)
+            .ok_or_else(|| "Oversized processing packet".to_string())
+    }
+    pub fn try_to_vec(&self) -> Result<Vec<u8>, String> {
+        let total = self.validate_limits()?;
+        let mut out = Vec::new();
+        out.try_reserve_exact(total)
+            .map_err(|_| "Out of memory while assembling processing packet.".to_string())?;
+        out.extend_from_slice(&self.header);
+        for b in &self.buffers {
+            if !b.bytes.is_empty() {
+                out.extend_from_slice(&b.bytes);
+            }
+        }
+        Ok(out)
+    }
+}
+
+#[cfg(test)]
+mod packet_limit_tests {
+    use super::*;
+
+    fn validate_raw_lengths(
+        header_payload_len: usize,
+        buffer_lens: &[usize],
+    ) -> Result<usize, String> {
+        if header_payload_len > MAX_PACKET_HEADER_BYTES {
+            return Err("Oversized processing header".into());
+        }
+        let buffers_len = buffer_lens.iter().try_fold(0usize, |acc, &n| {
+            acc.checked_add(n)
+                .filter(|v| *v <= MAX_PACKET_BUFFER_BYTES)
+                .ok_or_else(|| "Oversized processing buffers".to_string())
+        })?;
+        4usize
+            .checked_add(header_payload_len)
+            .and_then(|v| v.checked_add(buffers_len))
+            .ok_or_else(|| "Oversized processing packet".to_string())
+    }
+
+    #[test]
+    fn packet_limits_check_header_and_buffers_with_checked_arithmetic() {
+        assert_eq!(
+            validate_raw_lengths(MAX_PACKET_HEADER_BYTES - 1, &[MAX_PACKET_BUFFER_BYTES - 1])
+                .unwrap(),
+            4 + MAX_PACKET_HEADER_BYTES - 1 + MAX_PACKET_BUFFER_BYTES - 1
+        );
+        assert!(validate_raw_lengths(MAX_PACKET_HEADER_BYTES, &[MAX_PACKET_BUFFER_BYTES]).is_ok());
+        assert!(validate_raw_lengths(MAX_PACKET_HEADER_BYTES + 1, &[]).is_err());
+        assert!(validate_raw_lengths(16, &[MAX_PACKET_BUFFER_BYTES + 1]).is_err());
+        assert!(validate_raw_lengths(16, &[MAX_PACKET_BUFFER_BYTES, 1]).is_err());
+        assert!(validate_raw_lengths(16, &[usize::MAX, 1]).is_err());
     }
 }
 impl Reply {

@@ -1185,7 +1185,9 @@ export default function App() {
         action === "euxfel_open_latest" ||
         action === "select_image_source";
       const effectivePayload =
-        deferrableEuxfel && cleanPayload.defer_integration === undefined
+        deferrableEuxfel &&
+        activeMode.current === "mask" &&
+        cleanPayload.defer_integration === undefined
           ? { ...cleanPayload, defer_integration: true }
           : cleanPayload;
       const mySeq =

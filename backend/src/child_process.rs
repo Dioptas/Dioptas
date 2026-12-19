@@ -112,6 +112,50 @@ pub fn spawn(mut command: Command) -> io::Result<Child> {
     command.spawn()
 }
 
+/// Spawn an owned command with CLOEXEC hygiene AND place it in its own process
+/// group on Unix so the host can terminate the whole descendant tree cleanly.
+pub fn spawn_in_process_group(mut command: Command) -> io::Result<Child> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        let limit = descriptor_limit()?;
+        // SAFETY: captures only one integer; calls async-signal-safe fcntl/syscall
+        // and setpgid(0, 0) without touching Rust or HDF5 locks.
+        unsafe {
+            command.pre_exec(move || {
+                mark_close_on_exec(limit)?;
+                if libc::setpgid(0, 0) != 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        hdf5::sync::sync(|| command.spawn())
+    }
+    #[cfg(not(unix))]
+    command.spawn()
+}
+
+/// Send SIGTERM (or SIGKILL) to the Unix process group led by `pgid`.
+/// Returns `true` if the syscall succeeded.
+#[cfg(unix)]
+pub fn signal_process_group(pgid: u32, sigterm: bool) -> bool {
+    let Ok(pid) = i32::try_from(pgid) else {
+        return false;
+    };
+    if pid <= 0 {
+        return false;
+    }
+    let sig = if sigterm {
+        libc::SIGTERM
+    } else {
+        libc::SIGKILL
+    };
+    // SAFETY: sending a termination signal to the dedicated child process group
+    // created by `spawn_in_process_group`.
+    unsafe { libc::kill(-pid, sig) == 0 }
+}
+
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
