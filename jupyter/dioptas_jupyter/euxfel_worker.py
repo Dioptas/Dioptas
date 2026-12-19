@@ -12,9 +12,11 @@ from __future__ import annotations
 
 import atexit
 from collections import OrderedDict
-from concurrent.futures import Future, ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor, wait as _futures_wait
+import errno
 import hashlib
 import json
+import mmap
 import os
 import re
 import secrets
@@ -124,6 +126,174 @@ _MAX_DARK_FRAMES = 100
 _DARK_CHUNK_TRAINS = 16
 _DARK_BUFFER_MAX_BYTES = 256 * 1024 * 1024
 _DARK_MEDIAN_MAX_BYTES = _DARK_BUFFER_MAX_BYTES  # Backwards-compatible alias for tests.
+_COMBINED_PROBE_DARK_MAX_BYTES = 384 * 1024 * 1024
+_COMBINED_PROBE_DARK_NONFUSIBLE_MAX_BYTES = 128 * 1024 * 1024
+_PARALLEL_SUB_MIN_PIXELS = 2_000_000
+_SHM_MMAP_MIN_PIXELS = _PARALLEL_SUB_MIN_PIXELS
+_MAX_TEMP_FILES_BYTES = 512 * 1024 * 1024
+_SHM_MMAP_MIN_HEADROOM_BYTES = 256 * 1024 * 1024
+_DIRECT_NPY_CANONICAL_DTYPES = frozenset(
+    ("<f4", "<f8", "<u2", "<i2", "<u4", "<i4", "|u1", "|i1")
+)
+
+
+def _run_parallel_strips(h: int, strip_fn: Callable[[int, int], None]) -> None:
+    """Run `strip_fn(r0, r1)` across row strips, draining all futures before returning or raising."""
+    n_workers = min(8, os.cpu_count() or 4, h)
+    if n_workers <= 1:
+        strip_fn(0, h)
+        return
+    step = (h + n_workers - 1) // n_workers
+    ex = _get_dark_executor()
+    futs = [ex.submit(strip_fn, r0, min(h, r0 + step)) for r0 in range(0, h, step)]
+    try:
+        for f in futs:
+            f.result()
+    finally:
+        _futures_wait(futs)
+
+
+def _run_mapped_write(
+    mm: mmap.mmap,
+    offset: int,
+    dt: np.dtype,
+    shape: tuple[int, int],
+    writer_fn: Callable[[np.ndarray], None],
+) -> None:
+    dst = np.frombuffer(mm, dtype=dt, offset=offset).reshape(shape)
+    writer_fn(dst)
+
+
+def _build_canonical_npy_header(shape: tuple[int, int], dtype_str: str) -> bytes | None:
+    """Build a 64-byte-aligned NPY v1.0 header for canonical 2D C-contiguous arrays."""
+    if dtype_str not in _DIRECT_NPY_CANONICAL_DTYPES or len(shape) != 2:
+        return None
+    dict_bytes = (
+        f"{{'descr': '{dtype_str}', 'fortran_order': False, 'shape': ({int(shape[0])}, {int(shape[1])}), }}"
+    ).encode("ascii")
+    pad = (64 - ((10 + len(dict_bytes) + 1) % 64)) % 64
+    hdr_len = len(dict_bytes) + pad + 1
+    return (
+        b"\x93NUMPY\x01\x00"
+        + hdr_len.to_bytes(2, "little")
+        + dict_bytes
+        + (b" " * pad)
+        + b"\n"
+    )
+
+
+def _write_all(fh: Any, data: bytes | bytearray | memoryview | np.ndarray) -> None:
+    """Write all bytes in `data` to `fh`, handling short writes safely."""
+    mv = memoryview(data).cast("B")
+    total = len(mv)
+    offset = 0
+    while offset < total:
+        written = fh.write(mv[offset:])
+        if written is None or written <= 0:
+            raise OSError("Short write: 0 bytes written")
+        offset += written
+
+
+def _write_canonical_npy(
+    out_path: Path, arr: np.ndarray, *, make_readonly: bool = False
+) -> None:
+    """Write a contiguous 2D array to `out_path`, cleaning up on any failure."""
+    header = _build_canonical_npy_header(
+        (int(arr.shape[0]), int(arr.shape[1])), arr.dtype.str
+    )
+    if header is not None:
+        try:
+            with open(out_path, "wb", buffering=0) as fh:
+                _write_all(fh, header)
+                _write_all(fh, arr)
+                if make_readonly and hasattr(os, "fchmod"):
+                    try:
+                        os.fchmod(fh.fileno(), 0o400)
+                    except OSError:
+                        pass
+        except BaseException:
+            try:
+                out_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+            raise
+    else:
+        try:
+            np.save(out_path, arr)
+            if make_readonly and hasattr(os, "chmod"):
+                try:
+                    os.chmod(out_path, 0o400)
+                except OSError:
+                    pass
+        except BaseException:
+            try:
+                out_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+            raise
+
+
+def _compute_fused_trimmed_dark(
+    chunk_arr: np.ndarray,
+) -> tuple[np.ndarray | None, np.ndarray | None]:
+    """Fused single-pass row-strip trimmed mean directly to read-only float32.
+    Handles both all-finite and nonfinite floating-point stacks inside each
+    row strip to keep intermediate peak RAM bounded and scan `np.isfinite` once.
+    Returns `(dark2d_or_none, None)`."""
+    if (
+        chunk_arr.ndim != 3
+        or chunk_arr.size < 4_000_000
+        or chunk_arr.dtype.type not in _FUSED_DARK_ALLOWED_DTYPES
+    ):
+        return None, None
+    is_float = bool(np.issubdtype(chunk_arr.dtype, np.floating))
+    n_frames = int(chunk_arr.shape[0])
+    h, w = int(chunk_arr.shape[1]), int(chunk_arr.shape[2])
+    if n_frames <= 0 or h <= 0 or w <= 0:
+        return None, None
+    out_f32 = np.empty((h, w), dtype=np.float32)
+
+    def _fused_strip(r0: int, r1: int) -> None:
+        sub_s = chunk_arr[:, r0:r1, :]
+        if is_float:
+            sub_mask = np.isfinite(sub_s)
+            if not bool(sub_mask.all()):
+                c_valid = np.count_nonzero(sub_mask, axis=0).astype(
+                    np.uint32, copy=False
+                )
+                c_sum = np.sum(
+                    np.where(sub_mask, sub_s, 0.0), axis=0, dtype=np.float64
+                )
+                c_min = np.min(np.where(sub_mask, sub_s, np.inf), axis=0).astype(
+                    np.float64, copy=False
+                )
+                c_max = np.max(np.where(sub_mask, sub_s, -np.inf), axis=0).astype(
+                    np.float64, copy=False
+                )
+                with np.errstate(divide="ignore", invalid="ignore"):
+                    out_s = np.full(c_sum.shape, np.nan, dtype=np.float64)
+                    m3 = c_valid >= 3
+                    if np.any(m3):
+                        out_s[m3] = (c_sum[m3] - c_max[m3] - c_min[m3]) / (
+                            c_valid[m3] - 2
+                        )
+                    m12 = (c_valid == 1) | (c_valid == 2)
+                    if np.any(m12):
+                        out_s[m12] = c_sum[m12] / c_valid[m12]
+                out_f32[r0:r1, :] = out_s
+                return
+        sc = sub_s.sum(axis=0, dtype=np.float64)
+        if n_frames >= 3:
+            sc -= sub_s.max(axis=0).astype(np.float64, copy=False)
+            sc -= sub_s.min(axis=0).astype(np.float64, copy=False)
+            sc /= float(n_frames - 2)
+        else:
+            sc /= float(n_frames)
+        out_f32[r0:r1, :] = sc
+
+    _run_parallel_strips(h, _fused_strip)
+    out_f32.setflags(write=False)
+    return out_f32, None
 _DARK_CACHE_MAX = 4
 _AVG_CHUNK_TRAINS = 8
 _AVG_CHUNK_MAX_BYTES = 128 * 1024 * 1024
@@ -1320,6 +1490,8 @@ def _open_run_dirs_fast(
     proc_dc: Any = None
     merged: Any = None
     try:
+        # Open sequentially: EXtra-data 1.24's global OpenFilesLimiter uses an
+        # unsynchronized OrderedDict that can race under concurrent RunDirectory calls.
         raw_dc = run_directory_cls(str(raw_dir))
         proc_dc = run_directory_cls(str(proc_dir))
         overlap = raw_dc.all_sources & proc_dc.all_sources
@@ -1339,6 +1511,11 @@ def _open_run_dirs_fast(
         if temp_objs:
             _close_unretained_files(temp_objs, None)
         return None
+    except BaseException:
+        temp_objs = [o for o in (raw_dc, raw_extra, proc_dc, merged) if o is not None]
+        if temp_objs:
+            _close_unretained_files(temp_objs, None)
+        raise
 
 
 def _attach_sibling_raw_pp_controls(
@@ -2699,9 +2876,13 @@ def _discover_sources_from_run(
 class EuxfelSession:
     def __init__(self) -> None:
         self.tmp_dir: Path | None = None
+        self._fallback_tmp_dir: Path | None = None
         self.frame_counter = 0
         self.last_temp_file: Path | None = None
         self._temp_files: list[Path] = []
+        self._temp_file_sizes: dict[Path, int] = {}
+        self._temp_files_bytes: int = 0
+        self._dark_miss_token: tuple[Any, Any] | None = None
         self.active_config: int = 0
         self.config_states: dict[int, dict[str, Any]] = {}
         self._suspended_configs: set[int] = set()
@@ -3115,6 +3296,7 @@ class EuxfelSession:
 
     def _bind_run_entry(self, entry: _RunCacheEntry | None) -> None:
         self._active_run_entry = entry
+        self._dark_miss_token = None
         if entry is not None:
             self._dark_cache = entry.dark_cache
             self._average_cache = entry.average_cache
@@ -4073,8 +4255,14 @@ class EuxfelSession:
         if self.tmp_dir and self.tmp_dir.exists():
             shutil.rmtree(self.tmp_dir, ignore_errors=True)
         self.tmp_dir = None
+        if self._fallback_tmp_dir and self._fallback_tmp_dir.exists():
+            shutil.rmtree(self._fallback_tmp_dir, ignore_errors=True)
+        self._fallback_tmp_dir = None
         self.last_temp_file = None
         self._temp_files.clear()
+        self._temp_file_sizes.clear()
+        self._temp_files_bytes = 0
+        self._dark_miss_token = None
         # 2) Shut down all disk cache writers (including proposal-specific shared caches)
         #    with a bounded wait compatible with host graceful shutdown.
         caches = self._all_disk_caches()
@@ -4082,7 +4270,161 @@ class EuxfelSession:
         for dc in caches:
             dc.shutdown_writer(wait=True, timeout=cache_timeout)
 
-    def _write_frame_npy(self, arr: np.ndarray) -> str:
+    def _is_shm_tmp_dir(self) -> bool:
+        if self.tmp_dir is None or not hasattr(os, "statvfs"):
+            return False
+        try:
+            return os.path.realpath(self.tmp_dir).startswith("/dev/shm/")
+        except OSError:
+            return False
+
+    def _get_fallback_tmp_dir(self) -> Path:
+        if self._fallback_tmp_dir is None:
+            self._fallback_tmp_dir = Path(tempfile.mkdtemp(prefix="dioptas-euxfel-disk-"))
+        return self._fallback_tmp_dir
+
+    def _evict_temp_files(
+        self, *, reserve_bytes: int = 0, protect: Path | None = None
+    ) -> None:
+        max_keep = max(_MAX_TEMP_FILES, len(self.config_states) * 2 + 4)
+        min_keep = max(4, len(self.config_states) * 2)
+        idx = 0
+        while idx < len(self._temp_files):
+            over_count = len(self._temp_files) > max_keep
+            over_bytes = (
+                len(self._temp_files) > min_keep
+                and self._temp_files_bytes + reserve_bytes > _MAX_TEMP_FILES_BYTES
+            )
+            if not (over_count or over_bytes):
+                break
+            old = self._temp_files[idx]
+            if old == protect:
+                idx += 1
+                continue
+            self._temp_files.pop(idx)
+            old_size = self._temp_file_sizes.pop(old, 0)
+            self._temp_files_bytes = max(0, self._temp_files_bytes - old_size)
+            try:
+                old.unlink()
+            except OSError:
+                pass
+
+    def _register_temp_file(
+        self, out_path: Path, size_bytes: int | None = None
+    ) -> None:
+        if size_bytes is None:
+            try:
+                size_bytes = int(os.lstat(out_path).st_size)
+            except OSError:
+                size_bytes = 0
+        size_bytes = max(0, int(size_bytes))
+        self._temp_files.append(out_path)
+        self._temp_file_sizes[out_path] = size_bytes
+        self._temp_files_bytes += size_bytes
+        self.last_temp_file = out_path
+        self._evict_temp_files(protect=out_path)
+
+    def _write_shm_mmap_npy(
+        self,
+        shape: tuple[int, int],
+        dtype_str: str,
+        writer_fn: Callable[[np.ndarray], None],
+    ) -> tuple[str | None, bool]:
+        """Write a strictly write-once 0o400 `.npy` file on `/dev/shm` using
+        `posix_fallocate` (preventing synchronous SIGBUS) and `mmap`.
+        Returns `(path_or_none, shm_pressure_fallback)`."""
+        if not self._is_shm_tmp_dir() or not hasattr(os, "posix_fallocate"):
+            return None, False
+        h, w = int(shape[0]), int(shape[1])
+        if h <= 0 or w <= 0 or h * w < _SHM_MMAP_MIN_PIXELS:
+            return None, False
+        header = _build_canonical_npy_header((h, w), dtype_str)
+        if header is None:
+            return None, False
+        dt = np.dtype(dtype_str)
+        total_len = len(header) + h * w * int(dt.itemsize)
+        self._evict_temp_files(reserve_bytes=total_len)
+        assert self.tmp_dir is not None
+        out_path = self.tmp_dir / f"frame_{self.frame_counter + 1}.npy"
+        fd: int | None = None
+        mm: mmap.mmap | None = None
+        created = False
+        try:
+            sv = os.statvfs(self.tmp_dir)
+            if sv.f_bavail * sv.f_frsize < total_len + _SHM_MMAP_MIN_HEADROOM_BYTES:
+                return None, True
+            fd = os.open(out_path, os.O_RDWR | os.O_CREAT | os.O_EXCL, 0o600)
+            created = True
+            os.posix_fallocate(fd, 0, total_len)
+            mm = mmap.mmap(fd, total_len)
+        except OSError as exc:
+            if mm is not None:
+                try:
+                    mm.close()
+                except BufferError:
+                    pass
+            if fd is not None:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+            if created:
+                try:
+                    out_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
+            return None, exc.errno == errno.ENOSPC
+        except BaseException:
+            if mm is not None:
+                try:
+                    mm.close()
+                except BufferError:
+                    pass
+            if fd is not None:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+            if created:
+                try:
+                    out_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
+            raise
+
+        try:
+            mm[: len(header)] = header
+            _run_mapped_write(mm, len(header), dt, (h, w), writer_fn)
+            mm.close()
+            mm = None
+            if hasattr(os, "fchmod"):
+                os.fchmod(fd, 0o400)
+            os.close(fd)
+            fd = None
+        except BaseException:
+            if mm is not None:
+                try:
+                    mm.close()
+                except BufferError:
+                    pass
+            if fd is not None:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+            try:
+                out_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+            raise
+
+        self.frame_counter += 1
+        self._register_temp_file(out_path, total_len)
+        return str(out_path), False
+
+    def _write_frame_npy(
+        self, arr: np.ndarray, *, prefer_fallback: bool = False
+    ) -> str:
         arr = np.ascontiguousarray(arr)
         if arr.ndim != 2:
             raise ValueError(f"Expected 2D frame array, got shape {arr.shape}")
@@ -4090,19 +4432,40 @@ class EuxfelSession:
             arr = arr.astype(np.float32)
         if self.tmp_dir is None:
             self.tmp_dir = _create_private_temp_dir()
+        h, w = int(arr.shape[0]), int(arr.shape[1])
+        shm_pressure = prefer_fallback
+        if (
+            not shm_pressure
+            and arr.size >= _SHM_MMAP_MIN_PIXELS
+            and arr.dtype.str in _DIRECT_NPY_CANONICAL_DTYPES
+        ):
+            def _copy_writer(dst: np.ndarray) -> None:
+                def _copy_strip(r0: int, r1: int) -> None:
+                    np.copyto(dst[r0:r1, :], arr[r0:r1, :])
+
+                _run_parallel_strips(h, _copy_strip)
+
+            mapped_path, shm_pressure = self._write_shm_mmap_npy(
+                (h, w), arr.dtype.str, _copy_writer
+            )
+            if mapped_path is not None:
+                return mapped_path
+
+        self._evict_temp_files(reserve_bytes=int(arr.nbytes) + 256)
         self.frame_counter += 1
-        out_path = self.tmp_dir / f"frame_{self.frame_counter}.npy"
-        np.save(out_path, arr)
-        self._temp_files.append(out_path)
-        max_keep = max(_MAX_TEMP_FILES, len(self.config_states) + 4)
-        while len(self._temp_files) > max_keep:
-            old = self._temp_files.pop(0)
-            if old != out_path:
-                try:
-                    old.unlink()
-                except OSError:
-                    pass
-        self.last_temp_file = out_path
+        target_dir = self._get_fallback_tmp_dir() if shm_pressure else self.tmp_dir
+        is_shm_target = (not shm_pressure) and self._is_shm_tmp_dir()
+        out_path = target_dir / f"frame_{self.frame_counter}.npy"
+        try:
+            _write_canonical_npy(out_path, arr, make_readonly=is_shm_target)
+        except OSError as exc:
+            if is_shm_target and exc.errno == errno.ENOSPC:
+                fallback_dir = self._get_fallback_tmp_dir()
+                out_path = fallback_dir / f"frame_{self.frame_counter}.npy"
+                _write_canonical_npy(out_path, arr, make_readonly=False)
+            else:
+                raise
+        self._register_temp_file(out_path)
         return str(out_path)
 
     def _ensure_pp_channels_for(self, wanted_channels: list[str] | set[str]) -> bool:
@@ -4590,6 +4953,7 @@ class EuxfelSession:
             sorted_needed: list[int],
             *,
             capture_dark_tids: list[int] | None = None,
+            subsample_only_tids: set[int] | None = None,
         ) -> bool:
             if not sorted_needed:
                 return True
@@ -4606,6 +4970,8 @@ class EuxfelSession:
                     if i >= arr.shape[0]:
                         break
                     tid_counts[tid] = tid_counts.get(tid, 0) + 1
+                    if subsample_only_tids is not None and tid not in subsample_only_tids:
+                        continue
                     f = self._subsample_2d(arr[i])
                     if f is not None:
                         frames_by_tid[tid] = f
@@ -4632,11 +4998,18 @@ class EuxfelSession:
                             dark_slice = dark_slice.reshape(
                                 -1, dark_slice.shape[2], dark_slice.shape[3]
                             )
-                        # Always store an owned contiguous copy of only the dark planes
-                        # so we never retain the larger probe+dark parent array in RAM.
-                        owned_dark = np.array(dark_slice, copy=True, order="C")
+                        # For large stacks (e.g. 10x Varex 2880x2880, finite or nonfinite),
+                        # fuse the trimmed mean row-strip by row-strip directly into a
+                        # compact read-only float32 2D plane (single np.isfinite pass,
+                        # bounded intermediate RAM).
+                        fused_dark, _ = _compute_fused_trimmed_dark(dark_slice)
+                        if fused_dark is not None:
+                            owned_dark = fused_dark
+                        else:
+                            owned_dark = np.array(dark_slice, copy=True, order="C")
                         d_key = (self.selected_source, tuple(capture_dark_tids))
-                        while len(self._probed_dark_planes) >= 2:
+                        max_probed = max(2, min(8, len(self.config_states) + 1))
+                        while len(self._probed_dark_planes) >= max_probed:
                             self._probed_dark_planes.popitem(last=False)
                         self._probed_dark_planes[d_key] = owned_dark
                 return True
@@ -4660,35 +5033,57 @@ class EuxfelSession:
         ):
             n_dark_req = _clamp_int(self.auto_dark.get("frames", 10), 1, _MAX_DARK_FRAMES, 10)
             if n_dark_req <= 16:
-                dark_end = first_idx - 2
-                dark_start = max(0, dark_end - n_dark_req)
-                cand_dark = valid_tids[dark_start:dark_end]
-                if cand_dark and all(train_counts.get(t, 0) == 1 for t in cand_dark):
-                    contig_hi = min(len(valid_tids), first_idx + 3)
-                    cand_extra = list(ref_tids) + valid_tids[dark_start:contig_hi]
-                    cand_combined = _tids_for_edges(initial_edges, cand_extra)
-                    p_shape = (src_meta_probe or {}).get("shape") or [0, 0]
-                    try:
-                        p_itemsize = np.dtype(str((src_meta_probe or {}).get("dtype") or "float32")).itemsize
-                    except Exception:
-                        p_itemsize = 4
-                    est_bytes = (
-                        len(cand_combined)
-                        * int(p_shape[0])
-                        * int(p_shape[1])
-                        * int(p_itemsize)
-                        if len(p_shape) == 2 and int(p_shape[0]) > 0 and int(p_shape[1]) > 0
-                        else _DARK_BUFFER_MAX_BYTES
-                    )
-                    if est_bytes <= _DARK_BUFFER_MAX_BYTES // 2:
-                        dark_tids_to_share = cand_dark
-                        extra_init_tids = cand_extra
+                ck_probe, dk_probe, cached_dark = self._lookup_cached_dark()
+                if cached_dark is None:
+                    self._dark_miss_token = (ck_probe, dk_probe)
+                    dark_end = first_idx - 2
+                    dark_start = max(0, dark_end - n_dark_req)
+                    cand_dark = valid_tids[dark_start:dark_end]
+                    if cand_dark and all(train_counts.get(t, 0) == 1 for t in cand_dark):
+                        contig_hi = min(len(valid_tids), first_idx + 3)
+                        cand_extra = list(ref_tids) + valid_tids[dark_start:contig_hi]
+                        cand_combined = _tids_for_edges(initial_edges, cand_extra)
+                        p_shape = (src_meta_probe or {}).get("shape") or [0, 0]
+                        raw_dtype = (src_meta_probe or {}).get("dtype")
+                        if (
+                            raw_dtype
+                            and len(p_shape) == 2
+                            and int(p_shape[0]) > 0
+                            and int(p_shape[1]) > 0
+                            and all(train_counts.get(t, 0) == 1 for t in cand_combined)
+                        ):
+                            try:
+                                p_dtype_obj = np.dtype(str(raw_dtype))
+                            except Exception:
+                                p_dtype_obj = None
+                            if p_dtype_obj is not None:
+                                plane_pixels = int(p_shape[0]) * int(p_shape[1])
+                                total_entries = len(cand_combined)
+                                est_bytes = (
+                                    total_entries * plane_pixels * int(p_dtype_obj.itemsize)
+                                )
+                                is_fusible = (
+                                    len(cand_dark) * plane_pixels >= 4_000_000
+                                    and p_dtype_obj.type in _FUSED_DARK_ALLOWED_DTYPES
+                                )
+                                scratch_bytes = min(plane_pixels * 8, 32 * 1024 * 1024)
+                                if (
+                                    is_fusible
+                                    and est_bytes + plane_pixels * 4 + scratch_bytes
+                                    <= _COMBINED_PROBE_DARK_MAX_BYTES
+                                ) or (
+                                    not is_fusible
+                                    and est_bytes <= _COMBINED_PROBE_DARK_NONFUSIBLE_MAX_BYTES
+                                ):
+                                    dark_tids_to_share = cand_dark
+                                    extra_init_tids = cand_extra
 
         init_ok = False
         if dark_tids_to_share:
             init_ok = _load_tids(
                 _tids_for_edges(initial_edges, extra_init_tids),
                 capture_dark_tids=dark_tids_to_share,
+                subsample_only_tids=set(probe_only_tids),
             )
             if not init_ok:
                 # Combined probe+dark read failed (e.g. corrupt/OOM dark slice):
@@ -5028,11 +5423,15 @@ class EuxfelSession:
             return block[p], 1
         raise ValueError(f"Unsupported detector array shape {arr.shape}")
 
-    def _get_dark_frame(
-        self, src_meta: dict[str, Any]
-    ) -> tuple[np.ndarray, int, str] | None:
-        if not self.run_obj:
-            return None
+    def _lookup_cached_dark(
+        self,
+        *,
+        skip_disk_if_token: bool = False,
+    ) -> tuple[
+        tuple[str, int, str, int, str],
+        list[Any] | None,
+        tuple[np.ndarray, int, str] | None,
+    ]:
         n_dark = _clamp_int(self.auto_dark.get("frames", 10), 1, _MAX_DARK_FRAMES, 10)
         pp_ch = str(self.pp_config.get("channel") or "")
         pp_off = _clamp_int(
@@ -5042,10 +5441,9 @@ class EuxfelSession:
         cache_key = (self.selected_source, n_dark, pp_ch, pp_off, estimator_tag)
         cached = self._dark_cache.get(cache_key)
         if cached is not None:
-            self._clear_probed_dark_for_source(self.selected_source)
             if isinstance(self._dark_cache, OrderedDict):
                 self._dark_cache.move_to_end(cache_key)
-            return cached
+            return cache_key, None, cached
 
         disk_scope = self._disk_cache_scope()
         disk_key = (
@@ -5053,13 +5451,15 @@ class EuxfelSession:
             if disk_scope is not None
             else None
         )
+        if skip_disk_if_token and self._dark_miss_token == (cache_key, disk_key):
+            self._dark_miss_token = None
+            return cache_key, disk_key, None
         if disk_key is not None:
             disk_hit = self._disk_get_array("dark", disk_key, shareable=True)
             if disk_hit is not None:
                 try:
                     arr_d, meta_d = disk_hit
                     if arr_d.ndim == 2:
-                        self._clear_probed_dark_for_source(self.selected_source)
                         result = (
                             arr_d,
                             int(meta_d.get("used", 0)),
@@ -5069,10 +5469,24 @@ class EuxfelSession:
                             oldest = next(iter(self._dark_cache))
                             del self._dark_cache[oldest]
                         self._dark_cache[cache_key] = result
+                        self._dark_miss_token = None
                         self._enforce_cache_budgets()
-                        return result
+                        return cache_key, disk_key, result
                 except Exception:
                     pass
+        return cache_key, disk_key, None
+
+    def _get_dark_frame(
+        self, src_meta: dict[str, Any]
+    ) -> tuple[np.ndarray, int, str] | None:
+        if not self.run_obj:
+            return None
+        cache_key, disk_key, cached = self._lookup_cached_dark(skip_disk_if_token=True)
+        if cached is not None:
+            self._clear_probed_dark_for_source(self.selected_source)
+            return cached
+        n_dark = cache_key[1]
+        estimator_tag = cache_key[4]
 
         try:
             kd = self.run_obj[src_meta["source"], src_meta["key"]]
@@ -5228,60 +5642,22 @@ class EuxfelSession:
                     _merge_chunk_stats(c_sum, c_min, c_max, chunk_n)
                 used += chunk_n
 
-            def _compute_fused_single_chunk(
-                chunk_arr: np.ndarray,
-            ) -> tuple[np.ndarray | None, np.ndarray | None]:
-                """Fused single-pass row-strip trimmed mean directly to float32.
-                Matches the streaming float64 path for typical real detector ranges
-                (floating-point summation order can differ at extreme dynamic range)
-                without allocating three 66 MiB float64 intermediates.
-                Returns `(dark2d_or_none, finite_mask_if_nonfinite)`."""
-                if (
-                    chunk_arr.ndim != 3
-                    or chunk_arr.size < 4_000_000
-                    or chunk_arr.dtype.type not in _FUSED_DARK_ALLOWED_DTYPES
-                ):
-                    return None, None
-                is_float = bool(np.issubdtype(chunk_arr.dtype, np.floating))
-                if is_float:
-                    finite_mask = np.isfinite(chunk_arr)
-                    if not bool(finite_mask.all()):
-                        return None, finite_mask
-                    del finite_mask
-                n_frames = int(chunk_arr.shape[0])
-                h, w = int(chunk_arr.shape[1]), int(chunk_arr.shape[2])
-                if n_frames <= 0 or h <= 0 or w <= 0:
-                    return None, None
-                n_workers = min(8, os.cpu_count() or 4, h)
-                step = (h + n_workers - 1) // n_workers
-                out_f32 = np.empty((h, w), dtype=np.float32)
-
-                def _fused_strip(r0: int) -> None:
-                    r1 = min(h, r0 + step)
-                    sub_s = chunk_arr[:, r0:r1, :]
-                    sc = sub_s.sum(axis=0, dtype=np.float64)
-                    if n_frames >= 3:
-                        sc -= sub_s.max(axis=0).astype(np.float64, copy=False)
-                        sc -= sub_s.min(axis=0).astype(np.float64, copy=False)
-                        sc /= float(n_frames - 2)
-                    else:
-                        sc /= float(n_frames)
-                    out_f32[r0:r1, :] = sc
-
-                list(_get_dark_executor().map(_fused_strip, range(0, h, step)))
-                return out_f32, None
-
             fused_dark: np.ndarray | None = None
             preloaded = self._probed_dark_planes.pop(
                 (self.selected_source, tuple(selected_tids)), None
             )
-            if (
+            if preloaded is not None and preloaded.ndim == 2:
+                expected_shape = (int(preloaded.shape[0]), int(preloaded.shape[1]))
+                fused_dark = preloaded
+                used = len(selected_tids)
+                del preloaded
+            elif (
                 preloaded is not None
                 and preloaded.ndim == 3
                 and int(preloaded.shape[0]) == len(selected_tids)
             ):
                 expected_shape = (int(preloaded.shape[1]), int(preloaded.shape[2]))
-                fused_dark, pre_mask = _compute_fused_single_chunk(preloaded)
+                fused_dark, pre_mask = _compute_fused_trimmed_dark(preloaded)
                 if fused_dark is not None:
                     used = int(preloaded.shape[0])
                 else:
@@ -5312,7 +5688,7 @@ class EuxfelSession:
                         return None
                     c_mask: np.ndarray | None = None
                     if single_shot and used == 0:
-                        fused_dark, c_mask = _compute_fused_single_chunk(chunk_planes)
+                        fused_dark, c_mask = _compute_fused_trimmed_dark(chunk_planes)
                         if fused_dark is not None:
                             used = int(chunk_planes.shape[0])
                             continue
@@ -5353,6 +5729,7 @@ class EuxfelSession:
             oldest = next(iter(self._dark_cache))
             del self._dark_cache[oldest]
         self._dark_cache[cache_key] = result
+        self._dark_miss_token = None
         if disk_key is not None:
             self._disk_put_array(
                 "dark",
@@ -5793,6 +6170,8 @@ class EuxfelSession:
         dark_used = 0
         dark_basis = ""
         reference = None
+        data_path: str | None = None
+        shm_pressure = False
         if not self.average_run and self.auto_dark.get("enabled"):
             dark_info = self._get_dark_frame(src_meta)
             if dark_info is not None:
@@ -5800,9 +6179,65 @@ class EuxfelSession:
                 if dark2d.shape == frame2d.shape:
                     dark_used, dark_basis = used, basis
                     reference = dark2d
-                    if not copy_dark:
-                        scaled = dark2d * dark_scale if dark_scale > 1 else dark2d
-                        frame2d = frame2d.astype(np.float32, copy=False) - scaled
+                    if not copy_dark and not no_write_npy:
+                        if frame2d.ndim == 2 and frame2d.size >= _PARALLEL_SUB_MIN_PIXELS:
+                            h, w = int(frame2d.shape[0]), int(frame2d.shape[1])
+                            scale_f32 = (
+                                np.float32(dark_scale) if dark_scale > 1 else None
+                            )
+                            direct_sub = bool(
+                                np.issubdtype(frame2d.dtype, np.integer)
+                                or np.issubdtype(frame2d.dtype, np.floating)
+                            )
+
+                            def _sub_into(out_buf: np.ndarray) -> None:
+                                def _sub_strip(r0: int, r1: int) -> None:
+                                    f_strip = (
+                                        frame2d[r0:r1, :]
+                                        if direct_sub
+                                        else frame2d[r0:r1, :].astype(
+                                            np.float32, copy=False
+                                        )
+                                    )
+                                    d_strip = dark2d[r0:r1, :]
+                                    o_strip = out_buf[r0:r1, :]
+                                    if scale_f32 is not None:
+                                        np.multiply(
+                                            d_strip,
+                                            scale_f32,
+                                            out=o_strip,
+                                            dtype=np.float32,
+                                        )
+                                        np.subtract(
+                                            f_strip,
+                                            o_strip,
+                                            out=o_strip,
+                                            dtype=np.float32,
+                                        )
+                                    else:
+                                        np.subtract(
+                                            f_strip,
+                                            d_strip,
+                                            out=o_strip,
+                                            dtype=np.float32,
+                                        )
+
+                                _run_parallel_strips(h, _sub_strip)
+
+                            if self.tmp_dir is None:
+                                self.tmp_dir = _create_private_temp_dir()
+                            mapped_path, shm_pressure = self._write_shm_mmap_npy(
+                                (h, w), "<f4", _sub_into
+                            )
+                            if mapped_path is not None:
+                                data_path = mapped_path
+                            else:
+                                out_sub = np.empty((h, w), dtype=np.float32)
+                                _sub_into(out_sub)
+                                frame2d = out_sub
+                        else:
+                            scaled = dark2d * dark_scale if dark_scale > 1 else dark2d
+                            frame2d = frame2d.astype(np.float32, copy=False) - scaled
 
         if copy_dark:
             if reference is None or not dark_used:
@@ -5818,7 +6253,12 @@ class EuxfelSession:
                 },
             }
 
-        data_path = "" if no_write_npy else self._write_frame_npy(frame2d)
+        if data_path is None:
+            data_path = (
+                ""
+                if no_write_npy
+                else self._write_frame_npy(frame2d, prefer_fallback=shm_pressure)
+            )
         run_idx = next(
             (i for i, r in enumerate(self.sibling_runs) if r["run"] == self.run_number),
             -1,

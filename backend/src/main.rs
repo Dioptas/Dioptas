@@ -6,11 +6,22 @@ fn binary_stdout() -> Result<impl io::Write + Send, String> {
     #[cfg(unix)]
     {
         use std::os::fd::AsFd;
-        io::stdout()
+        let file = io::stdout()
             .as_fd()
             .try_clone_to_owned()
             .map(std::fs::File::from)
-            .map_err(|e| e.to_string())
+            .map_err(|e| e.to_string())?;
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::fd::AsRawFd;
+            // Best-effort 1 MiB pipe buffer to reduce wakeups when streaming 33-42 MiB rasters.
+            // SAFETY: `file` owns a valid duplicated descriptor for the duration of the call,
+            // `F_SETPIPE_SZ` takes a plain integer byte size, and failure is intentionally nonfatal.
+            unsafe {
+                let _ = libc::fcntl(file.as_raw_fd(), libc::F_SETPIPE_SZ, 1024 * 1024);
+            }
+        }
+        Ok(file)
     }
     #[cfg(not(unix))]
     {
@@ -36,7 +47,7 @@ fn run() -> Result<(), String> {
     }
     dioptas_backend::transport::serve(
         &mut io::stdin().lock(),
-        &mut io::BufWriter::with_capacity(64 * 1024, binary_stdout()?),
+        &mut io::BufWriter::with_capacity(1024 * 1024, binary_stdout()?),
         root.unwrap_or_else(|| {
             let executable = std::env::current_exe().expect("processor executable path");
             let directory = executable.parent().expect("processor directory");

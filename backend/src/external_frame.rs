@@ -52,6 +52,108 @@ impl ExternalFrameCacheEntry {
                 .map_or(0, |v| v.len() * std::mem::size_of::<f64>())
     }
 }
+pub(super) enum ExternalFileBytes {
+    Owned(Vec<u8>),
+    #[cfg(target_os = "linux")]
+    Mapped {
+        ptr: *mut libc::c_void,
+        len: usize,
+    },
+}
+impl std::ops::Deref for ExternalFileBytes {
+    type Target = [u8];
+    fn deref(&self) -> &[u8] {
+        match self {
+            Self::Owned(vec) => vec.as_slice(),
+            #[cfg(target_os = "linux")]
+            Self::Mapped { ptr, len } => {
+                // SAFETY: `Mapped` is only constructed from a successful read-only
+                // `mmap` of length `len > 0` that stays valid until `Drop::drop`.
+                unsafe { std::slice::from_raw_parts((*ptr).cast::<u8>(), *len) }
+            }
+        }
+    }
+}
+impl Drop for ExternalFileBytes {
+    fn drop(&mut self) {
+        #[cfg(target_os = "linux")]
+        if let Self::Mapped { ptr, len } = *self {
+            // SAFETY: `ptr` and `len` originate from a matching `libc::mmap` call
+            // and are unmapped exactly once when `ExternalFileBytes` is dropped.
+            unsafe {
+                let _ = libc::munmap(ptr, len);
+            }
+        }
+    }
+}
+pub(super) fn load_external_file_bytes(
+    path: &Path,
+    is_npy_ext: bool,
+    max_bytes: u64,
+) -> Option<ExternalFileBytes> {
+    #[cfg(target_os = "linux")]
+    if is_npy_ext
+        && path
+            .to_str()
+            .is_some_and(|s| s.starts_with("/dev/shm/dioptas-euxfel-"))
+    {
+        use std::os::fd::AsRawFd;
+        use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+        if let Ok(file) = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(path)
+            && let Ok(meta) = file.metadata()
+            && meta.is_file()
+        {
+            let len = meta.len();
+            // Require strictly read-only, owner-owned, write-once tmpfs files
+            // (worker publishes /dev/shm frames via O_CREAT|O_EXCL + fchmod(0o400)
+            // and never recycles or mutates inodes).
+            // SAFETY: `geteuid` takes no pointers and always succeeds.
+            let owner_ok = meta.uid() == unsafe { libc::geteuid() };
+            let readonly_ok = (meta.mode() & 0o222) == 0;
+            if len > 0 && len <= max_bytes && owner_ok && readonly_ok {
+                let fd = file.as_raw_fd();
+                let mut stfs: libc::statfs = unsafe { std::mem::zeroed() };
+                // SAFETY: `fd` is owned and open for the duration of `fstatfs`, and
+                // `stfs` is a valid zero-initialized `libc::statfs` output struct.
+                let is_tmpfs = unsafe { libc::fstatfs(fd, &mut stfs) == 0 }
+                    && stfs.f_type as libc::c_long == libc::TMPFS_MAGIC as libc::c_long;
+                if is_tmpfs {
+                    // SAFETY: `fd` is a non-symlink regular file on tmpfs, owned by the
+                    // current user, read-only (mode & 0o222 == 0), write-once (never
+                    // mutated or recycled by the worker), with length `0 < len <= max_bytes`.
+                    // `MAP_PRIVATE | PROT_READ` is unmapped exactly once in `Drop::drop`.
+                    let ptr = unsafe {
+                        libc::mmap(
+                            std::ptr::null_mut(),
+                            len as usize,
+                            libc::PROT_READ,
+                            libc::MAP_PRIVATE,
+                            fd,
+                            0,
+                        )
+                    };
+                    if ptr != libc::MAP_FAILED {
+                        return Some(ExternalFileBytes::Mapped {
+                            ptr,
+                            len: len as usize,
+                        });
+                    }
+                }
+            }
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = is_npy_ext;
+    let file_len = std::fs::metadata(path).ok().map(|m| m.len());
+    if file_len.is_some_and(|len| len <= max_bytes) {
+        std::fs::read(path).ok().map(ExternalFileBytes::Owned)
+    } else {
+        None
+    }
+}
 pub(super) fn hash_bytes_blake3(bytes: &[u8]) -> [u8; 32] {
     let mut hasher = blake3::Hasher::new();
     if bytes.len() >= 1_000_000 {
@@ -340,11 +442,8 @@ impl Session {
             let is_npy_ext = path_ref
                 .extension()
                 .is_some_and(|e| e.eq_ignore_ascii_case("npy"));
-            let file_len = std::fs::metadata(path_ref).ok().map(|m| m.len());
-            let file_bytes = if (can_lookup_cache || is_npy_ext)
-                && file_len.is_some_and(|len| len <= MAX_INMEM_EXTERNAL_BYTES)
-            {
-                std::fs::read(path_ref).ok()
+            let file_bytes = if can_lookup_cache || is_npy_ext {
+                load_external_file_bytes(path_ref, is_npy_ext, MAX_INMEM_EXTERNAL_BYTES)
             } else {
                 None
             };
@@ -538,5 +637,55 @@ impl Session {
             return Ok(Reply::metadata(json!({ "ok": true, "silent": true })));
         }
         Ok(self.snapshot_with_options(true, true, true, skip_raw_image))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn load_external_file_bytes_handles_shm_mmap_and_owned_fallback() {
+        let payload = b"dioptas-external-frame-bytes-check-0123456789";
+        let dir = tempfile::tempdir().unwrap();
+        let disk_path = dir.path().join("frame_1.npy");
+        std::fs::write(&disk_path, payload).unwrap();
+        let loaded_disk = load_external_file_bytes(&disk_path, true, 1024).unwrap();
+        assert!(matches!(loaded_disk, ExternalFileBytes::Owned(_)));
+        assert_eq!(&*loaded_disk, payload);
+
+        #[cfg(target_os = "linux")]
+        if Path::new("/dev/shm").is_dir() {
+            use std::os::fd::AsRawFd;
+            use std::os::unix::fs::PermissionsExt;
+            let shm_dir = tempfile::Builder::new()
+                .prefix("dioptas-euxfel-test-")
+                .tempdir_in("/dev/shm");
+            if let Ok(shm_dir) = shm_dir {
+                let rw_path = shm_dir.path().join("frame_rw.npy");
+                std::fs::write(&rw_path, payload).unwrap();
+                std::fs::set_permissions(&rw_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+                let loaded_rw = load_external_file_bytes(&rw_path, true, 1024).unwrap();
+                assert!(matches!(loaded_rw, ExternalFileBytes::Owned(_)));
+                assert_eq!(&*loaded_rw, payload);
+
+                let ro_path = shm_dir.path().join("frame_ro.npy");
+                std::fs::write(&ro_path, payload).unwrap();
+                std::fs::set_permissions(&ro_path, std::fs::Permissions::from_mode(0o400)).unwrap();
+                let f = std::fs::File::open(&ro_path).unwrap();
+                let mut stfs: libc::statfs = unsafe { std::mem::zeroed() };
+                let is_tmpfs = unsafe { libc::fstatfs(f.as_raw_fd(), &mut stfs) == 0 }
+                    && stfs.f_type as libc::c_long == libc::TMPFS_MAGIC as libc::c_long;
+                drop(f);
+                let loaded_ro = load_external_file_bytes(&ro_path, true, 1024).unwrap();
+                if is_tmpfs {
+                    assert!(matches!(loaded_ro, ExternalFileBytes::Mapped { .. }));
+                } else {
+                    assert!(matches!(loaded_ro, ExternalFileBytes::Owned(_)));
+                }
+                assert_eq!(&*loaded_ro, payload);
+                assert!(load_external_file_bytes(&ro_path, true, 8).is_none());
+            }
+        }
     }
 }

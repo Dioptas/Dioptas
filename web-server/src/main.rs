@@ -2636,112 +2636,122 @@ async fn handle_socket(
                             let _permit = permit;
                             let t_start = std::time::Instant::now();
                             let start_topo = euxfel_bridge.topology_generation();
-                            let cfg_idx =
-                                cfg_idx_override.unwrap_or_else(|| euxfel_bridge.selected_config());
-                            let ctrl_result: Result<Value, String> = if operation == "load_latest" {
-                                let mut worker_req = json!({
-                                    "op": "get_latest_dark",
-                                    "activeConfig": cfg_idx,
-                                    "data": payload_owned.get("data").and_then(Value::as_str).unwrap_or("all"),
-                                });
-                                if let Some(p) =
-                                    payload_owned.get("proposal").filter(|v| !v.is_null())
-                                {
-                                    worker_req["proposal"] = p.clone();
-                                }
-                                if let Some(r) = payload_owned.get("run").filter(|v| !v.is_null()) {
-                                    worker_req["run"] = r.clone();
-                                }
-                                if let Some(s) =
-                                    payload_owned.get("source").filter(|v| !v.is_null())
-                                {
-                                    worker_req["source"] = s.clone();
-                                }
-                                if let Some(f) =
-                                    payload_owned.get("frames").filter(|v| !v.is_null())
-                                {
-                                    worker_req["frames"] = f.clone();
-                                }
-                                if let Some(l) =
-                                    payload_owned.get("latest").filter(|v| !v.is_null())
-                                {
-                                    worker_req["latest"] = l.clone();
-                                }
-                                let bridge_for_call = euxfel_bridge.clone();
-                                match tokio::task::spawn_blocking(move || {
-                                    bridge_for_call.call(worker_req)
-                                })
-                                .await
-                                {
-                                    Ok(Ok(reply)) if reply["ok"].as_bool().unwrap_or(false) => {
-                                        let mut ctrl = json!({
-                                            "operation": "set_live_dark",
-                                            "configuration_index": cfg_idx,
-                                            "data_path": reply["dataPath"],
-                                            "enabled": payload_owned.get("enabled").and_then(Value::as_bool).unwrap_or(true),
-                                            "label": reply["label"],
-                                            "run": reply["run"],
-                                            "proposal": reply["proposal"],
-                                            "used_frames": reply["usedFrames"],
-                                            "basis": reply["basis"],
-                                            "source": payload_owned
-                                                .get("source")
-                                                .and_then(Value::as_str)
-                                                .map(str::trim)
-                                                .filter(|s| !s.is_empty())
-                                                .map(|s| json!(s))
-                                                .unwrap_or_else(|| reply["source"].clone()),
-                                        });
-                                        if payload_owned.get("defer_integration").is_some() {
-                                            ctrl["defer_integration"] =
-                                                payload_owned["defer_integration"].clone();
-                                        }
-                                        if let Some(rp) = requested_products.clone() {
-                                            ctrl["requested_products"] = rp;
-                                        }
-                                        Ok(ctrl)
-                                    }
-                                    Ok(Ok(reply)) => Err(reply["error"]
-                                        .as_str()
-                                        .unwrap_or("Failed to extract latest EuXFEL dark frame.")
-                                        .to_owned()),
-                                    Ok(Err(err)) => Err(err),
-                                    Err(err) => Err(format!("EuXFEL live dark task failed: {err}")),
-                                }
+                            // Serialize frame/dark-producing worker calls consistently with
+                            // `run_euxfel_step` so temp-file lifecycle stays strictly ordered.
+                            let _step_guard = euxfel_bridge.step_lock.lock().await;
+                            let prev_cfg = euxfel_bridge.selected_config();
+                            let cfg_idx = cfg_idx_override.unwrap_or(prev_cfg);
+                            let (packet, updated_cfgs, prev_cfg) = if euxfel_bridge
+                                .topology_generation()
+                                != start_topo
+                            {
+                                drop(_step_guard);
+                                (
+                                    metadata_packet(json!({ "ok": true, "cancelled": true })),
+                                    None,
+                                    prev_cfg,
+                                )
                             } else {
-                                let mut ctrl = json!({
-                                    "operation": "set_live_dark",
-                                    "configuration_index": cfg_idx,
-                                });
-                                if operation == "toggle" {
-                                    ctrl["enabled"] = payload_owned
-                                        .get("enabled")
-                                        .cloned()
-                                        .unwrap_or(Value::Bool(true));
-                                }
-                                if payload_owned.get("defer_integration").is_some() {
-                                    ctrl["defer_integration"] =
-                                        payload_owned["defer_integration"].clone();
-                                }
-                                if let Some(rp) = requested_products.clone() {
-                                    ctrl["requested_products"] = rp;
-                                }
-                                Ok(ctrl)
-                            };
-                            let (packet, updated_cfgs, prev_cfg) = match ctrl_result {
-                                Ok(ctrl) => {
-                                    let _step_guard = euxfel_bridge.step_lock.lock().await;
-                                    let prev_cfg = euxfel_bridge.selected_config();
-                                    if euxfel_bridge.topology_generation() != start_topo {
-                                        drop(_step_guard);
-                                        (
-                                            metadata_packet(
-                                                json!({ "ok": true, "cancelled": true }),
-                                            ),
-                                            None,
-                                            prev_cfg,
-                                        )
-                                    } else {
+                                let ctrl_result: Result<Value, String> = if operation
+                                    == "load_latest"
+                                {
+                                    let mut worker_req = json!({
+                                        "op": "get_latest_dark",
+                                        "activeConfig": cfg_idx,
+                                        "data": payload_owned.get("data").and_then(Value::as_str).unwrap_or("all"),
+                                    });
+                                    if let Some(p) =
+                                        payload_owned.get("proposal").filter(|v| !v.is_null())
+                                    {
+                                        worker_req["proposal"] = p.clone();
+                                    }
+                                    if let Some(r) =
+                                        payload_owned.get("run").filter(|v| !v.is_null())
+                                    {
+                                        worker_req["run"] = r.clone();
+                                    }
+                                    if let Some(s) =
+                                        payload_owned.get("source").filter(|v| !v.is_null())
+                                    {
+                                        worker_req["source"] = s.clone();
+                                    }
+                                    if let Some(f) =
+                                        payload_owned.get("frames").filter(|v| !v.is_null())
+                                    {
+                                        worker_req["frames"] = f.clone();
+                                    }
+                                    if let Some(l) =
+                                        payload_owned.get("latest").filter(|v| !v.is_null())
+                                    {
+                                        worker_req["latest"] = l.clone();
+                                    }
+                                    let bridge_for_call = euxfel_bridge.clone();
+                                    match tokio::task::spawn_blocking(move || {
+                                        bridge_for_call.call(worker_req)
+                                    })
+                                    .await
+                                    {
+                                        Ok(Ok(reply)) if reply["ok"].as_bool().unwrap_or(false) => {
+                                            let mut ctrl = json!({
+                                                "operation": "set_live_dark",
+                                                "configuration_index": cfg_idx,
+                                                "data_path": reply["dataPath"],
+                                                "enabled": payload_owned.get("enabled").and_then(Value::as_bool).unwrap_or(true),
+                                                "label": reply["label"],
+                                                "run": reply["run"],
+                                                "proposal": reply["proposal"],
+                                                "used_frames": reply["usedFrames"],
+                                                "basis": reply["basis"],
+                                                "source": payload_owned
+                                                    .get("source")
+                                                    .and_then(Value::as_str)
+                                                    .map(str::trim)
+                                                    .filter(|s| !s.is_empty())
+                                                    .map(|s| json!(s))
+                                                    .unwrap_or_else(|| reply["source"].clone()),
+                                            });
+                                            if payload_owned.get("defer_integration").is_some() {
+                                                ctrl["defer_integration"] =
+                                                    payload_owned["defer_integration"].clone();
+                                            }
+                                            if let Some(rp) = requested_products.clone() {
+                                                ctrl["requested_products"] = rp;
+                                            }
+                                            Ok(ctrl)
+                                        }
+                                        Ok(Ok(reply)) => Err(reply["error"]
+                                            .as_str()
+                                            .unwrap_or(
+                                                "Failed to extract latest EuXFEL dark frame.",
+                                            )
+                                            .to_owned()),
+                                        Ok(Err(err)) => Err(err),
+                                        Err(err) => {
+                                            Err(format!("EuXFEL live dark task failed: {err}"))
+                                        }
+                                    }
+                                } else {
+                                    let mut ctrl = json!({
+                                        "operation": "set_live_dark",
+                                        "configuration_index": cfg_idx,
+                                    });
+                                    if operation == "toggle" {
+                                        ctrl["enabled"] = payload_owned
+                                            .get("enabled")
+                                            .cloned()
+                                            .unwrap_or(Value::Bool(true));
+                                    }
+                                    if payload_owned.get("defer_integration").is_some() {
+                                        ctrl["defer_integration"] =
+                                            payload_owned["defer_integration"].clone();
+                                    }
+                                    if let Some(rp) = requested_products.clone() {
+                                        ctrl["requested_products"] = rp;
+                                    }
+                                    Ok(ctrl)
+                                };
+                                match ctrl_result {
+                                    Ok(ctrl) => {
                                         let packet = match session
                                             .call(
                                                 "live_stream_control",
@@ -2789,12 +2799,15 @@ async fn handle_socket(
                                         drop(_step_guard);
                                         (packet, updated_cfgs, prev_cfg)
                                     }
+                                    Err(err) => {
+                                        drop(_step_guard);
+                                        (
+                                            metadata_packet(json!({ "ok": false, "error": err })),
+                                            None,
+                                            prev_cfg,
+                                        )
+                                    }
                                 }
-                                Err(err) => (
-                                    metadata_packet(json!({ "ok": false, "error": err })),
-                                    None,
-                                    euxfel_bridge.selected_config(),
-                                ),
                             };
                             let proc_ms = t_start.elapsed().as_secs_f64() * 1000.0;
                             let my_gen = if euxfel::packet_committed_replacement(&packet)
