@@ -532,10 +532,11 @@ export function resolveWebSocketUrl(): string {
   }
   url.searchParams.set("bf16", "1");
   const pageParams = new URLSearchParams(window.location.search);
-  // 2-pass progressive streaming (2x2 block-mean preview -> full 1x1 bf16)
-  // auto-enables per request when measured WebSocket throughput is below
-  // 15 MB/s (e.g. VPN/WAN), and can be forced on/off via `?progressive=1|0`.
-  if (pageParams.get("progressive") === "1") {
+  // Progressive pattern-first streaming (1-frame block-mean preview -> async
+  // background full 1x1 bf16) is enabled by default so the 1D integrated pattern
+  // arrives immediately without waiting on multi-chunk 2D image transfers.
+  // Opt out explicitly with `?progressive=0`.
+  if (pageParams.get("progressive") !== "0") {
     url.searchParams.set("progressive", "1");
   }
   const session = pageParams.get("session");
@@ -549,7 +550,7 @@ const PROGRESSIVE_ENABLE_MBPS = 15;
 const PROGRESSIVE_DISABLE_MBPS = 25;
 const MIN_BANDWIDTH_SAMPLE_BYTES = 256 * 1024;
 let estimatedBandwidthMbps: number | null = null;
-let autoProgressiveEnabled = false;
+let autoProgressiveEnabled = true;
 
 function readProgressiveUrlOverride(): boolean | null {
   try {
@@ -598,7 +599,7 @@ export function shouldRequestProgressive(): boolean {
 
 export function resetAdaptiveProgressiveState(): void {
   estimatedBandwidthMbps = null;
-  autoProgressiveEnabled = false;
+  autoProgressiveEnabled = true;
 }
 
 interface ProgressiveRasterEntry {
@@ -855,9 +856,12 @@ export function upscaleBlockMeanPreview(
   width: number,
   height: number,
   dst: ArrayBuffer,
+  blockSize = 2,
 ): void {
-  const pw = Math.ceil(width / 2);
-  const ph = Math.ceil(height / 2);
+  const pw = Math.ceil(width / blockSize);
+  const ph = Math.ceil(height / blockSize);
+  const halfOffset = (blockSize - 1) * 0.5;
+  const invBlock = 1 / blockSize;
   const previewCount = pw * ph;
   const previewF32 = new Float32Array(previewCount);
   if (isLittleEndian) {
@@ -881,7 +885,7 @@ export function upscaleBlockMeanPreview(
   const wxArr = new Float32Array(width);
   const maxX = pw - 1;
   for (let c = 0; c < width; c++) {
-    const sx = Math.max(0, Math.min(maxX, (c - 0.5) * 0.5));
+    const sx = Math.max(0, Math.min(maxX, (c - halfOffset) * invBlock));
     const x0 = Math.floor(sx);
     x0Arr[c] = x0;
     x1Arr[c] = x0 < maxX ? x0 + 1 : maxX;
@@ -894,14 +898,14 @@ export function upscaleBlockMeanPreview(
   const dstView = isLittleEndian ? null : new DataView(dst);
   const maxY = ph - 1;
   for (let r = 0; r < height; r++) {
-    const sy = Math.max(0, Math.min(maxY, (r - 0.5) * 0.5));
+    const sy = Math.max(0, Math.min(maxY, (r - halfOffset) * invBlock));
     const y0 = Math.floor(sy);
     const y1 = y0 < maxY ? y0 + 1 : maxY;
     const wy = sy - y0;
     const invWy = 1 - wy;
     const pRow0 = y0 * pw;
     const pRow1 = y1 * pw;
-    const nearestPRow = Math.min(maxY, r >> 1) * pw;
+    const nearestPRow = Math.min(maxY, Math.floor(r / blockSize)) * pw;
     const dstRow = r * width;
     for (let c = 0; c < width; c++) {
       const x0 = x0Arr[c];
@@ -916,7 +920,7 @@ export function upscaleBlockMeanPreview(
         const invWx = 1 - wx;
         val = (v00 * invWx + v01 * wx) * invWy + (v10 * invWx + v11 * wx) * wy;
       } else {
-        val = previewF32[nearestPRow + Math.min(maxX, c >> 1)];
+        val = previewF32[nearestPRow + Math.min(maxX, Math.floor(c / blockSize))];
       }
       if (dstF32) {
         dstF32[dstRow + c] = val;
@@ -951,7 +955,10 @@ function expandBf16Packet(packet: ArrayBuffer): ArrayBuffer {
   if (
     !Array.isArray(buffers) ||
     !buffers.some(
-      (b) => b.wireEncoding === "bf16" || b.wireEncoding === "bf16-p2m",
+      (b) =>
+        b.wireEncoding === "bf16" ||
+        b.wireEncoding === "bf16-p2m" ||
+        b.wireEncoding === "bf16-p4m",
     )
   ) {
     return packet;
@@ -960,7 +967,7 @@ function expandBf16Packet(packet: ArrayBuffer): ArrayBuffer {
   let totalExpandedBytes = 0;
   for (const b of buffers) {
     const len = Number(b.length ?? 0);
-    if (b.wireEncoding === "bf16-p2m") {
+    if (b.wireEncoding === "bf16-p2m" || b.wireEncoding === "bf16-p4m") {
       totalExpandedBytes += Number(b.width ?? 0) * Number(b.height ?? 0) * 4;
     } else if (b.wireEncoding === "bf16") {
       totalExpandedBytes += len * 2;
@@ -970,7 +977,7 @@ function expandBf16Packet(packet: ArrayBuffer): ArrayBuffer {
   }
 
   const newBuffers = buffers.map((b) => {
-    if (b.wireEncoding === "bf16-p2m") {
+    if (b.wireEncoding === "bf16-p2m" || b.wireEncoding === "bf16-p4m") {
       const { wireEncoding: _dropped, width: _w, height: _h, ...rest } = b;
       return {
         ...rest,
@@ -1004,7 +1011,8 @@ function expandBf16Packet(packet: ArrayBuffer): ArrayBuffer {
     if (len < 0 || srcOffset + len > packet.byteLength) {
       return packet;
     }
-    if (b.wireEncoding === "bf16-p2m") {
+    if (b.wireEncoding === "bf16-p2m" || b.wireEncoding === "bf16-p4m") {
+      const blockSize = b.wireEncoding === "bf16-p4m" ? 4 : 2;
       const width = Number(b.width ?? 0);
       const height = Number(b.height ?? 0);
       const fullBytes = width * height * 4;
@@ -1031,7 +1039,7 @@ function expandBf16Packet(packet: ArrayBuffer): ArrayBuffer {
       const standalone = new ArrayBuffer(fullBytes);
       const standaloneBytes = new Uint8Array(standalone);
       if (width > 0 && height > 0) {
-        upscaleBlockMeanPreview(srcView, width, height, standalone);
+        upscaleBlockMeanPreview(srcView, width, height, standalone, blockSize);
       }
       outBytes.set(standaloneBytes, dstOffset);
       if (typeof b.id === "string" && width > 0 && height > 0) {
@@ -1110,9 +1118,11 @@ const encoder = new TextEncoder();
 const decoder = new TextDecoder();
 const isLittleEndian = new Uint16Array(new Uint8Array([1, 0]).buffer)[0] === 1;
 
-function upscaleBlockMeanPreview(srcView, width, height, dst) {
-  const pw = Math.ceil(width / 2);
-  const ph = Math.ceil(height / 2);
+function upscaleBlockMeanPreview(srcView, width, height, dst, blockSize = 2) {
+  const pw = Math.ceil(width / blockSize);
+  const ph = Math.ceil(height / blockSize);
+  const halfOffset = (blockSize - 1) * 0.5;
+  const invBlock = 1 / blockSize;
   const previewCount = pw * ph;
   const previewF32 = new Float32Array(previewCount);
   if (isLittleEndian) {
@@ -1135,7 +1145,7 @@ function upscaleBlockMeanPreview(srcView, width, height, dst) {
   const wxArr = new Float32Array(width);
   const maxX = pw - 1;
   for (let c = 0; c < width; c++) {
-    const sx = Math.max(0, Math.min(maxX, (c - 0.5) * 0.5));
+    const sx = Math.max(0, Math.min(maxX, (c - halfOffset) * invBlock));
     const x0 = Math.floor(sx);
     x0Arr[c] = x0;
     x1Arr[c] = x0 < maxX ? x0 + 1 : maxX;
@@ -1145,14 +1155,14 @@ function upscaleBlockMeanPreview(srcView, width, height, dst) {
   const dstView = isLittleEndian ? null : new DataView(dst);
   const maxY = ph - 1;
   for (let r = 0; r < height; r++) {
-    const sy = Math.max(0, Math.min(maxY, (r - 0.5) * 0.5));
+    const sy = Math.max(0, Math.min(maxY, (r - halfOffset) * invBlock));
     const y0 = Math.floor(sy);
     const y1 = y0 < maxY ? y0 + 1 : maxY;
     const wy = sy - y0;
     const invWy = 1 - wy;
     const pRow0 = y0 * pw;
     const pRow1 = y1 * pw;
-    const nearestPRow = Math.min(maxY, r >> 1) * pw;
+    const nearestPRow = Math.min(maxY, Math.floor(r / blockSize)) * pw;
     const dstRow = r * width;
     for (let c = 0; c < width; c++) {
       const x0 = x0Arr[c];
@@ -1167,7 +1177,7 @@ function upscaleBlockMeanPreview(srcView, width, height, dst) {
         const invWx = 1 - wx;
         val = (v00 * invWx + v01 * wx) * invWy + (v10 * invWx + v11 * wx) * wy;
       } else {
-        val = previewF32[nearestPRow + Math.min(maxX, c >> 1)];
+        val = previewF32[nearestPRow + Math.min(maxX, Math.floor(c / blockSize))];
       }
       if (dstF32) dstF32[dstRow + c] = val;
       else dstView.setFloat32((dstRow + c) * 4, val, true);
@@ -1187,18 +1197,18 @@ function expandWirePacket(packet) {
     return { packet, progressiveRegistrations: [] };
   }
   const buffers = header.buffers;
-  if (!Array.isArray(buffers) || !buffers.some((b) => b.wireEncoding === "bf16" || b.wireEncoding === "bf16-p2m")) {
+  if (!Array.isArray(buffers) || !buffers.some((b) => b.wireEncoding === "bf16" || b.wireEncoding === "bf16-p2m" || b.wireEncoding === "bf16-p4m")) {
     return { packet, progressiveRegistrations: [] };
   }
   let totalExpandedBytes = 0;
   for (const b of buffers) {
     const len = Number(b.length ?? 0);
-    if (b.wireEncoding === "bf16-p2m") totalExpandedBytes += Number(b.width ?? 0) * Number(b.height ?? 0) * 4;
+    if (b.wireEncoding === "bf16-p2m" || b.wireEncoding === "bf16-p4m") totalExpandedBytes += Number(b.width ?? 0) * Number(b.height ?? 0) * 4;
     else if (b.wireEncoding === "bf16") totalExpandedBytes += len * 2;
     else totalExpandedBytes += len;
   }
   const newBuffers = buffers.map((b) => {
-    if (b.wireEncoding === "bf16-p2m") {
+    if (b.wireEncoding === "bf16-p2m" || b.wireEncoding === "bf16-p4m") {
       const { wireEncoding: _d, width: _w, height: _h, ...rest } = b;
       return { ...rest, length: Number(b.width ?? 0) * Number(b.height ?? 0) * 4 };
     }
@@ -1224,14 +1234,15 @@ function expandWirePacket(packet) {
     if (len < 0 || srcOffset + len > packet.byteLength) {
       return { packet, progressiveRegistrations: [] };
     }
-    if (b.wireEncoding === "bf16-p2m") {
+    if (b.wireEncoding === "bf16-p2m" || b.wireEncoding === "bf16-p4m") {
+      const blockSize = b.wireEncoding === "bf16-p4m" ? 4 : 2;
       const width = Number(b.width ?? 0);
       const height = Number(b.height ?? 0);
       const fullBytes = width * height * 4;
       const srcView = new DataView(packet, srcOffset, len);
       const standalone = new ArrayBuffer(fullBytes);
       const standaloneBytes = new Uint8Array(standalone);
-      if (width > 0 && height > 0) upscaleBlockMeanPreview(srcView, width, height, standalone);
+      if (width > 0 && height > 0) upscaleBlockMeanPreview(srcView, width, height, standalone, blockSize);
       outBytes.set(standaloneBytes, dstOffset);
       if (typeof b.id === "string" && width > 0 && height > 0) {
         progressiveRegistrations.push({ id: b.id, width, height, dstOffset, buffer: standalone });

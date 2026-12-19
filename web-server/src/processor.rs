@@ -1,5 +1,9 @@
-//! Multiplexed stdio session to a local `dioptas-processor` subprocess.
+//! Native processor session supporting both in-process execution inside
+//! `dioptas-web` and isolated `dioptas-processor` subprocess stdio transport.
 
+use dioptas_backend::protocol::{
+    EncodedPacket, MAX_PACKET_BUFFER_BYTES, MAX_PACKET_BUFFER_COUNT, MAX_PACKET_HEADER_BYTES,
+};
 use dioptas_contract::command_contract::{MAX_REQUEST_BYTES, REQUEST_SIZE_ERROR};
 use dioptas_contract::wire_contract;
 use serde_json::{Value, json};
@@ -17,14 +21,15 @@ use std::{
 };
 use tokio::sync::oneshot;
 
-const MAX_HEADER: usize = 256 * 1024 * 1024;
-const MAX_BUFFERS: usize = 1024 * 1024 * 1024;
+const MAX_HEADER: usize = MAX_PACKET_HEADER_BYTES;
+const MAX_BUFFERS: usize = MAX_PACKET_BUFFER_BYTES;
 
 #[derive(Clone, Debug)]
 pub struct ProcessorConfig {
     pub binary: PathBuf,
     pub resource_dir: Option<PathBuf>,
     pub source_root: Option<PathBuf>,
+    pub in_process: bool,
 }
 
 #[derive(serde::Deserialize)]
@@ -40,58 +45,100 @@ struct WireHeader {
     _result: serde::de::IgnoredAny,
 }
 
-pub fn metadata_packet(result: Value) -> Vec<u8> {
+pub fn metadata_packet(result: Value) -> EncodedPacket {
     let header = json!({ "result": result, "buffers": [] })
         .to_string()
         .into_bytes();
     let mut bytes = Vec::with_capacity(4 + header.len());
     bytes.extend_from_slice(&(header.len() as u32).to_le_bytes());
     bytes.extend_from_slice(&header);
-    bytes
+    EncodedPacket::metadata_only(bytes)
 }
 
-fn read_packet(reader: &mut impl Read) -> Result<(u64, Vec<u8>), String> {
+fn read_packet(reader: &mut impl Read) -> Result<(u64, EncodedPacket), String> {
     let mut prefix = [0u8; 4];
     reader.read_exact(&mut prefix).map_err(|e| e.to_string())?;
     let length = u32::from_le_bytes(prefix) as usize;
     if length > MAX_HEADER {
         return Err("Oversized processing header".into());
     }
-    let mut header = vec![0u8; length];
-    reader.read_exact(&mut header).map_err(|e| e.to_string())?;
-    let value: WireHeader = serde_json::from_slice(&header).map_err(|e| e.to_string())?;
-    let id = value.id;
-    let total = value.buffers.iter().try_fold(0usize, |size, buffer| {
-        let n = usize::try_from(buffer.length).map_err(|_| "Invalid binary buffer length")?;
-        size.checked_add(n)
-            .filter(|v| *v <= MAX_BUFFERS)
-            .ok_or("Oversized processing buffers")
-    })?;
-    let mut bytes = vec![0u8; 4 + length + total];
-    bytes[..4].copy_from_slice(&prefix);
-    bytes[4..4 + length].copy_from_slice(&header);
+    let mut header = vec![0u8; 4 + length];
+    header[..4].copy_from_slice(&prefix);
     reader
-        .read_exact(&mut bytes[4 + length..])
+        .read_exact(&mut header[4..])
         .map_err(|e| e.to_string())?;
-    Ok((id, bytes))
+    let value: WireHeader = serde_json::from_slice(&header[4..]).map_err(|e| e.to_string())?;
+    let id = value.id;
+    if value.buffers.len() > MAX_PACKET_BUFFER_COUNT {
+        return Err("Too many processing buffers".into());
+    }
+    let mut total = 0usize;
+    let mut lengths = Vec::new();
+    lengths
+        .try_reserve_exact(value.buffers.len())
+        .map_err(|_| "Out of memory reading processing descriptors")?;
+    for buffer in value.buffers {
+        let n = usize::try_from(buffer.length).map_err(|_| "Invalid binary buffer length")?;
+        total = total
+            .checked_add(n)
+            .filter(|v| *v <= MAX_BUFFERS)
+            .ok_or("Oversized processing buffers")?;
+        lengths.push(n);
+    }
+    let mut buffers = Vec::new();
+    buffers
+        .try_reserve_exact(lengths.len())
+        .map_err(|_| "Out of memory reading processing buffers")?;
+    for n in lengths {
+        let mut buf = Vec::new();
+        buf.try_reserve_exact(n)
+            .map_err(|_| "Out of memory reading processing buffer")?;
+        buf.resize(n, 0);
+        if n > 0 {
+            reader.read_exact(&mut buf).map_err(|e| e.to_string())?;
+        }
+        buffers.push(Arc::new(buf));
+    }
+    Ok((id, EncodedPacket { header, buffers }))
 }
 
 #[derive(Default)]
 struct Replies {
     failed: Option<String>,
-    waiting: HashMap<u64, oneshot::Sender<Result<Vec<u8>, String>>>,
+    waiting: HashMap<u64, oneshot::Sender<Result<EncodedPacket, String>>>,
+}
+
+enum ProcessorTransport {
+    InProcess(dioptas_backend::transport::InProcessProcessor),
+    Subprocess {
+        child: Mutex<Child>,
+        input: Mutex<Option<ChildStdin>>,
+        replies: Arc<Mutex<Replies>>,
+    },
 }
 
 pub struct ProcessorSession {
-    child: Mutex<Child>,
-    input: Mutex<Option<ChildStdin>>,
-    replies: Arc<Mutex<Replies>>,
+    transport: ProcessorTransport,
     next_id: AtomicU64,
     closed: AtomicBool,
 }
 
 impl ProcessorSession {
     pub fn spawn(config: &ProcessorConfig) -> Result<Self, String> {
+        if config.in_process {
+            let root = config
+                .resource_dir
+                .clone()
+                .or_else(|| config.source_root.clone())
+                .unwrap_or_else(|| PathBuf::from("."));
+            return Ok(Self {
+                transport: ProcessorTransport::InProcess(
+                    dioptas_backend::transport::InProcessProcessor::spawn(root)?,
+                ),
+                next_id: AtomicU64::new(1),
+                closed: AtomicBool::new(false),
+            });
+        }
         if !config.binary.is_file() {
             return Err(format!(
                 "The native processor is missing at {}. Build it with `npm run backend:prepare` or pass --processor <path>.",
@@ -115,8 +162,7 @@ impl ProcessorSession {
             command.creation_flags(0x08000000);
         }
 
-        let mut child = command
-            .spawn()
+        let mut child = dioptas_backend::child_process::spawn(command)
             .map_err(|e| format!("Cannot start dioptas-processor: {e}"))?;
         let input = child.stdin.take().expect("piped stdin");
         let output = child.stdout.take().expect("piped stdout");
@@ -143,9 +189,11 @@ impl ProcessorSession {
         });
 
         Ok(Self {
-            child: Mutex::new(child),
-            input: Mutex::new(Some(input)),
-            replies,
+            transport: ProcessorTransport::Subprocess {
+                child: Mutex::new(child),
+                input: Mutex::new(Some(input)),
+                replies,
+            },
             next_id: AtomicU64::new(1),
             closed: AtomicBool::new(false),
         })
@@ -155,20 +203,24 @@ impl ProcessorSession {
         if self.closed.load(Ordering::SeqCst) {
             return false;
         }
-        if self
-            .replies
-            .lock()
-            .map(|guard| guard.failed.is_some())
-            .unwrap_or(true)
-        {
-            return false;
+        match &self.transport {
+            ProcessorTransport::InProcess(proc) => proc.is_alive(),
+            ProcessorTransport::Subprocess { child, replies, .. } => {
+                if replies
+                    .lock()
+                    .map(|guard| guard.failed.is_some())
+                    .unwrap_or(true)
+                {
+                    return false;
+                }
+                if let Ok(mut child) = child.lock()
+                    && matches!(child.try_wait(), Ok(Some(_)) | Err(_))
+                {
+                    return false;
+                }
+                true
+            }
         }
-        if let Ok(mut child) = self.child.lock()
-            && matches!(child.try_wait(), Ok(Some(_)) | Err(_))
-        {
-            return false;
-        }
-        true
     }
 
     pub async fn call(
@@ -177,7 +229,7 @@ impl ProcessorSession {
         payload: Value,
         cached_buffers: Vec<String>,
         cached_products: Option<Value>,
-    ) -> Result<Vec<u8>, String> {
+    ) -> Result<EncodedPacket, String> {
         if let Err(error) = wire_contract::validate_payload(action, &payload) {
             return Ok(metadata_packet(wire_contract::failure_metadata(error)));
         }
@@ -206,27 +258,39 @@ impl ProcessorSession {
         }
 
         let (tx, rx) = oneshot::channel();
-        {
-            let mut replies = self.replies.lock().unwrap();
-            if let Some(failed) = &replies.failed {
-                return Err(failed.clone());
+        match &self.transport {
+            ProcessorTransport::InProcess(proc) => {
+                proc.submit_packet(
+                    &frame,
+                    Box::new(move |res| {
+                        let _ = tx.send(res);
+                    }),
+                );
             }
-            replies.waiting.insert(id, tx);
-        }
+            ProcessorTransport::Subprocess { input, replies, .. } => {
+                {
+                    let mut replies = replies.lock().unwrap();
+                    if let Some(failed) = &replies.failed {
+                        return Err(failed.clone());
+                    }
+                    replies.waiting.insert(id, tx);
+                }
 
-        let write_result = {
-            let mut input = self.input.lock().unwrap();
-            match input.as_mut() {
-                Some(stdin) => stdin
-                    .write_all(&frame)
-                    .and_then(|()| stdin.flush())
-                    .map_err(|e| e.to_string()),
-                None => Err("Processor connection is closed".into()),
+                let write_result = {
+                    let mut input = input.lock().unwrap();
+                    match input.as_mut() {
+                        Some(stdin) => stdin
+                            .write_all(&frame)
+                            .and_then(|()| stdin.flush())
+                            .map_err(|e| e.to_string()),
+                        None => Err("Processor connection is closed".into()),
+                    }
+                };
+                if let Err(error) = write_result {
+                    replies.lock().unwrap().waiting.remove(&id);
+                    return Err(error);
+                }
             }
-        };
-        if let Err(error) = write_result {
-            self.replies.lock().unwrap().waiting.remove(&id);
-            return Err(error);
         }
 
         rx.await
@@ -237,17 +301,22 @@ impl ProcessorSession {
         if self.closed.swap(true, Ordering::SeqCst) {
             return;
         }
-        // Dropping stdin signals EOF to dioptas-processor.
-        let _ = self.input.lock().unwrap().take();
-        if let Ok(mut child) = self.child.lock() {
-            for _ in 0..20 {
-                if matches!(child.try_wait(), Ok(Some(_))) {
-                    return;
+        match &self.transport {
+            ProcessorTransport::InProcess(proc) => proc.close(),
+            ProcessorTransport::Subprocess { child, input, .. } => {
+                // Dropping stdin signals EOF to dioptas-processor.
+                let _ = input.lock().unwrap().take();
+                if let Ok(mut child) = child.lock() {
+                    for _ in 0..20 {
+                        if matches!(child.try_wait(), Ok(Some(_))) {
+                            return;
+                        }
+                        thread::sleep(Duration::from_millis(25));
+                    }
+                    let _ = child.kill();
+                    let _ = child.wait();
                 }
-                thread::sleep(Duration::from_millis(25));
             }
-            let _ = child.kill();
-            let _ = child.wait();
         }
     }
 }
@@ -280,4 +349,35 @@ pub fn resolve_default_processor(source_root: &Path) -> PathBuf {
         return release;
     }
     source_root.join("target").join("debug").join(filename)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn in_process_session_handles_state_and_close() {
+        let cfg = ProcessorConfig {
+            binary: PathBuf::new(),
+            resource_dir: None,
+            source_root: Some(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("..")),
+            in_process: true,
+        };
+        let session = ProcessorSession::spawn(&cfg).unwrap();
+        assert!(session.is_alive());
+        let pkt = session
+            .call("state", json!({}), Vec::new(), None)
+            .await
+            .unwrap();
+        let hdr: Value = serde_json::from_slice(pkt.header_json().unwrap()).unwrap();
+        assert_eq!(hdr["result"]["ok"], true);
+        let host_pkt = session
+            .call("__host__", json!({}), Vec::new(), None)
+            .await
+            .unwrap();
+        let host_hdr: Value = serde_json::from_slice(host_pkt.header_json().unwrap()).unwrap();
+        assert_eq!(host_hdr["result"]["transport"], "in-process");
+        session.close();
+        assert!(!session.is_alive());
+    }
 }

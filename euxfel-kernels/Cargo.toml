@@ -1,0 +1,11 @@
+[package]
+name = "dioptas-euxfel-kernels"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.90"
+publish = false
+license = "MIT"
+description = "Single-pass SIMD trimmed-mean dark kernels for EuXFEL detector stacks"
+
+[lib]
+crate-type = ["cdylib", "rlib"]

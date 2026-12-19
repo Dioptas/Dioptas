@@ -21,6 +21,8 @@ use axum::{
     response::{Html, IntoResponse, Response},
     routing::{get, post},
 };
+use dioptas_backend::display::{encode_bf16_block_mean_parallel, encode_bf16_full_parallel};
+use dioptas_backend::protocol::EncodedPacket;
 use dioptas_contract::{command_contract::MAX_REQUEST_BYTES, file_choices};
 use flate2::{Compression, write::DeflateEncoder};
 use futures_util::{SinkExt, StreamExt};
@@ -294,21 +296,20 @@ impl SessionPool {
                     .is_some_and(|proj| should_prefer_initial_project(proj, path));
                 if !prefer_project {
                     checkpoint_present = true;
-                    let restored = processor
-                        .call(
-                            "recovery_restore",
-                            json!({ "path": path.to_string_lossy() }),
-                            Vec::new(),
-                            None,
-                        )
-                        .await;
-                    let parsed_hdr = restored.ok().and_then(|pkt| {
-                        if pkt.len() < 4 {
-                            return None;
-                        }
-                        let len = u32::from_le_bytes(pkt[..4].try_into().ok()?) as usize;
-                        serde_json::from_slice::<Value>(pkt.get(4..4 + len)?).ok()
-                    });
+                    let restored = call_startup_with_optional_skip_raw(
+                        &processor,
+                        "recovery_restore",
+                        json!({
+                            "path": path.to_string_lossy(),
+                            "defer_integration": true,
+                            "skip_raw_image": true,
+                            "requested_products": { "cake": false, "rings": false },
+                        }),
+                    )
+                    .await;
+                    let parsed_hdr = restored
+                        .ok()
+                        .and_then(|pkt| serde_json::from_slice::<Value>(pkt.header_json()?).ok());
                     let ok = parsed_hdr
                         .as_ref()
                         .and_then(|hdr| hdr["result"]["ok"].as_bool())
@@ -363,12 +364,16 @@ impl SessionPool {
             if let Some(ckpt) = &checkpoint_path {
                 record_initial_project_marker(proj_path, ckpt);
             }
-            let mut open_payload = json!({ "path": proj_path.to_string_lossy() });
+            let mut open_payload = json!({
+                "path": proj_path.to_string_lossy(),
+                "defer_integration": true,
+                "skip_raw_image": true,
+                "requested_products": { "cake": false, "rings": false },
+            });
             if euxfel.enabled() {
                 open_payload["include_euxfel"] = json!(true);
             }
-            match processor
-                .call("open_project", open_payload, Vec::new(), None)
+            match call_startup_with_optional_skip_raw(&processor, "open_project", open_payload)
                 .await
             {
                 Ok(pkt) if euxfel::packet_committed_replacement(&pkt) => {
@@ -518,14 +523,15 @@ impl SessionPool {
             let mut map = self.sessions.lock().unwrap();
             map.drain().map(|(_, v)| v).collect()
         };
-        for live in sessions {
+        let tasks = sessions.into_iter().map(|live| async move {
             Self::checkpoint_session(&live).await;
             let _ = tokio::task::spawn_blocking(move || {
                 live.processor.close();
                 live.euxfel.close_worker();
             })
             .await;
-        }
+        });
+        futures_util::future::join_all(tasks).await;
     }
 }
 
@@ -588,7 +594,7 @@ struct WsRequest {
 /// Strip the redundant `rawImage` field and its trailing binary buffer when the
 /// client is displaying the processed `image` and both have distinct buffer IDs.
 #[cfg(test)]
-fn strip_unused_raw_image(packet: Vec<u8>) -> Vec<u8> {
+fn strip_unused_raw_image(packet: EncodedPacket) -> EncodedPacket {
     euxfel::rewrite_packet(packet, None, None, true)
 }
 
@@ -622,18 +628,7 @@ struct ProgressiveRasterSpec {
     buffer_id: String,
     width: usize,
     height: usize,
-    offset: usize,
-    length: usize,
-}
-
-#[inline]
-fn f32_bits_to_bf16(bits: u32) -> u16 {
-    if (bits & 0x7f80_0000) == 0x7f80_0000 && (bits & 0x007f_ffff) != 0 {
-        0x7fc0 // canonical quiet NaN
-    } else {
-        let round = bits.wrapping_add(0x7fff + ((bits >> 16) & 1));
-        (round >> 16) as u16
-    }
+    bytes: Arc<Vec<u8>>,
 }
 
 fn collect_f32_rasters(
@@ -676,21 +671,16 @@ fn collect_f32_rasters(
 
 /// Convert large `f32` display raster buffers in a `dioptas-processor` packet to
 /// BFloat16 (`bf16`, top 16 bits of IEEE-754 float32) on the web wire.
-/// When `progressive` is true, large 2D rasters emit Pass 1 inline as a 2x2
-/// block-mean preview (`bf16-p2m`, 1/4 of pixels) and return `ProgressiveRasterSpec`
-/// entries for Pass 2 (full 1x1 `bf16`). Desktop Tauri IPC never runs this path.
+/// When `progressive` is true, large 2D rasters emit Pass 1 inline as a block-mean
+/// preview (`bf16-p4m` 4x4 for >= 4M px so a 2880x2880 frame + pattern fits in one
+/// unchunked frame, `bf16-p2m` 2x2 for smaller rasters) and return
+/// `ProgressiveRasterSpec` entries for Pass 2 (full 1x1 `bf16`). Desktop Tauri IPC
+/// never runs this path.
 fn encode_bf16_packet_with_mode(
-    packet: &[u8],
+    packet: &EncodedPacket,
     progressive: bool,
 ) -> Option<(Vec<u8>, Vec<ProgressiveRasterSpec>)> {
-    if packet.len() < 4 {
-        return None;
-    }
-    let header_len = u32::from_le_bytes(packet[..4].try_into().ok()?) as usize;
-    if 4 + header_len > packet.len() {
-        return None;
-    }
-    let mut header: Value = serde_json::from_slice(&packet[4..4 + header_len]).ok()?;
+    let mut header: Value = serde_json::from_slice(packet.header_json()?).ok()?;
     let mut f32_rasters = std::collections::HashMap::new();
     let mut progressive_ids = std::collections::HashSet::new();
     let mut primary_image_id: Option<String> = None;
@@ -716,24 +706,22 @@ fn encode_bf16_packet_with_mode(
         return None;
     }
     let buffers = header.get_mut("buffers")?.as_array_mut()?;
+    if buffers.len() != packet.buffers.len() {
+        return None;
+    }
     let mut any_encoded = false;
     let mut progressive_specs = Vec::new();
-    let mut src_offset = 4 + header_len;
+    let src_total: usize = packet.buffers.iter().map(|b| b.len()).sum();
     let mut out_payload = Vec::with_capacity(if progressive {
-        (packet.len() - src_offset) / 8 + 4096
+        src_total / 8 + 4096
     } else {
-        (packet.len() - src_offset) / 2 + 1024
+        src_total / 2 + 1024
     });
 
-    for entry in buffers.iter_mut() {
+    for (entry, buf_arc) in buffers.iter_mut().zip(packet.buffers.iter()) {
         let id = entry.get("id").and_then(Value::as_str)?.to_owned();
-        let len = entry.get("length").and_then(Value::as_u64)? as usize;
-        if src_offset + len > packet.len() {
-            return None;
-        }
-        let slice_start = src_offset;
-        let slice = &packet[src_offset..src_offset + len];
-        src_offset += len;
+        let slice = buf_arc.as_slice();
+        let len = slice.len();
 
         let dims = f32_rasters.get(&id).copied().flatten();
         if progressive
@@ -745,49 +733,18 @@ fn encode_bf16_packet_with_mode(
             && (PROGRESSIVE_MIN_BYTES..=PROGRESSIVE_MAX_BYTES).contains(&len)
         {
             any_encoded = true;
-            let p1_start = out_payload.len();
-            let row_bytes = w * 4;
-            for r in (0..h).step_by(2) {
-                let r_end = (r + 2).min(h);
-                for c in (0..w).step_by(2) {
-                    let c_end = (c + 2).min(w);
-                    let mut sum = 0.0f32;
-                    let mut finite_count = 0u32;
-                    let mut first_bits = 0u32;
-                    let mut have_first = false;
-                    for rr in r..r_end {
-                        let row = &slice[rr * row_bytes..(rr + 1) * row_bytes];
-                        for cc in c..c_end {
-                            let off = cc * 4;
-                            let bits = u32::from_le_bytes([
-                                row[off],
-                                row[off + 1],
-                                row[off + 2],
-                                row[off + 3],
-                            ]);
-                            if !have_first {
-                                first_bits = bits;
-                                have_first = true;
-                            }
-                            let val = f32::from_bits(bits);
-                            if val.is_finite() {
-                                sum += val;
-                                finite_count += 1;
-                            }
-                        }
-                    }
-                    let out_bits = if finite_count > 0 {
-                        (sum / (finite_count as f32)).to_bits()
-                    } else {
-                        first_bits
-                    };
-                    out_payload.extend_from_slice(&f32_bits_to_bf16(out_bits).to_le_bytes());
-                }
-            }
-            let p1_len = out_payload.len() - p1_start;
+            let block = if w.saturating_mul(h) >= 4_000_000 {
+                4usize
+            } else {
+                2usize
+            };
+            let wire_encoding = if block == 4 { "bf16-p4m" } else { "bf16-p2m" };
+            let preview = encode_bf16_block_mean_parallel(slice, w, h, block);
+            let p1_len = preview.len();
+            out_payload.extend_from_slice(&preview);
             if let Some(obj) = entry.as_object_mut() {
                 obj.insert("length".into(), json!(p1_len));
-                obj.insert("wireEncoding".into(), json!("bf16-p2m"));
+                obj.insert("wireEncoding".into(), json!(wire_encoding));
                 obj.insert("width".into(), json!(w));
                 obj.insert("height".into(), json!(h));
             }
@@ -795,17 +752,15 @@ fn encode_bf16_packet_with_mode(
                 buffer_id: id,
                 width: w,
                 height: h,
-                offset: slice_start,
-                length: len,
+                bytes: Arc::clone(buf_arc),
             });
         } else if f32_rasters.contains_key(&id) && len >= 65_536 && len.is_multiple_of(4) {
             any_encoded = true;
-            for chunk in slice.as_chunks::<4>().0 {
-                let bits = u32::from_le_bytes(*chunk);
-                out_payload.extend_from_slice(&f32_bits_to_bf16(bits).to_le_bytes());
-            }
+            let encoded = encode_bf16_full_parallel(slice);
+            let enc_len = encoded.len();
+            out_payload.extend_from_slice(&encoded);
             if let Some(obj) = entry.as_object_mut() {
-                obj.insert("length".into(), json!(len / 2));
+                obj.insert("length".into(), json!(enc_len));
                 obj.insert("wireEncoding".into(), json!("bf16"));
             }
         } else {
@@ -834,25 +789,22 @@ fn encode_bf16_packet_with_mode(
 }
 
 #[cfg(test)]
-fn encode_bf16_packet(packet: &[u8]) -> Option<Vec<u8>> {
+fn encode_bf16_packet(packet: &EncodedPacket) -> Option<Vec<u8>> {
     encode_bf16_packet_with_mode(packet, false).map(|(out, _)| out)
 }
 
-fn encode_progressive_pass(spec: &ProgressiveRasterSpec, packet: &[u8], pass: u8) -> Vec<u8> {
-    let slice = &packet[spec.offset..spec.offset + spec.length];
+fn encode_progressive_pass(spec: &ProgressiveRasterSpec, pass: u8) -> Vec<u8> {
     let w = spec.width;
     let h = spec.height;
     let id_bytes = spec.buffer_id.as_bytes();
-    let mut out = Vec::with_capacity(11 + id_bytes.len() + w * h * 2);
+    let encoded = encode_bf16_full_parallel(spec.bytes.as_slice());
+    let mut out = Vec::with_capacity(11 + id_bytes.len() + encoded.len());
     out.push(pass);
     out.extend_from_slice(&(w as u32).to_le_bytes());
     out.extend_from_slice(&(h as u32).to_le_bytes());
     out.extend_from_slice(&(id_bytes.len() as u16).to_le_bytes());
     out.extend_from_slice(id_bytes);
-    for chunk in slice.as_chunks::<4>().0 {
-        let bits = u32::from_le_bytes(*chunk);
-        out.extend_from_slice(&f32_bits_to_bf16(bits).to_le_bytes());
-    }
+    out.extend_from_slice(&encoded);
     out
 }
 
@@ -930,7 +882,7 @@ fn frame_body_timed(
 
 fn frame_reply_timed(
     client_id: u64,
-    packet: &[u8],
+    packet: &EncodedPacket,
     allow_deflate: bool,
     allow_bf16: bool,
     allow_progressive: bool,
@@ -946,7 +898,23 @@ fn frame_reply_timed(
         Some((buf, specs)) => (Some(buf), specs),
         None => (None, Vec::new()),
     };
-    let effective = bf16_buf.as_deref().unwrap_or(packet);
+    let fallback_flat;
+    let effective = match bf16_buf.as_deref() {
+        Some(buf) => buf,
+        None => {
+            if packet.buffers.is_empty() {
+                packet.header.as_slice()
+            } else {
+                fallback_flat = packet.try_to_vec().unwrap_or_else(|_| {
+                    metadata_packet(
+                        json!({ "ok": false, "error": "Response exceeds packet size limit." }),
+                    )
+                    .header
+                });
+                fallback_flat.as_slice()
+            }
+        }
+    };
     let (frames, deflate_ms, wire_bytes) =
         frame_body_timed(client_id, effective, allow_deflate, false);
     (frames, progressive_specs, bf16_ms, deflate_ms, wire_bytes)
@@ -954,7 +922,7 @@ fn frame_reply_timed(
 
 fn frame_reply(
     client_id: u64,
-    packet: &[u8],
+    packet: &EncodedPacket,
     allow_deflate: bool,
     allow_bf16: bool,
 ) -> Vec<Vec<u8>> {
@@ -969,8 +937,8 @@ async fn send_reply_frames(out_tx: &mpsc::Sender<Message>, frames: Vec<Vec<u8>>)
     }
 }
 
-async fn send_reply_frames_cancellable(
-    out_tx: &mpsc::Sender<Message>,
+async fn send_progressive_frames_cancellable(
+    prog_tx: &mpsc::Sender<(u64, Message)>,
     frames: Vec<Vec<u8>>,
     generation: &std::sync::atomic::AtomicU64,
     expected_gen: u64,
@@ -979,7 +947,11 @@ async fn send_reply_frames_cancellable(
         if generation.load(std::sync::atomic::Ordering::Acquire) != expected_gen {
             return false;
         }
-        if out_tx.send(Message::Binary(frame.into())).await.is_err() {
+        if prog_tx
+            .send((expected_gen, Message::Binary(frame.into())))
+            .await
+            .is_err()
+        {
             return false;
         }
     }
@@ -1026,7 +998,7 @@ fn action_supersedes_progressive(action: &str) -> bool {
 fn refinement_generation(
     generation: &std::sync::atomic::AtomicU64,
     action: &str,
-    packet: &[u8],
+    packet: &EncodedPacket,
 ) -> u64 {
     if (action_supersedes_progressive(action) || action == "live_stream_poll")
         && euxfel::packet_replaced_detector(packet)
@@ -1642,30 +1614,23 @@ enum EuxfelAction {
 async fn send_encoded_reply(
     req_id: u64,
     action: &str,
-    packet: Vec<u8>,
+    packet: EncodedPacket,
     proc_ms: f64,
     allow_deflate: bool,
     allow_bf16: bool,
     use_progressive: bool,
     pass_gen: u64,
     out_tx: &mpsc::Sender<Message>,
-    progressive_gen: &std::sync::atomic::AtomicU64,
-    progressive_msg_id: &std::sync::atomic::AtomicU64,
-    progressive_send_lock: &tokio::sync::Mutex<()>,
+    prog_tx: &mpsc::Sender<(u64, Message)>,
+    progressive_gen: &Arc<std::sync::atomic::AtomicU64>,
+    progressive_msg_id: &Arc<std::sync::atomic::AtomicU64>,
+    progressive_send_lock: &Arc<tokio::sync::Mutex<()>>,
     trace: bool,
 ) {
-    let raw_bytes = packet.len();
-    let packet = Arc::new(packet);
-    let packet_for_p1 = packet.clone();
+    let raw_bytes = packet.total_len();
     let (framed, progressive_specs, bf16_ms, deflate_ms, wire_bytes) =
         tokio::task::spawn_blocking(move || {
-            frame_reply_timed(
-                req_id,
-                &packet_for_p1,
-                allow_deflate,
-                allow_bf16,
-                use_progressive,
-            )
+            frame_reply_timed(req_id, &packet, allow_deflate, allow_bf16, use_progressive)
         })
         .await
         .unwrap_or_else(|_| {
@@ -1701,28 +1666,48 @@ async fn send_encoded_reply(
         );
     }
     if !progressive_specs.is_empty() {
-        // Serialize progressive sends per socket so chunked passes
-        // from concurrent replies can never interleave on `out_tx`.
-        let _send_guard = progressive_send_lock.lock().await;
-        let pass = 2u8;
-        if progressive_gen.load(std::sync::atomic::Ordering::Acquire) != pass_gen {
-            if trace {
-                eprintln!(
-                    "[dioptas-web] progressive pass={} cancelled (superseded)",
-                    pass
-                );
+        // Dispatch Pass 2 onto the low-priority progressive channel in the
+        // background so Pass 1 returns immediately, releases inflight permits,
+        // and lets small primary replies (patterns, clicks, previews) preempt
+        // large full-res image chunks on the WebSocket writer.
+        let prog_tx = prog_tx.clone();
+        let progressive_gen = progressive_gen.clone();
+        let progressive_msg_id = progressive_msg_id.clone();
+        let progressive_send_lock = progressive_send_lock.clone();
+        tokio::spawn(async move {
+            let pass = 2u8;
+            let _send_guard = loop {
+                if progressive_gen.load(std::sync::atomic::Ordering::Acquire) != pass_gen {
+                    if trace {
+                        eprintln!(
+                            "[dioptas-web] progressive pass={} cancelled (superseded)",
+                            pass
+                        );
+                    }
+                    return;
+                }
+                if let Ok(guard) = progressive_send_lock.try_lock() {
+                    break guard;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            };
+            if progressive_gen.load(std::sync::atomic::Ordering::Acquire) != pass_gen {
+                if trace {
+                    eprintln!(
+                        "[dioptas-web] progressive pass={} cancelled (superseded)",
+                        pass
+                    );
+                }
+                return;
             }
-        } else {
-            for spec in &progressive_specs {
+            for spec in progressive_specs {
                 if progressive_gen.load(std::sync::atomic::Ordering::Acquire) != pass_gen {
                     break;
                 }
-                let spec_c = spec.clone();
-                let pkt_c = packet.clone();
                 let stream_id =
                     progressive_msg_id.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 let Ok((p_frames, p_deflate_ms, p_wire)) = tokio::task::spawn_blocking(move || {
-                    let body = encode_progressive_pass(&spec_c, &pkt_c, pass);
+                    let body = encode_progressive_pass(&spec, pass);
                     frame_body_timed(stream_id, &body, allow_deflate, true)
                 })
                 .await
@@ -1730,7 +1715,13 @@ async fn send_encoded_reply(
                     break;
                 };
                 let p_chunks = p_frames.len();
-                if !send_reply_frames_cancellable(out_tx, p_frames, progressive_gen, pass_gen).await
+                if !send_progressive_frames_cancellable(
+                    &prog_tx,
+                    p_frames,
+                    &progressive_gen,
+                    pass_gen,
+                )
+                .await
                 {
                     break;
                 }
@@ -1744,18 +1735,31 @@ async fn send_encoded_reply(
                     );
                 }
             }
-        }
+        });
     }
 }
 
-fn packet_error_message(packet: &[u8]) -> Option<String> {
-    if packet.len() < 4 {
-        return None;
-    }
-    let header_len = u32::from_le_bytes(packet[..4].try_into().ok()?) as usize;
-    let end = 4usize.checked_add(header_len)?;
-    let header: Value = serde_json::from_slice(packet.get(4..end)?).ok()?;
+fn packet_error_message(packet: &EncodedPacket) -> Option<String> {
+    let header: Value = serde_json::from_slice(packet.header_json()?).ok()?;
     header["result"]["error"].as_str().map(str::to_owned)
+}
+
+async fn call_startup_with_optional_skip_raw(
+    processor: &ProcessorSession,
+    action: &str,
+    mut payload: Value,
+) -> Result<EncodedPacket, String> {
+    let pkt = processor
+        .call(action, payload.clone(), Vec::new(), None)
+        .await?;
+    if packet_error_message(&pkt)
+        .is_some_and(|msg| msg.contains("Argument skip_raw_image is not supported"))
+        && let Some(obj) = payload.as_object_mut()
+    {
+        obj.remove("skip_raw_image");
+        return processor.call(action, payload, Vec::new(), None).await;
+    }
+    Ok(pkt)
 }
 
 fn merge_companion_warnings(meta: &mut Value, extra: &[String]) {
@@ -1809,7 +1813,7 @@ async fn run_euxfel_step(
     cached_buffers: Vec<String>,
     cached_products: Option<Value>,
     skip_raw_image: bool,
-) -> (Vec<u8>, Option<u64>) {
+) -> (EncodedPacket, Option<u64>) {
     // Hold per-session lock across (worker temp write -> processor open_external_frame)
     // so rapid clicks compute from the latest frame and never unlink an unread temp file.
     let _guard = euxfel_bridge.step_lock.lock().await;
@@ -1944,7 +1948,7 @@ async fn run_euxfel_step(
 
     let keep_active_image = reply["keepActiveImage"].as_bool() == Some(true);
     let mut companion_errors: Vec<String> = Vec::new();
-    let mut restored_active_packet: Option<Vec<u8>> = None;
+    let mut restored_active_packet: Option<EncodedPacket> = None;
 
     // Update companion configurations FIRST so the active configuration's final
     // `open_external_frame` (or restored snapshot) immediately computes up-to-date
@@ -1985,6 +1989,7 @@ async fn run_euxfel_step(
                 "defer_integration": false,
                 "configuration_index": comp_idx,
                 "silent": true,
+                "requested_products": { "cake": false },
             });
             match session
                 .call("open_external_frame", c_ext_payload, Vec::new(), None)
@@ -2131,6 +2136,9 @@ async fn run_euxfel_step(
     });
     if defer_integration {
         ext_payload["defer_integration"] = json!(true);
+    }
+    if skip_raw_image {
+        ext_payload["skip_raw_image"] = json!(true);
     }
     if let Some(products) = requested_products {
         ext_payload["requested_products"] = products;
@@ -2326,6 +2334,7 @@ fn spawn_euxfel_prefetch(
             }
         }
     }
+    let had_frame_targets = !frame_targets.is_empty();
     let run_ctx = euxfel_bridge.prefetch_run_context(active_cfg);
     tokio::spawn(async move {
         for target_frame in frame_targets {
@@ -2348,7 +2357,12 @@ fn spawn_euxfel_prefetch(
         if next_runs.is_empty() || euxfel_bridge.prefetch_gen() != expected_gen {
             return;
         }
-        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        let delay_ms = if had_frame_targets && run_dir == 0 {
+            300
+        } else {
+            75
+        };
+        tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
         for (next_run, next_path) in next_runs {
             if euxfel_bridge.prefetch_gen() != expected_gen {
                 break;
@@ -2420,7 +2434,9 @@ async fn handle_socket(
 
     let (mut ws_tx, mut ws_rx) = socket.split();
     let (out_tx, mut out_rx) = mpsc::channel::<Message>(64);
+    let (prog_tx, mut prog_rx) = mpsc::channel::<(u64, Message)>(4);
     let progressive_gen = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let progressive_gen_writer = progressive_gen.clone();
     let progressive_msg_id = Arc::new(std::sync::atomic::AtomicU64::new(0x4000_0000));
     let progressive_send_lock = Arc::new(tokio::sync::Mutex::new(()));
     let inflight_permits = Arc::new(tokio::sync::Semaphore::new(WS_MAX_INFLIGHT_REQUESTS));
@@ -2433,8 +2449,19 @@ async fn handle_socket(
         ping.tick().await;
         loop {
             tokio::select! {
+                biased;
                 maybe_msg = out_rx.recv() => {
                     let Some(msg) = maybe_msg else { break };
+                    if ws_tx.send(msg).await.is_err() {
+                        break;
+                    }
+                    ping.reset();
+                }
+                maybe_prog = prog_rx.recv() => {
+                    let Some((prog_gen, msg)) = maybe_prog else { continue };
+                    if progressive_gen_writer.load(std::sync::atomic::Ordering::Acquire) != prog_gen {
+                        continue;
+                    }
                     if ws_tx.send(msg).await.is_err() {
                         break;
                     }
@@ -2615,6 +2642,7 @@ async fn handle_socket(
                         let euxfel_bridge = euxfel_bridge.clone();
                         let session = session.clone();
                         let out_tx = out_tx.clone();
+                        let prog_tx = prog_tx.clone();
                         let progressive_gen = progressive_gen.clone();
                         let progressive_msg_id = progressive_msg_id.clone();
                         let progressive_send_lock = progressive_send_lock.clone();
@@ -2633,112 +2661,122 @@ async fn handle_socket(
                             let _permit = permit;
                             let t_start = std::time::Instant::now();
                             let start_topo = euxfel_bridge.topology_generation();
-                            let cfg_idx =
-                                cfg_idx_override.unwrap_or_else(|| euxfel_bridge.selected_config());
-                            let ctrl_result: Result<Value, String> = if operation == "load_latest" {
-                                let mut worker_req = json!({
-                                    "op": "get_latest_dark",
-                                    "activeConfig": cfg_idx,
-                                    "data": payload_owned.get("data").and_then(Value::as_str).unwrap_or("all"),
-                                });
-                                if let Some(p) =
-                                    payload_owned.get("proposal").filter(|v| !v.is_null())
-                                {
-                                    worker_req["proposal"] = p.clone();
-                                }
-                                if let Some(r) = payload_owned.get("run").filter(|v| !v.is_null()) {
-                                    worker_req["run"] = r.clone();
-                                }
-                                if let Some(s) =
-                                    payload_owned.get("source").filter(|v| !v.is_null())
-                                {
-                                    worker_req["source"] = s.clone();
-                                }
-                                if let Some(f) =
-                                    payload_owned.get("frames").filter(|v| !v.is_null())
-                                {
-                                    worker_req["frames"] = f.clone();
-                                }
-                                if let Some(l) =
-                                    payload_owned.get("latest").filter(|v| !v.is_null())
-                                {
-                                    worker_req["latest"] = l.clone();
-                                }
-                                let bridge_for_call = euxfel_bridge.clone();
-                                match tokio::task::spawn_blocking(move || {
-                                    bridge_for_call.call(worker_req)
-                                })
-                                .await
-                                {
-                                    Ok(Ok(reply)) if reply["ok"].as_bool().unwrap_or(false) => {
-                                        let mut ctrl = json!({
-                                            "operation": "set_live_dark",
-                                            "configuration_index": cfg_idx,
-                                            "data_path": reply["dataPath"],
-                                            "enabled": payload_owned.get("enabled").and_then(Value::as_bool).unwrap_or(true),
-                                            "label": reply["label"],
-                                            "run": reply["run"],
-                                            "proposal": reply["proposal"],
-                                            "used_frames": reply["usedFrames"],
-                                            "basis": reply["basis"],
-                                            "source": payload_owned
-                                                .get("source")
-                                                .and_then(Value::as_str)
-                                                .map(str::trim)
-                                                .filter(|s| !s.is_empty())
-                                                .map(|s| json!(s))
-                                                .unwrap_or_else(|| reply["source"].clone()),
-                                        });
-                                        if payload_owned.get("defer_integration").is_some() {
-                                            ctrl["defer_integration"] =
-                                                payload_owned["defer_integration"].clone();
-                                        }
-                                        if let Some(rp) = requested_products.clone() {
-                                            ctrl["requested_products"] = rp;
-                                        }
-                                        Ok(ctrl)
-                                    }
-                                    Ok(Ok(reply)) => Err(reply["error"]
-                                        .as_str()
-                                        .unwrap_or("Failed to extract latest EuXFEL dark frame.")
-                                        .to_owned()),
-                                    Ok(Err(err)) => Err(err),
-                                    Err(err) => Err(format!("EuXFEL live dark task failed: {err}")),
-                                }
+                            // Serialize frame/dark-producing worker calls consistently with
+                            // `run_euxfel_step` so temp-file lifecycle stays strictly ordered.
+                            let _step_guard = euxfel_bridge.step_lock.lock().await;
+                            let prev_cfg = euxfel_bridge.selected_config();
+                            let cfg_idx = cfg_idx_override.unwrap_or(prev_cfg);
+                            let (packet, updated_cfgs, prev_cfg) = if euxfel_bridge
+                                .topology_generation()
+                                != start_topo
+                            {
+                                drop(_step_guard);
+                                (
+                                    metadata_packet(json!({ "ok": true, "cancelled": true })),
+                                    None,
+                                    prev_cfg,
+                                )
                             } else {
-                                let mut ctrl = json!({
-                                    "operation": "set_live_dark",
-                                    "configuration_index": cfg_idx,
-                                });
-                                if operation == "toggle" {
-                                    ctrl["enabled"] = payload_owned
-                                        .get("enabled")
-                                        .cloned()
-                                        .unwrap_or(Value::Bool(true));
-                                }
-                                if payload_owned.get("defer_integration").is_some() {
-                                    ctrl["defer_integration"] =
-                                        payload_owned["defer_integration"].clone();
-                                }
-                                if let Some(rp) = requested_products.clone() {
-                                    ctrl["requested_products"] = rp;
-                                }
-                                Ok(ctrl)
-                            };
-                            let (packet, updated_cfgs, prev_cfg) = match ctrl_result {
-                                Ok(ctrl) => {
-                                    let _step_guard = euxfel_bridge.step_lock.lock().await;
-                                    let prev_cfg = euxfel_bridge.selected_config();
-                                    if euxfel_bridge.topology_generation() != start_topo {
-                                        drop(_step_guard);
-                                        (
-                                            metadata_packet(
-                                                json!({ "ok": true, "cancelled": true }),
-                                            ),
-                                            None,
-                                            prev_cfg,
-                                        )
-                                    } else {
+                                let ctrl_result: Result<Value, String> = if operation
+                                    == "load_latest"
+                                {
+                                    let mut worker_req = json!({
+                                        "op": "get_latest_dark",
+                                        "activeConfig": cfg_idx,
+                                        "data": payload_owned.get("data").and_then(Value::as_str).unwrap_or("all"),
+                                    });
+                                    if let Some(p) =
+                                        payload_owned.get("proposal").filter(|v| !v.is_null())
+                                    {
+                                        worker_req["proposal"] = p.clone();
+                                    }
+                                    if let Some(r) =
+                                        payload_owned.get("run").filter(|v| !v.is_null())
+                                    {
+                                        worker_req["run"] = r.clone();
+                                    }
+                                    if let Some(s) =
+                                        payload_owned.get("source").filter(|v| !v.is_null())
+                                    {
+                                        worker_req["source"] = s.clone();
+                                    }
+                                    if let Some(f) =
+                                        payload_owned.get("frames").filter(|v| !v.is_null())
+                                    {
+                                        worker_req["frames"] = f.clone();
+                                    }
+                                    if let Some(l) =
+                                        payload_owned.get("latest").filter(|v| !v.is_null())
+                                    {
+                                        worker_req["latest"] = l.clone();
+                                    }
+                                    let bridge_for_call = euxfel_bridge.clone();
+                                    match tokio::task::spawn_blocking(move || {
+                                        bridge_for_call.call(worker_req)
+                                    })
+                                    .await
+                                    {
+                                        Ok(Ok(reply)) if reply["ok"].as_bool().unwrap_or(false) => {
+                                            let mut ctrl = json!({
+                                                "operation": "set_live_dark",
+                                                "configuration_index": cfg_idx,
+                                                "data_path": reply["dataPath"],
+                                                "enabled": payload_owned.get("enabled").and_then(Value::as_bool).unwrap_or(true),
+                                                "label": reply["label"],
+                                                "run": reply["run"],
+                                                "proposal": reply["proposal"],
+                                                "used_frames": reply["usedFrames"],
+                                                "basis": reply["basis"],
+                                                "source": payload_owned
+                                                    .get("source")
+                                                    .and_then(Value::as_str)
+                                                    .map(str::trim)
+                                                    .filter(|s| !s.is_empty())
+                                                    .map(|s| json!(s))
+                                                    .unwrap_or_else(|| reply["source"].clone()),
+                                            });
+                                            if payload_owned.get("defer_integration").is_some() {
+                                                ctrl["defer_integration"] =
+                                                    payload_owned["defer_integration"].clone();
+                                            }
+                                            if let Some(rp) = requested_products.clone() {
+                                                ctrl["requested_products"] = rp;
+                                            }
+                                            Ok(ctrl)
+                                        }
+                                        Ok(Ok(reply)) => Err(reply["error"]
+                                            .as_str()
+                                            .unwrap_or(
+                                                "Failed to extract latest EuXFEL dark frame.",
+                                            )
+                                            .to_owned()),
+                                        Ok(Err(err)) => Err(err),
+                                        Err(err) => {
+                                            Err(format!("EuXFEL live dark task failed: {err}"))
+                                        }
+                                    }
+                                } else {
+                                    let mut ctrl = json!({
+                                        "operation": "set_live_dark",
+                                        "configuration_index": cfg_idx,
+                                    });
+                                    if operation == "toggle" {
+                                        ctrl["enabled"] = payload_owned
+                                            .get("enabled")
+                                            .cloned()
+                                            .unwrap_or(Value::Bool(true));
+                                    }
+                                    if payload_owned.get("defer_integration").is_some() {
+                                        ctrl["defer_integration"] =
+                                            payload_owned["defer_integration"].clone();
+                                    }
+                                    if let Some(rp) = requested_products.clone() {
+                                        ctrl["requested_products"] = rp;
+                                    }
+                                    Ok(ctrl)
+                                };
+                                match ctrl_result {
+                                    Ok(ctrl) => {
                                         let packet = match session
                                             .call(
                                                 "live_stream_control",
@@ -2786,12 +2824,15 @@ async fn handle_socket(
                                         drop(_step_guard);
                                         (packet, updated_cfgs, prev_cfg)
                                     }
+                                    Err(err) => {
+                                        drop(_step_guard);
+                                        (
+                                            metadata_packet(json!({ "ok": false, "error": err })),
+                                            None,
+                                            prev_cfg,
+                                        )
+                                    }
                                 }
-                                Err(err) => (
-                                    metadata_packet(json!({ "ok": false, "error": err })),
-                                    None,
-                                    euxfel_bridge.selected_config(),
-                                ),
                             };
                             let proc_ms = t_start.elapsed().as_secs_f64() * 1000.0;
                             let my_gen = if euxfel::packet_committed_replacement(&packet)
@@ -2814,6 +2855,7 @@ async fn handle_socket(
                                 use_progressive,
                                 my_gen,
                                 &out_tx,
+                                &prog_tx,
                                 &progressive_gen,
                                 &progressive_msg_id,
                                 &progressive_send_lock,
@@ -2957,6 +2999,7 @@ async fn handle_socket(
                     let progressive_msg_id = progressive_msg_id.clone();
                     let progressive_send_lock = progressive_send_lock.clone();
                     let out_tx = out_tx.clone();
+                    let prog_tx = prog_tx.clone();
                     let action_name = req.action.clone();
                     let trace = std::env::var_os("DIOPTAS_WEB_TRACE").is_some();
                     let Ok(permit) = inflight_permits.clone().acquire_owned().await else {
@@ -3003,6 +3046,7 @@ async fn handle_socket(
                             use_progressive,
                             pass_gen.unwrap_or(0),
                             &out_tx,
+                            &prog_tx,
                             &progressive_gen,
                             &progressive_msg_id,
                             &progressive_send_lock,
@@ -3079,6 +3123,7 @@ async fn handle_socket(
                 let live_for_task = live.clone();
                 let euxfel_bridge_for_task = euxfel_bridge.clone();
                 let out_tx = out_tx.clone();
+                let prog_tx = prog_tx.clone();
                 let progressive_gen = progressive_gen.clone();
                 let progressive_msg_id = progressive_msg_id.clone();
                 let progressive_send_lock = progressive_send_lock.clone();
@@ -3134,8 +3179,12 @@ async fn handle_socket(
                         } else {
                             obj.remove("include_euxfel");
                         }
-                    } else if req.action == "live_stream_poll"
-                        && req.skip_raw_image
+                    }
+                    if req.skip_raw_image
+                        && matches!(
+                            req.action.as_str(),
+                            "live_stream_poll" | "state" | "open_project"
+                        )
                         && let Some(obj) = payload.as_object_mut()
                     {
                         obj.insert("skip_raw_image".into(), json!(true));
@@ -3353,6 +3402,7 @@ async fn handle_socket(
                         use_progressive,
                         my_gen,
                         &out_tx,
+                        &prog_tx,
                         &progressive_gen,
                         &progressive_msg_id,
                         &progressive_send_lock,
@@ -3378,6 +3428,7 @@ async fn handle_socket(
     tokio::spawn(async move {
         SessionPool::checkpoint_session(&live_checkpoint).await;
     });
+    drop(prog_tx);
     drop(out_tx);
     writer.abort();
 }
@@ -3388,6 +3439,8 @@ struct CliArgs {
     unix_socket: Option<PathBuf>,
     dist: Option<PathBuf>,
     processor: Option<PathBuf>,
+    subprocess_processor: bool,
+    in_process_processor: bool,
     resource_dir: Option<PathBuf>,
     root: Option<PathBuf>,
     start_dir: Option<PathBuf>,
@@ -3410,6 +3463,8 @@ fn parse_args() -> Result<CliArgs, String> {
         unix_socket: None,
         dist: None,
         processor: None,
+        subprocess_processor: false,
+        in_process_processor: false,
         resource_dir: None,
         root: None,
         start_dir: None,
@@ -3445,6 +3500,8 @@ fn parse_args() -> Result<CliArgs, String> {
                     args.next().ok_or("--processor requires a value")?,
                 ));
             }
+            "--subprocess-processor" => cli.subprocess_processor = true,
+            "--in-process-processor" => cli.in_process_processor = true,
             "--resource-dir" => {
                 cli.resource_dir = Some(PathBuf::from(
                     args.next().ok_or("--resource-dir requires a value")?,
@@ -3499,7 +3556,9 @@ fn parse_args() -> Result<CliArgs, String> {
                      \x20 --port <PORT>                  Bind port (default: 8080)\n\
                      \x20 --unix-socket <PATH>           Bind a private Unix domain socket (Unix only)\n\
                      \x20 --dist <DIR>                   Directory containing built dist/index.html\n\
-                     \x20 --processor <PATH>             Path to dioptas-processor binary\n\
+                     \x20 --processor <PATH>             Path to dioptas-processor binary (implies subprocess mode unless --in-process-processor)\n\
+                     \x20 --subprocess-processor         Run dioptas-processor in a subprocess instead of in-process\n\
+                     \x20 --in-process-processor         Force in-process native backend inside dioptas-web\n\
                      \x20 --resource-dir <DIR>           Packaged resource directory for dioptas-processor (or DIOPTAS_RESOURCE_DIR)\n\
                      \x20 --root <DIR>                   Optional root jail for /api/fs and WS command paths (or DIOPTAS_WEB_ROOT)\n\
                      \x20 --start-dir <DIR>              Initial directory for the server file browser\n\
@@ -3519,6 +3578,28 @@ fn parse_args() -> Result<CliArgs, String> {
         }
     }
     Ok(cli)
+}
+
+fn resolve_in_process_mode(
+    cli_subprocess: bool,
+    cli_in_process: bool,
+    cli_explicit_processor: bool,
+    env_subprocess: Option<&std::ffi::OsStr>,
+    env_in_process: Option<&std::ffi::OsStr>,
+    env_native_processor: Option<&std::ffi::OsStr>,
+) -> bool {
+    let is_true =
+        |v: Option<&std::ffi::OsStr>| v.is_some_and(|s| s == "1" || s.eq_ignore_ascii_case("true"));
+    if cli_subprocess || is_true(env_subprocess) {
+        return false;
+    }
+    if cli_in_process || is_true(env_in_process) {
+        return true;
+    }
+    if cli_explicit_processor || env_native_processor.is_some() {
+        return false;
+    }
+    true
 }
 
 fn source_root() -> PathBuf {
@@ -3667,6 +3748,14 @@ async fn main() {
 
     let root_dir = source_root();
     let dist_dir = resolve_dist(cli.dist, &root_dir);
+    let in_process = resolve_in_process_mode(
+        cli.subprocess_processor,
+        cli.in_process_processor,
+        cli.processor.is_some(),
+        std::env::var_os("DIOPTAS_WEB_SUBPROCESS_PROCESSOR").as_deref(),
+        std::env::var_os("DIOPTAS_WEB_IN_PROCESS_PROCESSOR").as_deref(),
+        std::env::var_os("DIOPTAS_NATIVE_PROCESSOR").as_deref(),
+    );
     let processor_binary = cli
         .processor
         .unwrap_or_else(|| resolve_default_processor(&root_dir));
@@ -3797,6 +3886,7 @@ async fn main() {
             binary: processor_binary,
             resource_dir,
             source_root: Some(root_dir),
+            in_process,
         },
         fs: fs_api::FsConfig {
             root: web_root,
@@ -3883,6 +3973,7 @@ async fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use dioptas_backend::display::f32_bits_to_bf16;
 
     #[test]
     fn refinement_survives_failed_cancelled_and_metadata_only_navigation() {
@@ -4218,7 +4309,11 @@ mod tests {
     #[test]
     fn frame_reply_chunks_large_payloads_under_two_mib() {
         let payload = vec![42u8; 5 * 1024 * 1024];
-        let frames = frame_reply(7, &payload, false, false);
+        let pkt = EncodedPacket {
+            header: payload.clone(),
+            buffers: Vec::new(),
+        };
+        let frames = frame_reply(7, &pkt, false, false);
         assert_eq!(frames.len(), 3);
         let mut reassembled = Vec::new();
         for (i, frame) in frames.iter().enumerate() {
@@ -4258,6 +4353,7 @@ mod tests {
         let mut packet = (header.len() as u32).to_le_bytes().to_vec();
         packet.extend_from_slice(&header);
         packet.extend_from_slice(&raw);
+        let packet = EncodedPacket::from_flat_bytes(&packet).unwrap();
 
         let encoded = encode_bf16_packet(&packet).expect("expected bf16 encoding");
         let enc_hdr_len = u32::from_le_bytes(encoded[..4].try_into().unwrap()) as usize;
@@ -4304,6 +4400,7 @@ mod tests {
         let mut packet = (header.len() as u32).to_le_bytes().to_vec();
         packet.extend_from_slice(&header);
         packet.extend_from_slice(&raw);
+        let packet = EncodedPacket::from_flat_bytes(&packet).unwrap();
 
         let (p1_pkt, specs) =
             encode_bf16_packet_with_mode(&packet, true).expect("expected progressive encoding");
@@ -4331,7 +4428,7 @@ mod tests {
         assert_eq!(actual_last, f32_bits_to_bf16(values[count - 1].to_bits()));
 
         // Pass 2 must equal contiguous 1x1 bf16 bit-for-bit.
-        let p2_pkt = encode_progressive_pass(&specs[0], &packet, 2);
+        let p2_pkt = encode_progressive_pass(&specs[0], 2);
         assert_eq!(p2_pkt[0], 2);
         let p2_id_len = u16::from_le_bytes([p2_pkt[9], p2_pkt[10]]) as usize;
         let p2_bytes = &p2_pkt[11 + p2_id_len..];
@@ -4351,6 +4448,72 @@ mod tests {
         let req_off: WsRequest =
             serde_json::from_str(r#"{"id":3,"action":"open_image","progressive":false}"#).unwrap();
         assert_eq!(req_off.progressive, Some(false));
+    }
+
+    #[test]
+    fn progressive_encoding_uses_p4m_for_large_rasters_under_two_mib() {
+        let (w, h) = (2048usize, 2048usize);
+        let count = w * h;
+        let mut raw = vec![0u8; count * 4];
+        for (i, chunk) in raw.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            *chunk = (i as f32).to_le_bytes();
+        }
+        let header = json!({
+            "result": { "ok": true, "image": { "bufferId": "big-prog", "dtype": "f32le", "width": w, "height": h } },
+            "buffers": [{ "id": "big-prog", "length": raw.len() }]
+        })
+        .to_string()
+        .into_bytes();
+        let mut packet = (header.len() as u32).to_le_bytes().to_vec();
+        packet.extend_from_slice(&header);
+        packet.extend_from_slice(&raw);
+        let packet = EncodedPacket::from_flat_bytes(&packet).unwrap();
+
+        let (p1_pkt, specs) =
+            encode_bf16_packet_with_mode(&packet, true).expect("expected p4m encoding");
+        assert_eq!(specs.len(), 1);
+        let p1_hdr_len = u32::from_le_bytes(p1_pkt[..4].try_into().unwrap()) as usize;
+        let p1_hdr: Value = serde_json::from_slice(&p1_pkt[4..4 + p1_hdr_len]).unwrap();
+        assert_eq!(p1_hdr["buffers"][0]["wireEncoding"], "bf16-p4m");
+        let p1_bytes = &p1_pkt[4 + p1_hdr_len..];
+        assert_eq!(p1_bytes.len(), (w.div_ceil(4) * h.div_ceil(4)) * 2);
+        assert!(p1_pkt.len() < MAX_WS_CHUNK_BYTES);
+    }
+
+    #[test]
+    fn processor_mode_precedence_respects_explicit_processor_flag() {
+        use std::ffi::OsStr;
+        // Default: in-process
+        assert!(resolve_in_process_mode(
+            false, false, false, None, None, None
+        ));
+        // --processor <PATH> alone selects subprocess
+        assert!(!resolve_in_process_mode(
+            false, false, true, None, None, None
+        ));
+        // DIOPTAS_NATIVE_PROCESSOR alone selects subprocess
+        assert!(!resolve_in_process_mode(
+            false,
+            false,
+            false,
+            None,
+            None,
+            Some(OsStr::new("/tmp/p"))
+        ));
+        // --in-process-processor overrides --processor
+        assert!(resolve_in_process_mode(false, true, true, None, None, None));
+        // --subprocess-processor wins over everything
+        assert!(!resolve_in_process_mode(
+            true, true, false, None, None, None
+        ));
+        assert!(!resolve_in_process_mode(
+            false,
+            true,
+            false,
+            Some(OsStr::new("1")),
+            None,
+            None
+        ));
     }
 
     #[test]
@@ -4392,6 +4555,7 @@ mod tests {
         let mut f64_only_pkt = (header.len() as u32).to_le_bytes().to_vec();
         f64_only_pkt.extend_from_slice(&header);
         f64_only_pkt.extend_from_slice(&f64_bytes);
+        let f64_only_pkt = EncodedPacket::from_flat_bytes(&f64_only_pkt).unwrap();
         assert!(
             encode_bf16_packet(&f64_only_pkt).is_none(),
             "f64le-only Glassure packets must bypass bf16 encoding untouched"
@@ -4418,6 +4582,7 @@ mod tests {
         mixed_pkt.extend_from_slice(&mixed_hdr);
         mixed_pkt.extend_from_slice(&f32_bytes);
         mixed_pkt.extend_from_slice(&f64_bytes);
+        let mixed_pkt = EncodedPacket::from_flat_bytes(&mixed_pkt).unwrap();
 
         let encoded = encode_bf16_packet(&mixed_pkt).expect("f32 raster triggers bf16");
         let enc_hdr_len = u32::from_le_bytes(encoded[..4].try_into().unwrap()) as usize;
@@ -4455,6 +4620,7 @@ mod tests {
         pkt.extend_from_slice(&header);
         pkt.extend_from_slice(&raster_bytes);
         pkt.extend_from_slice(&raster_bytes);
+        let pkt = EncodedPacket::from_flat_bytes(&pkt).unwrap();
 
         let (_encoded, progressive) = encode_bf16_packet_with_mode(&pkt, true)
             .expect("large f32 rasters produce progressive specs");
@@ -4597,15 +4763,17 @@ mod tests {
         pkt.extend_from_slice(&hdr);
         pkt.extend_from_slice(&raw_bytes);
         pkt.extend_from_slice(&proc_bytes);
+        let pkt = EncodedPacket::from_flat_bytes(&pkt).unwrap();
+        let proc_arc = Arc::clone(&pkt.buffers[1]);
 
         let stripped = strip_unused_raw_image(pkt);
-        let hlen = u32::from_le_bytes(stripped[..4].try_into().unwrap()) as usize;
-        let parsed: Value = serde_json::from_slice(&stripped[4..4 + hlen]).unwrap();
+        assert!(Arc::ptr_eq(&stripped.buffers[0], &proc_arc));
+        let parsed: Value = serde_json::from_slice(stripped.header_json().unwrap()).unwrap();
         assert!(parsed["result"].get("rawImage").is_none());
         assert_eq!(parsed["result"]["image"]["bufferId"], "proc-id");
         assert_eq!(parsed["buffers"].as_array().unwrap().len(), 1);
         assert_eq!(parsed["buffers"][0]["id"], "proc-id");
-        assert_eq!(&stripped[4 + hlen..], proc_bytes.as_slice());
+        assert_eq!(stripped.buffers[0].as_slice(), proc_bytes.as_slice());
 
         // When rawImage and image share the same bufferId, packet is untouched.
         let shared_hdr = serde_json::to_vec(&json!({
@@ -4623,8 +4791,11 @@ mod tests {
         let mut shared_pkt = (shared_hdr.len() as u32).to_le_bytes().to_vec();
         shared_pkt.extend_from_slice(&shared_hdr);
         shared_pkt.extend_from_slice(&raw_bytes);
-        let kept = strip_unused_raw_image(shared_pkt.clone());
-        assert_eq!(kept, shared_pkt);
+        let shared_pkt = EncodedPacket::from_flat_bytes(&shared_pkt).unwrap();
+        let shared_arc = Arc::clone(&shared_pkt.buffers[0]);
+        let kept = strip_unused_raw_image(shared_pkt);
+        assert!(Arc::ptr_eq(&kept.buffers[0], &shared_arc));
+        assert_eq!(kept.buffers.len(), 1);
     }
 
     #[test]
@@ -4648,6 +4819,8 @@ mod tests {
         pkt.extend_from_slice(&hdr);
         pkt.extend_from_slice(&raw_bytes);
         pkt.extend_from_slice(&proc_bytes);
+        let pkt = EncodedPacket::from_flat_bytes(&pkt).unwrap();
+        let proc_arc = Arc::clone(&pkt.buffers[1]);
 
         let rewritten = euxfel::rewrite_packet(
             pkt,
@@ -4655,9 +4828,10 @@ mod tests {
             Some(json!([{ "configIndex": 0 }])),
             true,
         );
-        let hlen = u32::from_le_bytes(rewritten[..4].try_into().unwrap()) as usize;
+        assert!(Arc::ptr_eq(&rewritten.buffers[0], &proc_arc));
+        let hlen = u32::from_le_bytes(rewritten.header[..4].try_into().unwrap()) as usize;
         assert_eq!(hlen % 4, 0);
-        let parsed: Value = serde_json::from_slice(&rewritten[4..4 + hlen]).unwrap();
+        let parsed: Value = serde_json::from_slice(rewritten.header_json().unwrap()).unwrap();
         assert!(parsed["result"].get("rawImage").is_none());
         assert_eq!(parsed["result"]["euxfel"]["run"], json!(100));
         assert_eq!(
@@ -4666,7 +4840,7 @@ mod tests {
         );
         assert_eq!(parsed["buffers"].as_array().unwrap().len(), 1);
         assert_eq!(parsed["buffers"][0]["id"], "proc-id");
-        assert_eq!(&rewritten[4 + hlen..], proc_bytes.as_slice());
+        assert_eq!(rewritten.buffers[0].as_slice(), proc_bytes.as_slice());
 
         // Shared buffer retains rawImage and its buffer alongside injected metadata.
         let shared_hdr = serde_json::to_vec(&json!({
@@ -4682,15 +4856,17 @@ mod tests {
         let mut shared_pkt = (shared_hdr.len() as u32).to_le_bytes().to_vec();
         shared_pkt.extend_from_slice(&shared_hdr);
         shared_pkt.extend_from_slice(&raw_bytes);
+        let shared_pkt = EncodedPacket::from_flat_bytes(&shared_pkt).unwrap();
+        let shared_arc = Arc::clone(&shared_pkt.buffers[0]);
         let shared_rewritten =
             euxfel::rewrite_packet(shared_pkt, Some(Value::Null), Some(json!([])), true);
-        let shlen = u32::from_le_bytes(shared_rewritten[..4].try_into().unwrap()) as usize;
-        let sp: Value = serde_json::from_slice(&shared_rewritten[4..4 + shlen]).unwrap();
+        assert!(Arc::ptr_eq(&shared_rewritten.buffers[0], &shared_arc));
+        let sp: Value = serde_json::from_slice(shared_rewritten.header_json().unwrap()).unwrap();
         assert_eq!(sp["result"]["rawImage"]["bufferId"], "same-id");
         assert_eq!(sp["result"]["euxfel"], Value::Null);
         assert_eq!(sp["result"]["euxfelRemembered"], json!([]));
         assert_eq!(sp["buffers"].as_array().unwrap().len(), 1);
-        assert_eq!(&shared_rewritten[4 + shlen..], raw_bytes.as_slice());
+        assert_eq!(shared_rewritten.buffers[0].as_slice(), raw_bytes.as_slice());
     }
 
     #[test]
@@ -4767,7 +4943,7 @@ mod tests {
             let hdr = serde_json::to_vec(&json!({ "id": 1, "result": val })).unwrap();
             let mut pkt = (hdr.len() as u32).to_le_bytes().to_vec();
             pkt.extend_from_slice(&hdr);
-            pkt
+            EncodedPacket::metadata_only(pkt)
         };
         assert!(!euxfel::packet_committed_replacement(&packet_for(json!({
             "ok": true,

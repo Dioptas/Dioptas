@@ -154,8 +154,9 @@ pub struct Session {
     scxrd_undo: Vec<single_crystal::Crystal>,
     scxrd_redo: Vec<single_crystal::Crystal>,
     root: PathBuf,
+    transport: &'static str,
     worker_count: Option<usize>,
-    worker_pool: Option<Arc<rayon::ThreadPool>>,
+    worker_pool: Option<Arc<crate::worker_pool::SessionPools>>,
     settings: Settings,
     project: project::Project,
     combination: combination::State,
@@ -166,6 +167,7 @@ pub struct Session {
     processed_raster: Option<Raster>,
     processed_values: Option<Arc<Vec<f64>>>,
     scientific_generation: u64,
+    force_standalone_integration: bool,
     processing: crate::processing::Processing,
     patterns: crate::pattern::Patterns,
     phases: crate::phases::Phases,
@@ -239,11 +241,15 @@ struct LivePlaneContext<'a> {
 
 impl Session {
     pub fn new(root: PathBuf) -> Self {
+        Self::new_with_transport(root, "stdio")
+    }
+    pub fn new_with_transport(root: PathBuf, transport: &'static str) -> Self {
         Self {
             scxrd: Default::default(),
             scxrd_undo: Vec::new(),
             scxrd_redo: Vec::new(),
             root,
+            transport,
             worker_count: crate::worker_pool::initial(),
             worker_pool: None,
             settings: Settings::default(),
@@ -256,6 +262,7 @@ impl Session {
             processed_raster: None,
             processed_values: None,
             scientific_generation: 0,
+            force_standalone_integration: false,
             processing: Default::default(),
             patterns: Default::default(),
             phases: Default::default(),
@@ -646,7 +653,7 @@ impl Session {
     pub fn invoke_controlled(&mut self, request: &Request, control: Arc<Control>) -> Reply {
         let pool = match &self.worker_pool {
             Some(pool) => pool.clone(),
-            None => match crate::worker_pool::pool(self.worker_count) {
+            None => match crate::worker_pool::session_pools(self.worker_count) {
                 Ok(pool) => {
                     self.worker_pool = Some(pool.clone());
                     pool
@@ -654,7 +661,7 @@ impl Session {
                 Err(error) => return Reply::error(error),
             },
         };
-        crate::worker_pool::enter(pool, || self.invoke_in_pool(request, control))
+        crate::worker_pool::enter_session(pool, || self.invoke_in_pool(request, control))
     }
     fn invoke_in_pool(&mut self, request: &Request, control: Arc<Control>) -> Reply {
         self.control = control;
@@ -1069,7 +1076,7 @@ impl Session {
         match action {
             "__host__" => {
                 return Ok(Reply::metadata(
-                    json!({"ok": true, "protocol": 2, "transport": "stdio", "runtime": "rust", "pid": std::process::id(), "qtApplication": false,
+                    json!({"ok": true, "protocol": 2, "transport": self.transport, "runtime": "rust", "pid": std::process::id(), "qtApplication": false,
                 "engine": if cfg!(feature="dioptrin") { Some("dioptrin") } else { None },
                 "capabilities": ["requested-products", "image-input", "hdf5-image-sources", "frame-navigation", "binary-rasters", "display-statistics", "mask-brush", "mask-history", "mask-plugins", "calibration-peaks", "calibration-history", "uniform-poni", "manual-pyfai-geometry", "xy-export", "project-format-2", "configuration-management", "image-transformations", "geometric-masks", "mask-lacosmic","detector-definitions","detector-orientations","distortion-splines","fit2d-geometry"]}),
                 ));
@@ -1082,12 +1089,19 @@ impl Session {
                     Some(args["workers"].as_u64().filter(|&n| n > 0 && n <= crate::worker_pool::available() as u64)
                         .ok_or("Choose Automatic or a worker count within the available CPU capacity.")? as usize)
                 };
-                let pool = crate::worker_pool::pool(requested)?;
+                let pool = crate::worker_pool::session_pools(requested)?;
                 self.worker_count = requested;
                 self.worker_pool = Some(pool);
                 return Ok(self.snapshot(false));
             }
-            "state" => return Ok(self.snapshot(true)),
+            "state" => {
+                let skip_raw = args
+                    .get("skip_raw_image")
+                    .map(|v| boolean(v, "Skip raw image"))
+                    .transpose()?
+                    .unwrap_or(false);
+                return Ok(self.snapshot_with_options(true, true, true, skip_raw));
+            }
             "cake_profile" | "save_cake_profile" => {
                 return self.cake_profile(args, action == "save_cake_profile");
             }
@@ -1492,150 +1506,7 @@ impl Session {
                 return Ok(reply);
             }
             "settings" | "integration_settings" => {
-                let mut candidate = self.settings.clone();
-                for (key, value) in args.as_object().expect("validated arguments") {
-                    match key.as_str() {
-                        "unit" => {
-                            candidate.unit = match value.as_str() {
-                                Some(v @ ("2th_deg" | "q_A^-1" | "d_A")) => v.into(),
-                                _ => return Err("Unsupported integration unit.".into()),
-                            }
-                        }
-                        "bins" => {
-                            candidate.automatic_binning = value.is_null();
-                            if !value.is_null() {
-                                candidate.bins = integer(value, "Radial bins", 1, 100000)?;
-                            }
-                        }
-                        "cake_bins" => candidate.cake_bins = integer(value, "Cake bins", 1, 10000)?,
-                        "use_mask" => candidate.use_mask = boolean(value, key)?,
-                        "transparent_mask" => candidate.transparent_mask = boolean(value, key)?,
-                        "polarization" => {
-                            candidate.polarization = finite(value, "Polarization", -1.0, 1.0)?
-                        }
-                        "poisson_errors" => candidate.errors = boolean(value, key)?,
-                        "solid_angle" => candidate.solid_angle = boolean(value, key)?,
-                        "supersampling" => candidate.supersampling = integer(value, key, 1, 20)?,
-                        "method" => { /* Applied after the sampling factor, independently of JSON key order. */
-                        }
-                        "trim_zeros" => candidate.trim_zeros = boolean(value, key)?,
-                        "auto_save" => candidate.auto_save = boolean(value, key)?,
-                        "azimuthal_std" => candidate.spread = boolean(value, key)?,
-                        "spottiness_relative" => {
-                            candidate.spottiness_relative = boolean(value, key)?
-                        }
-                        "sparse_layout" => {
-                            candidate.csc = match value.as_str() {
-                                Some("csc" | "auto") => true,
-                                Some("csr") => false,
-                                _ => {
-                                    return Err(
-                                        "Choose automatic, CSC or CSR sparse layout.".into()
-                                    );
-                                }
-                            };
-                            candidate.auto_layout = value.as_str() == Some("auto");
-                        }
-                        "compute_backend" => {
-                            let raw = value
-                                .as_str()
-                                .ok_or("Choose automatic, CPU or GPU compute backend.")?;
-                            candidate.compute_backend = crate::gpu::ComputeBackend::parse(raw)?;
-                        }
-                        "gpu_precision" => {
-                            let raw = value
-                                .as_str()
-                                .ok_or("Choose f32, f32_compensated or f64 GPU precision.")?;
-                            candidate.gpu_precision = crate::gpu::GpuPrecision::parse(raw)?;
-                        }
-                        "azimuth_range" => candidate.azimuth = optional_azimuth(value)?,
-                        "cake_azimuth_range" => candidate.cake_azimuth = optional_azimuth(value)?,
-                        "formats" => {
-                            let entries = value
-                                .as_array()
-                                .filter(|a| !a.is_empty())
-                                .ok_or("Choose at least one pattern format.")?;
-                            candidate.formats = entries
-                                .iter()
-                                .map(|v| {
-                                    v.as_str()
-                                        .filter(|s| {
-                                            [".xy", ".xye", ".chi", ".dat", ".fxye"].contains(s)
-                                        })
-                                        .map(str::to_string)
-                                        .ok_or("Choose a supported pattern format.")
-                                })
-                                .collect::<Result<_, _>>()?;
-                        }
-                        "defer_integration" => {
-                            boolean(value, key)?;
-                        }
-                        _ => {
-                            return Err(format!(
-                                "Option {key} is not supported by the native backend yet; the previous settings were retained."
-                            ));
-                        }
-                    }
-                }
-                if let Some(method) = args.get("method") {
-                    match method.as_str() {
-                        Some("polygon") => {
-                            candidate.pyfai_splitting = false;
-                            candidate.supersampling = 1;
-                        }
-                        Some("subpixel") => {
-                            candidate.pyfai_splitting = false;
-                            candidate.supersampling = candidate.supersampling.max(2);
-                        }
-                        Some("pyfai_full" | "pyfai") => {
-                            candidate.pyfai_splitting = true;
-                            candidate.supersampling = 1;
-                        }
-                        _ => {
-                            return Err(
-                                "Choose polygon, pyFAI-compatible or subpixel integration.".into(),
-                            );
-                        }
-                    }
-                } else if args.get("supersampling").is_some() {
-                    candidate.pyfai_splitting = false;
-                }
-                if candidate
-                    .bins
-                    .checked_mul(candidate.cake_bins)
-                    .is_none_or(|n| n > 4_000_000)
-                {
-                    return Err("Cake output exceeds four million bins.".into());
-                }
-                if !candidate.errors
-                    && candidate
-                        .formats
-                        .iter()
-                        .any(|v| v == ".xye" || v == ".fxye")
-                {
-                    return Err("Enable Calculate Poisson errors for XYE/FXYE output.".into());
-                }
-                if candidate.unit != self.settings.unit {
-                    self.patterns
-                        .convert_unit(&candidate.unit, candidate.geometry.wavelength)?;
-                }
-                let display_only = args
-                    .as_object()
-                    .is_some_and(|a| a.len() == 1 && a.contains_key("spottiness_relative"));
-                // Unit buttons change the 1D grid but only relabel an existing cake.
-                let unit_only = args
-                    .as_object()
-                    .unwrap()
-                    .keys()
-                    .all(|k| k == "unit" || (k == "defer_integration" && !defer));
-                self.settings = candidate;
-                if display_only {
-                    // Changing the diagnostic statistic uses the same native samples.
-                } else if unit_only && !defer {
-                    self.calculate_preserving_cake()?;
-                } else {
-                    self.calculate(defer)?;
-                }
+                self.apply_integration_settings(args, true)?;
             }
             "integrate" => {
                 if self.image.is_none() || !self.settings.calibrated {
@@ -1644,7 +1515,36 @@ impl Session {
                 if !cfg!(feature = "dioptrin") {
                     return Err("This native processor has no numerical engine. Build with --features dioptrin; Python will not be started.".into());
                 }
-                self.calculate(false)?;
+                let pending_match = self.pending_auto_match();
+                let preserve_existing_pattern = (self.patterns.imported
+                    && (self.combination_patterns_active() || pending_match))
+                    || (self.combination_patterns_active()
+                        && self.patterns.raw.is_some()
+                        && self.combination.pattern.is_none()
+                        && !self.settings.auto_save
+                        && !self.files.auto_process)
+                    || (!self.combination_patterns_active()
+                        && self.patterns.raw.is_some()
+                        && pending_match
+                        && !self.settings.auto_save
+                        && !self.files.auto_process);
+                if preserve_existing_pattern {
+                    self.control.check()?;
+                    if let Some(image) = &self.image {
+                        self.settings.geometry.sync_shape(image.shape)?;
+                    }
+                    self.prepare_processing()?;
+                    self.refresh_masks(&self.control.clone())?;
+                    #[cfg(feature = "dioptrin")]
+                    if self.control.cake_requested()
+                        && self.cake.is_none()
+                        && !self.combination_cakes_active()
+                    {
+                        self.ensure_cake()?;
+                    }
+                } else {
+                    self.calculate(false)?;
+                }
                 if let Some((img_gen, fh)) = self.last_external_file_hash.take()
                     && img_gen == self.image_generation
                     && !self.settings.auto_save
@@ -1652,6 +1552,7 @@ impl Session {
                 {
                     self.store_external_frame_cache(fh);
                 }
+                return Ok(self.snapshot(false));
             }
             "integration_roi" => {
                 check_keys(args, &["limits", "defer_integration"])?;
@@ -1779,6 +1680,19 @@ impl Session {
                     args,
                     &["enabled", "smoothing", "iterations", "order", "range"],
                 )?;
+                #[cfg(feature = "dioptrin")]
+                if args.get("enabled").and_then(Value::as_bool) == Some(true)
+                    && self.patterns.raw.is_none()
+                    && self.combination_patterns_active()
+                    && self.image.is_some()
+                    && self.settings.calibrated
+                {
+                    let prev_force = self.force_standalone_integration;
+                    self.force_standalone_integration = true;
+                    let calc_res = self.calculate_preserving_cake();
+                    self.force_standalone_integration = prev_force;
+                    calc_res?;
+                }
                 self.patterns.configure_background(args)?;
                 self.rebuild_pattern()?;
                 self.revision += 1;
@@ -3525,6 +3439,155 @@ impl Session {
     fn calculate(&mut self, defer: bool) -> Result<(), String> {
         self.calculate_products_inner(defer, true, false)
     }
+    fn apply_integration_settings(
+        &mut self,
+        args: &Value,
+        run_calculate: bool,
+    ) -> Result<(), String> {
+        let defer = args
+            .get("defer_integration")
+            .map(|v| boolean(v, "Defer integration"))
+            .transpose()?
+            .unwrap_or(false);
+        let mut candidate = self.settings.clone();
+        let object = args
+            .as_object()
+            .ok_or("Integration settings must be an object.")?;
+        for (key, value) in object {
+            match key.as_str() {
+                "unit" => {
+                    candidate.unit = match value.as_str() {
+                        Some(v @ ("2th_deg" | "q_A^-1" | "d_A")) => v.into(),
+                        _ => return Err("Unsupported integration unit.".into()),
+                    }
+                }
+                "bins" => {
+                    candidate.automatic_binning = value.is_null();
+                    if !value.is_null() {
+                        candidate.bins = integer(value, "Radial bins", 1, 100000)?;
+                    }
+                }
+                "cake_bins" => candidate.cake_bins = integer(value, "Cake bins", 1, 10000)?,
+                "use_mask" => candidate.use_mask = boolean(value, key)?,
+                "transparent_mask" => candidate.transparent_mask = boolean(value, key)?,
+                "polarization" => {
+                    candidate.polarization = finite(value, "Polarization", -1.0, 1.0)?
+                }
+                "poisson_errors" => candidate.errors = boolean(value, key)?,
+                "solid_angle" => candidate.solid_angle = boolean(value, key)?,
+                "supersampling" => candidate.supersampling = integer(value, key, 1, 20)?,
+                "method" => { /* Applied after the sampling factor, independently of JSON key order. */
+                }
+                "trim_zeros" => candidate.trim_zeros = boolean(value, key)?,
+                "auto_save" => candidate.auto_save = boolean(value, key)?,
+                "azimuthal_std" => candidate.spread = boolean(value, key)?,
+                "spottiness_relative" => candidate.spottiness_relative = boolean(value, key)?,
+                "sparse_layout" => {
+                    candidate.csc = match value.as_str() {
+                        Some("csc" | "auto") => true,
+                        Some("csr") => false,
+                        _ => {
+                            return Err("Choose automatic, CSC or CSR sparse layout.".into());
+                        }
+                    };
+                    candidate.auto_layout = value.as_str() == Some("auto");
+                }
+                "compute_backend" => {
+                    let raw = value
+                        .as_str()
+                        .ok_or("Choose automatic, CPU or GPU compute backend.")?;
+                    candidate.compute_backend = crate::gpu::ComputeBackend::parse(raw)?;
+                }
+                "gpu_precision" => {
+                    let raw = value
+                        .as_str()
+                        .ok_or("Choose f32, f32_compensated or f64 GPU precision.")?;
+                    candidate.gpu_precision = crate::gpu::GpuPrecision::parse(raw)?;
+                }
+                "azimuth_range" => candidate.azimuth = optional_azimuth(value)?,
+                "cake_azimuth_range" => candidate.cake_azimuth = optional_azimuth(value)?,
+                "formats" => {
+                    let entries = value
+                        .as_array()
+                        .filter(|a| !a.is_empty())
+                        .ok_or("Choose at least one pattern format.")?;
+                    candidate.formats = entries
+                        .iter()
+                        .map(|v| {
+                            v.as_str()
+                                .filter(|s| [".xy", ".xye", ".chi", ".dat", ".fxye"].contains(s))
+                                .map(str::to_string)
+                                .ok_or("Choose a supported pattern format.")
+                        })
+                        .collect::<Result<_, _>>()?;
+                }
+                "defer_integration" => {
+                    boolean(value, key)?;
+                }
+                _ => {
+                    return Err(format!(
+                        "Option {key} is not supported by the native backend yet; the previous settings were retained."
+                    ));
+                }
+            }
+        }
+        if let Some(method) = args.get("method") {
+            match method.as_str() {
+                Some("polygon") => {
+                    candidate.pyfai_splitting = false;
+                    candidate.supersampling = 1;
+                }
+                Some("subpixel") => {
+                    candidate.pyfai_splitting = false;
+                    candidate.supersampling = candidate.supersampling.max(2);
+                }
+                Some("pyfai_full" | "pyfai") => {
+                    candidate.pyfai_splitting = true;
+                    candidate.supersampling = 1;
+                }
+                _ => {
+                    return Err("Choose polygon, pyFAI-compatible or subpixel integration.".into());
+                }
+            }
+        } else if args.get("supersampling").is_some() {
+            candidate.pyfai_splitting = false;
+        }
+        if candidate
+            .bins
+            .checked_mul(candidate.cake_bins)
+            .is_none_or(|n| n > 4_000_000)
+        {
+            return Err("Cake output exceeds four million bins.".into());
+        }
+        if !candidate.errors
+            && candidate
+                .formats
+                .iter()
+                .any(|v| v == ".xye" || v == ".fxye")
+        {
+            return Err("Enable Calculate Poisson errors for XYE/FXYE output.".into());
+        }
+        if candidate.unit != self.settings.unit {
+            self.patterns
+                .convert_unit(&candidate.unit, candidate.geometry.wavelength)?;
+        }
+        let display_only = object.len() == 1 && object.contains_key("spottiness_relative");
+        // Unit buttons change the 1D grid but only relabel an existing cake.
+        let unit_only = object
+            .keys()
+            .all(|k| k == "unit" || (k == "defer_integration" && !defer));
+        self.settings = candidate;
+        if run_calculate {
+            if display_only {
+                // Changing the diagnostic statistic uses the same native samples.
+            } else if unit_only && !defer {
+                self.calculate_preserving_cake()?;
+            } else {
+                self.calculate(defer)?;
+            }
+        }
+        Ok(())
+    }
     pub(super) fn calculate_preserving_cake(&mut self) -> Result<(), String> {
         let retained = (self.cake.take(), self.cake_values.take());
         self.calculate_products(false, false)?;
@@ -3548,6 +3611,7 @@ impl Session {
         }
         #[cfg(feature = "dioptrin")]
         {
+            self.run_pending_auto_match()?;
             if self.combination_cakes_active() {
                 if self.combination.cake.is_none() {
                     self.refresh_combination()?;
@@ -3613,9 +3677,41 @@ impl Session {
         {
             self.sigma = None;
         }
-        if defer {
-            self.patterns.raw = None;
-            self.patterns.extracted = None;
+        #[cfg(feature = "dioptrin")]
+        let skip_for_combination = self.combination_patterns_active()
+            && !include_cake
+            && !self.settings.auto_save
+            && !self.files.auto_process
+            && !self.patterns.background.enabled
+            && !self.force_standalone_integration;
+        #[cfg(not(feature = "dioptrin"))]
+        let skip_for_combination = false;
+        if defer || skip_for_combination {
+            #[cfg(feature = "dioptrin")]
+            {
+                self.prepared = None;
+            }
+            if let Some(image) = &self.image {
+                let pattern_name = if image.frames > 1 {
+                    format!(
+                        "{}_{:05}",
+                        image.path.file_stem().unwrap_or_default().to_string_lossy(),
+                        image.frame
+                    )
+                } else {
+                    image
+                        .path
+                        .file_stem()
+                        .unwrap_or_default()
+                        .to_string_lossy()
+                        .into_owned()
+                };
+                self.patterns
+                    .set_identity(&self.settings.unit, &pattern_name, None, false);
+            } else {
+                self.patterns.raw = None;
+                self.patterns.extracted = None;
+            }
             return Ok(());
         }
         #[cfg(feature = "dioptrin")]
@@ -3840,6 +3936,9 @@ impl Session {
                 self.processed_raster = if lazy_raster {
                     None
                 } else if Arc::ptr_eq(&values, &image.values) {
+                    if self.image_raster.is_none() {
+                        self.image_raster = Some(Raster::image(&image.values, image.shape));
+                    }
                     self.image_raster.clone()
                 } else {
                     Some(Raster::image(&values, image.shape))
@@ -3874,10 +3973,35 @@ impl Session {
                 .then_some(self.settings.geometry.wavelength * 1e10),
         })
     }
-    fn snapshot(&self, include_image: bool) -> Reply {
+    pub(super) fn ensure_visible_rasters(&mut self, skip_raw_image: bool) {
+        let Some(image) = &self.image else {
+            return;
+        };
+        let has_distinct_processed = self
+            .processed_values
+            .as_ref()
+            .is_some_and(|pv| !Arc::ptr_eq(pv, &image.values));
+        if has_distinct_processed {
+            if self.processed_raster.is_none() {
+                let pv = self.processed_values.as_ref().unwrap();
+                self.processed_raster = Some(Raster::image(pv, image.shape));
+            }
+            if !skip_raw_image && self.image_raster.is_none() {
+                self.image_raster = Some(Raster::image(&image.values, image.shape));
+            }
+        } else {
+            if self.image_raster.is_none() {
+                self.image_raster = Some(Raster::image(&image.values, image.shape));
+            }
+            if self.processed_values.is_some() && self.processed_raster.is_none() {
+                self.processed_raster = self.image_raster.clone();
+            }
+        }
+    }
+    fn snapshot(&mut self, include_image: bool) -> Reply {
         self.snapshot_products(include_image, true)
     }
-    fn pattern_reply(&self, include_linked: bool) -> Reply {
+    fn pattern_reply(&mut self, include_linked: bool) -> Reply {
         let mut reply = self.snapshot_with_series(false, false, false);
         reply.buffers.clear();
         for key in ["image", "rawImage", "mask", "cake", "rings", "batch", "map"] {
@@ -3889,11 +4013,11 @@ impl Session {
         reply.result["patternOnly"] = json!(true);
         reply
     }
-    fn snapshot_products(&self, include_image: bool, include_rings: bool) -> Reply {
+    fn snapshot_products(&mut self, include_image: bool, include_rings: bool) -> Reply {
         self.snapshot_with_options(include_image, include_rings, true, false)
     }
     fn snapshot_with_series(
-        &self,
+        &mut self,
         include_image: bool,
         include_rings: bool,
         include_series: bool,
@@ -3901,12 +4025,15 @@ impl Session {
         self.snapshot_with_options(include_image, include_rings, include_series, false)
     }
     fn snapshot_with_options(
-        &self,
+        &mut self,
         include_image: bool,
         include_rings: bool,
         include_series: bool,
         skip_raw_image: bool,
     ) -> Reply {
+        if include_image {
+            self.ensure_visible_rasters(skip_raw_image);
+        }
         let mut trace = crate::frame_trace::FrameTrace::new(
             "snapshot",
             self.image.as_ref().map_or(0, |i| i.frame as u64),
@@ -3964,7 +4091,7 @@ impl Session {
             "bins": if s.automatic_binning {Value::Null}else{json!(s.bins)}, "useMask": s.use_mask, "transparentMask": s.transparent_mask,
             "maskedPixels": self.mask_raster.as_ref().and_then(|r|r.cached_mask_count(&self.effective_mask)).unwrap_or_else(||self.effective_mask.iter().filter(|&&v| v != 0).count()), "canUndoMask": !self.undo.is_empty(), "canRedoMask": !self.redo.is_empty(),
             "maskDetails": {"mode": self.mask_mode, "filename": null, "plugins": self.plugins.details()}, "exampleAvailable": false,
-            "elapsedMs": self.elapsed_ms, "integrationDirty": self.image.is_some() && s.calibrated && self.patterns.raw.is_none() && !(self.combination_patterns_active() && self.combination.pattern.is_some()), "configurationCount": self.project.configurations.len(), "configurationIndex": self.project.selected,
+            "elapsedMs": self.elapsed_ms, "integrationDirty": self.integration_dirty(), "configurationCount": self.project.configurations.len(), "configurationIndex": self.project.selected,
             "configurationLabels": self.project.labels(),"configurationSummaries": self.configuration_summaries(),"configurationContext":self.project.active_id,
             "geometry": {"dist":g.dist,"poni1":g.poni1,"poni2":g.poni2,"rot1":g.rot1,"rot2":g.rot2,"rot3":g.rot3,"wavelength":g.wavelength},
             "integration": {
@@ -4060,14 +4187,22 @@ impl Session {
         if let Some(image) = &self.image {
             result["nativeSource"] = json!({"dtype":image.source_dtype,"storedOrientationPreserved":true,"scientificRowOrder":"bottom-up","frame":image.frame,"frames":image.frames,"ordinaryDecodes":image.ordinary_decodes,"loadPath":if image.parallel_pixels{"parallel-hdf5"}else if image.combined{"combined-hdf5"}else{"native-reader"}});
         }
-        if include_image && let Some(raster) = &self.image_raster {
-            let processed = self.processed_raster.as_ref().unwrap_or(raster);
-            if !skip_raw_image || processed.buffer.id == raster.buffer.id {
+        if include_image {
+            if let Some(processed) = &self.processed_raster {
+                if let Some(raster) = &self.image_raster
+                    && (!skip_raw_image || processed.buffer.id == raster.buffer.id)
+                {
+                    result["rawImage"] = raster.metadata.clone();
+                    buffers.push(raster.buffer.clone());
+                }
+                result["image"] = processed.metadata.clone();
+                buffers.push(processed.buffer.clone());
+            } else if let Some(raster) = &self.image_raster {
                 result["rawImage"] = raster.metadata.clone();
                 buffers.push(raster.buffer.clone());
+                result["image"] = raster.metadata.clone();
+                buffers.push(raster.buffer.clone());
             }
-            result["image"] = processed.metadata.clone();
-            buffers.push(processed.buffer.clone());
         }
         if let Some(raster) = &self.mask_raster {
             result["mask"] = raster.metadata.clone();
@@ -6503,5 +6638,1036 @@ mod external_frame_cache_tests {
         assert_eq!(sel1.result["ok"], true);
         assert!(session.image_raster.is_some());
         let _ = session.live_stream.disconnect(true);
+    }
+
+    #[test]
+    fn open_external_frame_skip_raw_image_defers_raw_raster_when_processing_active() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("frame.npy");
+        write_npy_f32(&path, 8, 8, 10.0);
+        let mut s = Session::new(dir.path().into());
+        s.settings.calibrated = true;
+        s.settings.geometry.auto_assign = false;
+        // Enable scale/offset processing so processed_values != image.values.
+        s.processing.factor = 2.0;
+        s.processing.scale = 1.0;
+        s.processing.offset = 5.0;
+        s.processing
+            .restore_background("bg".into(), [8, 8], vec![1.0; 64], true);
+        assert!(s.processing.active());
+
+        let reply = s.invoke(&Request {
+            id: 1,
+            action: "open_external_frame".into(),
+            payload: json!({
+                "data_path": path,
+                "display_path": "p011658 / r0700",
+                "frame": 0,
+                "frames": 1,
+                "sources": [],
+                "selected_source": "VAREX",
+                "file_info": "test",
+                "defer_integration": true,
+                "skip_raw_image": true,
+            }),
+            cached_buffers: vec![],
+        });
+        assert_eq!(reply.result["ok"], true, "{}", reply.result);
+        assert!(reply.result.get("image").is_some());
+        assert!(reply.result.get("rawImage").is_none());
+        assert!(s.image_raster.is_none());
+        assert!(s.processed_raster.is_some());
+
+        // Requesting full state materializes image_raster lazily.
+        let st = s.invoke(&Request {
+            id: 2,
+            action: "state".into(),
+            payload: json!({}),
+            cached_buffers: vec![],
+        });
+        assert_eq!(st.result["ok"], true);
+        assert!(s.image_raster.is_some());
+        assert!(st.result.get("rawImage").is_some());
+    }
+
+    #[test]
+    fn wave3_silent_active_load_state_returns_both_processed_and_raw_rasters() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("frame_s.npy");
+        write_npy_f32(&path, 8, 8, 20.0);
+        let mut s = Session::new(dir.path().into());
+        s.settings.calibrated = true;
+        s.settings.geometry.auto_assign = false;
+        s.processing.factor = 2.0;
+        s.processing
+            .restore_background("bg".into(), [8, 8], vec![2.0; 64], true);
+
+        let reply = s.invoke(&Request {
+            id: 1,
+            action: "open_external_frame".into(),
+            payload: json!({
+                "data_path": path,
+                "display_path": "p011658 / r0701",
+                "frame": 0,
+                "frames": 1,
+                "sources": [],
+                "selected_source": "VAREX",
+                "file_info": "test",
+                "defer_integration": true,
+                "silent": true,
+            }),
+            cached_buffers: vec![],
+        });
+        assert_eq!(reply.result["ok"], true, "{}", reply.result);
+        assert!(s.image_raster.is_none());
+        assert!(s.processed_raster.is_none());
+
+        let st = s.invoke(&Request {
+            id: 2,
+            action: "state".into(),
+            payload: json!({}),
+            cached_buffers: vec![],
+        });
+        assert_eq!(st.result["ok"], true);
+        let img_id = st.result["image"]["bufferId"].as_str().unwrap();
+        let raw_id = st.result["rawImage"]["bufferId"].as_str().unwrap();
+        assert_ne!(img_id, raw_id);
+        assert!(s.image_raster.is_some());
+        assert!(s.processed_raster.is_some());
+    }
+
+    #[test]
+    fn wave3_skip_raw_then_disable_processing_materializes_visible_rasters() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("frame_d.npy");
+        write_npy_f32(&path, 8, 8, 15.0);
+        let mut s = Session::new(dir.path().into());
+        s.settings.calibrated = true;
+        s.settings.geometry.auto_assign = false;
+        s.processing
+            .restore_background("bg".into(), [8, 8], vec![3.0; 64], true);
+
+        let reply = s.invoke(&Request {
+            id: 1,
+            action: "open_external_frame".into(),
+            payload: json!({
+                "data_path": path,
+                "display_path": "p011658 / r0702",
+                "frame": 0,
+                "frames": 1,
+                "sources": [],
+                "selected_source": "VAREX",
+                "file_info": "test",
+                "defer_integration": true,
+                "skip_raw_image": true,
+            }),
+            cached_buffers: vec![],
+        });
+        assert_eq!(reply.result["ok"], true);
+        assert!(s.image_raster.is_none());
+        assert!(s.processed_raster.is_some());
+
+        let toggled = s.invoke(&Request {
+            id: 2,
+            action: "integration_image_background".into(),
+            payload: json!({ "enabled": false }),
+            cached_buffers: vec![],
+        });
+        assert_eq!(toggled.result["ok"], true, "{}", toggled.result);
+        assert!(toggled.result.get("image").is_some());
+        assert!(toggled.result.get("rawImage").is_some());
+    }
+
+    #[cfg(feature = "dioptrin")]
+    #[test]
+    fn wave3_external_frame_cache_hit_restores_processing_variance() {
+        let dir = tempfile::tempdir().unwrap();
+        let path_a = dir.path().join("a.npy");
+        let path_b = dir.path().join("b.npy");
+        write_npy_f32(&path_a, 8, 8, 10.0);
+        write_npy_f32(&path_b, 8, 8, 250.0);
+
+        let mut s = Session::new(dir.path().into());
+        s.settings.calibrated = true;
+        s.settings.geometry.auto_assign = false;
+        s.processing
+            .restore_background("bg".into(), [8, 8], vec![2.0; 64], true);
+
+        let open = |s: &mut Session, id: u64, path: &Path| {
+            let r = s.invoke(&Request {
+                id,
+                action: "open_external_frame".into(),
+                payload: json!({
+                    "data_path": path,
+                    "display_path": path.to_string_lossy(),
+                    "frame": 0,
+                    "frames": 1,
+                    "sources": [],
+                    "selected_source": "VAREX",
+                    "file_info": "test",
+                    "defer_integration": false,
+                }),
+                cached_buffers: vec![],
+            });
+            assert_eq!(r.result["ok"], true, "{}", r.result);
+        };
+
+        open(&mut s, 1, &path_a);
+        let var_a = s
+            .processing
+            .variance()
+            .expect("frame A should populate processing variance");
+        open(&mut s, 2, &path_b);
+        let var_b = s
+            .processing
+            .variance()
+            .expect("frame B should populate processing variance");
+        assert_ne!(var_a[0], var_b[0]);
+
+        // Cache hit back to A must restore A's exact variance (not leave B's).
+        open(&mut s, 3, &path_a);
+        let var_a_hit = s
+            .processing
+            .variance()
+            .expect("cache hit for frame A must restore processing variance");
+        assert_eq!(var_a_hit.as_slice(), var_a.as_slice());
+    }
+
+    #[cfg(feature = "dioptrin")]
+    #[test]
+    fn wave9_combined_auto_match_parity_silent_no_cake_and_cache_safety() {
+        let dir = tempfile::tempdir().unwrap();
+        let make_setup = |unit: &str| {
+            let mut s = Session::new(dir.path().into());
+            let setup_cfg = |sess: &mut Session, val: f32, name: &str, tilt: f64| {
+                let path = dir.path().join(format!("{name}.npy"));
+                write_npy_f32(&path, 16, 16, val);
+                sess.settings.calibrated = true;
+                sess.settings.geometry.auto_assign = false;
+                sess.settings.geometry.dist = 0.2;
+                sess.settings.geometry.wavelength = 1.0e-10;
+                sess.settings.geometry.pixel1 = 1e-3;
+                sess.settings.geometry.pixel2 = 1e-3;
+                sess.settings.geometry.poni1 = 8.0 * 1e-3;
+                sess.settings.geometry.poni2 = 8.0 * 1e-3;
+                sess.settings.geometry.rot1 = tilt;
+                sess.settings.unit = unit.into();
+                sess.settings.automatic_binning = false;
+                sess.settings.bins = 32;
+                sess.settings.solid_angle = true;
+                path
+            };
+            let p0 = setup_cfg(&mut s, 100.0, "w9_d0", 0.0);
+            let r0 = s.invoke(&Request {
+                id: 1,
+                action: "open_external_frame".into(),
+                payload: json!({
+                    "data_path": p0,
+                    "display_path": "p011658 / w9_d0",
+                    "frame": 0,
+                    "frames": 1,
+                    "sources": [],
+                    "selected_source": "VAREX",
+                    "file_info": "test",
+                    "defer_integration": false,
+                }),
+                cached_buffers: vec![],
+            });
+            assert_eq!(r0.result["ok"], true, "{}", r0.result);
+            s.invoke(&Request {
+                id: 2,
+                action: "configuration".into(),
+                payload: json!({ "operation": "add" }),
+                cached_buffers: vec![],
+            });
+            let p1 = setup_cfg(&mut s, 50.0, "w9_d1", 0.015);
+            let r1 = s.invoke(&Request {
+                id: 3,
+                action: "open_external_frame".into(),
+                payload: json!({
+                    "data_path": p1,
+                    "display_path": "p011658 / w9_d1",
+                    "frame": 0,
+                    "frames": 1,
+                    "sources": [],
+                    "selected_source": "JF",
+                    "file_info": "test",
+                    "defer_integration": false,
+                }),
+                cached_buffers: vec![],
+            });
+            assert_eq!(r1.result["ok"], true, "{}", r1.result);
+            s.invoke(&Request {
+                id: 4,
+                action: "configuration".into(),
+                payload: json!({ "operation": "select", "index": 0 }),
+                cached_buffers: vec![],
+            });
+            s
+        };
+
+        // 1. Parity test across both q_A^-1 and d_A (auto_match fast path vs manual same factors).
+        for unit in ["q_A^-1", "d_A"] {
+            let mut s_auto = make_setup(unit);
+            let r_auto = s_auto.invoke(&Request {
+                id: 10,
+                action: "combination_settings".into(),
+                payload: json!({
+                    "patterns": true,
+                    "auto_match": true,
+                    "match_method": "integral",
+                    "match_reference": 0,
+                }),
+                cached_buffers: vec![],
+            });
+            assert_eq!(r_auto.result["ok"], true, "{}", r_auto.result);
+            let factors = r_auto.result["state"]["combination"]["lastMatch"]["factors"]
+                .as_array()
+                .unwrap()
+                .clone();
+            let f1 = factors[1].as_f64().unwrap();
+            assert!(
+                (f1 - 2.0).abs() < 1e-2,
+                "unit={unit} unexpected factor {f1}"
+            );
+
+            let mut s_ref = make_setup(unit);
+            if let Some(c) = s_ref.project.configurations[1].as_mut() {
+                let st = &mut std::rc::Rc::make_mut(c).state;
+                st.processing.factor = f1;
+                st.processing.clear_cache();
+                st.processed_values = None;
+                st.processed_raster = None;
+                st.scientific_generation += 1;
+            }
+            let r_ref = s_ref.invoke(&Request {
+                id: 11,
+                action: "combination_settings".into(),
+                payload: json!({
+                    "patterns": true,
+                    "auto_match": false,
+                }),
+                cached_buffers: vec![],
+            });
+            assert_eq!(r_ref.result["ok"], true, "{}", r_ref.result);
+
+            let xa = r_auto.result["pattern"]["x"].as_array().unwrap();
+            let xr = r_ref.result["pattern"]["x"].as_array().unwrap();
+            let ya = r_auto.result["pattern"]["y"].as_array().unwrap();
+            let yr = r_ref.result["pattern"]["y"].as_array().unwrap();
+            assert_eq!(xa.len(), xr.len(), "unit={unit} x length mismatch");
+            assert_eq!(ya.len(), yr.len(), "unit={unit} y length mismatch");
+            for (i, (a, b)) in xa.iter().zip(xr.iter()).enumerate() {
+                let (va, vb) = (a.as_f64().unwrap(), b.as_f64().unwrap());
+                assert!(
+                    (va - vb).abs() <= 1e-10 * vb.abs().max(1.0),
+                    "unit={unit} x[{i}]"
+                );
+            }
+            for (i, (a, b)) in ya.iter().zip(yr.iter()).enumerate() {
+                let (va, vb) = (a.as_f64().unwrap(), b.as_f64().unwrap());
+                assert!(
+                    (va - vb).abs() <= 1e-10 * vb.abs().max(1.0),
+                    "unit={unit} y[{i}]"
+                );
+            }
+
+            // 2. Silent companion no-cake, pattern identity update, & lazy standalone pattern.
+            if unit == "q_A^-1" {
+                let p0b = dir.path().join("w9_d0_b.npy");
+                let p1b = dir.path().join("w9_d1_b.npy");
+                write_npy_f32(&p0b, 16, 16, 120.0);
+                write_npy_f32(&p1b, 16, 16, 40.0);
+                let rc = s_auto.invoke(&Request {
+                    id: 12,
+                    action: "open_external_frame".into(),
+                    payload: json!({
+                        "data_path": p1b,
+                        "display_path": "p011658 / w9_d1_b",
+                        "frame": 0,
+                        "frames": 1,
+                        "sources": [],
+                        "selected_source": "JF",
+                        "file_info": "test",
+                        "configuration_index": 1,
+                        "silent": true,
+                        "defer_integration": false,
+                    }),
+                    cached_buffers: vec![],
+                });
+                assert_eq!(rc.result["ok"], true, "{}", rc.result);
+                let c1 = &s_auto.project.configurations[1].as_ref().unwrap().state;
+                assert!(c1.cake.is_none(), "silent companion must not build cake");
+                assert!(
+                    c1.patterns.raw.is_none(),
+                    "silent companion must skip standalone pattern when combining"
+                );
+                let ra = s_auto.invoke(&Request {
+                    id: 13,
+                    action: "open_external_frame".into(),
+                    payload: json!({
+                        "data_path": p0b,
+                        "display_path": "p011658 / w9_d0_b",
+                        "frame": 0,
+                        "frames": 1,
+                        "sources": [],
+                        "selected_source": "VAREX",
+                        "file_info": "test",
+                        "defer_integration": false,
+                        "skip_raw_image": true,
+                        "requested_products": { "cake": false },
+                    }),
+                    cached_buffers: vec![],
+                });
+                assert_eq!(ra.result["ok"], true, "{}", ra.result);
+                assert_eq!(ra.result["state"]["integrationDirty"], false);
+                assert_eq!(s_auto.patterns.name, " w9_d0_b");
+                assert!(
+                    s_auto.patterns.raw.is_none(),
+                    "active detector must skip standalone pattern when combining"
+                );
+                assert!(
+                    ra.result["pattern"]["x"]
+                        .as_array()
+                        .is_some_and(|a| !a.is_empty())
+                );
+                assert!(
+                    s_auto
+                        .external_frame_cache
+                        .iter()
+                        .any(|e| e.raw_curve.is_none() && e.cake.is_none()),
+                    "external_frame_cache must hold the incomplete p0b entry"
+                );
+
+                // 3. Stale combined cake must be cleared by the pattern-only fast path.
+                let r_cake_on = s_auto.invoke(&Request {
+                    id: 14,
+                    action: "combination_settings".into(),
+                    payload: json!({ "cakes": true }),
+                    cached_buffers: vec![],
+                });
+                assert_eq!(r_cake_on.result["ok"], true);
+                assert!(s_auto.combination.cake.is_some());
+                let p0c = dir.path().join("w9_d0_c.npy");
+                write_npy_f32(&p0c, 16, 16, 200.0);
+                let r_nocake = s_auto.invoke(&Request {
+                    id: 15,
+                    action: "open_external_frame".into(),
+                    payload: json!({
+                        "data_path": p0c,
+                        "display_path": "p011658 / w9_d0_c",
+                        "frame": 0,
+                        "frames": 1,
+                        "sources": [],
+                        "selected_source": "VAREX",
+                        "file_info": "test",
+                        "defer_integration": false,
+                        "skip_raw_image": true,
+                        "requested_products": { "cake": false },
+                    }),
+                    cached_buffers: vec![],
+                });
+                assert_eq!(r_nocake.result["ok"], true);
+                assert!(
+                    s_auto.combination.cake.is_none(),
+                    "pattern-only fast path must clear stale combined cake from previous frame"
+                );
+
+                // 4. External frame cache safety: disabling combine and revisiting p0b
+                // with cake: false must hit the cache and still populate a standalone pattern.
+                let roff = s_auto.invoke(&Request {
+                    id: 16,
+                    action: "combination_settings".into(),
+                    payload: json!({ "patterns": false, "cakes": false }),
+                    cached_buffers: vec![],
+                });
+                assert_eq!(roff.result["ok"], true);
+                assert!(!roff.result["pattern"]["x"].as_array().unwrap().is_empty());
+
+                let revisit = s_auto.invoke(&Request {
+                    id: 17,
+                    action: "open_external_frame".into(),
+                    payload: json!({
+                        "data_path": p0b,
+                        "display_path": "p011658 / w9_d0_b",
+                        "frame": 0,
+                        "frames": 1,
+                        "sources": [],
+                        "selected_source": "VAREX",
+                        "file_info": "test",
+                        "defer_integration": false,
+                        "requested_products": { "cake": false },
+                    }),
+                    cached_buffers: vec![],
+                });
+                assert_eq!(revisit.result["ok"], true);
+                assert!(
+                    s_auto.patterns.raw.is_some(),
+                    "revisiting incomplete cache entry with combine off must compute standalone pattern"
+                );
+                assert!(
+                    !revisit.result["pattern"]["x"]
+                        .as_array()
+                        .unwrap()
+                        .is_empty()
+                );
+
+                // 5. Enabling automatic pattern background after skipped combine integration succeeds.
+                let r_comb_again = s_auto.invoke(&Request {
+                    id: 18,
+                    action: "combination_settings".into(),
+                    payload: json!({ "patterns": true }),
+                    cached_buffers: vec![],
+                });
+                assert_eq!(r_comb_again.result["ok"], true);
+                let r_skip_again = s_auto.invoke(&Request {
+                    id: 19,
+                    action: "open_external_frame".into(),
+                    payload: json!({
+                        "data_path": p0c,
+                        "display_path": "p011658 / w9_d0_c",
+                        "frame": 0,
+                        "frames": 1,
+                        "sources": [],
+                        "selected_source": "VAREX",
+                        "file_info": "test",
+                        "defer_integration": false,
+                        "requested_products": { "cake": false },
+                    }),
+                    cached_buffers: vec![],
+                });
+                assert_eq!(r_skip_again.result["ok"], true);
+                assert!(s_auto.patterns.raw.is_none());
+                let r_bg = s_auto.invoke(&Request {
+                    id: 20,
+                    action: "integration_background".into(),
+                    payload: json!({ "enabled": true }),
+                    cached_buffers: vec![],
+                });
+                assert_eq!(r_bg.result["ok"], true, "{}", r_bg.result);
+                assert!(s_auto.patterns.raw.is_some());
+            }
+        }
+    }
+
+    #[cfg(feature = "dioptrin")]
+    #[test]
+    fn wave9_auto_match_bypasses_matched_cache_when_mask_plugin_enabled() {
+        let mut s = Session::new(std::env::temp_dir());
+        let load = |sess: &mut Session, vals: Vec<f32>, name: &str, tilt: f64| {
+            let mut img = crate::image::Image::from_in_memory(
+                PathBuf::from(format!("/tmp/{name}.tif")),
+                [16, 16],
+                vals,
+                "F32".into(),
+                0,
+                1,
+                "raw",
+                vec![],
+                "det".into(),
+            )
+            .unwrap();
+            img.options = json!({});
+            sess.publish_image(img).unwrap();
+            sess.settings.calibrated = true;
+            sess.settings.use_mask = true;
+            sess.settings.geometry.dist = 0.2;
+            sess.settings.geometry.wavelength = 1.0e-10;
+            sess.settings.geometry.pixel1 = 1e-3;
+            sess.settings.geometry.pixel2 = 1e-3;
+            sess.settings.geometry.poni1 = 8.0 * 1e-3;
+            sess.settings.geometry.poni2 = 8.0 * 1e-3;
+            sess.settings.geometry.rot1 = tilt;
+            sess.settings.unit = "q_A^-1".into();
+            sess.settings.automatic_binning = false;
+            sess.settings.bins = 32;
+            sess.settings.solid_angle = true;
+        };
+        load(&mut s, vec![100.0; 256], "mp0", 0.0);
+        s.invoke(&Request {
+            id: 1,
+            action: "configuration".into(),
+            payload: json!({ "operation": "add" }),
+            cached_buffers: vec![],
+        });
+        let mut v1 = vec![50.0; 256];
+        v1[128] = 80.0; // below 120 unscaled, above 120 once multiplied by ~2.0 factor
+        load(&mut s, v1, "mp1", 0.015);
+        s.plugins.states[0].enabled = true;
+        s.plugins.states[0].settings["above_enabled"] = json!(true);
+        s.plugins.states[0].settings["above_value"] = json!(120.0);
+        s.invoke(&Request {
+            id: 3,
+            action: "configuration".into(),
+            payload: json!({ "operation": "select", "index": 0 }),
+            cached_buffers: vec![],
+        });
+        let r = s.invoke(&Request {
+            id: 4,
+            action: "combination_settings".into(),
+            payload: json!({
+                "patterns": true,
+                "auto_match": true,
+                "match_method": "integral",
+                "match_reference": 0,
+            }),
+            cached_buffers: vec![],
+        });
+        assert_eq!(r.result["ok"], true, "{}", r.result);
+        let c1 = &s.project.configurations[1].as_ref().unwrap().state;
+        assert!(
+            (c1.processing.factor - 2.0).abs() < 1e-1,
+            "unexpected factor {}",
+            c1.processing.factor
+        );
+        // Image::from_in_memory flips rows vertically, so locate the hot pixel dynamically.
+        let hot_idx = c1
+            .image
+            .as_ref()
+            .unwrap()
+            .values
+            .iter()
+            .position(|&v| v > 60.0)
+            .expect("hot pixel");
+        assert!(
+            c1.processed_values.as_ref().unwrap()[hot_idx] > 120.0,
+            "hot pixel must exceed threshold after factor scaling"
+        );
+        // The hot pixel must be the only masked pixel after scaling (80 * ~2 > 120).
+        assert_eq!(
+            c1.effective_mask[hot_idx], 1,
+            "threshold plugin must re-evaluate after factor scaling and mask hot pixel"
+        );
+        assert_eq!(
+            c1.effective_mask.iter().filter(|&&b| b != 0).count(),
+            1,
+            "only the hot pixel should be masked"
+        );
+        let comb_auto = s.combination.pattern.clone().expect("combined pattern");
+        // Verify the combined pattern reflects the post-scale mask rather than a stale cache.
+        let r_off = s.invoke(&Request {
+            id: 5,
+            action: "combination_settings".into(),
+            payload: json!({ "patterns": false }),
+            cached_buffers: vec![],
+        });
+        assert_eq!(r_off.result["ok"], true, "{}", r_off.result);
+        let r_fresh = s.invoke(&Request {
+            id: 6,
+            action: "combination_settings".into(),
+            payload: json!({ "patterns": true, "auto_match": false }),
+            cached_buffers: vec![],
+        });
+        assert_eq!(r_fresh.result["ok"], true, "{}", r_fresh.result);
+        let comb_fresh = s
+            .combination
+            .pattern
+            .clone()
+            .expect("fresh combined pattern");
+        let xa = comb_auto["x"].as_array().expect("auto x");
+        let xf = comb_fresh["x"].as_array().expect("fresh x");
+        let ya = comb_auto["y"].as_array().expect("auto y");
+        let yf = comb_fresh["y"].as_array().expect("fresh y");
+        assert_eq!(xa.len(), xf.len(), "x length mismatch");
+        assert_eq!(ya.len(), yf.len(), "y length mismatch");
+        for (i, (a, b)) in xa.iter().zip(xf.iter()).enumerate() {
+            let (va, vb) = (a.as_f64().unwrap(), b.as_f64().unwrap());
+            assert!(
+                (va - vb).abs() <= 1e-10 * vb.abs().max(1.0),
+                "x[{i}] mismatch: {va} vs {vb}"
+            );
+        }
+        let max_diff = ya
+            .iter()
+            .zip(yf.iter())
+            .map(|(a, b)| (a.as_f64().unwrap() - b.as_f64().unwrap()).abs())
+            .fold(0.0_f64, f64::max);
+        assert!(
+            max_diff < 1e-10,
+            "auto-matched combined pattern drifted from fresh recomputation: max_diff={max_diff}"
+        );
+    }
+
+    #[cfg(feature = "dioptrin")]
+    #[test]
+    fn wave10_disable_combination_returns_pattern_cake_and_spottiness() {
+        let mut s = Session::new(std::env::temp_dir());
+        let load = |sess: &mut Session, val: f32, name: &str, tilt: f64| {
+            let mut img = crate::image::Image::from_in_memory(
+                PathBuf::from(format!("/tmp/{name}.tif")),
+                [16, 16],
+                vec![val; 256],
+                "F32".into(),
+                0,
+                1,
+                "raw",
+                vec![],
+                "det".into(),
+            )
+            .unwrap();
+            img.options = json!({});
+            sess.publish_image(img).unwrap();
+            sess.settings.calibrated = true;
+            sess.settings.geometry.dist = 0.2;
+            sess.settings.geometry.wavelength = 1.0e-10;
+            sess.settings.geometry.pixel1 = 1e-3;
+            sess.settings.geometry.pixel2 = 1e-3;
+            sess.settings.geometry.poni1 = 8e-3;
+            sess.settings.geometry.poni2 = 8e-3;
+            sess.settings.geometry.rot1 = tilt;
+            sess.settings.unit = "q_A^-1".into();
+            sess.settings.automatic_binning = false;
+            sess.settings.bins = 32;
+            sess.settings.cake_bins = 16;
+            sess.settings.spread = true;
+        };
+        load(&mut s, 100.0, "w10_dc0", 0.0);
+        s.invoke(&Request {
+            id: 1,
+            action: "configuration".into(),
+            payload: json!({ "operation": "add" }),
+            cached_buffers: vec![],
+        });
+        load(&mut s, 60.0, "w10_dc1", 0.015);
+        s.invoke(&Request {
+            id: 2,
+            action: "configuration".into(),
+            payload: json!({ "operation": "select", "index": 0 }),
+            cached_buffers: vec![],
+        });
+        let r_on = s.invoke(&Request {
+            id: 3,
+            action: "combination_settings".into(),
+            payload: json!({
+                "patterns": true,
+                "cakes": true,
+                "requested_products": { "cake": true, "rings": false },
+            }),
+            cached_buffers: vec![],
+        });
+        assert_eq!(r_on.result["ok"], true, "{}", r_on.result);
+        // Trigger a fresh frame load with skip_for_combination active so raw is None.
+        let dir = tempfile::tempdir().unwrap();
+        let p0 = dir.path().join("w10_dc0_next.npy");
+        write_npy_f32(&p0, 16, 16, 120.0);
+        let r_load = s.invoke(&Request {
+            id: 4,
+            action: "open_external_frame".into(),
+            payload: json!({
+                "data_path": p0,
+                "display_path": "p011658 / w10_dc0_next",
+                "frame": 0,
+                "frames": 1,
+                "sources": [],
+                "selected_source": "VAREX",
+                "file_info": "test",
+                "defer_integration": false,
+                "requested_products": { "cake": true, "rings": false },
+            }),
+            cached_buffers: vec![],
+        });
+        assert_eq!(r_load.result["ok"], true, "{}", r_load.result);
+        assert!(s.patterns.raw.is_none());
+
+        let r_off = s.invoke(&Request {
+            id: 5,
+            action: "combination_settings".into(),
+            payload: json!({
+                "patterns": false,
+                "cakes": false,
+                "requested_products": { "cake": true, "rings": false },
+            }),
+            cached_buffers: vec![],
+        });
+        assert_eq!(r_off.result["ok"], true, "{}", r_off.result);
+        assert!(!r_off.result["pattern"]["x"].as_array().unwrap().is_empty());
+        assert!(
+            r_off.result["cake"].is_object(),
+            "cake metadata must be attached in disabling reply"
+        );
+        assert_eq!(
+            r_off.result["state"]["integration"]["spottinessAvailable"], true,
+            "spottinessAvailable must reflect materialized standalone curve"
+        );
+    }
+
+    #[cfg(feature = "dioptrin")]
+    #[test]
+    fn wave10_enable_background_ignores_invalid_previous_disabled_range() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = Session::new(dir.path().to_path_buf());
+        let load = |sess: &mut Session, val: f32, name: &str, tilt: f64| {
+            let mut img = crate::image::Image::from_in_memory(
+                dir.path().join(format!("{name}.tif")),
+                [16, 16],
+                vec![val; 256],
+                "F32".into(),
+                0,
+                1,
+                "raw",
+                vec![],
+                "det".into(),
+            )
+            .unwrap();
+            img.options = json!({});
+            sess.publish_image(img).unwrap();
+            sess.settings.calibrated = true;
+            sess.settings.geometry.dist = 0.2;
+            sess.settings.geometry.wavelength = 1.0e-10;
+            sess.settings.geometry.pixel1 = 1e-3;
+            sess.settings.geometry.pixel2 = 1e-3;
+            sess.settings.geometry.poni1 = 8e-3;
+            sess.settings.geometry.poni2 = 8e-3;
+            sess.settings.geometry.rot1 = tilt;
+            sess.settings.unit = "q_A^-1".into();
+            sess.settings.automatic_binning = false;
+            sess.settings.bins = 32;
+        };
+        load(&mut s, 100.0, "w10_bg0", 0.0);
+        s.invoke(&Request {
+            id: 1,
+            action: "configuration".into(),
+            payload: json!({ "operation": "add" }),
+            cached_buffers: vec![],
+        });
+        load(&mut s, 60.0, "w10_bg1", 0.015);
+        s.invoke(&Request {
+            id: 2,
+            action: "configuration".into(),
+            payload: json!({ "operation": "select", "index": 0 }),
+            cached_buffers: vec![],
+        });
+        // Seed a disabled background draft with an out-of-range interval.
+        s.patterns.background.enabled = false;
+        s.patterns.background.range = Some([999.0, 1000.0]);
+        let r_on = s.invoke(&Request {
+            id: 3,
+            action: "combination_settings".into(),
+            payload: json!({ "patterns": true }),
+            cached_buffers: vec![],
+        });
+        assert_eq!(r_on.result["ok"], true, "{}", r_on.result);
+        let p0 = dir.path().join("w10_bg0_next.npy");
+        write_npy_f32(&p0, 16, 16, 110.0);
+        let r_load = s.invoke(&Request {
+            id: 4,
+            action: "open_external_frame".into(),
+            payload: json!({
+                "data_path": p0,
+                "display_path": "p011658 / w10_bg0_next",
+                "frame": 0,
+                "frames": 1,
+                "sources": [],
+                "selected_source": "VAREX",
+                "file_info": "test",
+                "defer_integration": false,
+                "requested_products": { "cake": false, "rings": false },
+            }),
+            cached_buffers: vec![],
+        });
+        assert_eq!(r_load.result["ok"], true, "{}", r_load.result);
+        assert!(s.patterns.raw.is_none());
+
+        let r_bg = s.invoke(&Request {
+            id: 5,
+            action: "integration_background".into(),
+            payload: json!({
+                "enabled": true,
+                "range": null,
+                "order": 2,
+                "iterations": 2,
+            }),
+            cached_buffers: vec![],
+        });
+        assert_eq!(r_bg.result["ok"], true, "{}", r_bg.result);
+        assert!(s.patterns.raw.is_some());
+    }
+
+    #[cfg(feature = "dioptrin")]
+    #[test]
+    fn wave10_combination_refresh_preserves_mask_raster_with_roi() {
+        let mut s = Session::new(std::env::temp_dir());
+        let load = |sess: &mut Session, val: f32, name: &str, tilt: f64| {
+            let mut img = crate::image::Image::from_in_memory(
+                PathBuf::from(format!("/tmp/{name}.tif")),
+                [16, 16],
+                vec![val; 256],
+                "F32".into(),
+                0,
+                1,
+                "raw",
+                vec![],
+                "det".into(),
+            )
+            .unwrap();
+            img.options = json!({});
+            sess.publish_image(img).unwrap();
+            sess.settings.calibrated = true;
+            sess.settings.use_mask = true;
+            sess.settings.roi = Some([2, 14, 2, 14]);
+            sess.settings.geometry.dist = 0.2;
+            sess.settings.geometry.wavelength = 1.0e-10;
+            sess.settings.geometry.pixel1 = 1e-3;
+            sess.settings.geometry.pixel2 = 1e-3;
+            sess.settings.geometry.poni1 = 8e-3;
+            sess.settings.geometry.poni2 = 8e-3;
+            sess.settings.geometry.rot1 = tilt;
+            sess.settings.unit = "q_A^-1".into();
+            sess.settings.automatic_binning = false;
+            sess.settings.bins = 32;
+        };
+        load(&mut s, 100.0, "w10_roi0", 0.0);
+        s.invoke(&Request {
+            id: 1,
+            action: "configuration".into(),
+            payload: json!({ "operation": "add" }),
+            cached_buffers: vec![],
+        });
+        load(&mut s, 60.0, "w10_roi1", 0.015);
+        s.invoke(&Request {
+            id: 2,
+            action: "configuration".into(),
+            payload: json!({ "operation": "select", "index": 0 }),
+            cached_buffers: vec![],
+        });
+        let r_on = s.invoke(&Request {
+            id: 3,
+            action: "combination_settings".into(),
+            payload: json!({ "patterns": true }),
+            cached_buffers: vec![],
+        });
+        assert_eq!(r_on.result["ok"], true, "{}", r_on.result);
+        assert!(
+            s.mask_raster.is_some(),
+            "combination refresh must keep mask_raster when ROI is set without plugins"
+        );
+        let r_state = s.invoke(&Request {
+            id: 4,
+            action: "state".into(),
+            payload: json!({}),
+            cached_buffers: vec![],
+        });
+        assert_eq!(r_state.result["ok"], true);
+        assert!(r_state.result["mask"].is_object());
+    }
+
+    #[cfg(feature = "dioptrin")]
+    #[test]
+    fn wave10_map_cross_unit_reintegration_under_combination_uses_selected_frame() {
+        let dir = tempfile::tempdir().unwrap();
+        let write_h5 = |name: &str, val: f32| {
+            let path = dir.path().join(name);
+            let f = hdf5::File::create(&path).unwrap();
+            let data = vec![val; 256];
+            f.new_dataset::<f32>()
+                .shape((16, 16))
+                .create("data")
+                .unwrap()
+                .write_raw(&data)
+                .unwrap();
+            path
+        };
+        let p1 = write_h5("map_001.h5", 100.0);
+        let p2 = write_h5("map_002.h5", 250.0);
+
+        let mut s = Session::new(dir.path().to_path_buf());
+        let r_open = s.invoke(&Request {
+            id: 1,
+            action: "open_image".into(),
+            payload: json!({ "path": p1, "dataset": "data" }),
+            cached_buffers: vec![],
+        });
+        assert_eq!(r_open.result["ok"], true, "{}", r_open.result);
+        s.settings.calibrated = true;
+        s.settings.geometry.dist = 0.2;
+        s.settings.geometry.wavelength = 1.0e-10;
+        s.settings.geometry.pixel1 = 1e-3;
+        s.settings.geometry.pixel2 = 1e-3;
+        s.settings.geometry.poni1 = 8e-3;
+        s.settings.geometry.poni2 = 8e-3;
+        s.settings.unit = "q_A^-1".into();
+        s.settings.automatic_binning = false;
+        s.settings.bins = 32;
+        s.calculate(false).unwrap();
+        s.invoke(&Request {
+            id: 2,
+            action: "configuration".into(),
+            payload: json!({ "operation": "add" }),
+            cached_buffers: vec![],
+        });
+        let r_o2 = s.invoke(&Request {
+            id: 3,
+            action: "open_image".into(),
+            payload: json!({ "path": p1, "dataset": "data" }),
+            cached_buffers: vec![],
+        });
+        assert_eq!(r_o2.result["ok"], true, "{}", r_o2.result);
+        s.settings.calibrated = true;
+        s.settings.geometry.dist = 0.2;
+        s.settings.geometry.wavelength = 1.0e-10;
+        s.settings.geometry.pixel1 = 1e-3;
+        s.settings.geometry.pixel2 = 1e-3;
+        s.settings.geometry.poni1 = 8e-3;
+        s.settings.geometry.poni2 = 8e-3;
+        s.settings.geometry.rot1 = 0.015;
+        s.settings.unit = "q_A^-1".into();
+        s.settings.automatic_binning = false;
+        s.settings.bins = 32;
+        s.invoke(&Request {
+            id: 4,
+            action: "configuration".into(),
+            payload: json!({ "operation": "select", "index": 0 }),
+            cached_buffers: vec![],
+        });
+
+        let series = crate::series::Series::new(
+            vec![1.0, 2.0],
+            vec![100.0, 100.0, 250.0, 250.0],
+            "q_A^-1".into(),
+            Some(1.0e-10),
+            vec![
+                crate::series::Entry {
+                    path: p1.to_string_lossy().into_owned(),
+                    frame: 0,
+                },
+                crate::series::Entry {
+                    path: p2.to_string_lossy().into_owned(),
+                    frame: 0,
+                },
+            ],
+            vec!["map_001".into(), "map_002".into()],
+            2,
+        )
+        .unwrap();
+        s.batch = Some(series.clone());
+        s.scan = Some(crate::scan::Scan::new(series, &s.patterns, &s.control).unwrap());
+
+        s.settings.unit = "2th_deg".into();
+        s.patterns.unit = "2th_deg".into();
+        s.patterns.background.enabled = true;
+        s.patterns.background.range = None;
+
+        let r_comb = s.invoke(&Request {
+            id: 5,
+            action: "combination_settings".into(),
+            payload: json!({ "patterns": true }),
+            cached_buffers: vec![],
+        });
+        assert_eq!(r_comb.result["ok"], true, "{}", r_comb.result);
+
+        let r_map = s.invoke(&Request {
+            id: 6,
+            action: "map_select".into(),
+            payload: json!({ "index": 1, "reintegrate": true }),
+            cached_buffers: vec![],
+        });
+        assert_eq!(r_map.result["ok"], true, "{}", r_map.result);
+        assert_eq!(s.patterns.name, "map_002");
+        let raw = s.patterns.raw.as_ref().expect("standalone raw curve");
+        assert!(
+            raw.y.iter().all(|&v| v > 200.0),
+            "expected frame 2 (~250), got stale frame: {:?}",
+            &raw.y[..raw.y.len().min(5)]
+        );
     }
 }

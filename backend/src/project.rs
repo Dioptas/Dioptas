@@ -140,6 +140,17 @@ impl Session {
         }
     }
     pub(super) fn select_configuration(&mut self, index: usize) -> Result<(), String> {
+        self.select_configuration_with_options(index, true, false)
+    }
+    pub(super) fn select_configuration_for_replace(&mut self, index: usize) -> Result<(), String> {
+        self.select_configuration_with_options(index, false, false)
+    }
+    pub(super) fn select_configuration_with_options(
+        &mut self,
+        index: usize,
+        materialize: bool,
+        skip_raw_image: bool,
+    ) -> Result<(), String> {
         if index >= self.project.configurations.len() {
             return Err("Choose an existing configuration.".into());
         }
@@ -167,31 +178,38 @@ impl Session {
         self.project.configurations[index] = None;
         self.revision = revision;
         // Materialize rasters/integration deferred by background live updates or auto-match.
-        if let Some(image) = &self.image
-            && self.image_raster.is_none()
-        {
-            self.image_raster = Some(crate::display::Raster::image(&image.values, image.shape));
-        }
-        let refreshed_processing = if self.image.is_some()
-            && (self.processed_values.is_none()
-                || (self.processing.active() && self.processed_raster.is_none()))
-        {
-            self.prepare_processing()?;
-            true
-        } else {
-            false
-        };
-        if self.image.is_some()
-            && (refreshed_processing || (self.settings.use_mask && self.mask_raster.is_none()))
-        {
-            self.refresh_masks(&self.control.clone())?;
-        }
-        if self.image.is_some()
-            && self.settings.calibrated
-            && self.patterns.raw.is_none()
-            && !self.combination_patterns_active()
-        {
-            self.calculate(false)?;
+        if materialize {
+            let refreshed_processing = if self.image.is_some()
+                && (self.processed_values.is_none()
+                    || (self.processing.active() && self.processed_raster.is_none()))
+            {
+                self.prepare_processing_inner(true)?;
+                true
+            } else {
+                false
+            };
+            self.ensure_visible_rasters(skip_raw_image);
+            if self.image.is_some()
+                && (refreshed_processing || (self.settings.use_mask && self.mask_raster.is_none()))
+            {
+                self.refresh_masks(&self.control.clone())?;
+            }
+            if self.image.is_some()
+                && self.settings.calibrated
+                && self.patterns.raw.is_none()
+                && !self.combination_patterns_active()
+            {
+                self.calculate(false)?;
+            }
+            #[cfg(feature = "dioptrin")]
+            if self.image.is_some()
+                && self.settings.calibrated
+                && self.control.cake_requested()
+                && self.cake.is_none()
+                && !self.combination_cakes_active()
+            {
+                self.ensure_cake()?;
+            }
         }
         // Inspection belongs to the restored configuration, including its
         // geometry and image generation; keep valid clicks when switching.
@@ -215,8 +233,11 @@ impl Session {
         Ok(())
     }
     fn configuration_reply(&mut self) -> Reply {
+        self.configuration_reply_with_options(false)
+    }
+    fn configuration_reply_with_options(&mut self, skip_raw_image: bool) -> Reply {
         self.revision += 1;
-        let mut reply = self.snapshot(true);
+        let mut reply = self.snapshot_with_options(true, true, true, skip_raw_image);
         reply.result["clearImage"] = json!(self.image.is_none());
         reply
     }
@@ -296,13 +317,35 @@ impl Session {
                 Ok(Some(reply))
             }
             "open_project" => {
-                check_keys(args, &["path", "defer_integration", "include_euxfel"])?;
+                check_keys(
+                    args,
+                    &[
+                        "path",
+                        "defer_integration",
+                        "include_euxfel",
+                        "skip_raw_image",
+                    ],
+                )?;
                 let include_euxfel = match args.get("include_euxfel") {
                     None => false,
                     Some(Value::Bool(b)) => *b,
                     Some(_) => return Err("include_euxfel must be a boolean.".into()),
                 };
-                let project_euxfel = self.open_native_project_with_euxfel(path(args)?)?;
+                let defer_integration = args
+                    .get("defer_integration")
+                    .map(|v| boolean(v, "Defer integration"))
+                    .transpose()?
+                    .unwrap_or(false);
+                let skip_raw_image = args
+                    .get("skip_raw_image")
+                    .map(|v| boolean(v, "Skip raw image"))
+                    .transpose()?
+                    .unwrap_or(false);
+                let project_euxfel = self.open_native_project_with_options(
+                    path(args)?,
+                    defer_integration,
+                    skip_raw_image,
+                )?;
                 let legacy = self.project.document["configurations"]
                     .as_array()
                     .is_some_and(|docs| {
@@ -313,7 +356,7 @@ impl Session {
                                     .any(|kind| doc["img"]["corrections"].get(kind).is_some())
                         })
                     });
-                let mut reply = self.configuration_reply();
+                let mut reply = self.configuration_reply_with_options(skip_raw_image);
                 if include_euxfel && let Some(euxfel) = project_euxfel {
                     reply.result["projectEuxfel"] = euxfel;
                 }
@@ -495,10 +538,17 @@ impl Session {
             _ => Ok(None),
         }
     }
+    #[cfg(any(test, debug_assertions))]
     fn open_native_project(&mut self, path: &Path) -> Result<(), String> {
-        self.open_native_project_with_euxfel(path).map(|_| ())
+        self.open_native_project_with_options(path, false, false)
+            .map(|_| ())
     }
-    fn open_native_project_with_euxfel(&mut self, path: &Path) -> Result<Option<Value>, String> {
+    fn open_native_project_with_options(
+        &mut self,
+        path: &Path,
+        defer_integration: bool,
+        skip_raw_image: bool,
+    ) -> Result<Option<Value>, String> {
         let path = dunce::canonicalize(path).map_err(|e| e.to_string())?;
         let source_identity = crate::image::FileIdentity::read(&path)?;
         let mut archive = snapshot_file(&path, &self.control)?;
@@ -538,6 +588,46 @@ impl Session {
             .get("euxfel")
             .filter(|v| v.is_object() && v.to_string().len() <= 256 * 1024)
             .cloned();
+        #[cfg(feature = "dioptrin")]
+        let (selected_comb_patterns, selected_comb_cakes) = {
+            let mut groups = vec![Some(1_u8); docs.len()];
+            if let Some(arr) = desktop["combination"]["groups"].as_array() {
+                for (idx, val) in arr.iter().take(docs.len()).enumerate() {
+                    match val {
+                        Value::Null => groups[idx] = None,
+                        v => {
+                            if let Some(g) = v.as_u64().filter(|&g| (1..=4).contains(&g)) {
+                                groups[idx] = Some(g as u8);
+                            }
+                        }
+                    }
+                }
+            }
+            let selected_group = groups[selected];
+            let ready_in_group = docs
+                .iter()
+                .enumerate()
+                .filter(|(idx, doc)| {
+                    groups[*idx] == selected_group
+                        && doc["calibration"]["is_calibrated"] == true
+                        && (!doc["image_data"].is_null()
+                            || !doc["img"]["filename"].as_str().unwrap_or("").is_empty())
+                })
+                .count();
+            let group_members = groups.iter().filter(|&&g| g == selected_group).count();
+            let selected_in_ready_group =
+                selected_group.is_some() && group_members >= 2 && ready_in_group == group_members;
+            (
+                desktop["combination"]["patterns"]
+                    .as_bool()
+                    .unwrap_or(false)
+                    && selected_in_ready_group,
+                desktop["combination"]["cakes"].as_bool().unwrap_or(false)
+                    && selected_in_ready_group,
+            )
+        };
+        #[cfg(not(feature = "dioptrin"))]
+        let _ = defer_integration;
         let mut configurations = Vec::new();
         for (i, doc) in docs.iter().enumerate() {
             self.control.check()?;
@@ -551,8 +641,17 @@ impl Session {
                 &file,
                 doc,
                 &desktop,
-                i,
-                selected,
+                config::LoadContext {
+                    index: i,
+                    selected,
+                    #[cfg(feature = "dioptrin")]
+                    combination_patterns: selected_comb_patterns,
+                    #[cfg(feature = "dioptrin")]
+                    combination_cakes: selected_comb_cakes,
+                    #[cfg(feature = "dioptrin")]
+                    defer_integration,
+                    skip_raw_image,
+                },
                 &mut archive.series_origins,
             )?;
             let mut c = owner.capture_configuration();
@@ -568,6 +667,7 @@ impl Session {
             #[cfg(feature = "dioptrin")]
             if i == selected {
                 std::mem::swap(&mut candidate.engine, &mut owner.engine);
+                std::mem::swap(&mut candidate.ring_cache, &mut owner.ring_cache);
             }
             configurations.push(Some(Rc::new(c)));
         }
@@ -1106,5 +1206,846 @@ mod tests {
         });
         assert_eq!(opened2.result["ok"], json!(true));
         assert!(opened2.result.get("projectEuxfel").is_none());
+    }
+
+    #[cfg(feature = "dioptrin")]
+    #[test]
+    fn open_project_skips_redundant_cake_rings_and_inactive_work_and_materializes_on_switch() {
+        let dir = tempfile::tempdir().unwrap();
+        let dio = dir.path().join("combined_fast_open.dio");
+        let mut s = Session::new(dir.path().to_path_buf());
+        let load = |sess: &mut Session, val: f32, name: &str, tilt: f64| {
+            let mut img = crate::image::Image::from_in_memory(
+                dir.path().join(format!("{name}.tif")),
+                [16, 16],
+                vec![val; 256],
+                "F32".into(),
+                0,
+                1,
+                "raw",
+                vec![],
+                "det".into(),
+            )
+            .unwrap();
+            img.options = json!({});
+            sess.publish_image(img).unwrap();
+            sess.settings.calibrated = true;
+            sess.settings.geometry.dist = 0.2;
+            sess.settings.geometry.wavelength = 1.0e-10;
+            sess.settings.geometry.pixel1 = 1e-3;
+            sess.settings.geometry.pixel2 = 1e-3;
+            sess.settings.geometry.poni1 = 8e-3;
+            sess.settings.geometry.poni2 = 8e-3;
+            sess.settings.geometry.rot1 = tilt;
+            sess.settings.unit = "q_A^-1".into();
+            sess.settings.automatic_binning = false;
+            sess.settings.bins = 32;
+            sess.settings.cake_bins = 16;
+            sess.settings.solid_angle = true;
+        };
+        load(&mut s, 100.0, "c0", 0.0);
+        s.invoke(&Request {
+            id: 1,
+            action: "configuration".into(),
+            payload: json!({ "operation": "add" }),
+            cached_buffers: vec![],
+        });
+        load(&mut s, 50.0, "c1", 0.015);
+        s.invoke(&Request {
+            id: 2,
+            action: "configuration".into(),
+            payload: json!({ "operation": "select", "index": 0 }),
+            cached_buffers: vec![],
+        });
+        let r_comb = s.invoke(&Request {
+            id: 3,
+            action: "combination_settings".into(),
+            payload: json!({
+                "patterns": true,
+                "cakes": false,
+                "auto_match": true,
+                "match_method": "integral",
+                "match_reference": 0,
+            }),
+            cached_buffers: vec![],
+        });
+        assert_eq!(r_comb.result["ok"], true, "{}", r_comb.result);
+        let r_save = s.invoke(&Request {
+            id: 4,
+            action: "save_project".into(),
+            payload: json!({ "path": dio }),
+            cached_buffers: vec![],
+        });
+        assert_eq!(r_save.result["ok"], true, "{}", r_save.result);
+
+        let mut reopened = Session::new(dir.path().to_path_buf());
+        let r_open = reopened.invoke(&Request {
+            id: 5,
+            action: "open_project".into(),
+            payload: json!({
+                "path": dio,
+                "requested_products": { "cake": false, "rings": false },
+            }),
+            cached_buffers: vec![],
+        });
+        assert_eq!(r_open.result["ok"], true, "{}", r_open.result);
+        assert!(reopened.cake.is_none());
+        assert!(reopened.combination.cake.is_none());
+        assert!(reopened.combination.pattern.is_some());
+        let c1 = &reopened.project.configurations[1].as_ref().unwrap().state;
+        assert!(c1.image_raster.is_none());
+        assert!(c1.processed_raster.is_none());
+        assert!(c1.cake.is_none());
+
+        let r_sel = reopened.invoke(&Request {
+            id: 6,
+            action: "configuration".into(),
+            payload: json!({
+                "operation": "select",
+                "index": 1,
+                "requested_products": { "cake": true, "rings": false },
+            }),
+            cached_buffers: vec![],
+        });
+        assert_eq!(r_sel.result["ok"], true, "{}", r_sel.result);
+        assert!(reopened.image_raster.is_some());
+        assert!(reopened.cake.is_some());
+
+        let r_off = reopened.invoke(&Request {
+            id: 7,
+            action: "combination_settings".into(),
+            payload: json!({ "patterns": false }),
+            cached_buffers: vec![],
+        });
+        assert_eq!(r_off.result["ok"], true, "{}", r_off.result);
+        assert!(reopened.patterns.raw.is_some());
+        assert!(!r_off.result["pattern"]["x"].as_array().unwrap().is_empty());
+    }
+
+    #[cfg(feature = "dioptrin")]
+    #[test]
+    fn wave10_open_project_clears_non_authoritative_qt_curve_on_inactive_config() {
+        let dir = tempfile::tempdir().unwrap();
+        let dio = dir.path().join("qt_stale_inactive.dio");
+        let mut s = Session::new(dir.path().to_path_buf());
+        let load = |sess: &mut Session, val: f32, name: &str| {
+            let mut img = crate::image::Image::from_in_memory(
+                dir.path().join(format!("{name}.tif")),
+                [16, 16],
+                vec![val; 256],
+                "F32".into(),
+                0,
+                1,
+                "raw",
+                vec![],
+                "det".into(),
+            )
+            .unwrap();
+            img.options = json!({});
+            sess.publish_image(img).unwrap();
+            sess.settings.calibrated = true;
+            sess.settings.geometry.dist = 0.2;
+            sess.settings.geometry.wavelength = 1.0e-10;
+            sess.settings.geometry.pixel1 = 1e-3;
+            sess.settings.geometry.pixel2 = 1e-3;
+            sess.settings.geometry.poni1 = 8e-3;
+            sess.settings.geometry.poni2 = 8e-3;
+            sess.settings.unit = "q_A^-1".into();
+            sess.settings.automatic_binning = false;
+            sess.settings.bins = 32;
+            sess.calculate(false).unwrap();
+        };
+        load(&mut s, 100.0, "qt0");
+        s.invoke(&Request {
+            id: 1,
+            action: "configuration".into(),
+            payload: json!({ "operation": "add" }),
+            cached_buffers: vec![],
+        });
+        load(&mut s, 200.0, "qt1");
+        s.invoke(&Request {
+            id: 2,
+            action: "configuration".into(),
+            payload: json!({ "operation": "select", "index": 0 }),
+            cached_buffers: vec![],
+        });
+        assert_eq!(
+            s.invoke(&Request {
+                id: 3,
+                action: "save_project".into(),
+                payload: json!({ "path": dio }),
+                cached_buffers: vec![],
+            })
+            .result["ok"],
+            true
+        );
+
+        // Downgrade Config 1's native_desktop.version to simulate a Qt project with stale stored curve.
+        {
+            let f = hdf5::File::open_rw(&dio).unwrap();
+            let mut doc = read_json_dataset(&f, "state").unwrap();
+            doc["configurations"][1]["native_desktop"]["version"] = Value::Null;
+            write_json_dataset(&f, "state", &doc).unwrap();
+        }
+
+        let mut reopened = Session::new(dir.path().to_path_buf());
+        let r_open = reopened.invoke(&Request {
+            id: 4,
+            action: "open_project".into(),
+            payload: json!({
+                "path": dio,
+                "requested_products": { "cake": false, "rings": false },
+            }),
+            cached_buffers: vec![],
+        });
+        assert_eq!(r_open.result["ok"], true, "{}", r_open.result);
+        let c1 = &reopened.project.configurations[1].as_ref().unwrap().state;
+        assert!(
+            c1.patterns.raw.is_none(),
+            "non-authoritative Qt stored curve on inactive config must be cleared"
+        );
+        // Switching to Config 1 must recalculate fresh data.
+        let r_sel = reopened.invoke(&Request {
+            id: 5,
+            action: "configuration".into(),
+            payload: json!({ "operation": "select", "index": 1 }),
+            cached_buffers: vec![],
+        });
+        assert_eq!(r_sel.result["ok"], true, "{}", r_sel.result);
+        assert!(reopened.patterns.raw.is_some());
+    }
+
+    #[cfg(feature = "dioptrin")]
+    #[test]
+    fn wave10_open_project_3config_with_uncalibrated_member_materializes_standalone_products() {
+        let dir = tempfile::tempdir().unwrap();
+        let dio = dir.path().join("three_cfg_uncal.dio");
+        let mut s = Session::new(dir.path().to_path_buf());
+        let load = |sess: &mut Session, val: f32, name: &str, calibrated: bool| {
+            let mut img = crate::image::Image::from_in_memory(
+                dir.path().join(format!("{name}.tif")),
+                [16, 16],
+                vec![val; 256],
+                "F32".into(),
+                0,
+                1,
+                "raw",
+                vec![],
+                "det".into(),
+            )
+            .unwrap();
+            img.options = json!({});
+            sess.publish_image(img).unwrap();
+            sess.settings.calibrated = calibrated;
+            if calibrated {
+                sess.settings.geometry.dist = 0.2;
+                sess.settings.geometry.wavelength = 1.0e-10;
+                sess.settings.geometry.pixel1 = 1e-3;
+                sess.settings.geometry.pixel2 = 1e-3;
+                sess.settings.geometry.poni1 = 8e-3;
+                sess.settings.geometry.poni2 = 8e-3;
+                sess.settings.unit = "q_A^-1".into();
+                sess.settings.automatic_binning = false;
+                sess.settings.bins = 32;
+                sess.settings.cake_bins = 16;
+                sess.calculate(false).unwrap();
+            }
+        };
+        load(&mut s, 100.0, "u0", true);
+        s.invoke(&Request {
+            id: 1,
+            action: "configuration".into(),
+            payload: json!({ "operation": "add" }),
+            cached_buffers: vec![],
+        });
+        load(&mut s, 80.0, "u1", true);
+        s.invoke(&Request {
+            id: 2,
+            action: "configuration".into(),
+            payload: json!({ "operation": "add" }),
+            cached_buffers: vec![],
+        });
+        load(&mut s, 40.0, "u2", true);
+        s.invoke(&Request {
+            id: 3,
+            action: "configuration".into(),
+            payload: json!({ "operation": "select", "index": 0 }),
+            cached_buffers: vec![],
+        });
+        let r_comb = s.invoke(&Request {
+            id: 4,
+            action: "combination_settings".into(),
+            payload: json!({ "patterns": true, "cakes": true }),
+            cached_buffers: vec![],
+        });
+        assert_eq!(r_comb.result["ok"], true, "{}", r_comb.result);
+        assert_eq!(
+            s.invoke(&Request {
+                id: 5,
+                action: "save_project".into(),
+                payload: json!({ "path": dio }),
+                cached_buffers: vec![],
+            })
+            .result["ok"],
+            true
+        );
+        // Mark Config 2 uncalibrated in the saved archive and make Config 0 non-authoritative
+        // so open_project must fall back to standalone calculation after assembly.
+        {
+            let f = hdf5::File::open_rw(&dio).unwrap();
+            let mut doc = read_json_dataset(&f, "state").unwrap();
+            doc["configurations"][2]["calibration"]["is_calibrated"] = json!(false);
+            doc["configurations"][0]["native_desktop"]["version"] = Value::Null;
+            write_json_dataset(&f, "state", &doc).unwrap();
+        }
+
+        let mut reopened = Session::new(dir.path().to_path_buf());
+        let r_open = reopened.invoke(&Request {
+            id: 6,
+            action: "open_project".into(),
+            payload: json!({
+                "path": dio,
+                "requested_products": { "cake": true, "rings": false },
+            }),
+            cached_buffers: vec![],
+        });
+        assert_eq!(r_open.result["ok"], true, "{}", r_open.result);
+        assert!(reopened.combination.pattern.is_none());
+        assert!(
+            reopened.patterns.raw.is_some(),
+            "active config must materialize standalone pattern when group has uncalibrated member"
+        );
+        assert!(
+            reopened.cake.is_some(),
+            "active config must materialize standalone cake when requested and group is not ready"
+        );
+        assert!(r_open.result["cake"].is_object());
+    }
+
+    #[cfg(feature = "dioptrin")]
+    #[test]
+    fn open_project_defer_integration_shows_loaded_pattern_immediately_and_warms_combination_on_integrate()
+     {
+        let dir = tempfile::tempdir().unwrap();
+        let dio = dir.path().join("defer_combined.dio");
+        let mut s = Session::new(dir.path().to_path_buf());
+        let load = |sess: &mut Session, val: f32, name: &str, tilt: f64| {
+            let mut img = crate::image::Image::from_in_memory(
+                dir.path().join(format!("{name}.tif")),
+                [16, 16],
+                vec![val; 256],
+                "F32".into(),
+                0,
+                1,
+                "raw",
+                vec![],
+                "det".into(),
+            )
+            .unwrap();
+            img.options = json!({});
+            sess.publish_image(img).unwrap();
+            sess.settings.calibrated = true;
+            sess.settings.geometry.dist = 0.2;
+            sess.settings.geometry.wavelength = 1.0e-10;
+            sess.settings.geometry.pixel1 = 1e-3;
+            sess.settings.geometry.pixel2 = 1e-3;
+            sess.settings.geometry.poni1 = 8e-3;
+            sess.settings.geometry.poni2 = 8e-3;
+            sess.settings.geometry.rot1 = tilt;
+            sess.settings.unit = "q_A^-1".into();
+            sess.settings.automatic_binning = false;
+            sess.settings.bins = 32;
+            sess.settings.cake_bins = 16;
+            sess.settings.solid_angle = true;
+            sess.calculate(false).unwrap();
+        };
+        load(&mut s, 100.0, "d0", 0.0);
+        s.invoke(&Request {
+            id: 1,
+            action: "configuration".into(),
+            payload: json!({ "operation": "add" }),
+            cached_buffers: vec![],
+        });
+        load(&mut s, 50.0, "d1", 0.015);
+        s.invoke(&Request {
+            id: 2,
+            action: "configuration".into(),
+            payload: json!({ "operation": "select", "index": 0 }),
+            cached_buffers: vec![],
+        });
+        let r_comb = s.invoke(&Request {
+            id: 3,
+            action: "combination_settings".into(),
+            payload: json!({
+                "patterns": true,
+                "cakes": false,
+                "auto_match": true,
+                "match_method": "integral",
+                "match_reference": 0,
+            }),
+            cached_buffers: vec![],
+        });
+        assert_eq!(r_comb.result["ok"], true, "{}", r_comb.result);
+        assert_eq!(
+            s.invoke(&Request {
+                id: 4,
+                action: "save_project".into(),
+                payload: json!({ "path": dio }),
+                cached_buffers: vec![],
+            })
+            .result["ok"],
+            true
+        );
+
+        let mut sync_sess = Session::new(dir.path().to_path_buf());
+        let r_sync = sync_sess.invoke(&Request {
+            id: 5,
+            action: "open_project".into(),
+            payload: json!({
+                "path": dio,
+                "requested_products": { "cake": false, "rings": false },
+            }),
+            cached_buffers: vec![],
+        });
+        assert_eq!(r_sync.result["ok"], true, "{}", r_sync.result);
+        let ref_pat = sync_sess
+            .combination
+            .pattern
+            .clone()
+            .expect("sync combined pattern");
+
+        let mut fast_sess = Session::new(dir.path().to_path_buf());
+        let r_fast = fast_sess.invoke(&Request {
+            id: 6,
+            action: "open_project".into(),
+            payload: json!({
+                "path": dio,
+                "defer_integration": true,
+                "requested_products": { "cake": false, "rings": false },
+            }),
+            cached_buffers: vec![],
+        });
+        assert_eq!(r_fast.result["ok"], true, "{}", r_fast.result);
+        assert!(
+            !r_fast.result["pattern"]["x"].as_array().unwrap().is_empty(),
+            "saved pattern must be returned immediately on deferred open_project"
+        );
+        assert!(
+            fast_sess.combination.pattern.is_none(),
+            "deferred open_project must not compute combination synchronously"
+        );
+        assert_eq!(r_fast.result["state"]["integrationDirty"], true);
+        let open_revision = r_fast.result["state"]["revision"].as_u64().unwrap();
+
+        let r_warm = fast_sess.invoke(&Request {
+            id: 7,
+            action: "integrate".into(),
+            payload: json!({
+                "requested_products": { "cake": false, "rings": false },
+            }),
+            cached_buffers: vec![],
+        });
+        assert_eq!(r_warm.result["ok"], true, "{}", r_warm.result);
+        assert_eq!(r_warm.result["state"]["integrationDirty"], false);
+        assert_eq!(
+            r_warm.result["state"]["revision"].as_u64().unwrap(),
+            open_revision,
+            "automatic integrate warmup must not bump revision / dirty a clean project"
+        );
+        assert!(
+            r_warm.result.get("image").is_none() && r_warm.result.get("rawImage").is_none(),
+            "integrate warmup must not re-send full image buffers"
+        );
+        assert!(
+            fast_sess.patterns.raw.is_some(),
+            "integrate warmup must preserve authoritative stored pattern when warming combination"
+        );
+        let warmed_pat = fast_sess
+            .combination
+            .pattern
+            .clone()
+            .expect("warmed combined pattern");
+        let rx = ref_pat["x"].as_array().unwrap();
+        let wx = warmed_pat["x"].as_array().unwrap();
+        let ry = ref_pat["y"].as_array().unwrap();
+        let wy = warmed_pat["y"].as_array().unwrap();
+        assert_eq!(rx.len(), wx.len());
+        assert_eq!(ry.len(), wy.len());
+        for (a, b) in rx.iter().zip(wx.iter()) {
+            assert!((a.as_f64().unwrap() - b.as_f64().unwrap()).abs() < 1e-10);
+        }
+        for (a, b) in ry.iter().zip(wy.iter()) {
+            assert!((a.as_f64().unwrap() - b.as_f64().unwrap()).abs() < 1e-10);
+        }
+    }
+
+    #[cfg(feature = "dioptrin")]
+    #[test]
+    fn open_project_defer_integration_preserves_imported_pattern_on_integrate() {
+        let dir = tempfile::tempdir().unwrap();
+        let dio = dir.path().join("defer_imported.dio");
+        let imported_xy = dir.path().join("imported_ref.xy");
+        let mut s = Session::new(dir.path().to_path_buf());
+        let load = |sess: &mut Session, val: f32, name: &str, tilt: f64| {
+            let mut img = crate::image::Image::from_in_memory(
+                dir.path().join(format!("{name}.tif")),
+                [16, 16],
+                vec![val; 256],
+                "F32".into(),
+                0,
+                1,
+                "raw",
+                vec![],
+                "det".into(),
+            )
+            .unwrap();
+            img.options = json!({});
+            sess.publish_image(img).unwrap();
+            sess.settings.calibrated = true;
+            sess.settings.geometry.dist = 0.2;
+            sess.settings.geometry.wavelength = 1.0e-10;
+            sess.settings.geometry.pixel1 = 1e-3;
+            sess.settings.geometry.pixel2 = 1e-3;
+            sess.settings.geometry.poni1 = 8e-3;
+            sess.settings.geometry.poni2 = 8e-3;
+            sess.settings.geometry.rot1 = tilt;
+            sess.settings.unit = "q_A^-1".into();
+            sess.settings.automatic_binning = false;
+            sess.settings.bins = 32;
+            sess.settings.cake_bins = 16;
+            sess.settings.solid_angle = true;
+            sess.calculate(false).unwrap();
+        };
+        load(&mut s, 100.0, "d0", 0.0);
+        s.invoke(&Request {
+            id: 1,
+            action: "configuration".into(),
+            payload: json!({ "operation": "add" }),
+            cached_buffers: vec![],
+        });
+        load(&mut s, 50.0, "d1", 0.015);
+        s.invoke(&Request {
+            id: 2,
+            action: "configuration".into(),
+            payload: json!({ "operation": "select", "index": 0 }),
+            cached_buffers: vec![],
+        });
+        assert_eq!(
+            s.invoke(&Request {
+                id: 3,
+                action: "combination_settings".into(),
+                payload: json!({
+                    "patterns": true,
+                    "cakes": false,
+                    "auto_match": true,
+                    "match_method": "integral",
+                    "match_reference": 0,
+                }),
+                cached_buffers: vec![],
+            })
+            .result["ok"],
+            true
+        );
+        let imported_curve = crate::pattern::Curve {
+            x: std::sync::Arc::new(vec![0.1, 0.2, 0.3]),
+            y: std::sync::Arc::new(vec![11.0, 22.0, 33.0]),
+            sigma: None,
+            spread: None,
+        };
+        let imported_path = imported_xy.to_string_lossy().into_owned();
+        s.patterns.ingest(
+            imported_curve,
+            "q_A^-1",
+            "imported_ref",
+            Some(imported_path.clone()),
+            true,
+        );
+        assert_eq!(
+            s.invoke(&Request {
+                id: 4,
+                action: "save_project".into(),
+                payload: json!({ "path": dio }),
+                cached_buffers: vec![],
+            })
+            .result["ok"],
+            true
+        );
+
+        let mut fast_sess = Session::new(dir.path().to_path_buf());
+        let r_fast = fast_sess.invoke(&Request {
+            id: 5,
+            action: "open_project".into(),
+            payload: json!({
+                "path": dio,
+                "defer_integration": true,
+                "requested_products": { "cake": false, "rings": false },
+            }),
+            cached_buffers: vec![],
+        });
+        assert_eq!(r_fast.result["ok"], true, "{}", r_fast.result);
+        assert!(fast_sess.patterns.imported);
+        assert_eq!(
+            fast_sess.patterns.path.as_deref(),
+            Some(imported_path.as_str())
+        );
+        assert_eq!(r_fast.result["state"]["integrationDirty"], true);
+
+        let r_warm = fast_sess.invoke(&Request {
+            id: 6,
+            action: "integrate".into(),
+            payload: json!({
+                "requested_products": { "cake": false, "rings": false },
+            }),
+            cached_buffers: vec![],
+        });
+        assert_eq!(r_warm.result["ok"], true, "{}", r_warm.result);
+        assert!(
+            fast_sess.patterns.imported,
+            "integrate warmup must preserve imported pattern flag"
+        );
+        assert_eq!(
+            fast_sess.patterns.path.as_deref(),
+            Some(imported_path.as_str()),
+            "integrate warmup must preserve imported pattern path"
+        );
+        let raw = fast_sess
+            .patterns
+            .raw
+            .as_ref()
+            .expect("imported curve preserved");
+        assert_eq!(raw.x.as_ref(), &vec![0.1, 0.2, 0.3]);
+        assert_eq!(raw.y.as_ref(), &vec![11.0, 22.0, 33.0]);
+        assert!(
+            fast_sess.combination.pattern.is_some(),
+            "combination pattern should still be warmed"
+        );
+        assert_eq!(r_warm.result["state"]["integrationDirty"], false);
+    }
+
+    #[cfg(feature = "dioptrin")]
+    #[test]
+    fn open_project_defer_integration_auto_match_only_and_early_display_products() {
+        let dir = tempfile::tempdir().unwrap();
+        let dio = dir.path().join("defer_cakes_match.dio");
+        let mut s = Session::new(dir.path().to_path_buf());
+        let load = |sess: &mut Session, val: f32, name: &str, tilt: f64| {
+            let mut img = crate::image::Image::from_in_memory(
+                dir.path().join(format!("{name}.tif")),
+                [16, 16],
+                vec![val; 256],
+                "F32".into(),
+                0,
+                1,
+                "raw",
+                vec![],
+                "det".into(),
+            )
+            .unwrap();
+            img.options = json!({});
+            sess.publish_image(img).unwrap();
+            sess.settings.calibrated = true;
+            sess.settings.geometry.dist = 0.2;
+            sess.settings.geometry.wavelength = 1.0e-10;
+            sess.settings.geometry.pixel1 = 1e-3;
+            sess.settings.geometry.pixel2 = 1e-3;
+            sess.settings.geometry.poni1 = 8e-3;
+            sess.settings.geometry.poni2 = 8e-3;
+            sess.settings.geometry.rot1 = tilt;
+            sess.settings.unit = "q_A^-1".into();
+            sess.settings.automatic_binning = false;
+            sess.settings.bins = 32;
+            sess.settings.cake_bins = 16;
+            sess.settings.solid_angle = true;
+            sess.calculate(false).unwrap();
+        };
+        load(&mut s, 100.0, "d0", 0.0);
+        s.invoke(&Request {
+            id: 1,
+            action: "configuration".into(),
+            payload: json!({ "operation": "add" }),
+            cached_buffers: vec![],
+        });
+        load(&mut s, 50.0, "d1", 0.015);
+        s.invoke(&Request {
+            id: 2,
+            action: "configuration".into(),
+            payload: json!({ "operation": "select", "index": 0 }),
+            cached_buffers: vec![],
+        });
+        assert_eq!(
+            s.invoke(&Request {
+                id: 3,
+                action: "combination_settings".into(),
+                payload: json!({
+                    "patterns": false,
+                    "cakes": true,
+                    "auto_match": true,
+                    "match_method": "integral",
+                    "match_reference": 0,
+                }),
+                cached_buffers: vec![],
+            })
+            .result["ok"],
+            true
+        );
+        assert_eq!(
+            s.invoke(&Request {
+                id: 4,
+                action: "save_project".into(),
+                payload: json!({ "path": dio }),
+                cached_buffers: vec![],
+            })
+            .result["ok"],
+            true
+        );
+
+        let mut fast_sess = Session::new(dir.path().to_path_buf());
+        let r_fast = fast_sess.invoke(&Request {
+            id: 5,
+            action: "open_project".into(),
+            payload: json!({
+                "path": dio,
+                "defer_integration": true,
+                "requested_products": { "cake": false, "rings": false },
+            }),
+            cached_buffers: vec![],
+        });
+        assert_eq!(r_fast.result["ok"], true, "{}", r_fast.result);
+        assert!(
+            fast_sess.patterns.raw.is_some(),
+            "saved standalone pattern must be restored"
+        );
+        assert!(
+            fast_sess.combination.last_match.is_none(),
+            "deferred open_project must defer auto_match"
+        );
+        assert_eq!(
+            r_fast.result["state"]["integrationDirty"], true,
+            "pending auto_match must keep integrationDirty true even with patterns=false"
+        );
+
+        let r_cake = fast_sess.invoke(&Request {
+            id: 6,
+            action: "display_products".into(),
+            payload: json!({ "cake": true, "rings": false }),
+            cached_buffers: vec![],
+        });
+        assert_eq!(r_cake.result["ok"], true, "{}", r_cake.result);
+        assert!(
+            fast_sess.combination.last_match.is_some(),
+            "display_products cake request must run pending auto_match before building combined cake"
+        );
+        assert!(r_cake.result["cake"].is_object());
+        assert_eq!(r_cake.result["state"]["integrationDirty"], false);
+    }
+
+    #[cfg(feature = "dioptrin")]
+    #[test]
+    fn open_project_skip_raw_image_and_lazy_correction_previews() {
+        let dir = tempfile::tempdir().unwrap();
+        let dio = dir.path().join("skip_raw_lazy_corr.dio");
+        let mut s = Session::new(dir.path().to_path_buf());
+        let mut img = crate::image::Image::from_in_memory(
+            dir.path().join("d0.tif"),
+            [16, 16],
+            vec![100.0; 256],
+            "F32".into(),
+            0,
+            1,
+            "raw",
+            vec![],
+            "det".into(),
+        )
+        .unwrap();
+        img.options = json!({});
+        s.publish_image(img).unwrap();
+        s.settings.calibrated = true;
+        s.settings.geometry.dist = 0.2;
+        s.settings.geometry.wavelength = 1.0e-10;
+        s.settings.geometry.pixel1 = 1e-3;
+        s.settings.geometry.pixel2 = 1e-3;
+        s.settings.geometry.poni1 = 8e-3;
+        s.settings.geometry.poni2 = 8e-3;
+        s.settings.unit = "q_A^-1".into();
+        s.settings.automatic_binning = false;
+        s.settings.bins = 32;
+        assert_eq!(
+            s.invoke(&Request {
+                id: 1,
+                action: "integration_correction".into(),
+                payload: json!({ "kind": "oiadac", "enabled": true }),
+                cached_buffers: vec![],
+            })
+            .result["ok"],
+            true
+        );
+        assert_eq!(
+            s.invoke(&Request {
+                id: 2,
+                action: "save_project".into(),
+                payload: json!({ "path": dio }),
+                cached_buffers: vec![],
+            })
+            .result["ok"],
+            true
+        );
+
+        let mut fast = Session::new(dir.path().to_path_buf());
+        let r_open = fast.invoke(&Request {
+            id: 3,
+            action: "open_project".into(),
+            payload: json!({
+                "path": dio,
+                "defer_integration": true,
+                "skip_raw_image": true,
+                "requested_products": { "cake": false, "rings": false },
+            }),
+            cached_buffers: vec![],
+        });
+        assert_eq!(r_open.result["ok"], true, "{}", r_open.result);
+        assert!(r_open.result["image"].is_object());
+        assert!(
+            r_open.result["rawImage"].is_null(),
+            "skip_raw_image must omit rawImage when processed image is distinct"
+        );
+        assert!(
+            fast.image_raster.is_none(),
+            "skip_raw_image must skip eager image_raster construction"
+        );
+
+        // Calling state without skip_raw_image materializes rawImage on demand.
+        let r_state = fast.invoke(&Request {
+            id: 4,
+            action: "state".into(),
+            payload: json!({ "requested_products": { "cake": false, "rings": false } }),
+            cached_buffers: vec![],
+        });
+        assert_eq!(r_state.result["ok"], true, "{}", r_state.result);
+        assert!(r_state.result["rawImage"].is_object());
+        assert!(fast.image_raster.is_some());
+
+        // Calling integration_correction_preload triggers lazy preview generation.
+        let start = std::time::Instant::now();
+        let mut ready = false;
+        while start.elapsed() < std::time::Duration::from_secs(5) {
+            let r_pre = fast.invoke(&Request {
+                id: 5,
+                action: "integration_correction_preload".into(),
+                payload: json!({}),
+                cached_buffers: vec![],
+            });
+            assert_eq!(r_pre.result["ok"], true, "{}", r_pre.result);
+            if r_pre.result["correctionPreviewPending"] != true {
+                ready = r_pre.result["preparedCorrections"]
+                    .as_array()
+                    .is_some_and(|a| !a.is_empty());
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(
+            ready,
+            "lazy preload must prepare enabled correction preview"
+        );
     }
 }

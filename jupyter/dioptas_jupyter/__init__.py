@@ -159,11 +159,21 @@ def setup_dioptas() -> dict:
         dist = _bundled_or_env("DIOPTAS_WEB_DIST", "_dist")
         if dist:
             cmd.extend(["--dist", dist])
-        processor = _bundled_or_env(
-            "DIOPTAS_NATIVE_PROCESSOR", f"_bin/{_exe('dioptas-processor')}", must_be_file=True
+        force_subprocess = os.environ.get("DIOPTAS_WEB_SUBPROCESS_PROCESSOR", "").lower() in (
+            "1",
+            "true",
         )
-        if processor:
-            cmd.extend(["--processor", processor])
+        explicit_processor = os.environ.get("DIOPTAS_NATIVE_PROCESSOR")
+        if explicit_processor:
+            cmd.extend(["--processor", explicit_processor])
+        elif force_subprocess:
+            processor = _bundled_or_env(
+                "DIOPTAS_NATIVE_PROCESSOR", f"_bin/{_exe('dioptas-processor')}", must_be_file=True
+            )
+            if processor:
+                cmd.extend(["--processor", processor])
+            else:
+                cmd.append("--subprocess-processor")
         resources = _bundled_or_env("DIOPTAS_RESOURCE_DIR", "_resources")
         if resources:
             cmd.extend(["--resource-dir", resources])

@@ -1,7 +1,41 @@
 //! Native image background, flat field and absorption pipeline.
 use crate::{geometry::Geometry, image::Image};
+use rayon::prelude::*;
 use serde_json::{Value, json};
 use std::{path::Path, sync::Arc};
+const PROCESSING_PARALLEL_MIN: usize = 1_000_000;
+const PROCESSING_CHUNK_SIZE: usize = 65_536;
+
+fn scale_and_check_finite(values: &mut [f64], variance: &mut [f64], factor: f64) -> bool {
+    let f2 = factor * factor;
+    let check_chunk = |vc: &mut [f64], vrc: &mut [f64]| -> bool {
+        let mut nf = false;
+        if factor != 1.0 {
+            for (v, var) in vc.iter_mut().zip(vrc) {
+                *v *= factor;
+                *var *= f2;
+                nf |= !v.is_finite() || !var.is_finite();
+            }
+        } else {
+            for (v, var) in vc.iter().zip(vrc.iter()) {
+                nf |= !v.is_finite() || !var.is_finite();
+            }
+        }
+        nf
+    };
+    if values.len() >= PROCESSING_PARALLEL_MIN {
+        crate::worker_pool::install(|| {
+            values
+                .par_chunks_mut(PROCESSING_CHUNK_SIZE)
+                .zip(variance.par_chunks_mut(PROCESSING_CHUNK_SIZE))
+                .map(|(vc, vrc)| check_chunk(vc, vrc))
+                .reduce(|| false, |a, b| a || b)
+        })
+    } else {
+        check_chunk(values, variance)
+    }
+}
+
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
 struct Plane {
     path: String,
@@ -61,14 +95,14 @@ impl Plane {
     }
 }
 #[derive(Clone)]
-struct Cached {
+pub(crate) struct Cached {
     generation: u64,
     factor: f64,
     polarization_bits: u64,
     mask: Option<Arc<Vec<u8>>>,
     geometry: Option<Geometry>,
     values: Arc<Vec<f64>>,
-    variance: Arc<Vec<f64>>,
+    pub(crate) variance: Arc<Vec<f64>>,
 }
 /// Copied run references store one pulse. File backgrounds retain the
 /// ordinary user-controlled scale and have no detector binding.
@@ -454,6 +488,7 @@ impl Processing {
                 Key::Analytical(parameters, Box::new(geometry.clone()), image.shape),
             ));
         }
+        self.maps.ensure_previews_queued(&specs);
         self.maps.prepared(&specs)
     }
     #[cfg(feature = "dioptrin")]
@@ -756,6 +791,15 @@ impl Processing {
     pub fn variance(&self) -> Option<Arc<Vec<f64>>> {
         self.cache.as_ref().map(|c| c.variance.clone())
     }
+    pub(crate) fn clone_cache(&self) -> Option<Cached> {
+        self.cache.clone()
+    }
+    pub(crate) fn restore_cache(&mut self, cached: Option<Cached>, generation: u64) {
+        self.cache = cached.map(|mut c| {
+            c.generation = generation;
+            c
+        });
+    }
     pub fn project_transfer(&self, source: &str) -> Option<(&str, [usize; 2], &[f64])> {
         let plane = if source == "original" {
             &self.transfer_original
@@ -881,6 +925,10 @@ impl Processing {
     }
     pub fn details(&self) -> Value {
         json!({"imageBackground":{"filename":self.background.as_ref().map(|p|&p.path),"enabled":self.background_enabled,"scale":self.scale,"offset":self.offset,"poisson":self.background_poisson},"flatField":{"filename":self.flat.as_ref().map(|p|&p.path),"enabled":self.flat_enabled},"transfer":{"original":self.transfer_original.as_ref().map(|p|&p.path),"response":self.transfer_response.as_ref().map(|p|&p.path),"enabled":self.transfer_enabled},"corrections":self.corrections})
+    }
+    #[cfg(feature = "dioptrin")]
+    pub(crate) fn clear_cache(&mut self) {
+        self.cache = None;
     }
     pub(crate) fn cache_planes(&self) -> [Option<Arc<Vec<f64>>>; 4] {
         [
@@ -1279,43 +1327,139 @@ impl Processing {
         {
             return Ok(c.values.clone());
         }
-        let mut values = image.values.as_ref().clone();
-        let mut variance: Vec<f64> = image
-            .input_variance()
-            .map(|v| v.as_ref().clone())
-            .unwrap_or_else(|| values.iter().map(|v| v.max(0.0)).collect());
-        if self.uses_background(image)
-            && let Some(background) = &self.background
-        {
-            let background = crate::transform::apply(
-                &background.values,
-                background.shape,
-                &image.transformations,
-                control,
-            )?;
-            let scale = self.background_scale(image);
-            for ((v, var), b) in values.iter_mut().zip(&mut variance).zip(background.iter()) {
-                *v -= scale * b + self.offset;
-                if self.background_poisson {
-                    *var += scale * scale * b.max(0.0);
+        let n = image.values.len();
+        let offset = self.offset;
+        let bg_poisson = self.background_poisson;
+        let factor = self.factor;
+        let fused_final = !geometry_active;
+
+        // Scope temporary correction planes so transformed background, input variance,
+        // flat and transfer maps are dropped before geometry corrections allocate (L5).
+        let (mut values, mut variance) = {
+            let src = image.values.as_ref();
+            let input_var = image.input_variance();
+            let bg_plane: Option<(Arc<Vec<f64>>, f64)> = if self.uses_background(image)
+                && let Some(background) = &self.background
+            {
+                let transformed = crate::transform::apply(
+                    &background.values,
+                    background.shape,
+                    &image.transformations,
+                    control,
+                )?;
+                Some((transformed, self.background_scale(image)))
+            } else {
+                None
+            };
+            let flat_plane = if self.flat_enabled {
+                Some(self.flat_map(self.flat.as_ref().unwrap(), image, control)?)
+            } else {
+                None
+            };
+            let transfer_plane = if self.transfer_enabled {
+                Some(self.transfer_map(image, control)?)
+            } else {
+                None
+            };
+
+            let bg_slice = bg_plane.as_ref().map(|(v, _)| v.as_slice());
+            let bg_scale = bg_plane.as_ref().map_or(0.0, |(_, s)| *s);
+            let flat_slice = flat_plane.as_deref().map(Vec::as_slice);
+            let transfer_slice = transfer_plane.as_deref().map(Vec::as_slice);
+            let input_var_slice = input_var.as_deref().map(Vec::as_slice);
+
+            // Validate all active correction/variance plane lengths upfront so chunk
+            // indexing cannot panic on malformed restored ProcessingWire state (M6).
+            if input_var_slice.is_some_and(|s| s.len() != n)
+                || bg_slice.is_some_and(|s| s.len() != n)
+                || flat_slice.is_some_and(|s| s.len() != n)
+                || transfer_slice.is_some_and(|s| s.len() != n)
+            {
+                return Err(
+                    "Processing correction plane length does not match detector image.".into(),
+                );
+            }
+
+            use std::mem::MaybeUninit;
+            let mut values: Vec<f64> = Vec::with_capacity(n);
+            let mut variance: Vec<f64> = Vec::with_capacity(n);
+            let s2 = bg_scale * bg_scale;
+            let f2 = factor * factor;
+            let process_chunk = |start: usize,
+                                 src_c: &[f64],
+                                 val_c: &mut [MaybeUninit<f64>],
+                                 var_c: &mut [MaybeUninit<f64>]|
+             -> bool {
+                let len = src_c.len();
+                let mut nonfinite = false;
+                for i in 0..len {
+                    let s = src_c[i];
+                    let mut v = s;
+                    let mut vr = if let Some(iv) = input_var_slice {
+                        iv[start + i]
+                    } else {
+                        s.max(0.0)
+                    };
+                    if let Some(bg) = bg_slice {
+                        let b = bg[start + i];
+                        v -= bg_scale * b + offset;
+                        if bg_poisson {
+                            vr += s2 * b.max(0.0);
+                        }
+                    }
+                    if let Some(fl) = flat_slice {
+                        let f = fl[start + i];
+                        v /= f;
+                        vr /= f * f;
+                    }
+                    if let Some(tr) = transfer_slice {
+                        let g = tr[start + i];
+                        v *= g;
+                        vr *= g * g;
+                    }
+                    if fused_final {
+                        if factor != 1.0 {
+                            v *= factor;
+                            vr *= f2;
+                        }
+                        nonfinite |= !v.is_finite() || !vr.is_finite();
+                    }
+                    val_c[i].write(v);
+                    var_c[i].write(vr);
                 }
+                nonfinite
+            };
+
+            let nonfinite_fused = {
+                let val_spare = &mut values.spare_capacity_mut()[..n];
+                let var_spare = &mut variance.spare_capacity_mut()[..n];
+                if n >= PROCESSING_PARALLEL_MIN {
+                    crate::worker_pool::install(|| {
+                        val_spare
+                            .par_chunks_mut(PROCESSING_CHUNK_SIZE)
+                            .zip(var_spare.par_chunks_mut(PROCESSING_CHUNK_SIZE))
+                            .zip(src.par_chunks(PROCESSING_CHUNK_SIZE))
+                            .enumerate()
+                            .map(|(idx, ((val_c, var_c), src_c))| {
+                                process_chunk(idx * PROCESSING_CHUNK_SIZE, src_c, val_c, var_c)
+                            })
+                            .reduce(|| false, |a, b| a || b)
+                    })
+                } else {
+                    process_chunk(0, src, val_spare, var_spare)
+                }
+            };
+            // SAFETY: every chunk covered by `par_chunks_mut` / `process_chunk`
+            // writes every index `0..len` across the entire slice `0..n`.
+            unsafe {
+                values.set_len(n);
+                variance.set_len(n);
             }
-        }
-        if self.flat_enabled {
-            let flat = self.flat.as_ref().unwrap();
-            let response = self.flat_map(flat, image, control)?;
-            for ((v, var), f) in values.iter_mut().zip(&mut variance).zip(response.iter()) {
-                *v /= f;
-                *var /= f * f;
+            if nonfinite_fused {
+                return Err("Processing produced nonfinite intensities or variances; check correction parameters.".into());
             }
-        }
-        if self.transfer_enabled {
-            let gains = self.transfer_map(image, control)?;
-            for ((v, var), gain) in values.iter_mut().zip(&mut variance).zip(gains.iter()) {
-                *v *= gain;
-                *var *= gain * gain;
-            }
-        }
+            (values, variance)
+        };
         #[cfg(feature = "dioptrin")]
         if geometry_active {
             if fluorescence_on {
@@ -1341,19 +1485,30 @@ impl Processing {
                     continue;
                 }
                 let factors = self.analytical_map(kind, entry, image, geometry, control)?;
-                for ((v, var), factor) in values.iter_mut().zip(&mut variance).zip(factors.iter()) {
-                    *v /= factor;
-                    *var /= factor * factor;
+                if n >= PROCESSING_PARALLEL_MIN {
+                    crate::worker_pool::install(|| {
+                        values
+                            .par_chunks_mut(PROCESSING_CHUNK_SIZE)
+                            .zip(variance.par_chunks_mut(PROCESSING_CHUNK_SIZE))
+                            .zip(factors.par_chunks(PROCESSING_CHUNK_SIZE))
+                            .for_each(|((vc, vrc), fc)| {
+                                for ((v, var), &f) in vc.iter_mut().zip(vrc).zip(fc) {
+                                    *v /= f;
+                                    *var /= f * f;
+                                }
+                            });
+                    });
+                } else {
+                    for ((v, var), factor) in
+                        values.iter_mut().zip(&mut variance).zip(factors.iter())
+                    {
+                        *v /= factor;
+                        *var /= factor * factor;
+                    }
                 }
             }
         }
-        if self.factor != 1.0 {
-            for (value, var) in values.iter_mut().zip(&mut variance) {
-                *value *= self.factor;
-                *var *= self.factor * self.factor;
-            }
-        }
-        if values.iter().any(|v| !v.is_finite()) || variance.iter().any(|v| !v.is_finite()) {
+        if !fused_final && scale_and_check_finite(&mut values, &mut variance, factor) {
             return Err("Processing produced nonfinite intensities or variances; check correction parameters.".into());
         }
         let values = Arc::new(values);
@@ -2491,5 +2646,102 @@ mod background_tests {
             restored_active.details()["imageBackground"]["enabled"],
             json!(true)
         );
+    }
+
+    #[test]
+    fn wave4_parallel_processing_values_matches_reference_and_rejects_nonfinite() {
+        let shape = [1024, 1024]; // 1,048,576 pixels >= 1M parallel threshold
+        let n = shape[0] * shape[1];
+        let raw_f32: Vec<f32> = (0..n).map(|i| ((i % 2048) as f32) + 50.0).collect();
+        let bg: Vec<f64> = (0..n).map(|i| ((i % 13) as f64) + 1.0).collect();
+        let flat: Vec<f64> = (0..n).map(|i| 0.8 + ((i % 5) as f64) * 0.1).collect();
+        let img = Image::from_in_memory(
+            std::path::PathBuf::from("big.npy"),
+            shape,
+            raw_f32,
+            "F32".into(),
+            0,
+            1,
+            "VAREX",
+            vec![],
+            String::new(),
+        )
+        .unwrap();
+        let mut proc = Processing::default();
+        proc.restore_background("bg".into(), shape, bg.clone(), true);
+        proc.restore_flat("flat".into(), shape, flat.clone(), true)
+            .unwrap();
+        proc.background_poisson = true;
+        proc.scale = 1.5;
+        proc.offset = 2.0;
+        proc.factor = 3.0;
+        let geom = Geometry::default();
+        let ctrl = crate::control::Control::default();
+        let got = proc
+            .values(&img, 1, &geom, 0.99, None, &ctrl)
+            .expect("valid processing");
+        #[cfg(feature = "dioptrin")]
+        let var = proc.variance().unwrap();
+        for &idx in &[0usize, 17, 1023, 65_535, 65_536, n / 2, n - 1] {
+            let s = img.values[idx];
+            let exp_v = ((s - (1.5 * bg[idx] + 2.0)) / flat[idx]) * 3.0;
+            let exp_var =
+                ((s.max(0.0) + 1.5 * 1.5 * bg[idx].max(0.0)) / (flat[idx] * flat[idx])) * 9.0;
+            assert_eq!(got[idx].to_bits(), exp_v.to_bits(), "val mismatch at {idx}");
+            #[cfg(feature = "dioptrin")]
+            assert_eq!(
+                var[idx].to_bits(),
+                exp_var.to_bits(),
+                "var mismatch at {idx}"
+            );
+            let _ = exp_var;
+        }
+        // Inject NaN into the final column of the first stored row so it lands at
+        // values[n - 1] (the final processing chunk) after vertical orientation flip.
+        let mut bad_f32 = vec![10.0f32; n];
+        bad_f32[shape[1] - 1] = f32::NAN;
+        let bad_img = Image::from_in_memory(
+            std::path::PathBuf::from("bad.npy"),
+            shape,
+            bad_f32,
+            "F32".into(),
+            0,
+            1,
+            "VAREX",
+            vec![],
+            String::new(),
+        )
+        .unwrap();
+        assert!(bad_img.values[n - 1].is_nan());
+        assert!(proc.values(&bad_img, 2, &geom, 0.99, None, &ctrl).is_err());
+
+        // M6: malformed restored background plane with matching shape metadata must return Err, not panic.
+        let mut bad_bg_proc = Processing::default();
+        bad_bg_proc.restore_background("bg".into(), shape, vec![1.0; n - 1], true);
+        let bad_wire = serde_json::to_value(&bad_bg_proc).unwrap();
+        let bad_restored: Processing = serde_json::from_value(bad_wire).unwrap();
+        let mut bad_restored_mut = bad_restored;
+        assert!(
+            bad_restored_mut
+                .values(&img, 3, &geom, 0.99, None, &ctrl)
+                .is_err()
+        );
+
+        // Also check background_poisson = false and explicit input_variance.
+        proc.background_poisson = false;
+        let mut derived_img = img.clone();
+        derived_img
+            .set_derived(vec![100.0; n], vec![7.0; n], "derived")
+            .unwrap();
+        let got_d = proc
+            .values(&derived_img, 4, &geom, 0.99, None, &ctrl)
+            .unwrap();
+        #[cfg(feature = "dioptrin")]
+        {
+            let var_d = proc.variance().unwrap();
+            let exp_var_d = (7.0 / (flat[0] * flat[0])) * 9.0;
+            assert_eq!(var_d[0].to_bits(), exp_var_d.to_bits());
+        }
+        assert!(got_d[0].is_finite());
     }
 }

@@ -80,7 +80,9 @@ Open the tokenized URL printed by `dioptas-web` (for example `http://127.0.0.1:8
 | --- | --- | --- |
 | `DIOPTAS_WEB_BIN` | — | Explicit path to `dioptas-web` |
 | `DIOPTAS_WEB_DIST` | `--dist <DIR>` | Explicit path to the built `dist/` directory |
-| `DIOPTAS_NATIVE_PROCESSOR` | `--processor <PATH>` | Explicit path to `dioptas-processor` |
+| `DIOPTAS_NATIVE_PROCESSOR` | `--processor <PATH>` | Explicit path to `dioptas-processor` (implies subprocess mode unless `--in-process-processor`) |
+| `DIOPTAS_WEB_SUBPROCESS_PROCESSOR` | `--subprocess-processor` | Set to `1` to run `dioptas-processor` in a separate subprocess instead of in-process |
+| `DIOPTAS_WEB_IN_PROCESS_PROCESSOR` | `--in-process-processor` | Force in-process native backend execution inside `dioptas-web` |
 | `DIOPTAS_RESOURCE_DIR` | `--resource-dir <DIR>` | Explicit path to packaged processor resources |
 | `DIOPTAS_WEB_ROOT` | `--root <DIR>` | Restrict the server file browser and WS processor paths to a root directory (unrestricted by default) |
 | — | `--start-dir <DIR>` | Initial directory for the server file browser |

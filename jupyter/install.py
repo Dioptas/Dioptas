@@ -158,7 +158,7 @@ def build_plan(
         cargo_cmd = [cargo_bin, "build", "--locked"]
         if args.profile == "release":
             cargo_cmd.append("--release")
-        cargo_cmd.extend(["-p", "dioptas-web"])
+        cargo_cmd.extend(["-p", "dioptas-web", "-p", "dioptas-euxfel-kernels"])
         build_cmds.append(cargo_cmd)
 
     stage_cmds: list[list[str]] = []

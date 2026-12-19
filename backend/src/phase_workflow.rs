@@ -349,7 +349,7 @@ impl Session {
                     geometry: self.settings.geometry.clone(),
                     shape: image.shape,
                     field: crate::contours::IndexedField::sampled(
-                        native.calc_tth_all(),
+                        crate::worker_pool::install(|| native.calc_tth_all()),
                         image.shape,
                         step,
                     ),
@@ -627,7 +627,7 @@ impl Session {
         }
         changed
     }
-    pub(super) fn phase_response(&self) -> Reply {
+    pub(super) fn phase_response(&mut self) -> Reply {
         let mut reply = self.snapshot(false);
         reply.buffers.clear();
         for key in [

@@ -4,6 +4,7 @@ import tempfile
 import types
 import unittest
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 
@@ -20,6 +21,7 @@ class _FakeKeyData:
         self._data = np.asarray(data)
         self.entry_shape = entry_shape
         self.shape = self._data.shape
+        self.dtype = self._data.dtype
 
     @property
     def train_ids(self):
@@ -2861,6 +2863,8 @@ class TestEuxfelWorker(unittest.TestCase):
                 # 5) Brand-new session (restart) hits the rolling disk cache for run 10's
                 # metadata, frame index and average with ZERO extra_data.open_run() calls
                 # and ZERO HDF5 ndarray() reads!
+                for dc in session._all_disk_caches():
+                    dc.flush()
                 session2 = ew.EuxfelSession()
                 session2._disk_cache = ew._RollingDiskCache(
                     cache_dir=disk_cache_dir, max_bytes=32 * 1024 * 1024
@@ -2937,6 +2941,7 @@ class TestEuxfelWorker(unittest.TestCase):
             dc.put_array("frame", ["k1"], np.ones((16, 16), dtype=np.float32), {"summed_pulses": 1})
             dc.put_array("frame", ["k2"], np.ones((16, 16), dtype=np.float32), {"summed_pulses": 1})
             dc.put_array("frame", ["k3"], np.ones((16, 16), dtype=np.float32), {"summed_pulses": 1})
+            dc.flush()
             dc._prune(cache_dir)
             # Metadata JSON must survive while older .npz blobs are evicted first.
             self.assertIsNotNone(dc.get_json("run_meta", ["k1"]))
@@ -3214,6 +3219,8 @@ class TestEuxfelWorker(unittest.TestCase):
                 user1._disk_put_array("frame", ["r1000", "shot1"], shot_arr, {"summed_pulses": 1}, shareable=True)
                 # Non-shot frame browsing writes ONLY to personal_dir (never pollutes shared_dir).
                 user1._disk_put_array("frame", ["r1000", "train5"], browse_arr, {"summed_pulses": 1}, shareable=False)
+                user1._shared_cache.flush()
+                user1._disk_cache.flush()
 
                 shared_files = list(shared_dir.glob("*.npz")) + list(shared_dir.glob("*.json"))
                 personal_files = list(personal_dir.glob("*.npz")) + list(personal_dir.glob("*.json"))
@@ -3269,6 +3276,8 @@ class TestEuxfelWorker(unittest.TestCase):
                     shareable=True,
                     run_dirs=[prop_a / "raw" / "r0100"],
                 )
+                for dc in session._all_disk_caches():
+                    dc.flush()
                 self.assertTrue((prop_a / "usr" / "Shared" / "dioptas-cache").is_dir())
                 self.assertEqual(
                     len(list((prop_a / "usr" / "Shared" / "dioptas-cache").glob("*.json"))),
@@ -3284,6 +3293,8 @@ class TestEuxfelWorker(unittest.TestCase):
                     shareable=True,
                     run_dirs=[prop_b / "raw" / "r0200"],
                 )
+                for dc in session._all_disk_caches():
+                    dc.flush()
                 self.assertTrue((prop_b / "usr" / "Shared" / "dioptas-cache").is_dir())
                 self.assertEqual(
                     len(list((prop_b / "usr" / "Shared" / "dioptas-cache").glob("*.json"))),
@@ -3663,6 +3674,2918 @@ class TestEuxfelWorker(unittest.TestCase):
                 session.cleanup()
                 ew._find_proposal_dir = orig_find
                 ew.extra_data = orig_extra
+
+    def test_verify_shot_centers_persists_disk_cache_for_lazy_reopen(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            prop_dir = tmp_path / "p011658"
+            raw_dir = prop_dir / "raw" / "r0700"
+            raw_dir.mkdir(parents=True)
+            (raw_dir / "RAW-R0700-VAREX01-S00000.h5").write_bytes(b"h5data")
+            cache_dir = tmp_path / "cache"
+
+            n_trains = 16
+            tids = list(range(8000, 8000 + n_trains))
+            rng = np.random.default_rng(42)
+            frames = rng.normal(100.0, 2.0, size=(n_trains, 32, 32)).astype(np.uint16)
+            frames[10] = (frames[10].astype(np.float32) + 80.0).astype(np.uint16)
+            ppu_vals = [5.0] * 10 + [35.0] + [65.0] * (n_trains - 11)
+
+            fake_run = _FakeRun(
+                instrument={
+                    "HED_EXP_VAREX/CAM/1:daqOutput": {
+                        "data.image.pixels": _FakeKeyData(tids, frames, (32, 32)),
+                    }
+                },
+                control={
+                    "HED_XTD6_PPU/MDL/PPU_TRIGGER": {
+                        "rotor.targetPosition.value": _FakeKeyData(tids, ppu_vals, ()),
+                    }
+                },
+            )
+            open_calls = [0]
+
+            def _open_run(proposal=None, run=None, data="all"):
+                open_calls[0] += 1
+                return fake_run
+
+            orig_find = ew._find_proposal_dir
+            orig_extra = ew.extra_data
+            orig_env_enabled = os.environ.get("DIOPTAS_EUXFEL_DISK_CACHE")
+            orig_env_cache = os.environ.get("DIOPTAS_EUXFEL_DISK_CACHE_DIR")
+            orig_env_shared = os.environ.get("DIOPTAS_EUXFEL_SHARED_CACHE")
+            os.environ["DIOPTAS_EUXFEL_DISK_CACHE"] = "1"
+            os.environ["DIOPTAS_EUXFEL_DISK_CACHE_DIR"] = str(cache_dir)
+            os.environ["DIOPTAS_EUXFEL_SHARED_CACHE"] = "0"
+            ew._find_proposal_dir = lambda p: prop_dir if int(p) == 11658 else None
+            ew.extra_data = types.SimpleNamespace(
+                __version__="test",
+                open_run=_open_run,
+                by_id=type("_ById", (), {"__getitem__": staticmethod(lambda ids: ids)})(),
+            )
+            s1 = ew.EuxfelSession()
+            s2 = ew.EuxfelSession()
+            try:
+                req = {
+                    "op": "open_run",
+                    "proposal": 11658,
+                    "run": 700,
+                    "data": "raw",
+                    "source": "HED_EXP_VAREX/CAM/1:daqOutput::data.image.pixels",
+                    "pulsePicker": {
+                        "enabled": True,
+                        "channel": "HED_XTD6_PPU/MDL/PPU_TRIGGER::rotor.targetPosition.value",
+                        "offset": 0,
+                        "window": 0,
+                        "check": True,
+                    },
+                }
+                r1 = s1.handle(req)
+                self.assertTrue(r1["ok"])
+                self.assertEqual(r1["euxfel"]["trainId"], 8010)
+                self.assertEqual(open_calls[0], 1)
+                for dc in s1._all_disk_caches():
+                    dc.flush()
+
+                r2 = s2.handle(req)
+                self.assertTrue(r2["ok"])
+                self.assertEqual(r2["euxfel"]["trainId"], 8010)
+                # Second fresh session must serve from Tier-2 disk cache without materializing extra_data.open_run.
+                self.assertEqual(open_calls[0], 1)
+                self.assertIsInstance(s2.run_obj, ew._LazyRunCollection)
+                self.assertFalse(s2.run_obj.is_materialized())
+                np.testing.assert_array_equal(np.load(r1["dataPath"]), np.load(r2["dataPath"]))
+            finally:
+                s1.cleanup()
+                s2.cleanup()
+                ew._find_proposal_dir = orig_find
+                ew.extra_data = orig_extra
+                if orig_env_enabled is None:
+                    os.environ.pop("DIOPTAS_EUXFEL_DISK_CACHE", None)
+                else:
+                    os.environ["DIOPTAS_EUXFEL_DISK_CACHE"] = orig_env_enabled
+                if orig_env_cache is None:
+                    os.environ.pop("DIOPTAS_EUXFEL_DISK_CACHE_DIR", None)
+                else:
+                    os.environ["DIOPTAS_EUXFEL_DISK_CACHE_DIR"] = orig_env_cache
+                if orig_env_shared is None:
+                    os.environ.pop("DIOPTAS_EUXFEL_SHARED_CACHE", None)
+                else:
+                    os.environ["DIOPTAS_EUXFEL_SHARED_CACHE"] = orig_env_shared
+
+    def test_trimmed_mean_dark_rejects_spikes_uint16_and_float_nan(self) -> None:
+        import warnings as _warnings
+
+        tids = list(range(9000, 9006))
+        u16_stack = np.full((6, 16, 16), 100, dtype=np.uint16)
+        u16_stack[2, 4, 5] = 50000  # positive spike
+        u16_stack[3, 8, 9] = 1  # negative spike
+
+        f32_stack = np.full((6, 16, 16), 10.0, dtype=np.float32)
+        f32_stack[:, 0, 0] = np.nan  # permanently dead all-NaN pixel
+        f32_stack[1, 1, 1] = np.nan  # single-frame NaN leaving 5 valid
+        f32_stack[2, 1, 1] = 2000.0  # spike on pixel with 1 NaN
+        f32_stack[0:3, 2, 2] = np.nan  # 3 valid frames
+        f32_stack[4, 2, 2] = 999.0  # spike on pixel with 3 valid frames
+        f32_stack[0:4, 3, 3] = np.nan  # 2 valid frames
+        f32_stack[0:5, 4, 4] = np.nan  # 1 valid frame
+
+        orig_extra = ew.extra_data
+        ew.extra_data = types.SimpleNamespace(
+            __version__="test",
+            by_id=type("_ById", (), {"__getitem__": staticmethod(lambda ids: ids)})(),
+        )
+        session = ew.EuxfelSession()
+        try:
+            session.auto_dark = {"enabled": True, "frames": 6}
+            session.run_obj = _FakeRun(
+                instrument={
+                    "U16": {"data": _FakeKeyData(tids, u16_stack, (16, 16))},
+                    "F32": {"data": _FakeKeyData(tids, f32_stack, (16, 16))},
+                },
+                control={},
+            )
+            session.selected_source = "U16::data"
+            d_u16, used_u16, _ = session._get_dark_frame({"source": "U16", "key": "data"})
+            self.assertEqual(used_u16, 6)
+            self.assertAlmostEqual(float(d_u16[4, 5]), 100.0, delta=0.5)
+            self.assertAlmostEqual(float(d_u16[8, 9]), 100.0, delta=0.5)
+
+            session.selected_source = "F32::data"
+            with _warnings.catch_warnings(record=True) as caught:
+                _warnings.simplefilter("always", RuntimeWarning)
+                d_f32, used_f32, _ = session._get_dark_frame({"source": "F32", "key": "data"})
+            self.assertEqual([w for w in caught if issubclass(w.category, RuntimeWarning)], [])
+            self.assertEqual(used_f32, 6)
+            self.assertTrue(np.isnan(d_f32[0, 0]))
+            self.assertAlmostEqual(float(d_f32[1, 1]), 10.0, delta=1e-4)
+            self.assertAlmostEqual(float(d_f32[2, 2]), 10.0, delta=1e-4)
+            self.assertAlmostEqual(float(d_f32[3, 3]), 10.0, delta=1e-4)
+            self.assertAlmostEqual(float(d_f32[4, 4]), 10.0, delta=1e-4)
+        finally:
+            session.cleanup()
+            ew.extra_data = orig_extra
+
+    def test_fast_union_runs_caches_metadata_and_restores(self) -> None:
+        class _CountingFA:
+            def __init__(self, tag: str) -> None:
+                self.tag = tag
+                self.calls = 0
+
+            def metadata(self) -> dict[str, object]:
+                self.calls += 1
+                return {"runNumber": 700, "tag": self.tag}
+
+        class _MockDC:
+            def __init__(self, files: list[_CountingFA]) -> None:
+                self.files = files
+
+            def union(self, other: "_MockDC") -> "_MockDC":
+                # Simulate extra_data checking metadata many times across both collections.
+                for _ in range(5):
+                    for fa in self.files + other.files:
+                        _ = fa.metadata()
+                return _MockDC(self.files + other.files)
+
+        fa1 = _CountingFA("a")
+        fa2 = _CountingFA("b")
+        merged = ew._fast_union_runs(_MockDC([fa1]), _MockDC([fa2]))
+        self.assertEqual(len(merged.files), 2)
+        self.assertEqual(fa1.calls, 1)
+        self.assertEqual(fa2.calls, 1)
+        self.assertNotIn("metadata", fa1.__dict__)
+        self.assertNotIn("metadata", fa2.__dict__)
+        # Subsequent direct call invokes the restored class method.
+        _ = fa1.metadata()
+        self.assertEqual(fa1.calls, 2)
+
+    def test_xrd_only_discovery_skips_non_xrd_and_upgrades_lazy_other(self) -> None:
+        tids = [100, 101, 102]
+        varex_arr = np.full((3, 32, 32), 10, dtype=np.uint16)
+        visar_arr = np.full((3, 32, 32), 20, dtype=np.uint16)
+        ppu_vals = [5.0, 5.0, 5.0]
+        probed_sources: list[str] = []
+
+        class _TrackingRun(_FakeRun):
+            def keys_for_source(self, source: str) -> list[str]:
+                probed_sources.append(source)
+                return super().keys_for_source(source)
+
+        run = _TrackingRun(
+            instrument={
+                "HED_EXP_VAREX/CAM/1:daqOutput": {
+                    "data.image.pixels": _FakeKeyData(tids, varex_arr, (32, 32))
+                },
+                "HED_EXP_VISAR/CAM/ARM_1_INTERF:daqOutput": {
+                    "data.image.pixels": _FakeKeyData(tids, visar_arr, (32, 32))
+                },
+            },
+            control={
+                "HED_XTD6_PPU/MDL/PPU_TRIGGER": {
+                    "rotor.targetPosition.value": _FakeKeyData(tids, ppu_vals, ())
+                },
+                "OTHER_PPU/MDL/UNUSED": {
+                    "status.value": _FakeKeyData(tids, ppu_vals, ())
+                },
+            },
+        )
+        active, _, pp_pri, pp_oth = ew._discover_sources_from_run(
+            run,
+            data_type="all",
+            include_pp=True,
+            xrd_only=True,
+            locked_pp_channel="HED_XTD6_PPU/MDL/PPU_TRIGGER::rotor.targetPosition.value",
+        )
+        self.assertEqual(probed_sources, ["HED_EXP_VAREX/CAM/1:daqOutput"])
+        self.assertEqual(
+            pp_pri,
+            ["HED_XTD6_PPU/MDL/PPU_TRIGGER::rotor.targetPosition.value"],
+        )
+        self.assertEqual(pp_oth, [])
+        lazy_visar = next(s for s in active if "VISAR" in s["source"])
+        self.assertTrue(lazy_visar.get("lazyOther"))
+        self.assertTrue(lazy_visar["dataset"].startswith("__lazy_other__::"))
+
+        # Selecting the lazyOther camera via get_frame expands it cleanly.
+        session = ew.EuxfelSession()
+        orig_find = ew._find_proposal_dir
+        orig_extra = ew.extra_data
+        ew._find_proposal_dir = lambda p: None
+        ew.extra_data = types.SimpleNamespace(
+            __version__="test",
+            open_run=lambda proposal=None, run=None, data="all": run_obj_ref,
+            by_id=type("_ById", (), {"__getitem__": staticmethod(lambda ids: ids)})(),
+        )
+        run_obj_ref = run
+        try:
+            res = session.handle(
+                {
+                    "op": "open_run",
+                    "proposal": 11658,
+                    "run": 700,
+                    "data": "all",
+                    "detector": "varex",
+                    "detectorLock": True,
+                    "pulsePicker": {
+                        "enabled": False,
+                        "channel": "HED_XTD6_PPU/MDL/PPU_TRIGGER::rotor.targetPosition.value",
+                    },
+                }
+            )
+            self.assertTrue(res["ok"])
+            self.assertEqual(session.selected_source, "HED_EXP_VAREX/CAM/1:daqOutput::data.image.pixels")
+            lazy_ds = next(s["dataset"] for s in session.sources if "VISAR" in s["source"])
+            self.assertTrue(lazy_ds.startswith("__lazy_other__::"))
+            sw = session.handle({"op": "get_frame", "source": lazy_ds, "frame": 0})
+            self.assertTrue(sw["ok"])
+            self.assertEqual(
+                sw["selectedSource"],
+                "HED_EXP_VISAR/CAM/ARM_1_INTERF:daqOutput::data.image.pixels",
+            )
+            self.assertEqual(int(np.load(sw["dataPath"])[0, 0]), 20)
+        finally:
+            session.cleanup()
+            ew._find_proposal_dir = orig_find
+            ew.extra_data = orig_extra
+
+    def test_locked_instrument_discovery_skips_unused_xrd_and_falls_back(self) -> None:
+        tids = [100, 101, 102]
+        varex1_arr = np.full((3, 32, 32), 11, dtype=np.uint16)
+        varex2_arr = np.full((3, 32, 32), 22, dtype=np.uint16)
+        jf_arr = np.full((3, 32, 32), 33.0, dtype=np.float32)
+        probed: list[str] = []
+
+        class _TrackingRun(_FakeRun):
+            def keys_for_source(self, source: str) -> list[str]:
+                probed.append(source)
+                return super().keys_for_source(source)
+
+        v1 = "HED_EXP_VAREX/CAM/1:daqOutput"
+        v2 = "HED_EXP_VAREX/CAM/2:daqOutput"
+        jf = "HED_DET_JF500K/CORR/JNGFR01:output"
+        run = _TrackingRun(
+            instrument={
+                v1: {"data.image.pixels": _FakeKeyData(tids, varex1_arr, (32, 32))},
+                v2: {"data.image.pixels": _FakeKeyData(tids, varex2_arr, (32, 32))},
+                jf: {"image.data": _FakeKeyData(tids, jf_arr, (32, 32))},
+            },
+            control={},
+        )
+
+        # (a) Single locked Varex probes ONLY v1; v2 and jf become __lazy_other__::.
+        active, _, _, _, sc, _ = ew._discover_sources_from_run(
+            run,
+            data_type="all",
+            include_pp=False,
+            xrd_only=True,
+            locked_instrument_sources={v1},
+            return_completeness=True,
+        )
+        self.assertEqual(probed, [v1])
+        self.assertFalse(sc)
+        v2_entry = next(s for s in active if s["source"] == v2)
+        jf_entry = next(s for s in active if s["source"] == jf)
+        self.assertTrue(v2_entry.get("lazyOther"))
+        self.assertTrue(jf_entry.get("lazyOther"))
+
+        # (b) 2-detector locked setup (2x Varex) probes both locked sources; jf stays lazy.
+        probed.clear()
+        active2, _, _, _, sc2, _ = ew._discover_sources_from_run(
+            run,
+            data_type="all",
+            include_pp=False,
+            xrd_only=True,
+            locked_instrument_sources={v1, v2},
+            return_completeness=True,
+        )
+        self.assertEqual(sorted(probed), sorted([v1, v2]))
+        self.assertFalse(sc2)
+        self.assertFalse(next(s for s in active2 if s["source"] == v2).get("lazyOther"))
+        self.assertTrue(next(s for s in active2 if s["source"] == jf).get("lazyOther"))
+
+        # (c) Empty locked detector falls back to full XRD scan with no duplicate empty entries.
+        empty_arr = np.empty((0, 32, 32), dtype=np.uint16)
+        run_empty = _TrackingRun(
+            instrument={
+                v1: {"data.image.pixels": _FakeKeyData([], empty_arr, (32, 32))},
+                v2: {"data.image.pixels": _FakeKeyData(tids, varex2_arr, (32, 32))},
+            },
+            control={},
+        )
+        probed.clear()
+        act_fb, emp_fb, _, _, sc_fb, _ = ew._discover_sources_from_run(
+            run_empty,
+            data_type="all",
+            include_pp=False,
+            xrd_only=True,
+            locked_instrument_sources={v1},
+            return_completeness=True,
+        )
+        self.assertEqual(probed, [v1, v2])
+        self.assertTrue(sc_fb)
+        self.assertEqual([s["source"] for s in act_fb], [v2])
+        self.assertEqual([s["source"] for s in emp_fb], [v1])
+
+        # (d) Cached incomplete entry rejects unrelated explicit detector request.
+        session = ew.EuxfelSession()
+        try:
+            entry = ew._RunCacheEntry(
+                key=("p11658", 1, "all"),
+                run_obj=run,
+                run_dirs=[],
+                snapshot=None,
+                active_sources=active,
+                empty_sources=[],
+                pp_priority=[],
+                pp_other=[],
+                sources_complete=False,
+                pp_complete=True,
+            )
+            ok_v, _ = session._cached_entry_satisfies_request(
+                entry,
+                force_full_discover=False,
+                requested_source=f"{v1}::data.image.pixels",
+                requested_detector="",
+                detector_lock=True,
+                companion_sources=[],
+                pp_enabled=False,
+                requested_pp_channel="",
+                companion_pp_channels=[],
+            )
+            ok_jf, _ = session._cached_entry_satisfies_request(
+                entry,
+                force_full_discover=False,
+                requested_source=f"{v1}::data.image.pixels",
+                requested_detector="jungfrau",
+                detector_lock=True,
+                companion_sources=[],
+                pp_enabled=False,
+                requested_pp_channel="",
+                companion_pp_channels=[],
+            )
+            self.assertTrue(ok_v)
+            self.assertFalse(ok_jf)
+        finally:
+            session.cleanup()
+
+    def test_wave8_codex_h1_h2_m1_m4_m5_l5(self) -> None:
+        tids = [100, 101, 102, 103]
+        v1 = "HED_EXP_VAREX/CAM/1:daqOutput"
+        v2 = "HED_EXP_VAREX/CAM/2:daqOutput"
+        jf1 = "HED_DET_JF500K/CORR/JNGFR01:output"
+        jf2 = "HED_DET_JF500K/CORR/JNGFR02:output"
+        v1_arr = np.full((4, 16, 16), 100, dtype=np.uint16)
+        v2_arr = np.full((4, 16, 16), 200, dtype=np.uint16)
+        jf1_arr = np.full((4, 16, 16), 12.0, dtype=np.float32)
+        jf2_arr = np.full((4, 16, 16), 24.0, dtype=np.float32)
+        pp_vals = [5.0, 5.0, 5.0, 35.0]
+        run = _FakeRun(
+            instrument={
+                v1: {"data.image.pixels": _FakeKeyData(tids, v1_arr, (16, 16))},
+                v2: {"data.image.pixels": _FakeKeyData(tids, v2_arr, (16, 16))},
+                jf1: {"image.data": _FakeKeyData(tids, jf1_arr, (16, 16))},
+                jf2: {"image.data": _FakeKeyData(tids, jf2_arr, (16, 16))},
+            },
+            control={
+                "HED_XTD6_PPU/MDL/PPU_TRIGGER": {
+                    "rotor.targetPosition.value": _FakeKeyData(tids, pp_vals, ())
+                }
+            },
+        )
+        orig_find = ew._find_proposal_dir
+        orig_extra = ew.extra_data
+        ew._find_proposal_dir = lambda p: None
+        ew.extra_data = types.SimpleNamespace(
+            __version__="test",
+            open_run=lambda proposal=None, run_num=None, data="all", **kw: run,
+            by_id=type("_ById", (), {"__getitem__": staticmethod(lambda ids: ids)})(),
+        )
+        session = ew.EuxfelSession()
+        try:
+            # H1: Open raw Varex 1 with Auto Dark ON, then switch to lazy calibrated Jungfrau 01.
+            r_v1 = session.handle(
+                {
+                    "op": "open_run",
+                    "proposal": 11658,
+                    "run": 900,
+                    "data": "all",
+                    "source": f"{v1}::data.image.pixels",
+                    "detectorLock": True,
+                    "pulsePicker": {"enabled": True, "check": False},
+                    "autoDark": {"enabled": True, "frames": 3},
+                }
+            )
+            self.assertTrue(r_v1["ok"])
+            self.assertTrue(r_v1["euxfel"]["autoDark"]["enabled"])
+            lazy_jf1 = next(s["dataset"] for s in session.sources if s["source"] == jf1)
+            self.assertTrue(lazy_jf1.startswith("__lazy_other__::"))
+
+            r_jf1 = session.handle({"op": "get_frame", "source": lazy_jf1, "frame": 0})
+            self.assertTrue(r_jf1["ok"])
+            self.assertEqual(r_jf1["selectedSource"], f"{jf1}::image.data")
+            self.assertFalse(r_jf1["euxfel"]["autoDark"]["enabled"])
+            self.assertEqual(r_jf1["euxfel"]["autoDark"]["usedFrames"], 0)
+            self.assertAlmostEqual(float(np.load(r_jf1["dataPath"])[0, 0]), 12.0, places=3)
+
+            # H2: With Varex 1 loaded on a fresh incomplete run, sourceHint selects Varex 2.
+            session2 = ew.EuxfelSession()
+            try:
+                r_init = session2.handle(
+                    {
+                        "op": "open_run",
+                        "proposal": 11658,
+                        "run": 901,
+                        "data": "all",
+                        "source": f"{v1}::data.image.pixels",
+                        "detectorLock": True,
+                    }
+                )
+                self.assertTrue(r_init["ok"])
+                r_hint = session2.handle(
+                    {
+                        "op": "open_run",
+                        "proposal": 11658,
+                        "run": 901,
+                        "data": "all",
+                        "detector": "varex",
+                        "sourceHint": f"{v2}::data.image.pixels",
+                        "detectorLock": True,
+                    }
+                )
+                self.assertTrue(r_hint["ok"])
+                self.assertEqual(r_hint["selectedSource"], f"{v2}::data.image.pixels")
+
+                # M1: Active Varex 2 + companion Varex 1 still discovers requested detector="jungfrau".
+                session2.handle({"op": "sync_config", "action": "add", "fromIndex": 0, "newIndex": 1})
+                session2.config_states[0]["selected_source"] = f"{v1}::data.image.pixels"
+                r_req_jf = session2.handle(
+                    {
+                        "op": "open_run",
+                        "proposal": 11658,
+                        "run": 902,
+                        "data": "all",
+                        "detector": "jungfrau",
+                        "detectorLock": True,
+                    }
+                )
+                self.assertTrue(r_req_jf["ok"])
+                self.assertIn("JNGFR", r_req_jf["selectedSource"])
+
+                # M5: Selecting an old remembered __lazy_other__:: identifier after expansion works.
+                r_lazy_after = session2.handle(
+                    {"op": "get_frame", "source": f"__lazy_other__::{jf2}", "frame": 0}
+                )
+                self.assertTrue(r_lazy_after["ok"])
+                self.assertEqual(r_lazy_after["selectedSource"], f"{jf2}::image.data")
+
+                # L5: Incomplete cache rejects explicit detector="xrd" when only varex is real.
+                entry = ew._RunCacheEntry(
+                    key=("p11658", 903, "all"),
+                    run_obj=run,
+                    run_dirs=[],
+                    snapshot=None,
+                    active_sources=[
+                        {
+                            "dataset": f"{v1}::data.image.pixels",
+                            "source": v1,
+                            "key": "data.image.pixels",
+                            "detector": "varex",
+                            "category": "xrd",
+                            "calibrated": False,
+                        }
+                    ],
+                    empty_sources=[],
+                    pp_priority=[],
+                    pp_other=[],
+                    sources_complete=False,
+                    pp_complete=True,
+                )
+                ok_xrd, _ = session2._cached_entry_satisfies_request(
+                    entry,
+                    force_full_discover=False,
+                    requested_source="",
+                    requested_detector="xrd",
+                    detector_lock=True,
+                    companion_sources=[],
+                    pp_enabled=False,
+                    requested_pp_channel="",
+                    companion_pp_channels=[],
+                )
+                self.assertFalse(ok_xrd)
+                ok_empty, _ = session2._cached_entry_satisfies_request(
+                    entry,
+                    force_full_discover=False,
+                    requested_source="",
+                    requested_detector="",
+                    detector_lock=True,
+                    companion_sources=[],
+                    pp_enabled=False,
+                    requested_pp_channel="",
+                    companion_pp_channels=[],
+                )
+                self.assertFalse(ok_empty)
+            finally:
+                session2.cleanup()
+        finally:
+            session.cleanup()
+            ew._find_proposal_dir = orig_find
+            ew.extra_data = orig_extra
+
+    def test_wave8_codex_m2_m3_raw_fast_other_proc_unlock_and_companion_mode(self) -> None:
+        tids = [100, 101]
+        v1 = "HED_EXP_VAREX/CAM/1:daqOutput"
+        v2 = "HED_EXP_VAREX/CAM/2:daqOutput"
+        eiger = "HED_DET_EIGER/CORR/EIGER:output"
+        v1_arr = np.full((2, 16, 16), 10, dtype=np.uint16)
+        v2_arr = np.full((2, 16, 16), 20, dtype=np.uint16)
+        eiger_arr = np.full((2, 16, 16), 30.0, dtype=np.float32)
+
+        raw_run = _FakeRun(
+            instrument={
+                v1: {"data.image.pixels": _FakeKeyData(tids, v1_arr, (16, 16))},
+                v2: {"data.image.pixels": _FakeKeyData(tids, v2_arr, (16, 16))},
+            },
+            control={},
+        )
+        all_run = _FakeRun(
+            instrument={
+                v1: {"data.image.pixels": _FakeKeyData(tids, v1_arr, (16, 16))},
+                v2: {"data.image.pixels": _FakeKeyData(tids, v2_arr, (16, 16))},
+                eiger: {"image.data": _FakeKeyData(tids, eiger_arr, (16, 16))},
+            },
+            control={},
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            prop_dir = Path(tmp) / "p011658"
+            raw_dir = prop_dir / "raw" / "r0910"
+            proc_dir = prop_dir / "proc" / "r0910"
+            raw_dir.mkdir(parents=True)
+            proc_dir.mkdir(parents=True)
+            (raw_dir / "RAW-R0910-VAREX1-S00000.h5").write_bytes(b"")
+            (raw_dir / "RAW-R0910-VAREX2-S00000.h5").write_bytes(b"")
+            (proc_dir / "CORR-R0910-EIGER-S00000.h5").write_bytes(b"")
+
+            orig_find = ew._find_proposal_dir
+            orig_extra = ew.extra_data
+            ew._find_proposal_dir = lambda p: prop_dir
+            ew.extra_data = types.SimpleNamespace(
+                __version__="test",
+                open_run=lambda proposal=None, run=None, data="all", **kw: raw_run if data == "raw" else all_run,
+                RunDirectory=lambda path: raw_run if "/raw/" in str(path) else all_run,
+                by_id=type("_ById", (), {"__getitem__": staticmethod(lambda ids: ids)})(),
+            )
+            session = ew.EuxfelSession()
+            try:
+                # M2: Single processed Eiger file stays visible as __lazy_proc__::EIGER on raw-fast.
+                r0 = session.handle(
+                    {
+                        "op": "open_run",
+                        "proposal": 11658,
+                        "run": 910,
+                        "data": "all",
+                        "source": f"{v1}::data.image.pixels",
+                        "detectorLock": True,
+                    }
+                )
+                self.assertTrue(r0["ok"])
+                self.assertEqual(session._loaded_data_type, "raw")
+                self.assertTrue(
+                    any(s["dataset"] == "__lazy_proc__::EIGER" for s in session.sources)
+                )
+
+                # M3: Adding a second Varex companion (both data="all") and stepping on raw-fast
+                # preserves companion saved data_type == "all".
+                session.handle({"op": "sync_config", "action": "add", "fromIndex": 0, "newIndex": 1})
+                r_v2 = session.handle(
+                    {"op": "get_frame", "source": f"{v2}::data.image.pixels", "frame": 0}
+                )
+                self.assertTrue(r_v2["ok"])
+                session.handle({"op": "sync_config", "action": "select", "index": 0})
+                r_sync = session.handle({"op": "get_frame", "frame": 1})
+                self.assertTrue(r_sync["ok"])
+                self.assertEqual(session.config_states[1]["data_type"], "all")
+
+                # M2: Unlocking detectorLock reopens data="all" so Eiger becomes a real source.
+                r_unlock = session.handle({"op": "configure", "detectorLock": False})
+                self.assertTrue(r_unlock["ok"])
+                self.assertEqual(session._loaded_data_type, "all")
+                self.assertTrue(
+                    any(s["source"] == eiger and not s.get("lazyProc") for s in session.sources)
+                )
+            finally:
+                session.cleanup()
+                ew._find_proposal_dir = orig_find
+                ew.extra_data = orig_extra
+
+    def test_first_shot_tid_cached_and_shared_dark_probe_and_mt_trim(self) -> None:
+        n_trains = 20
+        tids = list(range(10000, 10000 + n_trains))
+        rng = np.random.default_rng(123)
+        frames = rng.normal(100.0, 2.0, size=(n_trains, 32, 32)).astype(np.uint16)
+        frames[5, 3, 4] = 40000  # spike inside pre-shot dark window
+        frames[14] = (frames[14].astype(np.float32) + 120.0).astype(np.uint16)  # shot
+        ppu_vals = [5.0] * 14 + [35.0] + [65.0] * (n_trains - 15)
+
+        det_reads = [0]
+        ppu_reads = [0]
+
+        class _CountingKeyData(_FakeKeyData):
+            def __init__(self, *args, counter: list[int], **kwargs) -> None:
+                super().__init__(*args, **kwargs)
+                self._counter = counter
+
+            def ndarray(self) -> np.ndarray:
+                self._counter[0] += 1
+                return super().ndarray()
+
+            def select_trains(self, selector):
+                self._counter[0] += 1
+                return super().select_trains(selector)
+
+        fake_run = _FakeRun(
+            instrument={
+                "HED_EXP_VAREX/CAM/1:daqOutput": {
+                    "data.image.pixels": _CountingKeyData(
+                        tids, frames, (32, 32), counter=det_reads
+                    )
+                }
+            },
+            control={
+                "HED_XTD6_PPU/MDL/PPU_TRIGGER": {
+                    "rotor.targetPosition.value": _CountingKeyData(
+                        tids, ppu_vals, (), counter=ppu_reads
+                    )
+                }
+            },
+        )
+        orig_find = ew._find_proposal_dir
+        orig_extra = ew.extra_data
+        ew._find_proposal_dir = lambda p: None
+        ew.extra_data = types.SimpleNamespace(
+            __version__="test",
+            open_run=lambda proposal=None, run=None, data="all": fake_run,
+            by_id=type("_ById", (), {"__getitem__": staticmethod(lambda ids: ids)})(),
+        )
+        session = ew.EuxfelSession()
+        try:
+            res = session.handle(
+                {
+                    "op": "open_run",
+                    "proposal": 11658,
+                    "run": 700,
+                    "data": "all",
+                    "detector": "varex",
+                    "pulsePicker": {
+                        "enabled": True,
+                        "channel": "HED_XTD6_PPU/MDL/PPU_TRIGGER::rotor.targetPosition.value",
+                        "offset": 0,
+                        "window": 0,
+                        "check": True,
+                    },
+                    "autoDark": {"enabled": True, "frames": 8},
+                }
+            )
+            self.assertTrue(res["ok"])
+            self.assertEqual(res["euxfel"]["trainId"], 10014)
+            self.assertEqual(res["euxfel"]["autoDark"]["usedFrames"], 8)
+            # Only 1 PPU ndarray() read (cached for _first_shot_train_id) and 1 detector
+            # select_trains() read (shared dark + probe)!
+            self.assertEqual(ppu_reads[0], 1)
+            self.assertEqual(det_reads[0], 1)
+        finally:
+            session.cleanup()
+            ew._find_proposal_dir = orig_find
+            ew.extra_data = orig_extra
+
+        # Also verify multi-threaded trimmed mean matches single-threaded bit-for-bit.
+        big_stack = rng.integers(0, 4000, size=(6, 1024, 1024), dtype=np.uint16)  # 6.3M elems >= 4M
+        big_stack[2, 10, 20] = 60000
+        big_stack[4, 30, 40] = 0
+        ref_s = big_stack.sum(axis=0, dtype=np.float32)
+        ref = ((ref_s - big_stack.max(axis=0) - big_stack.min(axis=0)) / np.float32(4.0)).astype(
+            np.float32, copy=False
+        )
+        orig_extra2 = ew.extra_data
+        ew.extra_data = types.SimpleNamespace(
+            __version__="test",
+            by_id=type("_ById", (), {"__getitem__": staticmethod(lambda ids: ids)})(),
+        )
+        s_mt = ew.EuxfelSession()
+        try:
+            s_mt.auto_dark = {"enabled": True, "frames": 6}
+            s_mt.run_obj = _FakeRun(
+                instrument={
+                    "BIG": {
+                        "data": _FakeKeyData(list(range(6)), big_stack, (1024, 1024))
+                    }
+                },
+                control={},
+            )
+            s_mt.selected_source = "BIG::data"
+            got, used, _ = s_mt._get_dark_frame({"source": "BIG", "key": "data"})
+            self.assertEqual(used, 6)
+            np.testing.assert_array_equal(got, ref)
+        finally:
+            s_mt.cleanup()
+            ew.extra_data = orig_extra2
+
+    def test_wave3_shared_dark_dup_tids_fallback_and_memory_hygiene(self) -> None:
+        # H1: duplicate train IDs in returned sub_tids must NOT populate _probed_dark_planes.
+        # M3: owned dark copy must not retain parent probe array base; cleared on cache hit/error.
+        # M4: combined probe+dark failure falls back to probe-only read.
+        rng = np.random.default_rng(7)
+        tids = list(range(100, 114))
+        frames = rng.integers(100, 120, size=(14, 16, 16), dtype=np.uint16)
+        frames[10:] = 2000  # shot at tid 110
+
+        class _DupTidKD(_FakeKeyData):
+            def select_trains(self, selector):
+                ids = list(selector)
+                sub = super().select_trains(ids)
+                orig_coords = sub.train_id_coordinates
+                # Force a duplicate train ID in the returned coordinates for combined read.
+                sub.train_id_coordinates = lambda: (
+                    [ids[0]] + list(orig_coords())[:-1] if len(ids) > 6 else orig_coords()
+                )
+                return sub
+
+        orig_extra = ew.extra_data
+        ew.extra_data = types.SimpleNamespace(
+            __version__="test",
+            by_id=type("_ById", (), {"__getitem__": staticmethod(lambda ids: ids)})(),
+        )
+        session = ew.EuxfelSession()
+        try:
+            session.auto_dark = {"enabled": True, "frames": 6}
+            session.selected_source = "DET::data"
+            session.sources = [
+                {
+                    "dataset": "DET::data",
+                    "source": "DET",
+                    "key": "data",
+                    "shape": [16, 16],
+                    "dtype": "uint16",
+                    "pulsesPerEntry": 1,
+                }
+            ]
+            kd = _DupTidKD(tids, frames, (16, 16))
+            tc = {t: 1 for t in tids}
+            session._verify_shot_centers(kd, tids, tc, [(110, 1)], "PP::v", 0)
+            self.assertEqual(len(session._probed_dark_planes), 0)
+
+            # Valid unique combined read stores an owned contiguous copy (no parent base).
+            kd_ok = _FakeKeyData(tids, frames, (16, 16))
+            session._shot_check_cache.clear()
+            session._verify_shot_centers(kd_ok, tids, tc, [(110, 1)], "PP::v", 0)
+            self.assertEqual(len(session._probed_dark_planes), 1)
+            stored_dark = next(iter(session._probed_dark_planes.values()))
+            self.assertIsNone(stored_dark.base)
+
+            # Dark cache hit clears _probed_dark_planes.
+            session.run_obj = _FakeRun(instrument={"DET": {"data": kd_ok}}, control={})
+            session._dark_cache[("DET::data", 6, "", 0, "trimmed_mean_v1")] = (
+                np.zeros((16, 16), dtype=np.float32),
+                6,
+                "first",
+            )
+            session._get_dark_frame({"source": "DET", "key": "data"})
+            self.assertEqual(len(session._probed_dark_planes), 0)
+
+            # Combined probe+dark failure falls back to probe-only read.
+            calls = []
+
+            class _FlakyCombinedKD(_FakeKeyData):
+                def select_trains(self, selector):
+                    ids = list(selector)
+                    calls.append(len(ids))
+                    if len(ids) > 8:
+                        raise RuntimeError("corrupt dark slice")
+                    return super().select_trains(ids)
+
+            session._shot_check_cache.clear()
+            session._dark_cache.clear()
+            res = session._verify_shot_centers(
+                _FlakyCombinedKD(tids, frames, (16, 16)),
+                tids,
+                tc,
+                [(110, 1)],
+                "PP::v",
+                0,
+            )
+            self.assertTrue(any(r["verified"] for r in res))
+            self.assertGreaterEqual(len(calls), 2)
+        finally:
+            session.cleanup()
+            ew.extra_data = orig_extra
+
+    def test_wave3_first_shot_tid_unexpanded_and_frame_idx_v2(self) -> None:
+        # H2: check=False + window > 0 must cache unexpanded first_shot_tid and frame_idx v=2.
+        tids = list(range(500, 512))
+        frames = np.full((12, 8, 8), 100, dtype=np.uint16)
+        pp_vals = [0.0] * 6 + [100.0] * 6  # transition at tid 506
+        orig_extra = ew.extra_data
+        orig_env = (
+            os.environ.get("DIOPTAS_EUXFEL_DISK_CACHE"),
+            os.environ.get("DIOPTAS_EUXFEL_SHARED_CACHE"),
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            os.environ["DIOPTAS_EUXFEL_DISK_CACHE"] = "1"
+            os.environ["DIOPTAS_EUXFEL_SHARED_CACHE"] = "0"
+            ew.extra_data = types.SimpleNamespace(
+                __version__="test",
+                by_id=type("_ById", (), {"__getitem__": staticmethod(lambda ids: ids)})(),
+            )
+            session = ew.EuxfelSession()
+            session._disk_cache = ew._RollingDiskCache(Path(tmp) / "cache", max_bytes=10_000_000)
+            try:
+                fake_run = _FakeRun(
+                    instrument={"D": {"img": _FakeKeyData(tids, frames, (8, 8))}},
+                    control={"PP": {"v": _FakeKeyData(tids, np.array(pp_vals), ())}},
+                )
+                session.run_obj = fake_run
+                session.run_dir = Path(tmp) / "r0001"
+                session.sources = [
+                    {
+                        "dataset": "D::img",
+                        "source": "D",
+                        "key": "img",
+                        "shape": [8, 8],
+                        "dtype": "uint16",
+                        "pulsesPerEntry": 1,
+                    }
+                ]
+                session.selected_source = "D::img"
+                session.pp_channels = ["PP::v"]
+                session.pp_config = {
+                    "enabled": True,
+                    "channel": "PP::v",
+                    "offset": 0,
+                    "window": 2,
+                    "check": False,
+                }
+                session._rebuild_frame_index()
+                # Window=2 expands shot tids to [504..508], but first_shot_tid must stay 506!
+                self.assertEqual(session._first_shot_tid_cache[("PP::v", 0)], 506)
+                self.assertEqual(session.frame_entries[0][0], 504)
+                # Also verify legacy v=1 disk cache entries are ignored and rebuilt.
+                session._frame_index_cache.clear()
+                session._first_shot_tid_cache.clear()
+                scope = session._disk_cache_scope()
+                disk_key = [scope, "D::img", "step", True, "PP::v", 0, 2, False]
+                session._disk_put_json(
+                    "frame_idx",
+                    disk_key,
+                    {"v": 1, "entries": [[504, None, 1, 1]], "first_shot_tid": 504},
+                    shareable=True,
+                )
+                session._rebuild_frame_index()
+                self.assertEqual(session._first_shot_tid_cache[("PP::v", 0)], 506)
+            finally:
+                session.cleanup()
+                ew.extra_data = orig_extra
+                for k, v in zip(("DIOPTAS_EUXFEL_DISK_CACHE", "DIOPTAS_EUXFEL_SHARED_CACHE"), orig_env):
+                    if v is None:
+                        os.environ.pop(k, None)
+                    else:
+                        os.environ[k] = v
+
+    def test_wave3_trimmed_mean_unified_streaming_inf_and_exact_n(self) -> None:
+        # H3: n=3 rejects BOTH single positive and negative outliers (exact median).
+        # H4+L1: serial, threaded, and multi-chunk streaming match bit-for-bit for n=5,7,9.
+        # L2: float dark containing +/-inf and NaN excludes both cleanly.
+        orig_extra = ew.extra_data
+        orig_chunk = ew._DARK_CHUNK_TRAINS
+        ew.extra_data = types.SimpleNamespace(
+            __version__="test",
+            by_id=type("_ById", (), {"__getitem__": staticmethod(lambda ids: ids)})(),
+        )
+        try:
+            # n=3 positive and negative spike rejection
+            s3 = np.array([[[10.0]], [[11.0]], [[999.0]]], dtype=np.float32)
+            s3n = np.array([[[-999.0]], [[10.0]], [[11.0]]], dtype=np.float32)
+            for stack, expected in ((s3, 11.0), (s3n, 10.0)):
+                sess = ew.EuxfelSession()
+                sess.auto_dark = {"enabled": True, "frames": 3}
+                sess.selected_source = "D::v"
+                sess.run_obj = _FakeRun(
+                    instrument={"D": {"v": _FakeKeyData([0, 1, 2], stack, (1, 1))}},
+                    control={},
+                )
+                got, used, _ = sess._get_dark_frame({"source": "D", "key": "v"})
+                self.assertEqual(used, 3)
+                self.assertEqual(float(got[0, 0]), expected)
+                sess.cleanup()
+
+            # L2: +/-inf and NaN excluded without producing NaN via inf - inf
+            sinf = np.array(
+                [[[np.inf]], [[-np.inf]], [[np.nan]], [[10.0]], [[12.0]], [[14.0]], [[100.0]]],
+                dtype=np.float32,
+            )
+            sess_i = ew.EuxfelSession()
+            sess_i.auto_dark = {"enabled": True, "frames": 7}
+            sess_i.selected_source = "D::v"
+            sess_i.run_obj = _FakeRun(
+                instrument={"D": {"v": _FakeKeyData(list(range(7)), sinf, (1, 1))}},
+                control={},
+            )
+            got_i, used_i, _ = sess_i._get_dark_frame({"source": "D", "key": "v"})
+            self.assertEqual(used_i, 7)
+            # Finite values are [10, 12, 14, 100]; drop min=10 and max=100 -> mean(12, 14) = 13.0
+            self.assertAlmostEqual(float(got_i[0, 0]), 13.0, places=5)
+            sess_i.cleanup()
+
+            # H4+L1: serial vs multi-chunk streaming bit-for-bit equality for n=5, 7, 9
+            rng = np.random.default_rng(123)
+            for n in (5, 7, 9):
+                arr = rng.integers(50, 500, size=(n, 16, 16), dtype=np.uint16)
+                arr[0, 0, 0] = 60000
+                arr[n - 1, 1, 1] = 0
+                ref = (
+                    (
+                        arr.sum(axis=0, dtype=np.float64)
+                        - arr.max(axis=0).astype(np.float64)
+                        - arr.min(axis=0).astype(np.float64)
+                    )
+                    / float(n - 2)
+                ).astype(np.float32)
+                for chunk_sz in (n, 2):
+                    ew._DARK_CHUNK_TRAINS = chunk_sz
+                    sess_c = ew.EuxfelSession()
+                    sess_c.auto_dark = {"enabled": True, "frames": n}
+                    sess_c.selected_source = "D::v"
+                    sess_c.run_obj = _FakeRun(
+                        instrument={"D": {"v": _FakeKeyData(list(range(n)), arr, (16, 16))}},
+                        control={},
+                    )
+                    got_c, used_c, _ = sess_c._get_dark_frame({"source": "D", "key": "v"})
+                    self.assertEqual(used_c, n)
+                    np.testing.assert_array_equal(got_c, ref)
+                    sess_c.cleanup()
+        finally:
+            ew._DARK_CHUNK_TRAINS = orig_chunk
+            ew.extra_data = orig_extra
+
+    def test_wave3_incomplete_cache_upgrades_sources_and_pp(self) -> None:
+        # H5 & H6: incomplete cached entry (sources_complete=False, pp_complete=False)
+        # upgrades when detectorLock=False or another PP channel is requested.
+        tids = list(range(10, 14))
+        frames = np.full((4, 16, 16), 50, dtype=np.uint16)
+        pp_vals = np.array([0.0, 0.0, 100.0, 100.0])
+        fake_run = _FakeRun(
+            instrument={
+                "HED_EXP_VAREX/CAM/1:daqOutput": {
+                    "data.image.pixels": _FakeKeyData(tids, frames, (16, 16))
+                },
+                "HED_EXP_CAM/CAM/DIAG:daqOutput": {
+                    "data.image.pixels": _FakeKeyData(tids, frames, (16, 16))
+                },
+            },
+            control={
+                "HED_XTD6_PPU/MDL/PPU_TRIGGER": {
+                    "rotor.targetPosition.value": _FakeKeyData(tids, pp_vals, ()),
+                    "shutter.open.value": _FakeKeyData(tids, pp_vals, ()),
+                }
+            },
+        )
+        orig_extra = ew.extra_data
+        orig_find = ew._find_proposal_dir
+        with tempfile.TemporaryDirectory() as tmp:
+            prop_dir = Path(tmp) / "p011658"
+            (prop_dir / "raw" / "r0001").mkdir(parents=True)
+            (prop_dir / "raw" / "r0001" / "RAW-R0001-VAREX01-S00000.h5").write_bytes(b"v")
+            ew._find_proposal_dir = lambda p, root=None: prop_dir
+            ew.extra_data = types.SimpleNamespace(
+                __version__="test",
+                by_id=type("_ById", (), {"__getitem__": staticmethod(lambda ids: ids)})(),
+                open_run=lambda proposal, run, data="all": fake_run,
+            )
+            session = ew.EuxfelSession()
+            try:
+                r1 = session.open_run(
+                    {
+                        "proposal": 11658,
+                        "run": 1,
+                        "data": "raw",
+                        "detector": "varex",
+                        "detectorLock": True,
+                        "pulsePicker": {
+                            "enabled": True,
+                            "channel": "HED_XTD6_PPU/MDL/PPU_TRIGGER::rotor.targetPosition.value",
+                        },
+                    }
+                )
+                self.assertTrue(r1["ok"])
+                entry = session._active_run_entry
+                self.assertFalse(entry.sources_complete)
+                self.assertFalse(entry.pp_complete)
+
+                # H6: requesting the other PP channel expands pp_complete instead of disabling PP.
+                r2 = session.open_run(
+                    {
+                        "proposal": 11658,
+                        "run": 1,
+                        "data": "raw",
+                        "detector": "varex",
+                        "detectorLock": True,
+                        "pulsePicker": {
+                            "enabled": True,
+                            "channel": "HED_XTD6_PPU/MDL/PPU_TRIGGER::shutter.open.value",
+                        },
+                    }
+                )
+                self.assertTrue(r2["ok"])
+                self.assertTrue(r2["euxfel"]["pulsePicker"]["enabled"])
+                self.assertTrue(session._active_run_entry.pp_complete)
+
+                # H5: detectorLock=False expands sources_complete.
+                r3 = session.open_run(
+                    {
+                        "proposal": 11658,
+                        "run": 1,
+                        "data": "raw",
+                        "detectorLock": False,
+                    }
+                )
+                self.assertTrue(r3["ok"])
+                self.assertTrue(session._active_run_entry.sources_complete)
+                self.assertFalse(
+                    any(s["dataset"].startswith("__lazy_other__::") for s in r3["euxfel"]["sources"])
+                )
+            finally:
+                session.cleanup()
+                ew._find_proposal_dir = orig_find
+                ew.extra_data = orig_extra
+
+    def test_wave3_lazy_other_path_open_and_atomic_failure(self) -> None:
+        # H7 & M8: __lazy_other__:: works on path-opened runs (proposal=None)
+        # and leaves worker state intact if target fails to resolve.
+        tids = [1, 2]
+        frames = np.full((2, 16, 16), 25, dtype=np.uint16)
+        fake_run = _FakeRun(
+            instrument={
+                "HED_EXP_VAREX/CAM/1:daqOutput": {
+                    "data.image.pixels": _FakeKeyData(tids, frames, (16, 16))
+                },
+                "HED_EXP_CAM/CAM/DIAG:daqOutput": {
+                    "data.image.pixels": _FakeKeyData(tids, frames, (16, 16))
+                },
+            },
+            control={},
+        )
+        orig_extra = ew.extra_data
+        ew.extra_data = types.SimpleNamespace(
+            __version__="test",
+            by_id=type("_ById", (), {"__getitem__": staticmethod(lambda ids: ids)})(),
+        )
+        session = ew.EuxfelSession()
+        try:
+            session.run_obj = fake_run
+            session.proposal = None
+            session.run_number = None
+            session._loaded_data_type = "raw"
+            session.data_type = "all"
+            lazy_proc_entry = {
+                "dataset": "__lazy_proc__::JNGFR01",
+                "source": "JNGFR01",
+                "key": "",
+                "label": "Jungfrau (proc)",
+                "detector": "jungfrau",
+                "category": "xrd",
+                "shape": [0, 0],
+                "pulsesPerEntry": 1,
+                "frames": 1,
+                "dtype": "float32",
+                "calibrated": True,
+                "lazyProc": True,
+            }
+            session.sources = [
+                {
+                    "dataset": "HED_EXP_VAREX/CAM/1:daqOutput::data.image.pixels",
+                    "source": "HED_EXP_VAREX/CAM/1:daqOutput",
+                    "key": "data.image.pixels",
+                    "label": "Varex",
+                    "detector": "varex",
+                    "category": "xrd",
+                    "shape": [8, 8],
+                    "pulsesPerEntry": 1,
+                    "frames": 2,
+                    "dtype": "uint16",
+                    "calibrated": False,
+                },
+                {
+                    "dataset": "__lazy_other__::HED_EXP_CAM/CAM/MISSING:daqOutput",
+                    "source": "HED_EXP_CAM/CAM/MISSING:daqOutput",
+                    "key": "",
+                    "label": "Missing",
+                    "detector": "other",
+                    "category": "other",
+                    "shape": [0, 0],
+                    "pulsesPerEntry": 1,
+                    "frames": 1,
+                    "dtype": "",
+                    "calibrated": False,
+                    "lazyOther": True,
+                },
+                {
+                    "dataset": "__lazy_other__::HED_EXP_CAM/CAM/DIAG:daqOutput",
+                    "source": "HED_EXP_CAM/CAM/DIAG:daqOutput",
+                    "key": "",
+                    "label": "Diag",
+                    "detector": "other",
+                    "category": "other",
+                    "shape": [0, 0],
+                    "pulsesPerEntry": 1,
+                    "frames": 1,
+                    "dtype": "",
+                    "calibrated": False,
+                    "lazyOther": True,
+                },
+                lazy_proc_entry,
+            ]
+            session.selected_source = "HED_EXP_VAREX/CAM/1:daqOutput::data.image.pixels"
+
+            # M8: failed resolution leaves sources and selected_source untouched.
+            fail = session.handle(
+                {
+                    "op": "get_frame",
+                    "source": "__lazy_other__::HED_EXP_CAM/CAM/MISSING:daqOutput",
+                    "frame": 0,
+                }
+            )
+            self.assertFalse(fail["ok"])
+            self.assertEqual(
+                session.selected_source,
+                "HED_EXP_VAREX/CAM/1:daqOutput::data.image.pixels",
+            )
+            self.assertTrue(any(s.get("lazyOther") for s in session.sources))
+
+            # H7: valid resolution succeeds on path-open run AND preserves __lazy_proc__::.
+            ok = session.handle(
+                {
+                    "op": "get_frame",
+                    "source": "__lazy_other__::HED_EXP_CAM/CAM/DIAG:daqOutput",
+                    "frame": 0,
+                }
+            )
+            self.assertTrue(ok["ok"])
+            self.assertEqual(
+                session.selected_source,
+                "HED_EXP_CAM/CAM/DIAG:daqOutput::data.image.pixels",
+            )
+            self.assertTrue(
+                any(s["dataset"] == "__lazy_proc__::JNGFR01" for s in session.sources)
+            )
+        finally:
+            session.cleanup()
+            ew.extra_data = orig_extra
+
+    def test_wave3_open_run_dirs_fast_archived_and_oserror_fallback(self) -> None:
+        # M5: archived or unreadable dir causes _open_run_dirs_fast to return None.
+        orig_extra = ew.extra_data
+        orig_arch = ew._is_archived_path
+        with tempfile.TemporaryDirectory() as tmp:
+            prop_dir = Path(tmp) / "p011658"
+            raw_dir = prop_dir / "raw" / "r0001"
+            proc_dir = prop_dir / "proc" / "r0001"
+            raw_dir.mkdir(parents=True)
+            proc_dir.mkdir(parents=True)
+            (raw_dir / "RAW-R0001-VAREX01-S00000.h5").write_bytes(b"v")
+            (proc_dir / "CORR-R0001-JNGFR01-S00000.h5").write_bytes(b"c")
+            ew.extra_data = types.SimpleNamespace(
+                __version__="1.15.0",
+                RunDirectory=lambda p: (_ for _ in ()).throw(AssertionError("should fallback")),
+            )
+            try:
+                ew._is_archived_path = lambda p: p == raw_dir
+                self.assertIsNone(ew._open_run_dirs_fast(prop_dir, 1, "all"))
+                self.assertIsNone(ew._open_run_dirs_fast(prop_dir, 1, "raw"))
+            finally:
+                ew._is_archived_path = orig_arch
+                ew.extra_data = orig_extra
+
+    def test_wave3_probe_seeded_multipulse_dtype_and_fast_sibling_flags(self) -> None:
+        # M9: _reduce_frame_array produces float32 for multi-pulse mean/sum.
+        mp = np.full((3, 4, 4), 10, dtype=np.uint16)
+        f_mean, s_mean = ew.EuxfelSession._reduce_frame_array(mp, None, "mean")
+        self.assertEqual(f_mean.dtype, np.float32)
+        self.assertEqual(s_mean, 1)
+        f_sum, s_sum = ew.EuxfelSession._reduce_frame_array(mp, None, "sum")
+        self.assertEqual(f_sum.dtype, np.float32)
+        self.assertEqual(s_sum, 3)
+        f_step, s_step = ew.EuxfelSession._reduce_frame_array(mp, 0, "step")
+        self.assertEqual(f_step.dtype, np.uint16)
+        self.assertEqual(s_step, 1)
+
+        # L3: unscanned siblingRuns omit hasVarex / hasJungfrau instead of emitting False.
+        with tempfile.TemporaryDirectory() as tmp:
+            prop_dir = Path(tmp) / "p011658"
+            (prop_dir / "raw" / "r0001").mkdir(parents=True)
+            (prop_dir / "raw" / "r0001" / "RAW-R0001-VAREX01-S00000.h5").write_bytes(b"v")
+            runs_fast = ew._list_proposal_runs(
+                prop_dir, "all", scan_budget_s=0.0, min_guaranteed=0
+            )
+            self.assertEqual(len(runs_fast), 1)
+            self.assertNotIn("hasVarex", runs_fast[0])
+            self.assertNotIn("hasJungfrau", runs_fast[0])
+
+    def test_wave4_async_disk_cache_race_free_and_fused_dark_parity(self) -> None:
+        # 1) Async _RollingDiskCache: immediate get waits for pending write; clear flushes first.
+        with tempfile.TemporaryDirectory() as tmp:
+            cache = ew._RollingDiskCache(Path(tmp) / "c", max_bytes=10_000_000)
+            arr = np.arange(64, dtype=np.float32).reshape(8, 8)
+            self.assertTrue(cache.put_array("frame", ["k1"], arr, {"used": 1}))
+            self.assertTrue(cache.put_json("run_meta", ["m1"], {"v": 1, "ok": True}))
+            got_arr, got_meta = cache.get_array("frame", ["k1"])
+            np.testing.assert_array_equal(got_arr, arr)
+            self.assertEqual(got_meta["used"], 1)
+            self.assertEqual(cache.get_json("run_meta", ["m1"])["ok"], True)
+            cache.put_json("run_meta", ["m2"], {"v": 1})
+            cache.clear()
+            self.assertIsNone(cache.get_json("run_meta", ["m2"]))
+            cache.shutdown_writer(wait=True)
+
+        # 2) Fused single-chunk row-strip trimmed mean matches multi-chunk streaming bit-for-bit.
+        rng = np.random.default_rng(999)
+        orig_extra = ew.extra_data
+        orig_chunk = ew._DARK_CHUNK_TRAINS
+        ew.extra_data = types.SimpleNamespace(
+            __version__="test",
+            by_id=type("_ById", (), {"__getitem__": staticmethod(lambda ids: ids)})(),
+        )
+        try:
+            for n in (5, 6, 7):
+                big = rng.integers(100, 8000, size=(n, 1024, 1024), dtype=np.uint16)
+                big[0, 50, 50] = 65000
+                big[n - 1, 80, 90] = 0
+                ew._DARK_CHUNK_TRAINS = 16
+                s_fused = ew.EuxfelSession()
+                s_fused.auto_dark = {"enabled": True, "frames": n}
+                s_fused.selected_source = "BIG::px"
+                s_fused.run_obj = _FakeRun(
+                    instrument={"BIG": {"px": _FakeKeyData(list(range(n)), big, (1024, 1024))}},
+                    control={},
+                )
+                got_fused, used_f, _ = s_fused._get_dark_frame({"source": "BIG", "key": "px"})
+                s_fused.cleanup()
+
+                ew._DARK_CHUNK_TRAINS = 2
+                s_stream = ew.EuxfelSession()
+                s_stream.auto_dark = {"enabled": True, "frames": n}
+                s_stream.selected_source = "BIG::px"
+                s_stream.run_obj = _FakeRun(
+                    instrument={"BIG": {"px": _FakeKeyData(list(range(n)), big, (1024, 1024))}},
+                    control={},
+                )
+                got_stream, used_s, _ = s_stream._get_dark_frame({"source": "BIG", "key": "px"})
+                s_stream.cleanup()
+
+                self.assertEqual(used_f, n)
+                self.assertEqual(used_s, n)
+                np.testing.assert_array_equal(got_fused, got_stream)
+        finally:
+            ew._DARK_CHUNK_TRAINS = orig_chunk
+            ew.extra_data = orig_extra
+
+    def test_wave4_review_async_cache_concurrency_and_dark_regressions(self) -> None:
+        import threading
+        import time
+        import weakref
+
+        # H1: coalescing + byte cap + weakref release.
+        with tempfile.TemporaryDirectory() as tmp:
+            dc = ew._RollingDiskCache(Path(tmp) / "h1", max_bytes=100_000_000)
+            block = threading.Event()
+            started = threading.Event()
+            writes: list[int] = []
+            orig_sync = dc._put_json_sync
+
+            def _slow_json(base, target, raw, expected_gen):
+                writes.append(len(raw))
+                if len(writes) == 1:
+                    started.set()
+                    block.wait(timeout=5.0)
+                return orig_sync(base, target, raw, expected_gen)
+
+            dc._put_json_sync = _slow_json
+            try:
+                self.assertTrue(dc.put_json("m", ["first"], {"v": 1}))
+                self.assertTrue(started.wait(timeout=2.0))
+                # Repeated same-key writes coalesce to 1 queued job while writer is blocked.
+                for i in range(50):
+                    self.assertTrue(dc.put_json("m", ["dup"], {"v": i}))
+                self.assertEqual(len(dc._queued), 1)
+                block.set()
+                self.assertTrue(dc.flush(timeout=5.0))
+                self.assertEqual(len(writes), 2)
+                self.assertEqual(dc.get_json("m", ["dup"])["v"], 49)
+            finally:
+                block.set()
+                dc._put_json_sync = orig_sync
+                dc.shutdown_writer(wait=True)
+
+            # Byte bound rejects excess queued distinct arrays.
+            dc2 = ew._RollingDiskCache(Path(tmp) / "h1b", max_bytes=1024 * 1024 * 1024)
+            blk2 = threading.Event()
+            st2 = threading.Event()
+            orig_arr_sync = dc2._put_array_sync
+
+            def _slow_arr(base, target, arr, meta_bytes, expected_gen):
+                st2.set()
+                blk2.wait(timeout=5.0)
+                return orig_arr_sync(base, target, arr, meta_bytes, expected_gen)
+
+            dc2._put_array_sync = _slow_arr
+            try:
+                big = np.ones((2048, 2048), dtype=np.float32)  # 16 MiB
+                big.setflags(write=False)
+                self.assertTrue(dc2.put_array("f", ["a0"], big, {}))
+                self.assertTrue(st2.wait(timeout=2.0))
+                accepted = 1
+                for i in range(1, 15):
+                    a = np.full((2048, 2048), float(i), dtype=np.float32)
+                    a.setflags(write=False)
+                    if dc2.put_array("f", [f"a{i}"], a, {}):
+                        accepted += 1
+                self.assertLessEqual(dc2.pending_bytes(), ew._DISK_CACHE_MAX_PENDING_BYTES)
+                self.assertLess(accepted, 15)
+                blk2.set()
+                self.assertTrue(dc2.flush(timeout=5.0))
+                self.assertEqual(dc2.pending_bytes(), 0)
+            finally:
+                blk2.set()
+                dc2._put_array_sync = orig_arr_sync
+                dc2.shutdown_writer(wait=True)
+
+        # H2: clear() generation barrier prevents delayed write from resurrecting cleared entry.
+        with tempfile.TemporaryDirectory() as tmp:
+            dc = ew._RollingDiskCache(Path(tmp) / "h2", max_bytes=10_000_000)
+            in_write = threading.Event()
+            release = threading.Event()
+            orig_replace = ew.os.replace
+
+            def _delayed_replace(src, dst):
+                if Path(dst).parent == dc.dir:
+                    in_write.set()
+                    release.wait(timeout=5.0)
+                return orig_replace(src, dst)
+
+            ew.os.replace = _delayed_replace
+            try:
+                self.assertTrue(dc.put_json("m", ["k"], {"v": 99}))
+                self.assertTrue(in_write.wait(timeout=2.0))
+                dc.clear(timeout=0.05)
+                release.set()
+                self.assertTrue(dc.flush(timeout=2.0))
+                self.assertIsNone(dc.get_json("m", ["k"]))
+            finally:
+                release.set()
+                ew.os.replace = orig_replace
+                dc.shutdown_writer(wait=True)
+
+        # M1: failed shared-cache write automatically falls back to personal cache.
+        with tempfile.TemporaryDirectory() as tmp:
+            s = ew.EuxfelSession()
+            s._disk_cache = ew._RollingDiskCache(Path(tmp) / "personal", max_bytes=10_000_000)
+            shared = ew._RollingDiskCache(Path(tmp) / "shared", max_bytes=10_000_000, shared=True)
+            s._shared_cache = shared
+            shared._put_json_sync = lambda *a, **kw: False
+            shared._put_array_sync = lambda *a, **kw: False
+            try:
+                done = []
+                s._disk_put_json("run_meta", ["fb"], {"ok": True}, shareable=True, on_complete=done.append)
+                shared.flush(timeout=2.0)
+                s._disk_cache.flush(timeout=2.0)
+                self.assertEqual(done, [True])
+                self.assertEqual(s._disk_get_json("run_meta", ["fb"], shareable=True)["ok"], True)
+
+                arr = np.full((8, 8), 5.0, dtype=np.float32)
+                s._disk_put_array("frame", ["fba"], arr, {"u": 1}, shareable=True)
+                shared.flush(timeout=2.0)
+                s._disk_cache.flush(timeout=2.0)
+                got_a, got_m = s._disk_get_array("frame", ["fba"], shareable=True)
+                np.testing.assert_array_equal(got_a, arr)
+                self.assertEqual(got_m["u"], 1)
+            finally:
+                s.cleanup()
+
+        # M2 + M3: cleanup deletes tmp_dir FIRST and shuts down _shared_caches_by_dir within bound.
+        with tempfile.TemporaryDirectory() as tmp:
+            s = ew.EuxfelSession()
+            s._disk_cache = ew._RollingDiskCache(Path(tmp) / "p", max_bytes=10_000_000)
+            prop_cache = ew._RollingDiskCache(Path(tmp) / "prop_shared", max_bytes=10_000_000, shared=True)
+            s._shared_caches_by_dir["prop"] = prop_cache
+            s.tmp_dir = Path(tmp) / "priv_tmp"
+            s.tmp_dir.mkdir()
+            (s.tmp_dir / "frame_1.npy").write_bytes(b"x")
+            blk_p = threading.Event()
+            st_p = threading.Event()
+            orig_pc = prop_cache._put_json_sync
+            prop_cache._put_json_sync = lambda *a: (st_p.set(), blk_p.wait(timeout=5.0), False)[2]
+            try:
+                prop_cache.put_json("m", ["slow"], {"v": 1})
+                self.assertTrue(st_p.wait(timeout=2.0))
+                t0 = time.monotonic()
+                s.cleanup(cache_timeout=0.05)
+                dt = time.monotonic() - t0
+                self.assertLess(dt, 0.5)
+                self.assertFalse((Path(tmp) / "priv_tmp").exists())
+                self.assertEqual(len(s._shared_caches_by_dir), 0)
+            finally:
+                blk_p.set()
+                prop_cache._put_json_sync = orig_pc
+
+        # M4: mutating a writable array after put_array() must not alter persisted data.
+        with tempfile.TemporaryDirectory() as tmp:
+            dc = ew._RollingDiskCache(Path(tmp) / "m4", max_bytes=10_000_000)
+            blk = threading.Event()
+            st = threading.Event()
+            orig_as = dc._put_array_sync
+            dc._put_array_sync = lambda *a: (st.set(), blk.wait(timeout=5.0), orig_as(*a))[2]
+            try:
+                dc.put_json("m", ["hold"], {"v": 0})
+                self.assertTrue(dc.flush(timeout=2.0))
+                # Enqueue blocker using a dummy first write on a separate key.
+                dc._put_json_sync = lambda *a: (st.set(), blk.wait(timeout=5.0), True)[2]
+                dc.put_json("m", ["blocker"], {"v": 0})
+                self.assertTrue(st.wait(timeout=2.0))
+                mut = np.ones((8, 8), dtype=np.float32)
+                dc.put_array("frame", ["snap"], mut, {})
+                mut[:] = 42.0
+                blk.set()
+                dc._put_array_sync = orig_as
+                self.assertTrue(dc.flush(timeout=5.0))
+                got_snap, _ = dc.get_array("frame", ["snap"])
+                np.testing.assert_array_equal(got_snap, np.ones((8, 8), dtype=np.float32))
+            finally:
+                blk.set()
+                dc._put_array_sync = orig_as
+                dc.shutdown_writer(wait=True)
+
+        # L1: ordered sync=True write is NOT overwritten by older queued async write.
+        with tempfile.TemporaryDirectory() as tmp:
+            dc = ew._RollingDiskCache(Path(tmp) / "l1", max_bytes=10_000_000)
+            blk = threading.Event()
+            st = threading.Event()
+            orig_js = dc._put_json_sync
+            count = [0]
+
+            def _ordered_js(base, target, raw, expected_gen):
+                count[0] += 1
+                if count[0] == 1:
+                    st.set()
+                    blk.wait(timeout=5.0)
+                return orig_js(base, target, raw, expected_gen)
+
+            dc._put_json_sync = _ordered_js
+            try:
+                dc.put_json("m", ["ord"], {"v": "old"})
+                self.assertTrue(st.wait(timeout=2.0))
+                res_box = []
+                th = threading.Thread(
+                    target=lambda: res_box.append(dc.put_json("m", ["ord"], {"v": "new"}, sync=True))
+                )
+                th.start()
+                time.sleep(0.05)
+                blk.set()
+                th.join(timeout=5.0)
+                self.assertEqual(res_box, [True])
+                self.assertEqual(dc.get_json("m", ["ord"])["v"], "new")
+            finally:
+                blk.set()
+                dc._put_json_sync = orig_js
+                dc.shutdown_writer(wait=True)
+
+        # Pre-existing High: multi-chunk large dark (20 x 1000 x 1000 uint16 >= 4M/chunk)
+        # must NOT raise UnboundLocalError on acc_valid!
+        orig_extra = ew.extra_data
+        ew.extra_data = types.SimpleNamespace(
+            __version__="test",
+            by_id=type("_ById", (), {"__getitem__": staticmethod(lambda ids: ids)})(),
+        )
+        try:
+            big20 = np.full((20, 1000, 1000), 100, dtype=np.uint16)
+            big20[0, 0, 0] = 5000
+            big20[19, 0, 0] = 10
+            sess20 = ew.EuxfelSession()
+            sess20.auto_dark = {"enabled": True, "frames": 20}
+            sess20.selected_source = "BIG20::px"
+            sess20.run_obj = _FakeRun(
+                instrument={"BIG20": {"px": _FakeKeyData(list(range(20)), big20, (1000, 1000))}},
+                control={},
+            )
+            got20, used20, _ = sess20._get_dark_frame({"source": "BIG20", "key": "px"})
+            self.assertEqual(used20, 20)
+            self.assertAlmostEqual(float(got20[0, 0]), 100.0, places=5)
+            self.assertAlmostEqual(float(got20[1, 1]), 100.0, places=5)
+            sess20.cleanup()
+
+            # L3: nonfinite float stack scans np.isfinite over exact stack elements once (never 2x).
+            f_elems = [0]
+            orig_isfinite = np.isfinite
+
+            def _counting_isfinite(x, *a, **kw):
+                f_elems[0] += int(np.asarray(x).size)
+                return orig_isfinite(x, *a, **kw)
+
+            nf_arr = np.full((5, 1024, 1024), 50.0, dtype=np.float32)
+            nf_arr[0, 10, 10] = np.nan
+            orig_nd = os.environ.get("DIOPTAS_EUXFEL_NATIVE_DARK")
+            os.environ["DIOPTAS_EUXFEL_NATIVE_DARK"] = "0"
+            np.isfinite = _counting_isfinite
+            try:
+                sess_nf = ew.EuxfelSession()
+                sess_nf.auto_dark = {"enabled": True, "frames": 5}
+                sess_nf.selected_source = "NF::px"
+                sess_nf.run_obj = _FakeRun(
+                    instrument={"NF": {"px": _FakeKeyData(list(range(5)), nf_arr, (1024, 1024))}},
+                    control={},
+                )
+                got_nf, used_nf, _ = sess_nf._get_dark_frame({"source": "NF", "key": "px"})
+                self.assertEqual(used_nf, 5)
+                self.assertAlmostEqual(float(got_nf[10, 10]), 50.0, places=5)
+                self.assertEqual(f_elems[0], nf_arr.size)
+                sess_nf.cleanup()
+            finally:
+                np.isfinite = orig_isfinite
+                if orig_nd is None:
+                    os.environ.pop("DIOPTAS_EUXFEL_NATIVE_DARK", None)
+                else:
+                    os.environ["DIOPTAS_EUXFEL_NATIVE_DARK"] = orig_nd
+        finally:
+            ew.extra_data = orig_extra
+
+    def test_wave5_fused_dark_matches_independent_sorted_reference(self) -> None:
+        rng = np.random.default_rng(2026)
+        orig_extra = ew.extra_data
+        ew.extra_data = types.SimpleNamespace(
+            __version__="test",
+            by_id=type("_ById", (), {"__getitem__": staticmethod(lambda ids: ids)})(),
+        )
+        try:
+            tids = list(range(100, 110))
+            frames = rng.integers(200, 400, size=(10, 1024, 1024), dtype=np.uint16)
+            frames[8:] = 3000
+            # Inject an outlier spike to ensure trimming matches an independent sort.
+            frames[2, 17, 33] = 50000
+            frames[4, 17, 33] = 1
+            calls = [0]
+
+            class _CountingKD(_FakeKeyData):
+                def select_trains(self, selector):
+                    calls[0] += 1
+                    return super().select_trains(selector)
+
+            s = ew.EuxfelSession()
+            try:
+                s.auto_dark = {"enabled": True, "frames": 6}
+                s.selected_source = "VAREX::px"
+                s.sources = [
+                    {
+                        "dataset": "VAREX::px",
+                        "source": "VAREX",
+                        "key": "px",
+                        "shape": [1024, 1024],
+                        "dtype": "uint16",
+                        "pulsesPerEntry": 1,
+                    }
+                ]
+                kd = _CountingKD(tids, frames, (1024, 1024))
+                tc = {t: 1 for t in tids}
+                s._verify_shot_centers(kd, tids, tc, [(108, 1)], "PP::v", 0)
+                self.assertEqual(calls[0], 1)
+                self.assertEqual(len(s._probed_dark_planes), 1)
+                pre = next(iter(s._probed_dark_planes.values()))
+                self.assertEqual(pre.ndim, 2)
+                self.assertEqual(pre.dtype, np.float32)
+                self.assertIsNone(pre.base)
+                self.assertFalse(pre.flags.writeable)
+
+                # Independent sorted float64 trimmed-mean reference (drop 1 min and 1 max).
+                dark_sorted = np.sort(frames[:6].astype(np.float64), axis=0)
+                ref = np.mean(dark_sorted[1:-1], axis=0).astype(np.float32)
+                np.testing.assert_array_equal(pre, ref)
+
+                s._first_shot_train_id = lambda: 108
+                s.run_obj = _FakeRun(instrument={"VAREX": {"px": kd}}, control={})
+                got_pre, used_pre, basis_pre = s._get_dark_frame({"source": "VAREX", "key": "px"})
+                self.assertEqual(calls[0], 1)
+                self.assertEqual(used_pre, 6)
+                self.assertEqual(basis_pre, "pre-shot")
+                self.assertEqual(len(s._probed_dark_planes), 0)
+                np.testing.assert_array_equal(got_pre, ref)
+            finally:
+                s.cleanup()
+        finally:
+            ew.extra_data = orig_extra
+
+    def test_wave5_h1_n2_canonical_npy_short_writes_and_fallbacks(self) -> None:
+        from unittest.mock import patch
+
+        sw = ew.EuxfelSession()
+        try:
+            # All 8 canonical dtypes + float16 promotion + non-contiguous + big-endian fallback.
+            for dt in (
+                np.float32,
+                np.float64,
+                np.uint16,
+                np.int16,
+                np.uint32,
+                np.int32,
+                np.uint8,
+                np.int8,
+                np.float16,
+            ):
+                arr_dt = np.arange(24, dtype=dt).reshape(4, 6)
+                p = sw._write_frame_npy(arr_dt)
+                loaded = np.load(p)
+                expected = arr_dt.astype(np.float32) if dt == np.float16 else arr_dt
+                self.assertEqual(loaded.dtype, expected.dtype)
+                np.testing.assert_array_equal(loaded, expected)
+
+            arr_nc = np.arange(24, dtype=np.float32).reshape(6, 4).T
+            self.assertFalse(arr_nc.flags.c_contiguous)
+            np.testing.assert_array_equal(np.load(sw._write_frame_npy(arr_nc)), arr_nc)
+
+            arr_be = np.arange(24, dtype=">f4").reshape(4, 6)
+            loaded_be = np.load(sw._write_frame_npy(arr_be))
+            self.assertEqual(loaded_be.dtype, np.dtype(">f4"))
+            np.testing.assert_array_equal(loaded_be, arr_be)
+        finally:
+            sw.cleanup()
+
+        # Partial header and partial payload writes must complete cleanly.
+        arr = np.arange(12, dtype=np.float32).reshape(3, 4)
+        with tempfile.TemporaryDirectory() as tmp:
+            out_ok = Path(tmp) / "short_ok.npy"
+            raw_chunks = []
+            real_open = open
+
+            class _ShortWriter:
+                def __init__(self, path):
+                    self.real = real_open(path, "wb", buffering=0)
+                    self.calls = 0
+
+                def __enter__(self):
+                    return self
+
+                def __exit__(self, *a):
+                    self.real.close()
+
+                def write(self, data):
+                    self.calls += 1
+                    mv = memoryview(data).cast("B")
+                    n = min(len(mv), 7 if self.calls % 2 else 11)
+                    raw_chunks.append(n)
+                    return self.real.write(mv[:n])
+
+            with patch("builtins.open", side_effect=lambda p, *a, **k: _ShortWriter(p)):
+                ew._write_canonical_npy(out_ok, arr)
+            self.assertGreater(len(raw_chunks), 3)
+            np.testing.assert_array_equal(np.load(out_ok), arr)
+
+            # Zero-byte progress must raise and unlink the incomplete file.
+            out_zero = Path(tmp) / "zero_prog.npy"
+
+            class _ZeroWriter:
+                def __enter__(self):
+                    return self
+
+                def __exit__(self, *a):
+                    pass
+
+                def write(self, data):
+                    return 0
+
+            with patch("builtins.open", side_effect=lambda p, *a, **k: (Path(p).touch(), _ZeroWriter())[1]):
+                with self.assertRaises(OSError):
+                    ew._write_canonical_npy(out_zero, arr)
+            self.assertFalse(out_zero.exists())
+
+            # ENOSPC mid-write must raise and unlink the incomplete file.
+            out_full = Path(tmp) / "enospc.npy"
+
+            class _FullWriter:
+                def __init__(self, path):
+                    self.path = path
+                    self.n = 0
+
+                def __enter__(self):
+                    return self
+
+                def __exit__(self, *a):
+                    pass
+
+                def write(self, data):
+                    self.n += 1
+                    if self.n == 1:
+                        Path(self.path).write_bytes(bytes(memoryview(data)[:16]))
+                        return 16
+                    raise OSError(errno.ENOSPC, "No space left on device")
+
+            import errno
+
+            with patch("builtins.open", side_effect=lambda p, *a, **k: _FullWriter(p)):
+                with self.assertRaises(OSError):
+                    ew._write_canonical_npy(out_full, arr)
+            self.assertFalse(out_full.exists())
+
+    def test_wave5_h2_m2_open_run_dirs_sequential_cleanup_and_systemexit(self) -> None:
+        import time
+        import unittest.mock
+
+        orig_extra = ew.extra_data
+        orig_arch = ew._is_archived_path
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                prop_dir = Path(tmp) / "p011658"
+                raw_dir = prop_dir / "raw" / "r0001"
+                proc_dir = prop_dir / "proc" / "r0001"
+                raw_dir.mkdir(parents=True)
+                proc_dir.mkdir(parents=True)
+                (raw_dir / "RAW-R0001-VAREX01-S00000.h5").write_bytes(b"v")
+                (proc_dir / "CORR-R0001-JNGFR01-S00000.h5").write_bytes(b"c")
+                ew._is_archived_path = lambda p: False
+
+                def _mk_dc(tag, closed):
+                    f = types.SimpleNamespace(tag=tag, close=lambda: closed.append(tag))
+                    return types.SimpleNamespace(files=[f], all_sources={tag})
+
+                # 1) Sequential (non-overlapping) open order & successful merge.
+                active = [0]
+                max_active = [0]
+                closed = []
+
+                def _seq_rd(path):
+                    active[0] += 1
+                    max_active[0] = max(max_active[0], active[0])
+                    try:
+                        time.sleep(0.01)
+                        tag = "proc" if "/proc/" in str(path) else "raw"
+                        return _mk_dc(tag, closed)
+                    finally:
+                        active[0] -= 1
+
+                ew.extra_data = types.SimpleNamespace(__version__="1.24.0", RunDirectory=_seq_rd)
+                with unittest.mock.patch.object(
+                    ew, "_fast_union_runs", side_effect=lambda p, r: types.SimpleNamespace(files=p.files + r.files, all_sources=p.all_sources | r.all_sources)
+                ):
+                    merged = ew._open_run_dirs_fast(prop_dir, 1, "all")
+                self.assertIsNotNone(merged)
+                self.assertEqual(max_active[0], 1)
+
+                # 2) Proc failure closes raw.
+                closed = []
+
+                def _fail_proc(path):
+                    if "/proc/" in str(path):
+                        raise RuntimeError("proc corrupt")
+                    return _mk_dc("raw", closed)
+
+                ew.extra_data = types.SimpleNamespace(__version__="1.24.0", RunDirectory=_fail_proc)
+                self.assertIsNone(ew._open_run_dirs_fast(prop_dir, 1, "all"))
+                self.assertEqual(closed, ["raw"])
+
+                # 3) Raw failure returns None cleanly.
+                def _fail_raw(path):
+                    if "/raw/" in str(path):
+                        raise RuntimeError("raw corrupt")
+                    return _mk_dc("proc", closed)
+
+                ew.extra_data = types.SimpleNamespace(__version__="1.24.0", RunDirectory=_fail_raw)
+                self.assertIsNone(ew._open_run_dirs_fast(prop_dir, 1, "all"))
+
+                # 4) SystemExit during proc open closes raw and propagates.
+                closed = []
+
+                def _exit_proc(path):
+                    if "/proc/" in str(path):
+                        raise SystemExit(0)
+                    return _mk_dc("raw", closed)
+
+                ew.extra_data = types.SimpleNamespace(__version__="1.24.0", RunDirectory=_exit_proc)
+                with self.assertRaises(SystemExit):
+                    ew._open_run_dirs_fast(prop_dir, 1, "all")
+                self.assertEqual(closed, ["raw"])
+        finally:
+            ew.extra_data = orig_extra
+            ew._is_archived_path = orig_arch
+
+    def test_wave5_m1_combined_read_budget_entry_counts_and_unknown_shape(self) -> None:
+        orig_extra = ew.extra_data
+        ew.extra_data = types.SimpleNamespace(
+            __version__="test",
+            by_id=type("_ById", (), {"__getitem__": staticmethod(lambda ids: ids)})(),
+        )
+        try:
+            tids = list(range(100, 110))
+            frames = np.zeros((10, 8, 8), dtype=np.uint16)
+            seen_counts = []
+
+            class _RecKD(_FakeKeyData):
+                def select_trains(self, selector):
+                    seen_counts.append(len(selector))
+                    return super().select_trains(selector)
+
+            def _run_case(shape, train_counts):
+                seen_counts.clear()
+                s = ew.EuxfelSession()
+                try:
+                    s.auto_dark = {"enabled": True, "frames": 6}
+                    s.selected_source = "BIG::px"
+                    s.sources = [
+                        {
+                            "dataset": "BIG::px",
+                            "source": "BIG",
+                            "key": "px",
+                            "shape": shape,
+                            "dtype": "uint16",
+                            "pulsesPerEntry": 1,
+                        }
+                    ]
+                    kd = _RecKD(tids, frames, (8, 8))
+                    s._verify_shot_centers(kd, tids, train_counts, [(108, 1)], "PP::v", 0)
+                    return list(seen_counts), len(s._probed_dark_planes)
+                finally:
+                    s.cleanup()
+
+            # 1) Unknown shape rejected -> probe-only read, no probed dark captured.
+            _, n_dark = _run_case([0, 0], {t: 1 for t in tids})
+            self.assertEqual(n_dark, 0)
+
+            # 2) Guard train with huge multi-entry count pushes estimate past 384 MiB -> rejected.
+            tc_huge = {t: 1 for t in tids}
+            tc_huge[107] = 30
+            _, n_dark_huge = _run_case([2880, 2880], tc_huge)
+            self.assertEqual(n_dark_huge, 0)
+
+            # 3) Non-fusible dtype (> 128 MiB non-fusible cap, < 384 MiB fusible cap) -> rejected.
+            tc_nf = {t: 1 for t in tids}
+            tc_nf[107] = 10  # 19 total entries * 1024*1024 * 8 bytes (complex64) = 152 MiB > 128 MiB
+            seen_counts.clear()
+            s_nf = ew.EuxfelSession()
+            try:
+                s_nf.auto_dark = {"enabled": True, "frames": 6}
+                s_nf.selected_source = "BIG::px"
+                s_nf.sources = [
+                    {
+                        "dataset": "BIG::px",
+                        "source": "BIG",
+                        "key": "px",
+                        "shape": [1024, 1024],
+                        "dtype": "complex64",
+                        "pulsesPerEntry": 1,
+                    }
+                ]
+                kd_nf = _RecKD(tids, frames, (8, 8))
+                s_nf._verify_shot_centers(kd_nf, tids, tc_nf, [(108, 1)], "PP::v", 0)
+                self.assertEqual(len(s_nf._probed_dark_planes), 0)
+            finally:
+                s_nf.cleanup()
+        finally:
+            ew.extra_data = orig_extra
+
+    def test_wave5_m3_warm_dark_cache_skips_combined_dark_read(self) -> None:
+        orig_extra = ew.extra_data
+        ew.extra_data = types.SimpleNamespace(
+            __version__="test",
+            by_id=type("_ById", (), {"__getitem__": staticmethod(lambda ids: ids)})(),
+        )
+        try:
+            tids = list(range(100, 110))
+            frames = np.full((10, 64, 64), 100, dtype=np.uint16)
+            read_tids = []
+
+            class _RecKD(_FakeKeyData):
+                def select_trains(self, selector):
+                    read_tids.append(list(selector))
+                    return super().select_trains(selector)
+
+            # 1) Memory dark cache hit skips combined dark read.
+            s = ew.EuxfelSession()
+            try:
+                s.auto_dark = {"enabled": True, "frames": 6}
+                s.pp_config = {"enabled": True, "channel": "PP::v", "offset": 0, "window": 0, "check": True}
+                s.selected_source = "DET::px"
+                s.sources = [
+                    {
+                        "dataset": "DET::px",
+                        "source": "DET",
+                        "key": "px",
+                        "shape": [64, 64],
+                        "dtype": "uint16",
+                        "pulsesPerEntry": 1,
+                    }
+                ]
+                ck, _, _ = s._lookup_cached_dark()
+                s._dark_cache[ck] = (np.zeros((64, 64), dtype=np.float32), 6, "pre-shot")
+                kd = _RecKD(tids, frames, (64, 64))
+                s._verify_shot_centers(kd, tids, {t: 1 for t in tids}, [(108, 1)], "PP::v", 0)
+                self.assertEqual(len(s._probed_dark_planes), 0)
+                # Non-ref dark tids (100..103) must not have been requested in the probe-only read.
+                self.assertTrue(read_tids)
+                self.assertFalse(any(t in read_tids[0] for t in range(100, 104)))
+                self.assertLessEqual(len(read_tids[0]), 5)
+            finally:
+                s.cleanup()
+
+            # 2) Disk dark cache hit also skips combined dark read.
+            read_tids.clear()
+            with tempfile.TemporaryDirectory() as tmp:
+                sd = ew.EuxfelSession()
+                sd._disk_cache = ew._RollingDiskCache(Path(tmp) / "dc", max_bytes=32_000_000)
+                try:
+                    sd.proposal = 11658
+                    sd.run_number = 1
+                    sd.data_type = "all"
+                    sd._active_run_entry = types.SimpleNamespace(
+                        key=(11658, 1, "all"),
+                        run_dirs=[Path(tmp)],
+                        snapshot=(1, 1, 1),
+                        run_obj=None,
+                        memory_bytes=lambda: 0,
+                    )
+                    sd.auto_dark = {"enabled": True, "frames": 6}
+                    sd.pp_config = {"enabled": True, "channel": "PP::v", "offset": 0, "window": 0, "check": True}
+                    sd.selected_source = "DET::px"
+                    sd.sources = [
+                        {
+                            "dataset": "DET::px",
+                            "source": "DET",
+                            "key": "px",
+                            "shape": [64, 64],
+                            "dtype": "uint16",
+                            "pulsesPerEntry": 1,
+                        }
+                    ]
+                    _, dk, _ = sd._lookup_cached_dark()
+                    self.assertIsNotNone(dk)
+                    sd._disk_cache.put_array(
+                        "dark",
+                        dk,
+                        np.full((64, 64), 5.0, dtype=np.float32),
+                        {"used": 6, "basis": "pre-shot"},
+                        sync=True,
+                    )
+                    kd = _RecKD(tids, frames, (64, 64))
+                    sd._verify_shot_centers(kd, tids, {t: 1 for t in tids}, [(108, 1)], "PP::v", 0)
+                    self.assertEqual(len(sd._probed_dark_planes), 0)
+                    self.assertFalse(any(t in read_tids[0] for t in range(100, 104)))
+                    self.assertLessEqual(len(read_tids[0]), 5)
+                finally:
+                    sd.cleanup()
+        finally:
+            ew.extra_data = orig_extra
+
+    def test_wave5_l1_nonfinite_combined_dark_single_isfinite_scan(self) -> None:
+        orig_extra = ew.extra_data
+        orig_isfinite = np.isfinite
+        ew.extra_data = types.SimpleNamespace(
+            __version__="test",
+            by_id=type("_ById", (), {"__getitem__": staticmethod(lambda ids: ids)})(),
+        )
+        try:
+            tids = list(range(100, 110))
+            frames = np.full((10, 1024, 1024), 40.0, dtype=np.float32)
+            frames[0, 5, 5] = np.nan
+            frames[1, 5, 5] = 10.0
+            frames[2, 5, 5] = 20.0
+            frames[3, 5, 5] = 30.0
+            frames[4, 5, 5] = 50.0
+            frames[5, 5, 5] = 100.0
+            frames[6:, 0, 0] = np.inf
+            f_elems = [0]
+
+            def _count_isfinite(x, *a, **kw):
+                f_elems[0] += int(np.asarray(x).size)
+                return orig_isfinite(x, *a, **kw)
+
+            orig_nd = os.environ.get("DIOPTAS_EUXFEL_NATIVE_DARK")
+            os.environ["DIOPTAS_EUXFEL_NATIVE_DARK"] = "0"
+            np.isfinite = _count_isfinite
+            try:
+                s = ew.EuxfelSession()
+                try:
+                    s.auto_dark = {"enabled": True, "frames": 6}
+                    s.selected_source = "NF::px"
+                    s.sources = [
+                        {
+                            "dataset": "NF::px",
+                            "source": "NF",
+                            "key": "px",
+                            "shape": [1024, 1024],
+                            "dtype": "float32",
+                            "pulsesPerEntry": 1,
+                        }
+                    ]
+                    kd = _FakeKeyData(tids, frames, (1024, 1024))
+                    s._verify_shot_centers(kd, tids, {t: 1 for t in tids}, [(108, 1)], "PP::v", 0)
+                    s._first_shot_train_id = lambda: 108
+                    s.run_obj = _FakeRun(instrument={"NF": {"px": kd}}, control={})
+                    got, used, _ = s._get_dark_frame({"source": "NF", "key": "px"})
+                    self.assertEqual(used, 6)
+                    self.assertEqual(f_elems[0], 6 * 1024 * 1024)
+                    # Valid at (5,5) are [10,20,30,50,100] -> trimmed mean (20+30+50)/3.
+                    self.assertAlmostEqual(float(got[5, 5]), 100.0 / 3.0, places=4)
+                finally:
+                    s.cleanup()
+            finally:
+                np.isfinite = orig_isfinite
+                if orig_nd is None:
+                    os.environ.pop("DIOPTAS_EUXFEL_NATIVE_DARK", None)
+                else:
+                    os.environ["DIOPTAS_EUXFEL_NATIVE_DARK"] = orig_nd
+        finally:
+            ew.extra_data = orig_extra
+
+    def test_wave5_l2_l3_read_frame_parallel_subtraction_thresholds_and_dtypes(self) -> None:
+        rng = np.random.default_rng(77)
+        orig_extra = ew.extra_data
+        ew.extra_data = types.SimpleNamespace(
+            __version__="test",
+            by_id=type("_ById", (), {"__getitem__": staticmethod(lambda ids: ids)})(),
+        )
+        try:
+            cases = [
+                ((1000, 1999), np.uint16, 1, "mean"),  # 1,999,000 (< 2M scalar path)
+                ((1000, 2000), np.uint16, 1, "mean"),  # 2,000,000 (== 2M parallel path)
+                ((1001, 2000), np.int32, 1, "mean"),   # uneven strip boundaries
+                ((1001, 2000), np.float32, 2, "sum"),  # summed pulses (dark_scale > 1)
+                ((1001, 2000), np.float64, 1, "mean"), # float64 input
+            ]
+            for shape, dt, n_pulses, pmode in cases:
+                s = ew.EuxfelSession()
+                try:
+                    if dt == np.float64:
+                        raw = rng.uniform(0, 500, size=(1, *shape)).astype(dt)
+                    elif dt == np.float32:
+                        raw = rng.uniform(0, 500, size=(1, n_pulses, *shape)).astype(dt)
+                        raw[0, 0, 3, 7] = np.nan
+                    elif dt == np.int32:
+                        raw = rng.integers(-100, 50000, size=(1, *shape), dtype=dt)
+                    else:
+                        raw = rng.integers(0, 50000, size=(1, *shape), dtype=dt)
+                    dark = rng.uniform(1, 50, size=shape).astype(np.float32)
+                    dark.setflags(write=False)
+
+                    s.selected_source = "D::px"
+                    s.auto_dark = {"enabled": True, "frames": 10}
+                    s.pulse_mode = pmode
+                    s.sources = [
+                        {
+                            "dataset": "D::px",
+                            "source": "D",
+                            "key": "px",
+                            "shape": list(shape),
+                            "dtype": str(np.dtype(dt)),
+                            "pulsesPerEntry": n_pulses,
+                            "frames": n_pulses,
+                            "trains": 1,
+                            "label": "D",
+                        }
+                    ]
+                    s.train_ids = [100]
+                    s.frame_entries = [
+                        (100, None if n_pulses > 1 else 0, n_pulses, None)
+                    ]
+                    kd = _FakeKeyData([100], raw, shape)
+                    s.run_obj = _FakeRun(instrument={"D": {"px": kd}}, control={})
+                    ck, _, _ = s._lookup_cached_dark()
+                    s._dark_cache[ck] = (dark, 10, "pre-shot")
+
+                    res = s._read_frame(0)
+                    self.assertTrue(res["ok"], res)
+                    got = np.load(res["dataPath"])
+                    if n_pulses > 1:
+                        frame_ref = raw[0].sum(axis=0, dtype=np.float32)
+                        expected = frame_ref - (dark * float(n_pulses))
+                    else:
+                        expected = raw[0].astype(np.float32, copy=False) - dark
+                    np.testing.assert_allclose(got, expected, rtol=1e-6, atol=1e-5, equal_nan=True)
+                finally:
+                    s.cleanup()
+        finally:
+            ew.extra_data = orig_extra
+
+    def test_wave6_multi_detector_write_once_readonly_and_immutability(self) -> None:
+        import mmap as _mmap
+        import stat as _stat
+
+        shm = Path("/dev/shm")
+        if not (shm.is_dir() and os.access(shm, os.W_OK)):
+            self.skipTest("/dev/shm is not writable on this host")
+        rng = np.random.default_rng(314)
+        orig_extra = ew.extra_data
+        ew.extra_data = types.SimpleNamespace(
+            __version__="test",
+            by_id=type("_ById", (), {"__getitem__": staticmethod(lambda ids: ids)})(),
+        )
+        try:
+            s = ew.EuxfelSession()
+            try:
+                # Two large Varex-class detectors (>= 2M pixels) + one small 3-pulse companion.
+                s.config_states = {0: {}, 1: {}, 2: {}}
+                shape_big = (1440, 1440)
+                shape_small = (128, 128)
+                raw_a = rng.integers(100, 10000, size=(1, *shape_big), dtype=np.uint16)
+                raw_b = rng.integers(100, 10000, size=(1, *shape_big), dtype=np.uint16)
+                raw_s = rng.uniform(10, 50, size=(1, 3, *shape_small)).astype(np.float32)
+                dark_a = rng.uniform(5, 25, size=shape_big).astype(np.float32)
+                dark_b = rng.uniform(5, 25, size=shape_big).astype(np.float32)
+                dark_s = rng.uniform(1, 5, size=shape_small).astype(np.float32)
+                for d_arr in (dark_a, dark_b, dark_s):
+                    d_arr.setflags(write=False)
+
+                s.auto_dark = {"enabled": True, "frames": 10}
+                s.train_ids = [100]
+                s.frame_entries = [(100, 0, 1, None)]
+                s.sources = [
+                    {"dataset": "V1::px", "source": "V1", "key": "px", "shape": list(shape_big), "dtype": "uint16", "pulsesPerEntry": 1, "frames": 1, "trains": 1, "label": "V1"},
+                    {"dataset": "V2::px", "source": "V2", "key": "px", "shape": list(shape_big), "dtype": "uint16", "pulsesPerEntry": 1, "frames": 1, "trains": 1, "label": "V2"},
+                    {"dataset": "SM::px", "source": "SM", "key": "px", "shape": list(shape_small), "dtype": "float32", "pulsesPerEntry": 3, "frames": 3, "trains": 1, "label": "SM"},
+                ]
+                s.run_obj = _FakeRun(
+                    instrument={
+                        "V1": {"px": _FakeKeyData([100], raw_a, shape_big)},
+                        "V2": {"px": _FakeKeyData([100], raw_b, shape_big)},
+                        "SM": {"px": _FakeKeyData([100], raw_s, shape_small)},
+                    },
+                    control={},
+                )
+                s.selected_source = "V1::px"
+                ck1, _, _ = s._lookup_cached_dark()
+                s._dark_cache[ck1] = (dark_a, 10, "pre-shot")
+                res1 = s._read_frame(0)
+                self.assertTrue(res1["ok"])
+                p1 = Path(res1["dataPath"])
+
+                s.selected_source = "V2::px"
+                ck2, _, _ = s._lookup_cached_dark()
+                s._dark_cache[ck2] = (dark_b, 10, "pre-shot")
+                res2 = s._read_frame(0)
+                self.assertTrue(res2["ok"])
+                p2 = Path(res2["dataPath"])
+
+                s.selected_source = "SM::px"
+                cks, _, _ = s._lookup_cached_dark()
+                s._dark_cache[cks] = (dark_s, 10, "pre-shot")
+                res_s = s._read_frame(0)
+                self.assertTrue(res_s["ok"])
+                ps = Path(res_s["dataPath"])
+
+                # Published /dev/shm files are strictly read-only (no write bits).
+                for p in (p1, p2, ps):
+                    self.assertTrue(p.exists())
+                    self.assertEqual(_stat.S_IMODE(os.lstat(p).st_mode) & 0o222, 0)
+
+                np.testing.assert_array_equal(np.load(p1), raw_a[0].astype(np.float32) - dark_a)
+                np.testing.assert_array_equal(np.load(p2), raw_b[0].astype(np.float32) - dark_b)
+                np.testing.assert_array_equal(np.load(ps), raw_s[0, 0] - dark_s)
+
+                # H2: Hold a read-only mapping on frame 1 across > max_keep writes;
+                # because inode recycling is disabled, frame 1's mapped bytes stay unchanged.
+                with open(p1, "rb") as fh1:
+                    mm1 = _mmap.mmap(fh1.fileno(), 0, access=_mmap.ACCESS_READ)
+                try:
+                    snap_before = bytes(mm1[:4096])
+                    s.selected_source = "V2::px"
+                    max_keep = max(ew._MAX_TEMP_FILES, len(s.config_states) * 2 + 4)
+                    for _ in range(max_keep + 2):
+                        s._read_frame(0)
+                    self.assertFalse(p1.exists())
+                    self.assertEqual(bytes(mm1[:4096]), snap_before)
+                finally:
+                    mm1.close()
+
+                tmp_dir = s.tmp_dir
+                s.cleanup()
+                self.assertEqual(s._temp_files_bytes, 0)
+                self.assertEqual(len(s._temp_file_sizes), 0)
+                self.assertIsNotNone(tmp_dir)
+                self.assertFalse(tmp_dir.exists())
+            finally:
+                s.cleanup()
+        finally:
+            ew.extra_data = orig_extra
+
+    def test_wave6_codex_h1_m1_m3_m4_fallocate_cleanup_and_systemexit(self) -> None:
+        import errno
+        import mmap as _mmap
+        import threading
+        from unittest.mock import patch
+
+        shm = Path("/dev/shm")
+        if not (shm.is_dir() and os.access(shm, os.W_OK)):
+            self.skipTest("/dev/shm is not writable on this host")
+
+        arr = np.arange(2_000_000, dtype=np.float32).reshape(1000, 2000)
+
+        # H1: posix_fallocate ENOSPC falls back to disk fallback dir; EOPNOTSUPP falls back cleanly.
+        s = ew.EuxfelSession()
+        try:
+            with patch.object(
+                ew.os, "posix_fallocate", side_effect=OSError(errno.ENOSPC, "no space")
+            ):
+                p_enospc = Path(s._write_frame_npy(arr))
+            self.assertIsNotNone(s._fallback_tmp_dir)
+            self.assertEqual(p_enospc.parent, s._fallback_tmp_dir)
+            self.assertEqual(list(s.tmp_dir.glob("*.npy")), [])
+            np.testing.assert_array_equal(np.load(p_enospc), arr)
+
+            with patch.object(
+                ew.os,
+                "posix_fallocate",
+                side_effect=OSError(errno.EOPNOTSUPP, "unsupported"),
+            ):
+                p_eop = Path(s._write_frame_npy(arr))
+            np.testing.assert_array_equal(np.load(p_eop), arr)
+
+            # M3: Low statvfs headroom triggers fallback dir and byte-bounded eviction runs.
+            low_sv = types.SimpleNamespace(f_bavail=1, f_frsize=4096)
+            with patch.object(ew.os, "statvfs", return_value=low_sv):
+                p_low = Path(s._write_frame_npy(arr))
+            self.assertEqual(p_low.parent, s._fallback_tmp_dir)
+
+            # M4: SystemExit in statvfs, posix_fallocate, and mmap must propagate (never swallowed).
+            with patch.object(ew.os, "statvfs", side_effect=SystemExit(0)):
+                with self.assertRaises(SystemExit):
+                    s._write_shm_mmap_npy((1000, 2000), "<f4", lambda d: None)
+            with patch.object(ew.os, "posix_fallocate", side_effect=SystemExit(0)):
+                with self.assertRaises(SystemExit):
+                    s._write_shm_mmap_npy((1000, 2000), "<f4", lambda d: None)
+            with patch.object(_mmap, "mmap", side_effect=SystemExit(0)):
+                with self.assertRaises(SystemExit):
+                    s._write_shm_mmap_npy((1000, 2000), "<f4", lambda d: None)
+
+            # M1: Exception in one strip while another is blocked drains all strips,
+            # propagates the original exception (NOT BufferError), and leaves no orphan file.
+            before_files = set(s.tmp_dir.glob("*.npy"))
+            started = threading.Event()
+            finished = threading.Event()
+
+            def _failing_writer(dst: np.ndarray) -> None:
+                def _strip(r0: int, r1: int) -> None:
+                    if r0 == 0:
+                        started.wait(timeout=2.0)
+                        _ = dst[r0:r1, :]
+                        raise RuntimeError("injected strip boom")
+                    started.set()
+                    import time as _time
+
+                    _time.sleep(0.05)
+                    dst[r0:r1, :] = 1.0
+                    finished.set()
+
+                ew._run_parallel_strips(int(dst.shape[0]), _strip)
+
+            with self.assertRaisesRegex(RuntimeError, "injected strip boom"):
+                s._write_shm_mmap_npy((1000, 2000), "<f4", _failing_writer)
+            self.assertTrue(finished.is_set())
+            self.assertEqual(set(s.tmp_dir.glob("*.npy")), before_files)
+            # Subsequent write succeeds cleanly.
+            p_after = Path(s._write_frame_npy(arr))
+            np.testing.assert_array_equal(np.load(p_after), arr)
+        finally:
+            fb = s._fallback_tmp_dir
+            s.cleanup()
+            if fb is not None:
+                self.assertFalse(fb.exists())
+
+    def test_wave6_codex_m2_m5_l1_l2_l3(self) -> None:
+        import tracemalloc
+        import unittest.mock
+
+        orig_extra = ew.extra_data
+        ew.extra_data = types.SimpleNamespace(
+            __version__="test",
+            by_id=type("_ById", (), {"__getitem__": staticmethod(lambda ids: ids)})(),
+        )
+        try:
+            # M2: Nonfinite 10x1024x1024 float32 fused dark keeps intermediate peak bounded.
+            stack = np.full((10, 1024, 1024), 25.0, dtype=np.float32)
+            stack[0, 10, 10] = np.nan
+            tracemalloc.start()
+            try:
+                fused, mask = ew._compute_fused_trimmed_dark(stack)
+                _, peak = tracemalloc.get_traced_memory()
+            finally:
+                tracemalloc.stop()
+            self.assertIsNotNone(fused)
+            self.assertIsNone(mask)
+            self.assertAlmostEqual(float(fused[10, 10]), 25.0, places=5)
+            # Must stay well below the old ~240-400 MiB full-stack np.where blowup.
+            self.assertLess(peak, 140 * 1024 * 1024)
+
+            # M2 (missing dtype) + L1 (multi-entry guard train) reject combined dark read.
+            tids = list(range(100, 110))
+            kd_small = _FakeKeyData(tids, np.zeros((10, 8, 8), dtype=np.uint16), (8, 8))
+            for src_dtype, tc in [
+                ("", {t: 1 for t in tids}),
+                ("uint16", {**{t: 1 for t in tids}, 107: 2}),
+            ]:
+                sm = ew.EuxfelSession()
+                try:
+                    sm.auto_dark = {"enabled": True, "frames": 6}
+                    sm.selected_source = "D::px"
+                    sm.sources = [
+                        {
+                            "dataset": "D::px",
+                            "source": "D",
+                            "key": "px",
+                            "shape": [1024, 1024],
+                            "dtype": src_dtype,
+                            "pulsesPerEntry": 1,
+                        }
+                    ]
+                    sm._verify_shot_centers(kd_small, tids, tc, [(108, 1)], "PP::v", 0)
+                    self.assertEqual(len(sm._probed_dark_planes), 0)
+                finally:
+                    sm.cleanup()
+
+            # L2: Cold dark miss performs only 1 disk probe across verify + get_dark_frame,
+            # and n_dark > 16 skips lookup during _verify_shot_centers.
+            with tempfile.TemporaryDirectory() as tmp:
+                sl = ew.EuxfelSession()
+                sl._disk_cache = ew._RollingDiskCache(Path(tmp) / "dc", max_bytes=32_000_000)
+                sl._active_run_entry = types.SimpleNamespace(
+                    key=(11658, 1, "all"),
+                    run_dirs=[Path(tmp)],
+                    snapshot=(1, 1, 1),
+                    run_obj=None,
+                    memory_bytes=lambda: 0,
+                )
+                try:
+                    sl.auto_dark = {"enabled": True, "frames": 6}
+                    sl.selected_source = "D::px"
+                    sl.sources = [
+                        {
+                            "dataset": "D::px",
+                            "source": "D",
+                            "key": "px",
+                            "shape": [16, 16],
+                            "dtype": "uint16",
+                            "pulsesPerEntry": 1,
+                        }
+                    ]
+                    kd16 = _FakeKeyData(tids, np.zeros((10, 16, 16), dtype=np.uint16), (16, 16))
+                    sl.run_obj = _FakeRun(instrument={"D": {"px": kd16}}, control={})
+                    sl._first_shot_train_id = lambda: 108
+                    probes = [0]
+                    orig_get = sl._disk_get_array
+
+                    def _spy_get(kind, *a, **kw):
+                        if kind == "dark":
+                            probes[0] += 1
+                        return orig_get(kind, *a, **kw)
+
+                    sl._disk_get_array = _spy_get
+                    sl._verify_shot_centers(kd16, tids, {t: 1 for t in tids}, [(108, 1)], "PP::v", 0)
+                    sl._get_dark_frame({"source": "D", "key": "px"})
+                    self.assertEqual(probes[0], 1)
+
+                    probes[0] = 0
+                    sl._shot_check_cache.clear()
+                    sl.auto_dark = {"enabled": True, "frames": 20}
+                    sl._verify_shot_centers(kd16, tids, {t: 1 for t in tids}, [(108, 1)], "PP::v", 0)
+                    self.assertEqual(probes[0], 0)
+                finally:
+                    sl.cleanup()
+
+            # M5: complex64 >= 2M pixels preserves float32 subtraction parity.
+            sc = ew.EuxfelSession()
+            try:
+                shape_c = (1000, 2000)
+                raw_c = (np.arange(2_000_000, dtype=np.float32) + 10.0j).reshape(1, *shape_c).astype(np.complex64)
+                dark_c = np.full(shape_c, 3.0, dtype=np.float32)
+                dark_c.setflags(write=False)
+                sc.selected_source = "C::px"
+                sc.auto_dark = {"enabled": True, "frames": 10}
+                sc.train_ids = [100]
+                sc.frame_entries = [(100, 0, 1, None)]
+                sc.sources = [
+                    {"dataset": "C::px", "source": "C", "key": "px", "shape": list(shape_c), "dtype": "complex64", "pulsesPerEntry": 1, "frames": 1, "trains": 1, "label": "C"}
+                ]
+                sc.run_obj = _FakeRun(instrument={"C": {"px": _FakeKeyData([100], raw_c, shape_c)}}, control={})
+                ckc, _, _ = sc._lookup_cached_dark()
+                sc._dark_cache[ckc] = (dark_c, 10, "pre-shot")
+                res_c = sc._read_frame(0)
+                self.assertTrue(res_c["ok"])
+                got_c = np.load(res_c["dataPath"])
+                expected_c = raw_c[0].astype(np.float32, copy=False) - dark_c
+                np.testing.assert_allclose(got_c, expected_c, rtol=1e-6, atol=1e-5)
+
+                # L3: Prefetch (no_write_npy=True) warms caches without running subtraction or creating temp files.
+                before_tmp = sc.tmp_dir
+                with unittest.mock.patch.object(ew.np, "subtract", side_effect=AssertionError("must not subtract during prefetch")):
+                    res_pf = sc._read_frame(0, no_write_npy=True)
+                self.assertTrue(res_pf["ok"])
+                self.assertEqual(res_pf["dataPath"], "")
+                self.assertEqual(sc.tmp_dir, before_tmp)
+            finally:
+                sc.cleanup()
+        finally:
+            ew.extra_data = orig_extra
+
+
+    def test_wave7_native_dark_kernel_parity_and_bitwise_u32(self) -> None:
+        kernels = ew._load_native_dark_kernels()
+        self.assertIsNotNone(kernels, "expected libdioptas_euxfel_kernels to load")
+        rng = np.random.default_rng(777)
+        for dt in (np.uint16, np.int16, np.uint32, np.int32, np.float32, np.float64):
+            if np.issubdtype(dt, np.floating):
+                stack = rng.uniform(-50, 500, size=(6, 1000, 1000)).astype(dt)
+                stack[0, 3, 7] = np.nan
+                stack[1, 3, 8] = np.inf
+                stack[:, 4, 9] = np.nan
+            elif dt in (np.uint16, np.uint32):
+                stack = rng.integers(0, 60000, size=(6, 1000, 1000), dtype=dt)
+                stack[2, 5, 5] = 65000
+            else:
+                stack = rng.integers(-1000, 10000, size=(6, 1000, 1000), dtype=dt)
+                stack[2, 5, 5] = 30000
+            orig_nd = os.environ.get("DIOPTAS_EUXFEL_NATIVE_DARK")
+            os.environ["DIOPTAS_EUXFEL_NATIVE_DARK"] = "force"
+            try:
+                got_nat, _ = ew._compute_fused_trimmed_dark(stack)
+                os.environ["DIOPTAS_EUXFEL_NATIVE_DARK"] = "0"
+                got_np, _ = ew._compute_fused_trimmed_dark(stack)
+            finally:
+                if orig_nd is None:
+                    os.environ.pop("DIOPTAS_EUXFEL_NATIVE_DARK", None)
+                else:
+                    os.environ["DIOPTAS_EUXFEL_NATIVE_DARK"] = orig_nd
+            self.assertIsNotNone(got_nat)
+            self.assertFalse(got_nat.flags.writeable)
+            if np.issubdtype(dt, np.integer):
+                np.testing.assert_array_equal(got_nat.view(np.uint32), got_np.view(np.uint32))
+            else:
+                np.testing.assert_allclose(got_nat, got_np, rtol=1e-6, atol=1e-4, equal_nan=True)
+
+        # Bitwise parity for 77 x 29_020_097 uint32 (reproducing Codex M8).
+        big_u32 = np.full((77, 235, 225), 29_020_097, dtype=np.uint32)
+        orig_nd = os.environ.get("DIOPTAS_EUXFEL_NATIVE_DARK")
+        os.environ["DIOPTAS_EUXFEL_NATIVE_DARK"] = "force"
+        try:
+            got_nat, _ = ew._compute_fused_trimmed_dark(big_u32)
+            os.environ["DIOPTAS_EUXFEL_NATIVE_DARK"] = "0"
+            got_np, _ = ew._compute_fused_trimmed_dark(big_u32)
+        finally:
+            if orig_nd is None:
+                os.environ.pop("DIOPTAS_EUXFEL_NATIVE_DARK", None)
+            else:
+                os.environ["DIOPTAS_EUXFEL_NATIVE_DARK"] = orig_nd
+        np.testing.assert_array_equal(got_nat.view(np.uint32), got_np.view(np.uint32))
+
+        # Extreme float outlier median (reproducing Codex M8).
+        for dt in (np.float32, np.float64):
+            stack3 = np.broadcast_to(
+                np.array([1.0, 2.0, 1e25], dtype=dt)[:, None, None], (3, 1200, 1200)
+            ).copy()
+            os.environ["DIOPTAS_EUXFEL_NATIVE_DARK"] = "force"
+            try:
+                got_nat, _ = ew._compute_fused_trimmed_dark(stack3)
+                os.environ["DIOPTAS_EUXFEL_NATIVE_DARK"] = "0"
+                got_np, _ = ew._compute_fused_trimmed_dark(stack3)
+            finally:
+                if orig_nd is None:
+                    os.environ.pop("DIOPTAS_EUXFEL_NATIVE_DARK", None)
+                else:
+                    os.environ["DIOPTAS_EUXFEL_NATIVE_DARK"] = orig_nd
+            self.assertEqual(float(got_nat[0, 0]), 2.0)
+            self.assertEqual(float(got_np[0, 0]), 2.0)
+
+    def test_wave7_native_dark_rejects_unaligned_and_keeps_refs_on_submit_error(self) -> None:
+        import gc
+        import weakref
+
+        # Unaligned C-contiguous array must safely fall back to NumPy (Codex H4).
+        unaligned = np.ndarray(
+            (4, 1000, 1000),
+            dtype=np.uint16,
+            buffer=bytearray(8_000_001),
+            offset=1,
+        )
+        self.assertTrue(unaligned.flags.c_contiguous)
+        self.assertFalse(unaligned.flags.aligned)
+        unaligned[:] = 42
+        got, _ = ew._compute_fused_trimmed_dark(unaligned)
+        self.assertIsNotNone(got)
+        self.assertEqual(float(got[0, 0]), 42.0)
+
+        # Partial executor failure must keep strong refs to arrays on queued strips (Codex H3).
+        captured_fns: list[Any] = []
+
+        class _FailingExecutor:
+            def __init__(self) -> None:
+                self.calls = 0
+
+            def submit(self, fn: Any, *args: Any) -> Any:
+                self.calls += 1
+                if self.calls == 2:
+                    raise RuntimeError("simulated submit failure")
+                captured_fns.append((fn, args))
+                fut = ew.Future()
+                fut.set_result(None)
+                return fut
+
+        stack = np.full((4, 1000, 1000), 5, dtype=np.uint16)
+        wref = weakref.ref(stack)
+        orig_get_ex = ew._get_dark_executor
+        ew._get_dark_executor = lambda: _FailingExecutor()
+        try:
+            with self.assertRaises(RuntimeError):
+                ew._compute_fused_trimmed_dark(stack)
+        finally:
+            ew._get_dark_executor = orig_get_ex
+        del stack
+        gc.collect()
+        self.assertIsNotNone(wref(), "queued native strip must retain strong ref to src array")
+        captured_fns.clear()
+        gc.collect()
+
+    def test_wave7_companion_worker_protocol_smoke(self) -> None:
+        cw = ew._CompanionWorker()
+        try:
+            self.assertTrue(cw.is_alive())
+            fut = cw.start_request({"op": "clear_cache"})
+            res = fut.result(timeout=10.0)
+            self.assertTrue(res.get("ok"), res)
+        finally:
+            cw.close()
+        self.assertFalse(cw.is_alive())
+
+    def test_wave7_parallel_companion_alignment_and_lifecycle(self) -> None:
+        # In-process mock companion worker implementing open_run + sync_match_frame
+        # using real EuxfelSession._find_frame_for_train semantics (H1, H2, M2, M4, M5, H5, N3).
+        class _FakeCompanion:
+            def __init__(self, entries_by_src: dict[str, list[tuple[int, int, int, int]]]) -> None:
+                self.entries_by_src = entries_by_src
+                self.closed = False
+                self.requests: list[dict[str, Any]] = []
+                self._active_src = ""
+                self._entries: list[tuple[int, int, int, int]] = []
+
+            def is_alive(self) -> bool:
+                return not self.closed
+
+            def is_busy(self) -> bool:
+                return False
+
+            def poll(self) -> int | None:
+                return 0 if self.closed else None
+
+            def initiate_close(self) -> None:
+                self.closed = True
+
+            def terminate_if_running(self) -> None:
+                self.closed = True
+
+            def finalize_close(self) -> None:
+                self.closed = True
+
+            def close(self, timeout: float = 0.2) -> None:
+                self.closed = True
+
+            def start_request(self, req: dict[str, Any]) -> Any:
+                self.requests.append(req)
+                fut = ew.Future()
+                op = req.get("op")
+                if op == "open_run":
+                    src = req["source"]
+                    self._active_src = src
+                    self._active_data = str(req.get("data") or "raw")
+                    self._entries = list(self.entries_by_src[src])
+                    tid, pulse, _, shot = self._entries[0]
+                    fut.set_result(
+                        {
+                            "ok": True,
+                            "frame": 0,
+                            "frames": len(self._entries),
+                            "selectedSource": src,
+                            "dataPath": f"/fake/{src}/f0.npy",
+                            "euxfel": {
+                                "trainId": tid,
+                                "pulseIndex": pulse,
+                                "shotIndex": shot,
+                                "selectedSource": src,
+                                "lockedLabel": src,
+                            },
+                            "companionState": {
+                                "selectedSource": src,
+                                "lockedLabel": src,
+                                "lockedCalibrated": "CORR" in src,
+                                "runDir": f"/fake/{req.get('data', 'raw')}/r0001",
+                                "data": req.get("data", "raw"),
+                                "pulseMode": req.get("pulseMode", "step"),
+                                "pulsePicker": dict(req.get("pulsePicker") or {}),
+                                "autoDark": dict(req.get("autoDark") or {"enabled": False, "frames": 10}),
+                                "frameCount": len(self._entries),
+                                "proposal": req.get("proposal"),
+                                "runNumber": req.get("run"),
+                            },
+                        }
+                    )
+                    return fut
+                if op == "sync_match_frame":
+                    tmp = ew.EuxfelSession()
+                    tmp.selected_source = self._active_src
+                    tmp.frame_entries = list(self._entries)
+                    tmp.locked_label = self._active_src
+                    idx = tmp._find_frame_for_train(
+                        int(req.get("targetTid") or 0),
+                        req.get("targetShot"),
+                        int(req.get("fallbackFrame") or 0),
+                        target_pulse=req.get("targetPulse"),
+                        target_source=str(req.get("targetSource") or ""),
+                    )
+                    if idx is None:
+                        fut.set_result({"ok": True, "noMatch": True, "lockedLabel": self._active_src})
+                    elif req.get("preflightFrame") is not None and idx == int(req["preflightFrame"]):
+                        fut.set_result({"ok": True, "reusePreflight": True, "frame": idx})
+                    else:
+                        tid, pulse, _, shot = self._entries[idx]
+                        fut.set_result(
+                            {
+                                "ok": True,
+                                "frame": idx,
+                                "frames": len(self._entries),
+                                "selectedSource": self._active_src,
+                                "dataPath": f"/fake/{self._active_src}/f{idx}.npy",
+                                "euxfel": {
+                                    "trainId": tid,
+                                    "pulseIndex": pulse,
+                                    "shotIndex": shot,
+                                    "selectedSource": self._active_src,
+                                    "lockedLabel": self._active_src,
+                                },
+                                "companionState": {
+                                    "selectedSource": self._active_src,
+                                    "lockedLabel": self._active_src,
+                                    "lockedCalibrated": "CORR" in self._active_src,
+                                    "runDir": f"/fake/{self._active_data}/r0001",
+                                    "data": self._active_data,
+                                    "pulseMode": "step",
+                                    "pulsePicker": {},
+                                    "autoDark": {"enabled": False, "frames": 10},
+                                    "frameCount": len(self._entries),
+                                    "proposal": 11658,
+                                    "runNumber": 1,
+                                },
+                            }
+                        )
+                    return fut
+                fut.set_result({"ok": False})
+                return fut
+
+        entries = {
+            "VAREX2/DET/IMAGE:image": [(100, 0, 1, 0), (101, 0, 1, 1), (102, 0, 1, 2), (103, 0, 1, 3)],
+            "JF/CORR/IMAGE:image": [(200, 0, 1, 1)],
+            "MP/CORR/IMAGE:image": [(100, 0, 2, 1), (100, 1, 2, 1)],
+            "VAREX_FLAKY/DET/IMAGE:image": [(100, 0, 1, 0)],
+        }
+        sess = ew.EuxfelSession()
+        created: list[_FakeCompanion] = []
+
+        def _factory(_env: dict[str, str]) -> _FakeCompanion:
+            w = _FakeCompanion(entries)
+            created.append(w)
+            return w
+
+        sess._companion_worker_factory = _factory
+        sess.run_obj = object()
+        sess.proposal = 11658
+        sess.run_number = 1
+        sess.data_type = "raw"
+        sess.selected_source = "VAREX1/DET/IMAGE:image"
+        sess.config_states = {
+            0: {"selected_source": "VAREX1/DET/IMAGE:image", "data_type": "raw"},
+            1: {"selected_source": "VAREX2/DET/IMAGE:image", "data_type": "raw"},
+            2: {"selected_source": "JF/CORR/IMAGE:image", "data_type": "proc"},
+        }
+        try:
+            # H1: Staggered 2xVarex must pick train 102 (exact match), NOT 100.
+            # Jungfrau train 200 with matching shot=1 must NOT match train 102.
+            pf: dict[int, Any] = {}
+            for idx in (1, 2):
+                cw = sess._get_companion_worker(idx)
+                src = sess.config_states[idx]["selected_source"]
+                pf[idx] = (cw.start_request({"op": "open_run", "source": src, "data": sess.config_states[idx]["data_type"], "proposal": 11658, "run": 1}), dict(sess.config_states[idx]))
+            comps, warns = sess._sync_companion_configs(
+                102, 1, 0, require_same_run=False, target_pulse=0, preflight_futures=pf
+            )
+            self.assertEqual(len(comps), 1)
+            self.assertEqual(comps[0]["configIndex"], 1)
+            self.assertEqual(comps[0]["euxfel"]["trainId"], 102)
+            self.assertTrue(any("JF/CORR/IMAGE:image" in w for w in warns), warns)
+            # L5: proc companion runDir must not be overwritten with raw primary runDir.
+            self.assertEqual(sess.config_states[1]["data_type"], "raw")
+
+            # Flaky Varex ±2: target train 102 with only train 100 available MUST reuse preflight frame 0.
+            sess.config_states[3] = {"selected_source": "VAREX_FLAKY/DET/IMAGE:image", "data_type": "raw"}
+            cw3 = sess._get_companion_worker(3)
+            pf3 = {
+                3: (
+                    cw3.start_request({"op": "open_run", "source": "VAREX_FLAKY/DET/IMAGE:image", "data": "raw", "proposal": 11658, "run": 1}),
+                    dict(sess.config_states[3]),
+                )
+            }
+            comps_f, _ = sess._sync_companion_configs(
+                102, 0, 0, require_same_run=False, target_pulse=0, preflight_futures=pf3
+            )
+            flaky = [c for c in comps_f if c["configIndex"] == 3]
+            self.assertEqual(len(flaky), 1)
+            self.assertEqual(flaky[0]["euxfel"]["trainId"], 100)
+            self.assertEqual(flaky[0]["frame"], 0)
+
+            # H2: Multi-pulse companion target pulse=1 MUST select frame 1, NOT frame 0.
+            sess.config_states[2] = {"selected_source": "MP/CORR/IMAGE:image", "data_type": "proc"}
+            cw2 = sess._get_companion_worker(2)
+            pf2 = {
+                2: (
+                    cw2.start_request({"op": "open_run", "source": "MP/CORR/IMAGE:image", "data": "proc", "proposal": 11658, "run": 1}),
+                    dict(sess.config_states[2]),
+                )
+            }
+            comps_mp, _ = sess._sync_companion_configs(
+                100, 1, 0, require_same_run=False, target_pulse=1, preflight_futures=pf2
+            )
+            mp = [c for c in comps_mp if c["configIndex"] == 2]
+            self.assertEqual(len(mp), 1)
+            self.assertEqual(mp[0]["frame"], 1)
+            self.assertEqual(mp[0]["euxfel"]["pulseIndex"], 1)
+
+            # M4: remove index 1 retires worker 1 and shifts worker 2 -> 1, 3 -> 2.
+            w1, w2, w3 = sess._companion_workers[1], sess._companion_workers[2], sess._companion_workers[3]
+            sess._handle_sync_config({"action": "remove", "removedIndex": 1, "newIndex": 0})
+            self.assertTrue(w1.closed)
+            self.assertIs(sess._companion_workers[1], w2)
+            self.assertIs(sess._companion_workers[2], w3)
+
+            # M2: clear_cache closes all remaining companions.
+            sess.clear_cache()
+            self.assertTrue(w2.closed)
+            self.assertTrue(w3.closed)
+            self.assertEqual(sess._companion_workers, {})
+        finally:
+            sess.cleanup()
+
+    def test_wave7_companion_startup_failure_timeout_and_cleanup_order(self) -> None:
+        import time
+
+        # M5: companion factory raising OSError must not abort primary open.
+        sess = ew.EuxfelSession()
+        orig_extra = ew.extra_data
+        try:
+            with tempfile.TemporaryDirectory() as td:
+                root = Path(td)
+                run_dir = root / "raw" / "r0001"
+                run_dir.mkdir(parents=True)
+                arr = np.full((1, 32, 32), 7, dtype=np.uint16)
+                tids = [100]
+                run_obj = _FakeRun(
+                    {"HED_EXP_VAREX/CAM/1:daqOutput": {"data.image.pixels": _FakeKeyData(tids, arr, (32, 32))}},
+                    {},
+                )
+                ew.extra_data = types.SimpleNamespace(
+                    __version__="test",
+                    by_id=type("_ById", (), {"__getitem__": staticmethod(lambda ids: ids)})(),
+                    RunDirectory=lambda _p: run_obj,
+                    open_run=lambda proposal, run, data="all": run_obj,
+                )
+                sess._companion_worker_factory = lambda _env: (_ for _ in ()).throw(
+                    OSError("EMFILE: too many open files")
+                )
+                sess.config_states = {
+                    0: {"selected_source": "HED_EXP_VAREX/CAM/1:daqOutput::data.image.pixels", "data_type": "raw"},
+                    1: {"selected_source": "HED_EXP_VAREX/CAM/2:daqOutput::data.image.pixels", "data_type": "raw"},
+                }
+                orig_find = ew._find_proposal_dir
+                ew._find_proposal_dir = lambda _p: root
+                try:
+                    reply = sess.open_run({"proposal": 11658, "run": 1, "data": "raw"})
+                    self.assertTrue(reply.get("ok"), reply)
+                    self.assertEqual(sess._companion_workers, {})
+                finally:
+                    ew._find_proposal_dir = orig_find
+
+            # M1: timed-out companion future retires worker from _companion_workers.
+            class _TimeoutCompanion:
+                def __init__(self) -> None:
+                    self.closed = False
+
+                def is_alive(self) -> bool:
+                    return not self.closed
+
+                def is_busy(self) -> bool:
+                    return False
+
+                def poll(self) -> int | None:
+                    return 0 if self.closed else None
+
+                def initiate_close(self) -> None:
+                    self.closed = True
+
+                def terminate_if_running(self) -> None:
+                    self.closed = True
+
+                def finalize_close(self) -> None:
+                    self.closed = True
+
+                def close(self, timeout: float = 0.2) -> None:
+                    self.closed = True
+
+                def start_request(self, _req: dict[str, Any]) -> Any:
+                    class _TimeoutFut:
+                        def result(self, timeout: float | None = None) -> dict[str, Any]:
+                            raise TimeoutError("simulated companion timeout")
+
+                    return _TimeoutFut()
+
+            tw = _TimeoutCompanion()
+            sess._companion_workers[1] = tw
+            sess._sync_companion_configs(
+                100,
+                0,
+                0,
+                require_same_run=False,
+                preflight_futures={1: (tw.start_request({}), {"selected_source": "VAREX2/DET/IMAGE:image"})},
+            )
+            self.assertTrue(tw.closed)
+            self.assertNotIn(1, sess._companion_workers)
+        finally:
+            ew.extra_data = orig_extra
+            sess.cleanup()
+
+        # H5: cleanup() deletes parent tmp_dir BEFORE waiting on a blocked companion
+        # and finishes within a bounded deadline (< 0.8 s).
+        sess2 = ew.EuxfelSession()
+        tmp_path = Path(tempfile.mkdtemp(prefix="dioptas-h5-test-"))
+        (tmp_path / "frame.npy").write_bytes(b"data")
+        sess2.tmp_dir = tmp_path
+        observed_tmp_exists: list[bool] = []
+
+        class _BlockedCompanion:
+            def __init__(self) -> None:
+                self._alive = True
+
+            def poll(self) -> int | None:
+                return None if self._alive else 0
+
+            def initiate_close(self) -> None:
+                observed_tmp_exists.append(tmp_path.exists())
+
+            def terminate_if_running(self) -> None:
+                pass
+
+            def finalize_close(self) -> None:
+                self._alive = False
+
+        sess2._companion_workers[1] = _BlockedCompanion()
+        t0 = time.monotonic()
+        sess2.cleanup()
+        elapsed = time.monotonic() - t0
+        self.assertEqual(observed_tmp_exists, [False], "parent tmp_dir must be deleted before waiting on companions")
+        self.assertFalse(tmp_path.exists())
+        self.assertLess(elapsed, 0.8, f"cleanup took {elapsed:.3f}s")
 
 
 if __name__ == "__main__":

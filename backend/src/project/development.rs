@@ -212,7 +212,7 @@ impl Session {
         let worker_count = handoff
             .worker_count
             .map(|n| n.clamp(1, crate::worker_pool::available()));
-        let worker_pool = crate::worker_pool::pool(worker_count)?;
+        let worker_pool = crate::worker_pool::session_pools(worker_count)?;
         self.open_native_project(path(args)?)?;
         if self.project.configurations.len() != handoff.configurations.len() {
             return Err("Checkpoint configuration counts differ.".into());

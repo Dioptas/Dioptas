@@ -31,6 +31,8 @@ fn performance_cores() -> Option<usize> {
     None
 }
 
+pub(crate) const SINGLE_FRAME_MAX_WORKERS: usize = 32;
+
 fn automatic_workers(available: usize, performance: Option<usize>) -> usize {
     performance
         .filter(|&n| n > 0)
@@ -40,8 +42,69 @@ fn automatic_workers(available: usize, performance: Option<usize>) -> usize {
         .max(1)
 }
 
+fn single_frame_effective(effective_workers: usize) -> usize {
+    effective_workers.clamp(1, SINGLE_FRAME_MAX_WORKERS)
+}
+
+pub(crate) struct SessionPools {
+    batch_threads: usize,
+    single_frame: Arc<ThreadPool>,
+    batch: Mutex<Option<Arc<ThreadPool>>>,
+}
+
+impl SessionPools {
+    fn new(requested: Option<usize>) -> Result<Self, String> {
+        let batch_threads = effective(requested);
+        let single_threads = single_frame_effective(batch_threads);
+        let single_frame = pool_for_threads(single_threads)?;
+        let batch = if batch_threads == single_threads {
+            Some(single_frame.clone())
+        } else {
+            None
+        };
+        Ok(Self {
+            batch_threads,
+            single_frame,
+            batch: Mutex::new(batch),
+        })
+    }
+
+    #[cfg(test)]
+    fn from_pool(pool: Arc<ThreadPool>) -> Self {
+        let batch_threads = pool.current_num_threads();
+        let single_threads = single_frame_effective(batch_threads);
+        let single_frame = if single_threads == batch_threads {
+            pool.clone()
+        } else {
+            pool_for_threads(single_threads).unwrap_or_else(|_| pool.clone())
+        };
+        Self {
+            batch_threads,
+            single_frame,
+            batch: Mutex::new(Some(pool)),
+        }
+    }
+
+    fn single_frame_pool(&self) -> Arc<ThreadPool> {
+        self.single_frame.clone()
+    }
+
+    fn batch_pool(&self) -> Arc<ThreadPool> {
+        if let Some(pool) = self.batch.lock().unwrap().clone() {
+            return pool;
+        }
+        match pool_for_threads(self.batch_threads) {
+            Ok(pool) => {
+                let mut slot = self.batch.lock().unwrap();
+                slot.get_or_insert(pool).clone()
+            }
+            Err(_) => self.single_frame.clone(),
+        }
+    }
+}
+
 thread_local! {
-    static ACTIVE: RefCell<Option<Arc<ThreadPool>>> = const { RefCell::new(None) };
+    static ACTIVE: RefCell<Option<Arc<SessionPools>>> = const { RefCell::new(None) };
 }
 
 pub(crate) fn available() -> usize {
@@ -71,9 +134,8 @@ pub(crate) fn metadata(requested: Option<usize>) -> Value {
     json!({"requested":requested,"effective":effective(requested),"available":available(),
         "automatic":effective(None)})
 }
-pub(crate) fn pool(requested: Option<usize>) -> Result<Arc<ThreadPool>, String> {
+fn pool_for_threads(threads: usize) -> Result<Arc<ThreadPool>, String> {
     static POOLS: OnceLock<Mutex<HashMap<usize, Weak<ThreadPool>>>> = OnceLock::new();
-    let threads = effective(requested);
     let mut pools = POOLS.get_or_init(Mutex::default).lock().unwrap();
     if let Some(pool) = pools.get(&threads).and_then(Weak::upgrade) {
         return Ok(pool);
@@ -88,18 +150,43 @@ pub(crate) fn pool(requested: Option<usize>) -> Result<Arc<ThreadPool>, String> 
     pools.insert(threads, Arc::downgrade(&pool));
     Ok(pool)
 }
-pub(crate) fn current() -> Arc<ThreadPool> {
+#[cfg(test)]
+pub(crate) fn pool(requested: Option<usize>) -> Result<Arc<ThreadPool>, String> {
+    pool_for_threads(effective(requested))
+}
+pub(crate) fn session_pools(requested: Option<usize>) -> Result<Arc<SessionPools>, String> {
+    Ok(Arc::new(SessionPools::new(requested)?))
+}
+fn active_pools() -> Arc<SessionPools> {
     ACTIVE
         .with(|active| active.borrow().clone())
         .unwrap_or_else(|| {
-            static DEFAULT: OnceLock<Arc<ThreadPool>> = OnceLock::new();
+            static DEFAULT: OnceLock<Arc<SessionPools>> = OnceLock::new();
             DEFAULT
-                .get_or_init(|| pool(initial()).expect("Cannot start processing pool"))
+                .get_or_init(|| session_pools(initial()).expect("Cannot start processing pool"))
                 .clone()
         })
 }
-pub(crate) fn enter<R>(pool: Arc<ThreadPool>, work: impl FnOnce() -> R) -> R {
-    struct Restore(Option<Arc<ThreadPool>>);
+pub(crate) fn current() -> Arc<ThreadPool> {
+    active_pools().batch_pool()
+}
+fn single_frame_pool() -> Arc<ThreadPool> {
+    active_pools().single_frame_pool()
+}
+pub(crate) fn current_pools() -> Option<Arc<SessionPools>> {
+    ACTIVE.with(|active| active.borrow().clone())
+}
+pub(crate) fn install_on_single_frame<R: Send>(
+    pools: Option<&Arc<SessionPools>>,
+    work: impl FnOnce() -> R + Send,
+) -> R {
+    let pool = pools
+        .map(|p| p.single_frame_pool())
+        .unwrap_or_else(single_frame_pool);
+    pool.install(work)
+}
+pub(crate) fn enter_session<R>(pools: Arc<SessionPools>, work: impl FnOnce() -> R) -> R {
+    struct Restore(Option<Arc<SessionPools>>);
     impl Drop for Restore {
         fn drop(&mut self) {
             ACTIVE.with(|active| {
@@ -107,21 +194,25 @@ pub(crate) fn enter<R>(pool: Arc<ThreadPool>, work: impl FnOnce() -> R) -> R {
             });
         }
     }
-    let _restore = Restore(ACTIVE.with(|active| active.replace(Some(pool))));
+    let _restore = Restore(ACTIVE.with(|active| active.replace(Some(pools))));
     work()
+}
+#[cfg(test)]
+pub(crate) fn enter<R>(pool: Arc<ThreadPool>, work: impl FnOnce() -> R) -> R {
+    enter_session(Arc::new(SessionPools::from_pool(pool)), work)
 }
 pub(crate) fn install<R: Send>(work: impl FnOnce() -> R + Send) -> R {
     if rayon::current_thread_index().is_some() {
         work()
     } else {
-        current().install(work)
+        single_frame_pool().install(work)
     }
 }
 pub(crate) fn threads() -> usize {
     if rayon::current_thread_index().is_some() {
         rayon::current_num_threads()
     } else {
-        current().current_num_threads()
+        single_frame_pool().current_num_threads()
     }
 }
 
@@ -147,5 +238,39 @@ mod tests {
         enter(pool(Some(count)).unwrap(), || {
             install(|| assert_eq!(threads(), count))
         });
+    }
+    #[test]
+    fn single_frame_workers_cap_at_32_while_preserving_lower_budgets() {
+        assert_eq!(single_frame_effective(1), 1);
+        assert_eq!(single_frame_effective(8), 8);
+        assert_eq!(single_frame_effective(16), 16);
+        assert_eq!(single_frame_effective(32), 32);
+        assert_eq!(single_frame_effective(33), 32);
+        assert_eq!(single_frame_effective(64), 32);
+        assert_eq!(single_frame_effective(126), 32);
+    }
+    #[test]
+    fn session_pools_cap_single_frame_install_and_preserve_full_batch_pool() {
+        let count = available().min(4);
+        let small = session_pools(Some(count)).unwrap();
+        assert!(Arc::ptr_eq(&small.single_frame_pool(), &small.batch_pool()));
+        enter_session(small, || {
+            assert_eq!(threads(), count);
+            assert_eq!(install(threads), count);
+            assert_eq!(current().current_num_threads(), count);
+        });
+
+        let auto_batch = effective(None);
+        let auto_single = auto_batch.min(SINGLE_FRAME_MAX_WORKERS);
+        let auto_pools = session_pools(None).unwrap();
+        if auto_batch > SINGLE_FRAME_MAX_WORKERS {
+            assert!(auto_pools.batch.lock().unwrap().is_none());
+        }
+        enter_session(auto_pools.clone(), || {
+            assert_eq!(threads(), auto_single);
+            assert_eq!(install(threads), auto_single);
+            assert_eq!(current().current_num_threads(), auto_batch);
+        });
+        assert!(auto_pools.batch.lock().unwrap().is_some());
     }
 }

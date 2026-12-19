@@ -49,7 +49,7 @@ pub fn shape(mut shape: [usize; 2], ops: &[Transform]) -> [usize; 2] {
 }
 /// Compose the log into one signed-stride permutation, so cost is independent
 /// of the number of clicks and no interpolation or numeric conversion occurs.
-pub fn apply<T: Copy>(
+pub fn apply<T: Copy + Send + Sync>(
     data: &Arc<Vec<T>>,
     input: [usize; 2],
     ops: &[Transform],
@@ -86,11 +86,50 @@ pub fn apply<T: Copy>(
     if input[0].checked_mul(input[1]) != Some(data.len()) {
         return Err("Detector permutation dimensions differ.".into());
     }
+    let out_h = size[0];
+    let out_w = size[1];
+    if data.len() >= 1_000_000 {
+        use rayon::prelude::*;
+        const TILE: usize = 32;
+        let mut result: Vec<T> = Vec::with_capacity(data.len());
+        let src = data.as_slice();
+        let spare = &mut result.spare_capacity_mut()[..data.len()];
+        crate::worker_pool::install(|| {
+            spare.par_chunks_mut(TILE * out_w).enumerate().try_for_each(
+                |(band_idx, band)| -> Result<(), String> {
+                    control.check()?;
+                    let r0 = band_idx * TILE;
+                    let r_end = (r0 + TILE).min(out_h);
+                    let band_rows = r_end - r0;
+                    for c0 in (0..out_w).step_by(TILE) {
+                        let c_end = (c0 + TILE).min(out_w);
+                        for br in 0..band_rows {
+                            let r = r0 + br;
+                            let src_row_base = origin + r as isize * rows;
+                            let dst_row = &mut band[br * out_w + c0..br * out_w + c_end];
+                            for (dc, dst) in dst_row.iter_mut().enumerate() {
+                                let c = c0 + dc;
+                                dst.write(src[(src_row_base + c as isize * cols) as usize]);
+                            }
+                        }
+                    }
+                    Ok(())
+                },
+            )
+        })?;
+        // SAFETY: `try_for_each` returned `Ok(())`, so every band `0..out_h`
+        // and every column `0..out_w` (total `out_h * out_w == data.len()`)
+        // was written exactly once into `spare`.
+        unsafe {
+            result.set_len(data.len());
+        }
+        return Ok(Arc::new(result));
+    }
     let mut result = Vec::with_capacity(data.len());
-    for r in 0..size[0] {
+    for r in 0..out_h {
         control.check()?;
         let first = origin + r as isize * rows;
-        for c in 0..size[1] {
+        for c in 0..out_w {
             result.push(data[(first + c as isize * cols) as usize]);
         }
     }

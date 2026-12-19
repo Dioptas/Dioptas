@@ -5,6 +5,9 @@ use std::{collections::HashSet, sync::Arc};
 pub use command_contract::MAX_REQUEST_BYTES;
 pub use dioptas_contract::{command_contract, wire_contract};
 
+pub const MAX_PACKET_HEADER_BYTES: usize = 256 * 1024 * 1024;
+pub const MAX_PACKET_BUFFER_BYTES: usize = 1024 * 1024 * 1024;
+
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Request {
@@ -224,6 +227,141 @@ pub struct Reply {
     pub result: Value,
     pub buffers: Vec<Buffer>,
 }
+/// Maximum number of binary buffer descriptors permitted in a single packet.
+pub const MAX_PACKET_BUFFER_COUNT: usize = 4096;
+
+/// Owned, limit-validated wire packet holding `[u32 LE len][JSON header]`
+/// plus shared `Arc<Vec<u8>>` binary buffers 1-to-1 with `header["buffers"]`.
+#[derive(Clone, Debug)]
+pub struct EncodedPacket {
+    pub header: Vec<u8>,
+    pub buffers: Vec<Arc<Vec<u8>>>,
+}
+
+impl EncodedPacket {
+    pub fn metadata_only(header_with_prefix: Vec<u8>) -> Self {
+        Self {
+            header: header_with_prefix,
+            buffers: Vec::new(),
+        }
+    }
+
+    pub fn header_json(&self) -> Option<&[u8]> {
+        let len_bytes: [u8; 4] = self.header.get(..4)?.try_into().ok()?;
+        let length = u32::from_le_bytes(len_bytes) as usize;
+        let end = 4usize.checked_add(length)?;
+        if end != self.header.len() {
+            return None;
+        }
+        Some(&self.header[4..end])
+    }
+
+    pub fn total_len(&self) -> usize {
+        self.buffers
+            .iter()
+            .fold(self.header.len(), |acc, b| acc.saturating_add(b.len()))
+    }
+
+    pub fn validate_limits(&self) -> Result<usize, String> {
+        let header_payload = self.header_json().ok_or("Invalid response header prefix")?;
+        if header_payload.len() > MAX_PACKET_HEADER_BYTES {
+            return Err("Oversized processing header".into());
+        }
+        if self.buffers.len() > MAX_PACKET_BUFFER_COUNT {
+            return Err("Too many processing buffers".into());
+        }
+        let buffers_len = self.buffers.iter().try_fold(0usize, |acc, b| {
+            acc.checked_add(b.len())
+                .filter(|v| *v <= MAX_PACKET_BUFFER_BYTES)
+                .ok_or_else(|| "Oversized processing buffers".to_string())
+        })?;
+        self.header
+            .len()
+            .checked_add(buffers_len)
+            .ok_or_else(|| "Oversized processing packet".to_string())
+    }
+
+    pub fn try_to_vec(&self) -> Result<Vec<u8>, String> {
+        let total = self.validate_limits()?;
+        let mut out = Vec::new();
+        out.try_reserve_exact(total)
+            .map_err(|_| "Out of memory while assembling processing packet.".to_string())?;
+        out.extend_from_slice(&self.header);
+        for b in &self.buffers {
+            if !b.is_empty() {
+                out.extend_from_slice(b.as_slice());
+            }
+        }
+        Ok(out)
+    }
+
+    /// Construct an `EncodedPacket` from a flat wire byte slice (used by tests and callers).
+    pub fn from_flat_bytes(bytes: &[u8]) -> Result<Self, String> {
+        if bytes.len() < 4 {
+            return Err("Truncated packet prefix".into());
+        }
+        let length = u32::from_le_bytes(bytes[..4].try_into().unwrap()) as usize;
+        if length > MAX_PACKET_HEADER_BYTES {
+            return Err("Oversized processing header".into());
+        }
+        let header_end = 4usize
+            .checked_add(length)
+            .filter(|&end| end <= bytes.len())
+            .ok_or("Truncated packet header")?;
+        let header_val: Value =
+            serde_json::from_slice(&bytes[4..header_end]).map_err(|e| e.to_string())?;
+        let entries = header_val
+            .get("buffers")
+            .and_then(Value::as_array)
+            .ok_or("Missing buffers array in packet header")?;
+        if entries.len() > MAX_PACKET_BUFFER_COUNT {
+            return Err("Too many processing buffers".into());
+        }
+        let mut lengths = Vec::new();
+        lengths
+            .try_reserve_exact(entries.len())
+            .map_err(|_| "Out of memory reading packet descriptors".to_string())?;
+        let mut total_bufs = 0usize;
+        for entry in entries {
+            let n = usize::try_from(
+                entry
+                    .get("length")
+                    .and_then(Value::as_u64)
+                    .ok_or("Invalid binary buffer length")?,
+            )
+            .map_err(|_| "Invalid binary buffer length")?;
+            total_bufs = total_bufs
+                .checked_add(n)
+                .filter(|&v| v <= MAX_PACKET_BUFFER_BYTES)
+                .ok_or("Oversized processing buffers")?;
+            lengths.push(n);
+        }
+        let expected_end = header_end
+            .checked_add(total_bufs)
+            .ok_or("Oversized processing packet")?;
+        if expected_end > bytes.len() {
+            return Err("Truncated binary buffer".into());
+        }
+        if expected_end != bytes.len() {
+            return Err("Trailing bytes in packet".into());
+        }
+        let mut offset = header_end;
+        let mut buffers = Vec::new();
+        buffers
+            .try_reserve_exact(lengths.len())
+            .map_err(|_| "Out of memory reading binary buffers".to_string())?;
+        for n in lengths {
+            let end = offset + n;
+            buffers.push(Arc::new(bytes[offset..end].to_vec()));
+            offset = end;
+        }
+        Ok(Self {
+            header: bytes[..header_end].to_vec(),
+            buffers,
+        })
+    }
+}
+
 pub(crate) struct PacketParts<'a> {
     pub header: Vec<u8>,
     pub buffers: Vec<&'a Buffer>,
@@ -254,6 +392,93 @@ impl PacketParts<'_> {
             }
         }
         Ok(())
+    }
+    pub fn validate_limits(&self) -> Result<usize, String> {
+        let header_payload = self
+            .header
+            .len()
+            .checked_sub(4)
+            .ok_or("Invalid response header prefix")?;
+        if header_payload > MAX_PACKET_HEADER_BYTES {
+            return Err("Oversized processing header".into());
+        }
+        let buffers_len = self.buffers.iter().try_fold(0usize, |acc, b| {
+            acc.checked_add(b.bytes.len())
+                .filter(|v| *v <= MAX_PACKET_BUFFER_BYTES)
+                .ok_or_else(|| "Oversized processing buffers".to_string())
+        })?;
+        self.header
+            .len()
+            .checked_add(buffers_len)
+            .ok_or_else(|| "Oversized processing packet".to_string())
+    }
+    pub fn try_into_encoded(self) -> Result<EncodedPacket, String> {
+        let _total = self.validate_limits()?;
+        let buffers = self.buffers.iter().map(|b| Arc::clone(&b.bytes)).collect();
+        Ok(EncodedPacket {
+            header: self.header,
+            buffers,
+        })
+    }
+}
+
+#[cfg(test)]
+mod packet_limit_tests {
+    use super::*;
+
+    #[test]
+    fn encoded_packet_rejects_excessive_buffer_count_and_bad_prefix() {
+        let too_many_entries: Vec<_> = (0..=MAX_PACKET_BUFFER_COUNT)
+            .map(|i| serde_json::json!({ "id": format!("b{i}"), "length": 0 }))
+            .collect();
+        let hdr = serde_json::to_vec(&serde_json::json!({
+            "id": 1,
+            "result": {},
+            "buffers": too_many_entries
+        }))
+        .unwrap();
+        let mut flat = Vec::with_capacity(4 + hdr.len());
+        flat.extend_from_slice(&(hdr.len() as u32).to_le_bytes());
+        flat.extend_from_slice(&hdr);
+        assert!(EncodedPacket::from_flat_bytes(&flat).is_err());
+
+        let bad_prefix = EncodedPacket {
+            header: vec![9, 0, 0, 0, b'{', b'}'],
+            buffers: Vec::new(),
+        };
+        assert!(bad_prefix.validate_limits().is_err());
+    }
+
+    fn validate_raw_lengths(
+        header_payload_len: usize,
+        buffer_lens: &[usize],
+    ) -> Result<usize, String> {
+        if header_payload_len > MAX_PACKET_HEADER_BYTES {
+            return Err("Oversized processing header".into());
+        }
+        let buffers_len = buffer_lens.iter().try_fold(0usize, |acc, &n| {
+            acc.checked_add(n)
+                .filter(|v| *v <= MAX_PACKET_BUFFER_BYTES)
+                .ok_or_else(|| "Oversized processing buffers".to_string())
+        })?;
+        4usize
+            .checked_add(header_payload_len)
+            .and_then(|v| v.checked_add(buffers_len))
+            .ok_or_else(|| "Oversized processing packet".to_string())
+    }
+
+    #[test]
+    fn packet_limits_check_header_and_buffers_with_checked_arithmetic() {
+        assert_eq!(
+            validate_raw_lengths(MAX_PACKET_HEADER_BYTES - 1, &[MAX_PACKET_BUFFER_BYTES - 1])
+                .unwrap(),
+            4 + MAX_PACKET_HEADER_BYTES - 1 + MAX_PACKET_BUFFER_BYTES - 1
+        );
+        assert!(validate_raw_lengths(MAX_PACKET_HEADER_BYTES, &[MAX_PACKET_BUFFER_BYTES]).is_ok());
+        assert!(validate_raw_lengths(MAX_PACKET_HEADER_BYTES + 1, &[]).is_err());
+        assert!(validate_raw_lengths(16, &[MAX_PACKET_BUFFER_BYTES + 1]).is_err());
+        assert!(validate_raw_lengths(16, &[MAX_PACKET_BUFFER_BYTES, 1]).is_err());
+        assert!(validate_raw_lengths(16, &[usize::MAX, 1]).is_err());
     }
 }
 impl Reply {

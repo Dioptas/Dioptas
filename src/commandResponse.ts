@@ -197,6 +197,7 @@ export interface CommandResponseContext {
 }
 export interface CommandResponsePorts extends CommandCompletionPorts {
   defer(decision: DeferredResponse): void;
+  shouldApply?(result: Response): boolean;
   apply(
     result: Response,
     resetImageView?: boolean,
@@ -276,6 +277,10 @@ export async function handleCommandResponse(
         Object.keys(args).length === 1 &&
         "unit" in args) ||
       retainLiveClick;
+    if (ports.shouldApply && !ports.shouldApply(result)) {
+      ports.trace("command-superseded", result);
+      return { status: "cancelled", value: result };
+    }
     ports.apply(result, !preserveView, retainMapClick || retainLiveClick);
     ports.trace("command-applied", result);
     complete(

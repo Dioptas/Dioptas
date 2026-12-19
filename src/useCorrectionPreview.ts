@@ -41,7 +41,12 @@ export function useCorrectionPreview(
         (correction) => correction.enabled,
       ));
   useEffect(() => {
-    if (!visible || !state?.supportsBackgroundCorrectionPreviews || !canPrepare)
+    if (
+      !visible ||
+      !state?.supportsBackgroundCorrectionPreviews ||
+      !canPrepare ||
+      state.integrationDirty
+    )
       return;
     let stopped = false;
     let timer: ReturnType<typeof setTimeout> | undefined;
@@ -76,6 +81,7 @@ export function useCorrectionPreview(
     visible,
     canPrepare,
     state?.supportsBackgroundCorrectionPreviews,
+    state?.integrationDirty,
     state?.revision,
     state?.configurationContext,
   ]);

@@ -326,13 +326,26 @@ try {
         name: "Auto match",
         exact: true,
       });
-      const toggleState = async (control, enabled) => {
-        await control
-          .getByText(enabled ? "On" : "Off", { exact: true })
-          .waitFor();
+      const toggleState = async (control, enabled, { waiting = false } = {}) => {
+        const label = await control.getAttribute("aria-label");
+        const expected = String(enabled);
+        const expectedWaiting = String(waiting);
+        await page.waitForFunction(
+          ({ label, expected, expectedWaiting }) => {
+            const btn = Array.from(
+              document.querySelectorAll(".configuration-combination button"),
+            ).find((el) => el.getAttribute("aria-label") === label);
+            return (
+              btn?.getAttribute("aria-pressed") === expected &&
+              (btn.getAttribute("data-waiting") ?? "false") === expectedWaiting
+            );
+          },
+          { label, expected, expectedWaiting },
+        );
+        assert.equal(await control.getAttribute("aria-pressed"), expected);
         assert.equal(
-          await control.getAttribute("aria-pressed"),
-          String(enabled),
+          (await control.getAttribute("data-waiting")) ?? "false",
+          expectedWaiting,
         );
       };
       await toggleState(autoMatch, false);
@@ -474,11 +487,9 @@ try {
         name: "Detector factor",
         exact: true,
       });
-      await page
-        .getByRole("button", { name: "Factor matching options" })
-        .click();
+      await page.getByRole("button", { name: "Combination settings" }).click();
       const options = page.getByRole("dialog", {
-        name: "Factor matching options",
+        name: "Combination settings",
       });
       await options.getByRole("button", { name: "Match now" }).waitFor();
       assert.match(await options.innerText(), /Enable Combine patterns/);
@@ -512,11 +523,12 @@ try {
       await page
         .getByRole("button", { name: "Combine patterns", exact: true })
         .click();
-      await page.waitForFunction(
-        () =>
+      await page.waitForFunction(() =>
+        Boolean(
           document.querySelector(
-            '.configuration-combine-btn[aria-pressed="true"] .configuration-toggle-state',
-          )?.textContent === "On",
+            '.configuration-combine-btn[aria-pressed="true"] .configuration-status-dot',
+          ),
+        ),
       );
       await page
         .getByRole("button", { name: "Combined cake", exact: true })
@@ -817,14 +829,13 @@ try {
         await page.reload();
         await group.getByText(reason).waitFor();
         for (const control of [combinePatterns, combineImages, autoMatch]) {
-          await control.getByText("Waiting", { exact: true }).waitFor();
-          assert.equal(await control.getAttribute("aria-pressed"), "true");
+          await toggleState(control, true, { waiting: true });
         }
       }
       await saved(1, 2006);
       await page.reload();
       for (const control of [combinePatterns, combineImages, autoMatch])
-        await toggleState(control, true);
+        await toggleState(control, true, { waiting: false });
       assert.deepEqual(errors, []);
       receipts.push({
         browser: name,

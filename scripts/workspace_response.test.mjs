@@ -280,3 +280,36 @@ test("failed snapshot has no side effects, and omitted cake cannot erase source 
   assert.equal(h.ports.cake.source.current, null);
   assert.equal(h.ports.snapshot.current.current.cake, null);
 });
+
+test("lazy rawImage materialization updates auto levels when viewing raw, and resetImageView clears stale rawSource", () => {
+  const h = harness();
+  h.ports.detector.useRaw = () => true;
+  const staleRaw = raster(new ArrayBuffer(8), { limits: [10, 20] });
+  h.ports.detector.rawSource.current = staleRaw;
+
+  // Opening a new source with resetImageView and omitted rawImage clears stale rawSource.
+  applyWorkspaceResponse(
+    { ok: true, image: h.model.image, state: state({ revision: 2 }) },
+    h.ports,
+    true,
+  );
+  assert.equal(h.ports.detector.rawSource.current, null);
+
+  // When rawImage arrives lazily without changing processed image buffer, auto limits update.
+  const freshRaw = raster(new ArrayBuffer(8), { limits: [100, 500] });
+  applyWorkspaceResponse(
+    {
+      ok: true,
+      image: h.model.image,
+      rawImage: freshRaw,
+      state: state({ revision: 2 }),
+    },
+    h.ports,
+    false,
+  );
+  assert.equal(h.ports.detector.rawSource.current, freshRaw);
+  assert.deepEqual(
+    h.events.filter((e) => e[0] === "detector-levels"),
+    [["detector-levels", [100, 500]]],
+  );
+});

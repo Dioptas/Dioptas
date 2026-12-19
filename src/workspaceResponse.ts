@@ -114,27 +114,46 @@ export function applyWorkspaceResponse(
     ports.detector.rawSource.current = null;
     ports.detector.invalidateHover(false);
   }
+  const rawChanged = Boolean(
+    result.rawImage &&
+      !sameRasterSource(result.rawImage, ports.detector.rawSource.current),
+  );
   if (result.rawImage) ports.detector.rawSource.current = result.rawImage;
   if (result.image) {
     const sourceChanged = !sameRasterSource(
       result.image,
       ports.detector.source.current,
     );
+    if (
+      !result.rawImage &&
+      (sourceChanged || display.configurationChanged || resetImageView)
+    ) {
+      ports.detector.rawSource.current = null;
+    }
     ports.detector.source.current = result.image;
     ports.detector.invalidateHover(
       !retainClick || resetImageView,
       retainClick && !resetImageView,
     );
-    if (
-      sourceChanged &&
-      (ports.detector.autoActive.current || display.configurationChanged)
-    )
-      ports.detector.levels(
-        ports.detector.useRaw() && result.rawImage
-          ? result.rawImage.limits
-          : result.image.limits,
-      );
+    if (ports.detector.autoActive.current || display.configurationChanged) {
+      if (
+        ports.detector.useRaw() &&
+        result.rawImage &&
+        (rawChanged || sourceChanged || display.configurationChanged)
+      ) {
+        ports.detector.levels(result.rawImage.limits);
+      } else if (sourceChanged || display.configurationChanged) {
+        ports.detector.levels(result.image.limits);
+      }
+    }
     if (resetImageView) ports.detector.resetView();
+  } else if (
+    rawChanged &&
+    ports.detector.useRaw() &&
+    ports.detector.autoActive.current &&
+    result.rawImage
+  ) {
+    ports.detector.levels(result.rawImage.limits);
   }
   if (result.levels)
     (result.display === "cake" ? ports.cake.levels : ports.detector.levels)(
