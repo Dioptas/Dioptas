@@ -1,3 +1,54 @@
+# 0.16.0 (2026-12-19)
+
+Changes since 0.15.0 are listed below; see
+[the 0.16.0 release notes](docs/release/RELEASE_0.16.0.md) for highlights and
+downloads.
+
+## New
+
+- **Pure-Rust live ZeroMQ streaming.** Added a built-in pure-Rust ZeroMQ
+  receiver (Karabo Bridge and Metro/metropc protocols) with a ring buffer,
+  opt-in Stream UI and Settings toggle, multi-configuration and multi-endpoint
+  routing, live dark capture, and disconnected stream preset restoration from
+  `.dio` projects (#383, #384, #385, #386, #389, #390, #391).
+- **Per-module in-plane rotation & `dioptrin 0.21.0`.** Added per-module
+  in-plane rotation distortion calibration, an Eiger2 9M distortion fixture and
+  manual walkthrough, and updated `dioptrin` to `0.21.0` (#382).
+- **EuXFEL caching, prefetching & SIMD dark kernels.** Added a team-shared
+  proposal cache tier auto-resolved to `<proposal>/usr/Shared/dioptas-cache`
+  (#379, #380), directional run/frame background prefetching with in-flight load
+  cancellation for rapid browsing (#371, #372, #376, #377), parallel persistent
+  companion worker loading, async coalescing disk caching, the zero-dependency
+  SIMD `dioptas-euxfel-kernels` trimmed-mean dark library, locked-instrument fast
+  discovery, and zero-copy packet transport (#394).
+- **Progressive web streaming & startup optimizations.** Added adaptive
+  progressive `bf16` streaming with dual-priority WebSocket frames (#374, #375,
+  #394), optional `--in-process-processor` mode in `dioptas-web`, cached
+  multi-config combination plans and dual-budget worker pools (#373, #394),
+  immediate saved project display with deferred warmup integration, and lazy
+  pooled correction preview rasters (#394).
+- **Unified loading bar, Configuration bar redesign & manual updates.**
+  Replaced per-plot loading overlays with a slim unified workspace-top loading
+  bar across all modes while keeping pattern overlay and Glassure actions
+  available during loads (#378, #381), redesigned the Configuration bar into
+  compact capsules with a unified **Combination settings** popover matching the
+  EuXFEL run bar (#394), and updated the user manual, guides, and screenshots.
+
+## Fixes
+
+- **Live streaming & EuXFEL synchronization:** Tracked unread frames per
+  detector with `±2` Varex train offsets, checked synchronization before
+  combining or auto-matching, kept incoming shots buffered during saved-run
+  review and pause, separated automatic and manual dark correction, coordinated
+  Runs/Live playback, isolated run prefetch onto background workers, clarified
+  no-PPU-shot bar states, and tested EuXFEL playback with and without Dioptrin
+  (#372, #373, #386, #389, #390, #391).
+- **UI & preview stability:** Kept correction previews visible and stable
+  during replacement, split Windows UI CI coverage across runners (#387),
+  waited for detached detector readouts after source changes (#388), and fixed
+  Rust 1.100 `as_chunks` clippy lints and race conditions in Configuration bar
+  and preview preloading (#394).
+
 # 0.15.0 (2026-12-10)
 
 Changes since 0.14.0 are listed below; see
