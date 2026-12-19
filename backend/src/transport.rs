@@ -6,7 +6,7 @@ use crate::{
     control::Control,
     metadata_products::CachedProducts,
     protocol::{
-        MAX_REQUEST_BYTES, Reply, Request,
+        EncodedPacket, MAX_REQUEST_BYTES, Reply, Request,
         command_contract::{CommandExecution, REQUEST_SIZE_ERROR, execution},
         decode_request,
     },
@@ -347,13 +347,14 @@ pub fn serve(
 }
 
 type ReplyCallback = Box<dyn FnOnce(Result<Vec<u8>, String>) + Send>;
+pub type PacketReplyCallback = Box<dyn FnOnce(Result<EncodedPacket, String>) + Send>;
 
 enum InProcMsg {
     Request {
         request: Request,
         products: Option<CachedProducts>,
         control: Arc<Control>,
-        on_reply: ReplyCallback,
+        on_reply: PacketReplyCallback,
     },
 }
 
@@ -480,7 +481,7 @@ impl InProcessProcessor {
                             &request.cached_buffers,
                             products.as_ref(),
                         )
-                        .and_then(|parts| parts.try_to_vec());
+                        .and_then(|parts| parts.try_into_encoded());
                     if fatal {
                         w_shared.alive.store(false, Ordering::Release);
                     }
@@ -520,10 +521,19 @@ impl InProcessProcessor {
     }
 
     pub fn submit(&self, request_line: &[u8], on_reply: ReplyCallback) {
-        let send_encoded = |id: u64, reply: Reply, cb: ReplyCallback| {
+        self.submit_packet(
+            request_line,
+            Box::new(move |res| {
+                on_reply(res.and_then(|pkt| pkt.try_to_vec()));
+            }),
+        );
+    }
+
+    pub fn submit_packet(&self, request_line: &[u8], on_reply: PacketReplyCallback) {
+        let send_encoded = |id: u64, reply: Reply, cb: PacketReplyCallback| {
             let encoded = reply
                 .packet_parts_with_products(id, &[], None)
-                .and_then(|parts| parts.try_to_vec());
+                .and_then(|parts| parts.try_into_encoded());
             cb(encoded);
         };
         let (request, products) = match parse_and_validate_request(request_line) {
@@ -566,7 +576,7 @@ impl InProcessProcessor {
                 // through the same state mutex so close()/cancel() can never race
                 // past a cloned sender or miss a queued cancellable command.
                 enum SendErr {
-                    Closed(ReplyCallback),
+                    Closed(PacketReplyCallback),
                     Channel(mpsc::TrySendError<InProcMsg>),
                 }
                 let send_res = {

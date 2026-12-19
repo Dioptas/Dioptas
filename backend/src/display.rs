@@ -250,6 +250,37 @@ impl CountTable {
 }
 impl ImageStatistics {
     fn new(values: &[f64], shape: [usize; 2]) -> Option<Self> {
+        // Fast fractional/signed-zero pre-check before allocating 8x524 KiB
+        // integer count tables and spawning Rayon workers (saves ~5 ms on
+        // dark-subtracted float frames). Full validation remains in CountTable::new.
+        let mut probed = 0usize;
+        for &v in values.iter() {
+            if !v.is_finite() {
+                continue;
+            }
+            if v.trunc() != v || v.to_bits() == (-0.0f64).to_bits() {
+                return None;
+            }
+            probed += 1;
+            if probed >= 64 {
+                break;
+            }
+        }
+        if values.len() > 64 {
+            let step = values.len() / 64;
+            let mut idx = step;
+            let mut strided = 0usize;
+            while idx < values.len() && strided < 64 {
+                let v = values[idx];
+                if v.is_finite() {
+                    if v.trunc() != v || v.to_bits() == (-0.0f64).to_bits() {
+                        return None;
+                    }
+                    strided += 1;
+                }
+                idx += step;
+            }
+        }
         let workers = if values.len() >= 1_000_000 {
             crate::worker_pool::threads()
         } else {
@@ -801,6 +832,141 @@ fn histogram_metadata(low: f64, high: f64, counts: Vec<u64>, count: u64) -> Valu
     json!({"edges": edges, "counts": counts, "finitePixels": count})
 }
 
+/// Convert IEEE-754 f32 bits to BFloat16 (round-to-nearest-even) with canonical quiet NaN.
+#[inline]
+pub fn f32_bits_to_bf16(bits: u32) -> u16 {
+    if (bits & 0x7f80_0000) == 0x7f80_0000 && (bits & 0x007f_ffff) != 0 {
+        0x7fc0 // canonical quiet NaN
+    } else {
+        let round = bits.wrapping_add(0x7fff + ((bits >> 16) & 1));
+        (round >> 16) as u16
+    }
+}
+
+/// Parallelized `f32le` -> `bf16` wire conversion matching `f32_bits_to_bf16` bit-for-bit.
+pub fn encode_bf16_full_parallel(src_f32le: &[u8]) -> Vec<u8> {
+    use std::mem::MaybeUninit;
+    let count = src_f32le.len() / 4;
+    let out_len = count * 2;
+    let mut out: Vec<u8> = Vec::with_capacity(out_len);
+    let convert_chunk = |src: &[u8], dst: &mut [MaybeUninit<u8>]| {
+        for (in_b, out_b) in src.chunks_exact(4).zip(dst.chunks_exact_mut(2)) {
+            let bits = u32::from_le_bytes([in_b[0], in_b[1], in_b[2], in_b[3]]);
+            let le = f32_bits_to_bf16(bits).to_le_bytes();
+            out_b[0].write(le[0]);
+            out_b[1].write(le[1]);
+        }
+    };
+    {
+        let spare = &mut out.spare_capacity_mut()[..out_len];
+        let src_exact = &src_f32le[..count * 4];
+        if src_exact.len() >= 256 * 1024 {
+            let workers = crate::worker_pool::threads();
+            let chunk_elems = count.div_ceil(workers);
+            crate::worker_pool::install(|| {
+                src_exact
+                    .par_chunks(chunk_elems * 4)
+                    .zip(spare.par_chunks_mut(chunk_elems * 2))
+                    .for_each(|(s, d)| convert_chunk(s, d));
+            });
+        } else {
+            convert_chunk(src_exact, spare);
+        }
+    }
+    // SAFETY: `spare` is bounded to `out_len == count * 2` and every 2-byte chunk
+    // is fully initialized by `convert_chunk`.
+    unsafe {
+        out.set_len(out_len);
+    }
+    out
+}
+
+/// Parallelized `block x block` finite block-mean `f32le` -> `bf16` preview encoder.
+pub fn encode_bf16_block_mean_parallel(
+    src_f32le: &[u8],
+    w: usize,
+    h: usize,
+    block: usize,
+) -> Vec<u8> {
+    use std::mem::MaybeUninit;
+    if w == 0 || h == 0 || block == 0 {
+        return Vec::new();
+    }
+    let Some(expected) = w.checked_mul(h).and_then(|n| n.checked_mul(4)) else {
+        return Vec::new();
+    };
+    if src_f32le.len() < expected {
+        return Vec::new();
+    }
+    let pw = w.div_ceil(block);
+    let ph = h.div_ceil(block);
+    let Some(out_len) = pw.checked_mul(ph).and_then(|n| n.checked_mul(2)) else {
+        return Vec::new();
+    };
+    let row_bytes = w * 4;
+    let src = &src_f32le[..expected];
+    let mut out: Vec<u8> = Vec::with_capacity(out_len);
+    let encode_row = |pr: usize, dst_row: &mut [MaybeUninit<u8>]| {
+        let r = pr * block;
+        let r_end = (r + block).min(h);
+        for pc in 0..pw {
+            let c = pc * block;
+            let c_end = (c + block).min(w);
+            let mut sum = 0.0f32;
+            let mut finite_count = 0usize;
+            let mut first_bits = 0u32;
+            let mut have_first = false;
+            for rr in r..r_end {
+                let row = &src[rr * row_bytes..(rr + 1) * row_bytes];
+                for cc in c..c_end {
+                    let off = cc * 4;
+                    let bits =
+                        u32::from_le_bytes([row[off], row[off + 1], row[off + 2], row[off + 3]]);
+                    if !have_first {
+                        first_bits = bits;
+                        have_first = true;
+                    }
+                    let val = f32::from_bits(bits);
+                    if val.is_finite() {
+                        sum += val;
+                        finite_count += 1;
+                    }
+                }
+            }
+            let out_bits = if finite_count > 0 {
+                (sum / (finite_count as f32)).to_bits()
+            } else {
+                first_bits
+            };
+            let le = f32_bits_to_bf16(out_bits).to_le_bytes();
+            let o = pc * 2;
+            dst_row[o].write(le[0]);
+            dst_row[o + 1].write(le[1]);
+        }
+    };
+    {
+        let spare = &mut out.spare_capacity_mut()[..out_len];
+        if w.saturating_mul(h) >= 256 * 1024 {
+            crate::worker_pool::install(|| {
+                spare
+                    .par_chunks_mut(pw * 2)
+                    .enumerate()
+                    .for_each(|(pr, dst_row)| encode_row(pr, dst_row));
+            });
+        } else {
+            for (pr, dst_row) in spare.chunks_exact_mut(pw * 2).enumerate() {
+                encode_row(pr, dst_row);
+            }
+        }
+    }
+    // SAFETY: `spare` is bounded to `out_len == pw * ph * 2` and `encode_row`
+    // writes every pixel `0..pw` of every preview row `0..ph`.
+    unsafe {
+        out.set_len(out_len);
+    }
+    out
+}
+
 #[cfg(test)]
 mod statistics_tests {
     use super::*;
@@ -1045,5 +1211,105 @@ mod statistics_tests {
         let fast = levels(&values, [50, 100], "percentile", 2.5, true).unwrap();
         assert!((fast[0] - expected[0]).abs() < 1e-12);
         assert!((fast[1] - expected[1]).abs() < 1e-12);
+    }
+
+    #[test]
+    fn parallel_bf16_full_and_block_mean_match_scalar_reference() {
+        // Independent BF16 rounding oracle checks (halfway ties-to-even, -0.0, subnormals, Inf, NaN).
+        assert_eq!(f32_bits_to_bf16(0x3f80_8000), 0x3f80); // 1.0 + tie -> even (0x3f80)
+        assert_eq!(f32_bits_to_bf16(0x3f81_8000), 0x3f82); // odd + tie -> even (0x3f82)
+        assert_eq!(f32_bits_to_bf16(0x8000_0000), 0x8000); // -0.0 preserved
+        assert_eq!(f32_bits_to_bf16(0x0000_0001), 0x0000); // tiny subnormal -> +0.0
+        assert_eq!(f32_bits_to_bf16(0x7f80_0000), 0x7f80); // +Inf
+        assert_eq!(f32_bits_to_bf16(0xff80_0000), 0xff80); // -Inf
+        assert_eq!(f32_bits_to_bf16(0x7f80_0001), 0x7fc0); // signaling NaN -> canonical qNaN
+        assert_eq!(f32_bits_to_bf16(0xffff_ffff), 0x7fc0); // negative payload NaN -> canonical qNaN
+
+        // Test both serial (19x13) and parallel (513x513 >= 262,144 pixels) odd-sized rasters.
+        for (w, h) in [(19usize, 13usize), (513usize, 513usize)] {
+            let mut vals = Vec::with_capacity(w * h);
+            for i in 0..(w * h) {
+                vals.push((i as f32) * 0.37 - 42.5);
+            }
+            vals[0] = f32::NAN;
+            vals[1] = f32::INFINITY;
+            vals[2] = f32::NEG_INFINITY;
+            // All-NaN 2x2 block at (0, 2..4) and (1, 2..4)
+            for r in 0..2 {
+                for c in 2..4 {
+                    vals[r * w + c] = f32::NAN;
+                }
+            }
+            // Subnormal + negative zero + halfway ties
+            vals[5] = f32::from_bits(1);
+            vals[6] = -0.0_f32;
+            vals[7] = f32::from_bits(0x3f80_8000);
+            vals[8] = f32::from_bits(0x3f81_8000);
+            let mut raw = Vec::with_capacity(vals.len() * 4);
+            for v in &vals {
+                raw.extend_from_slice(&v.to_le_bytes());
+            }
+
+            // Full 1x1 bf16 parity
+            let full = encode_bf16_full_parallel(&raw);
+            assert_eq!(full.len(), vals.len() * 2);
+            for (i, v) in vals.iter().enumerate() {
+                let got = u16::from_le_bytes([full[i * 2], full[i * 2 + 1]]);
+                let exp = f32_bits_to_bf16(v.to_bits());
+                assert_eq!(got, exp, "full mismatch for {w}x{h} at {i}");
+            }
+
+            // 2x2 and 4x4 block-mean parity (including odd edge blocks)
+            for block in [2usize, 4usize] {
+                let bm = encode_bf16_block_mean_parallel(&raw, w, h, block);
+                let pw = w.div_ceil(block);
+                let ph = h.div_ceil(block);
+                assert_eq!(bm.len(), pw * ph * 2);
+                let mut expected = Vec::with_capacity(pw * ph * 2);
+                for r in (0..h).step_by(block) {
+                    let r_end = (r + block).min(h);
+                    for c in (0..w).step_by(block) {
+                        let c_end = (c + block).min(w);
+                        let mut sum = 0.0f32;
+                        let mut count = 0usize;
+                        let mut first_bits = 0u32;
+                        let mut have_first = false;
+                        for rr in r..r_end {
+                            for cc in c..c_end {
+                                let bits = vals[rr * w + cc].to_bits();
+                                if !have_first {
+                                    first_bits = bits;
+                                    have_first = true;
+                                }
+                                let fv = f32::from_bits(bits);
+                                if fv.is_finite() {
+                                    sum += fv;
+                                    count += 1;
+                                }
+                            }
+                        }
+                        let out_bits = if count > 0 {
+                            (sum / (count as f32)).to_bits()
+                        } else {
+                            first_bits
+                        };
+                        expected.extend_from_slice(&f32_bits_to_bf16(out_bits).to_le_bytes());
+                    }
+                }
+                assert_eq!(bm, expected, "{w}x{h} block={block} mismatch");
+            }
+        }
+    }
+
+    #[test]
+    fn image_statistics_precheck_rejects_fractional_and_negative_zero() {
+        let frac = vec![10.5_f64; 10_000];
+        assert!(ImageStatistics::new(&frac, [100, 100]).is_none());
+        let mut late_frac = vec![10.0_f64; 10_000];
+        late_frac[9999] = 10.25;
+        assert!(ImageStatistics::new(&late_frac, [100, 100]).is_none());
+        let mut neg_zero = vec![1.0_f64; 10_000];
+        neg_zero[512] = -0.0;
+        assert!(ImageStatistics::new(&neg_zero, [100, 100]).is_none());
     }
 }

@@ -5,6 +5,7 @@ use axum::{
     extract::{Query, State},
     http::StatusCode,
 };
+use dioptas_backend::protocol::EncodedPacket;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
@@ -13,7 +14,7 @@ use std::{
     path::{Path, PathBuf},
     process::{Child, ChildStdin, ChildStdout, Command, Stdio},
     sync::{
-        Mutex,
+        Arc, Mutex,
         atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc,
     },
@@ -1430,25 +1431,18 @@ fn json_references_buffer_id(value: &Value, target_id: &str) -> bool {
 /// optionally inject `result["euxfel"]` / `result["euxfelRemembered"]` and/or
 /// strip an unreferenced `rawImage` buffer distinct from `image`.
 pub fn rewrite_packet(
-    packet: Vec<u8>,
+    mut packet: EncodedPacket,
     euxfel: Option<Value>,
     remembered: Option<Value>,
     strip_raw_image: bool,
-) -> Vec<u8> {
+) -> EncodedPacket {
     if euxfel.is_none() && remembered.is_none() && !strip_raw_image {
         return packet;
     }
-    if packet.len() < 4 {
-        return packet;
-    }
-    let header_len = u32::from_le_bytes(packet[..4].try_into().unwrap()) as usize;
-    let Some(header_end) = 4usize.checked_add(header_len) else {
+    let Some(header_bytes) = packet.header_json() else {
         return packet;
     };
-    if header_end > packet.len() {
-        return packet;
-    }
-    let Ok(mut header) = serde_json::from_slice::<Value>(&packet[4..header_end]) else {
+    let Ok(mut header) = serde_json::from_slice::<Value>(header_bytes) else {
         return packet;
     };
 
@@ -1484,46 +1478,25 @@ pub fn rewrite_packet(
         }
     }
 
-    let mut kept_slices: Vec<(usize, usize)> = Vec::new();
-    let mut stripped_bytes = 0usize;
-    let mut filtered_buffers = false;
     let mut restore_raw_val = None;
+    let mut pending_buffers: Option<Vec<Arc<Vec<u8>>>> = None;
     if let Some((raw_id, raw_val)) = removed_raw {
         let still_referenced = json_references_buffer_id(&header["result"], &raw_id);
         if !still_referenced {
-            if let Some(buf_entries) = header["buffers"].as_array().cloned() {
+            if let Some(buf_entries) = header["buffers"].as_array().cloned()
+                && buf_entries.len() == packet.buffers.len()
+            {
                 let mut kept_entries = Vec::with_capacity(buf_entries.len());
-                let mut offset = header_end;
-                let mut valid = true;
-                for entry in buf_entries {
-                    let Some(len) = entry["length"].as_u64().map(|v| v as usize) else {
-                        valid = false;
-                        break;
-                    };
-                    let Some(end) = offset.checked_add(len) else {
-                        valid = false;
-                        break;
-                    };
-                    if end > packet.len() {
-                        valid = false;
-                        break;
-                    }
+                let mut kept_buffers = Vec::with_capacity(packet.buffers.len());
+                for (entry, buf) in buf_entries.into_iter().zip(packet.buffers.iter()) {
                     if entry["id"].as_str() == Some(raw_id.as_str()) {
-                        stripped_bytes += len;
-                    } else {
-                        kept_entries.push(entry);
-                        kept_slices.push((offset, end));
+                        continue;
                     }
-                    offset = end;
+                    kept_entries.push(entry);
+                    kept_buffers.push(Arc::clone(buf));
                 }
-                if valid && offset == packet.len() {
-                    header["buffers"] = Value::Array(kept_entries);
-                    filtered_buffers = true;
-                } else {
-                    kept_slices.clear();
-                    stripped_bytes = 0;
-                    restore_raw_val = Some(raw_val);
-                }
+                header["buffers"] = Value::Array(kept_entries);
+                pending_buffers = Some(kept_buffers);
             } else {
                 restore_raw_val = Some(raw_val);
             }
@@ -1539,29 +1512,20 @@ pub fn rewrite_packet(
         return packet;
     };
     new_header.resize(new_header.len().next_multiple_of(4), b' ');
+    if new_header.len() > dioptas_backend::protocol::MAX_PACKET_HEADER_BYTES {
+        return packet;
+    }
     let Ok(new_header_len) = u32::try_from(new_header.len()) else {
         return packet;
     };
-
-    let trailing_total = if filtered_buffers {
-        packet
-            .len()
-            .saturating_sub(header_end)
-            .saturating_sub(stripped_bytes)
-    } else {
-        packet.len().saturating_sub(header_end)
-    };
-    let mut out = Vec::with_capacity(4 + new_header.len() + trailing_total);
-    out.extend_from_slice(&new_header_len.to_le_bytes());
-    out.extend_from_slice(&new_header);
-    if filtered_buffers {
-        for (start, end) in kept_slices {
-            out.extend_from_slice(&packet[start..end]);
-        }
-    } else {
-        out.extend_from_slice(&packet[header_end..]);
+    let mut out_header = Vec::with_capacity(4 + new_header.len());
+    out_header.extend_from_slice(&new_header_len.to_le_bytes());
+    out_header.extend_from_slice(&new_header);
+    if let Some(kept_buffers) = pending_buffers {
+        packet.buffers = kept_buffers;
     }
-    out
+    packet.header = out_header;
+    packet
 }
 
 fn is_safe_absolute_path(path: &Path) -> bool {
@@ -1763,53 +1727,39 @@ fn can_access_euxfel_config(
 
 /// Extract and strip internal `result["projectEuxfel"]` from a `dioptas-processor`
 /// `open_project` reply packet without touching trailing raw pixel buffers.
-pub fn take_project_euxfel(packet: &[u8]) -> (Option<Value>, Vec<u8>) {
-    if packet.len() < 4 {
-        return (None, packet.to_vec());
-    }
-    let Ok(len_bytes) = packet[..4].try_into() else {
-        return (None, packet.to_vec());
+pub fn take_project_euxfel(packet: &EncodedPacket) -> (Option<Value>, EncodedPacket) {
+    let Some(header_bytes) = packet.header_json() else {
+        return (None, packet.clone());
     };
-    let header_len = u32::from_le_bytes(len_bytes) as usize;
-    let Some(header_end) = header_len.checked_add(4) else {
-        return (None, packet.to_vec());
-    };
-    if header_end > packet.len() {
-        return (None, packet.to_vec());
-    }
-    let Ok(mut header) = serde_json::from_slice::<Value>(&packet[4..header_end]) else {
-        return (None, packet.to_vec());
+    let Ok(mut header) = serde_json::from_slice::<Value>(header_bytes) else {
+        return (None, packet.clone());
     };
     let removed = header
         .get_mut("result")
         .and_then(Value::as_object_mut)
         .and_then(|res| res.remove("projectEuxfel"));
     let Some(removed_val) = removed else {
-        return (None, packet.to_vec());
+        return (None, packet.clone());
     };
     let extracted = Some(removed_val).filter(|v| v.is_object());
     let Ok(new_header) = serde_json::to_vec(&header) else {
-        return (extracted, packet.to_vec());
+        return (extracted, packet.clone());
     };
-    let trailing = &packet[header_end..];
-    let mut out = Vec::with_capacity(4 + new_header.len() + trailing.len());
-    out.extend_from_slice(&(new_header.len() as u32).to_le_bytes());
-    out.extend_from_slice(&new_header);
-    out.extend_from_slice(trailing);
-    (extracted, out)
+    let mut out_header = Vec::with_capacity(4 + new_header.len());
+    out_header.extend_from_slice(&(new_header.len() as u32).to_le_bytes());
+    out_header.extend_from_slice(&new_header);
+    (
+        extracted,
+        EncodedPacket {
+            header: out_header,
+            buffers: packet.buffers.clone(),
+        },
+    )
 }
 
 /// Extract `result["state"]` from a successful `dioptas-processor` reply packet.
-pub fn packet_state(packet: &[u8]) -> Option<Value> {
-    if packet.len() < 4 {
-        return None;
-    }
-    let header_len = u32::from_le_bytes(packet[..4].try_into().ok()?) as usize;
-    let header_end = header_len.checked_add(4)?;
-    if header_end > packet.len() {
-        return None;
-    }
-    let header: Value = serde_json::from_slice(&packet[4..header_end]).ok()?;
+pub fn packet_state(packet: &EncodedPacket) -> Option<Value> {
+    let header: Value = serde_json::from_slice(packet.header_json()?).ok()?;
     let result = header.get("result")?;
     if result["ok"].as_bool() != Some(true) {
         return None;
@@ -1819,23 +1769,16 @@ pub fn packet_state(packet: &[u8]) -> Option<Value> {
 
 /// Inspect a processor packet to check whether an `open_image` / `open_project` / `new_project`
 /// call actually committed a replacement (not an error, cancellation, or deferred modal prompt).
-pub fn packet_committed_replacement(packet: &[u8]) -> bool {
+pub fn packet_committed_replacement(packet: &EncodedPacket) -> bool {
     committed_result(packet).is_some()
 }
 
-pub fn packet_replaced_detector(packet: &[u8]) -> bool {
+pub fn packet_replaced_detector(packet: &EncodedPacket) -> bool {
     committed_result(packet).is_some_and(|result| result["image"].is_object())
 }
 
-fn committed_result(packet: &[u8]) -> Option<Value> {
-    if packet.len() < 4 {
-        return None;
-    }
-    let header_len = u32::from_le_bytes(packet[..4].try_into().unwrap()) as usize;
-    if 4 + header_len > packet.len() {
-        return None;
-    }
-    let mut header = serde_json::from_slice::<Value>(&packet[4..4 + header_len]).ok()?;
+fn committed_result(packet: &EncodedPacket) -> Option<Value> {
+    let mut header = serde_json::from_slice::<Value>(packet.header_json()?).ok()?;
     let result = header.get_mut("result")?.take();
     if result["ok"].as_bool() != Some(true) {
         return None;
@@ -1851,15 +1794,8 @@ fn committed_result(packet: &[u8]) -> Option<Value> {
     Some(result)
 }
 
-pub fn packet_live_stream_updated_configs(packet: &[u8]) -> Option<Vec<usize>> {
-    if packet.len() < 4 {
-        return None;
-    }
-    let header_len = u32::from_le_bytes(packet[..4].try_into().unwrap()) as usize;
-    if 4 + header_len > packet.len() {
-        return None;
-    }
-    let header = serde_json::from_slice::<Value>(&packet[4..4 + header_len]).ok()?;
+pub fn packet_live_stream_updated_configs(packet: &EncodedPacket) -> Option<Vec<usize>> {
+    let header = serde_json::from_slice::<Value>(packet.header_json()?).ok()?;
     let arr = header
         .get("result")?
         .get("liveStreamUpdatedConfigs")?
@@ -1872,15 +1808,8 @@ pub fn packet_live_stream_updated_configs(packet: &[u8]) -> Option<Vec<usize>> {
 }
 
 /// Extract `(configurationIndex, configurationCount)` from a successful `dioptas-processor` reply packet.
-pub fn packet_configuration_state(packet: &[u8]) -> Option<(usize, usize)> {
-    if packet.len() < 4 {
-        return None;
-    }
-    let header_len = u32::from_le_bytes(packet[..4].try_into().ok()?) as usize;
-    if 4 + header_len > packet.len() {
-        return None;
-    }
-    let header: Value = serde_json::from_slice(&packet[4..4 + header_len]).ok()?;
+pub fn packet_configuration_state(packet: &EncodedPacket) -> Option<(usize, usize)> {
+    let header: Value = serde_json::from_slice(packet.header_json()?).ok()?;
     let result = header.get("result")?;
     if result["ok"].as_bool() != Some(true) {
         return None;
@@ -2115,16 +2044,23 @@ mod tests {
             "buffers": [{ "id": "b1", "length": 4 }]
         }))
         .unwrap();
-        let mut packet = Vec::new();
-        packet.extend_from_slice(&(header.len() as u32).to_le_bytes());
-        packet.extend_from_slice(&header);
-        packet.extend_from_slice(&[1, 2, 3, 4]);
+        let mut hdr_prefixed = Vec::new();
+        hdr_prefixed.extend_from_slice(&(header.len() as u32).to_le_bytes());
+        hdr_prefixed.extend_from_slice(&header);
+        let buf = Arc::new(vec![1u8, 2, 3, 4]);
+        let packet = EncodedPacket {
+            header: hdr_prefixed,
+            buffers: vec![Arc::clone(&buf)],
+        };
 
         let out = rewrite_packet(packet, Some(json!({ "run": 42 })), None, false);
-        let hlen = u32::from_le_bytes(out[..4].try_into().unwrap()) as usize;
-        let parsed: Value = serde_json::from_slice(&out[4..4 + hlen]).unwrap();
+        assert!(
+            Arc::ptr_eq(&out.buffers[0], &buf),
+            "rewrite_packet must retain shared buffer Arc without copying"
+        );
+        let parsed: Value = serde_json::from_slice(out.header_json().unwrap()).unwrap();
         assert_eq!(parsed["result"]["euxfel"]["run"], json!(42));
-        assert_eq!(&out[4 + hlen..], &[1, 2, 3, 4]);
+        assert_eq!(out.buffers[0].as_slice(), &[1, 2, 3, 4]);
     }
 
     #[test]
@@ -2190,10 +2126,10 @@ mod tests {
     fn packet_committed_replacement_distinguishes_deferred_prompts() {
         let make = |res: Value| {
             let hdr = serde_json::to_vec(&json!({ "result": res, "buffers": [] })).unwrap();
-            let mut pkt = Vec::new();
-            pkt.extend_from_slice(&(hdr.len() as u32).to_le_bytes());
-            pkt.extend_from_slice(&hdr);
-            pkt
+            let mut header = Vec::new();
+            header.extend_from_slice(&(hdr.len() as u32).to_le_bytes());
+            header.extend_from_slice(&hdr);
+            EncodedPacket::metadata_only(header)
         };
         assert!(packet_committed_replacement(&make(json!({ "ok": true }))));
         assert!(!packet_committed_replacement(&make(json!({ "ok": false }))));
@@ -2307,9 +2243,10 @@ mod tests {
             "buffers": []
         }))
         .unwrap();
-        let mut pkt = Vec::new();
-        pkt.extend_from_slice(&(hdr.len() as u32).to_le_bytes());
-        pkt.extend_from_slice(&hdr);
+        let mut header = Vec::new();
+        header.extend_from_slice(&(hdr.len() as u32).to_le_bytes());
+        header.extend_from_slice(&hdr);
+        let pkt = EncodedPacket::metadata_only(header);
         assert_eq!(packet_configuration_state(&pkt), Some((1, 3)));
     }
 
@@ -2537,9 +2474,10 @@ mod tests {
             "buffers": []
         }))
         .unwrap();
-        let mut pkt = Vec::new();
-        pkt.extend_from_slice(&(hdr.len() as u32).to_le_bytes());
-        pkt.extend_from_slice(&hdr);
+        let mut header = Vec::new();
+        header.extend_from_slice(&(hdr.len() as u32).to_le_bytes());
+        header.extend_from_slice(&hdr);
+        let pkt = EncodedPacket::metadata_only(header);
         assert!(!packet_committed_replacement(&pkt));
     }
 
@@ -2577,18 +2515,21 @@ mod tests {
             "buffers": []
         }))
         .unwrap();
-        let trailing = b"\x01\x02\x03\x04";
-        let mut pkt = Vec::new();
-        pkt.extend_from_slice(&(hdr.len() as u32).to_le_bytes());
-        pkt.extend_from_slice(&hdr);
-        pkt.extend_from_slice(trailing);
+        let trailing = Arc::new(b"\x01\x02\x03\x04".to_vec());
+        let mut header = Vec::new();
+        header.extend_from_slice(&(hdr.len() as u32).to_le_bytes());
+        header.extend_from_slice(&hdr);
+        let pkt = EncodedPacket {
+            header,
+            buffers: vec![Arc::clone(&trailing)],
+        };
 
         let (extracted, cleaned) = take_project_euxfel(&pkt);
         assert_eq!(extracted, Some(payload_snap));
-        let cleaned_len = u32::from_le_bytes(cleaned[..4].try_into().unwrap()) as usize;
-        let cleaned_hdr: Value = serde_json::from_slice(&cleaned[4..4 + cleaned_len]).unwrap();
+        let cleaned_hdr: Value = serde_json::from_slice(cleaned.header_json().unwrap()).unwrap();
         assert!(cleaned_hdr["result"].get("projectEuxfel").is_none());
-        assert_eq!(&cleaned[4 + cleaned_len..], trailing);
+        assert_eq!(cleaned.buffers.len(), 1);
+        assert!(Arc::ptr_eq(&cleaned.buffers[0], &trailing));
         assert_eq!(
             packet_state(&cleaned).unwrap()["configurationCount"],
             json!(2)
@@ -2600,14 +2541,14 @@ mod tests {
             "buffers": []
         }))
         .unwrap();
-        let mut null_pkt = Vec::new();
-        null_pkt.extend_from_slice(&(null_hdr.len() as u32).to_le_bytes());
-        null_pkt.extend_from_slice(&null_hdr);
+        let mut null_header = Vec::new();
+        null_header.extend_from_slice(&(null_hdr.len() as u32).to_le_bytes());
+        null_header.extend_from_slice(&null_hdr);
+        let null_pkt = EncodedPacket::metadata_only(null_header);
         let (null_extracted, null_cleaned) = take_project_euxfel(&null_pkt);
         assert!(null_extracted.is_none());
-        let null_cleaned_len = u32::from_le_bytes(null_cleaned[..4].try_into().unwrap()) as usize;
         let null_cleaned_hdr: Value =
-            serde_json::from_slice(&null_cleaned[4..4 + null_cleaned_len]).unwrap();
+            serde_json::from_slice(null_cleaned.header_json().unwrap()).unwrap();
         assert!(null_cleaned_hdr["result"].get("projectEuxfel").is_none());
 
         // 2. restore_project_checked atomically verifies access off-lock, clamps out-of-range

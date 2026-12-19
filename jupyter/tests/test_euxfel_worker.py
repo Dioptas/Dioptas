@@ -3948,6 +3948,375 @@ class TestEuxfelWorker(unittest.TestCase):
             ew._find_proposal_dir = orig_find
             ew.extra_data = orig_extra
 
+    def test_locked_instrument_discovery_skips_unused_xrd_and_falls_back(self) -> None:
+        tids = [100, 101, 102]
+        varex1_arr = np.full((3, 32, 32), 11, dtype=np.uint16)
+        varex2_arr = np.full((3, 32, 32), 22, dtype=np.uint16)
+        jf_arr = np.full((3, 32, 32), 33.0, dtype=np.float32)
+        probed: list[str] = []
+
+        class _TrackingRun(_FakeRun):
+            def keys_for_source(self, source: str) -> list[str]:
+                probed.append(source)
+                return super().keys_for_source(source)
+
+        v1 = "HED_EXP_VAREX/CAM/1:daqOutput"
+        v2 = "HED_EXP_VAREX/CAM/2:daqOutput"
+        jf = "HED_DET_JF500K/CORR/JNGFR01:output"
+        run = _TrackingRun(
+            instrument={
+                v1: {"data.image.pixels": _FakeKeyData(tids, varex1_arr, (32, 32))},
+                v2: {"data.image.pixels": _FakeKeyData(tids, varex2_arr, (32, 32))},
+                jf: {"image.data": _FakeKeyData(tids, jf_arr, (32, 32))},
+            },
+            control={},
+        )
+
+        # (a) Single locked Varex probes ONLY v1; v2 and jf become __lazy_other__::.
+        active, _, _, _, sc, _ = ew._discover_sources_from_run(
+            run,
+            data_type="all",
+            include_pp=False,
+            xrd_only=True,
+            locked_instrument_sources={v1},
+            return_completeness=True,
+        )
+        self.assertEqual(probed, [v1])
+        self.assertFalse(sc)
+        v2_entry = next(s for s in active if s["source"] == v2)
+        jf_entry = next(s for s in active if s["source"] == jf)
+        self.assertTrue(v2_entry.get("lazyOther"))
+        self.assertTrue(jf_entry.get("lazyOther"))
+
+        # (b) 2-detector locked setup (2x Varex) probes both locked sources; jf stays lazy.
+        probed.clear()
+        active2, _, _, _, sc2, _ = ew._discover_sources_from_run(
+            run,
+            data_type="all",
+            include_pp=False,
+            xrd_only=True,
+            locked_instrument_sources={v1, v2},
+            return_completeness=True,
+        )
+        self.assertEqual(sorted(probed), sorted([v1, v2]))
+        self.assertFalse(sc2)
+        self.assertFalse(next(s for s in active2 if s["source"] == v2).get("lazyOther"))
+        self.assertTrue(next(s for s in active2 if s["source"] == jf).get("lazyOther"))
+
+        # (c) Empty locked detector falls back to full XRD scan with no duplicate empty entries.
+        empty_arr = np.empty((0, 32, 32), dtype=np.uint16)
+        run_empty = _TrackingRun(
+            instrument={
+                v1: {"data.image.pixels": _FakeKeyData([], empty_arr, (32, 32))},
+                v2: {"data.image.pixels": _FakeKeyData(tids, varex2_arr, (32, 32))},
+            },
+            control={},
+        )
+        probed.clear()
+        act_fb, emp_fb, _, _, sc_fb, _ = ew._discover_sources_from_run(
+            run_empty,
+            data_type="all",
+            include_pp=False,
+            xrd_only=True,
+            locked_instrument_sources={v1},
+            return_completeness=True,
+        )
+        self.assertEqual(probed, [v1, v2])
+        self.assertTrue(sc_fb)
+        self.assertEqual([s["source"] for s in act_fb], [v2])
+        self.assertEqual([s["source"] for s in emp_fb], [v1])
+
+        # (d) Cached incomplete entry rejects unrelated explicit detector request.
+        session = ew.EuxfelSession()
+        try:
+            entry = ew._RunCacheEntry(
+                key=("p11658", 1, "all"),
+                run_obj=run,
+                run_dirs=[],
+                snapshot=None,
+                active_sources=active,
+                empty_sources=[],
+                pp_priority=[],
+                pp_other=[],
+                sources_complete=False,
+                pp_complete=True,
+            )
+            ok_v, _ = session._cached_entry_satisfies_request(
+                entry,
+                force_full_discover=False,
+                requested_source=f"{v1}::data.image.pixels",
+                requested_detector="",
+                detector_lock=True,
+                companion_sources=[],
+                pp_enabled=False,
+                requested_pp_channel="",
+                companion_pp_channels=[],
+            )
+            ok_jf, _ = session._cached_entry_satisfies_request(
+                entry,
+                force_full_discover=False,
+                requested_source=f"{v1}::data.image.pixels",
+                requested_detector="jungfrau",
+                detector_lock=True,
+                companion_sources=[],
+                pp_enabled=False,
+                requested_pp_channel="",
+                companion_pp_channels=[],
+            )
+            self.assertTrue(ok_v)
+            self.assertFalse(ok_jf)
+        finally:
+            session.cleanup()
+
+    def test_wave8_codex_h1_h2_m1_m4_m5_l5(self) -> None:
+        tids = [100, 101, 102, 103]
+        v1 = "HED_EXP_VAREX/CAM/1:daqOutput"
+        v2 = "HED_EXP_VAREX/CAM/2:daqOutput"
+        jf1 = "HED_DET_JF500K/CORR/JNGFR01:output"
+        jf2 = "HED_DET_JF500K/CORR/JNGFR02:output"
+        v1_arr = np.full((4, 16, 16), 100, dtype=np.uint16)
+        v2_arr = np.full((4, 16, 16), 200, dtype=np.uint16)
+        jf1_arr = np.full((4, 16, 16), 12.0, dtype=np.float32)
+        jf2_arr = np.full((4, 16, 16), 24.0, dtype=np.float32)
+        pp_vals = [5.0, 5.0, 5.0, 35.0]
+        run = _FakeRun(
+            instrument={
+                v1: {"data.image.pixels": _FakeKeyData(tids, v1_arr, (16, 16))},
+                v2: {"data.image.pixels": _FakeKeyData(tids, v2_arr, (16, 16))},
+                jf1: {"image.data": _FakeKeyData(tids, jf1_arr, (16, 16))},
+                jf2: {"image.data": _FakeKeyData(tids, jf2_arr, (16, 16))},
+            },
+            control={
+                "HED_XTD6_PPU/MDL/PPU_TRIGGER": {
+                    "rotor.targetPosition.value": _FakeKeyData(tids, pp_vals, ())
+                }
+            },
+        )
+        orig_find = ew._find_proposal_dir
+        orig_extra = ew.extra_data
+        ew._find_proposal_dir = lambda p: None
+        ew.extra_data = types.SimpleNamespace(
+            __version__="test",
+            open_run=lambda proposal=None, run_num=None, data="all", **kw: run,
+            by_id=type("_ById", (), {"__getitem__": staticmethod(lambda ids: ids)})(),
+        )
+        session = ew.EuxfelSession()
+        try:
+            # H1: Open raw Varex 1 with Auto Dark ON, then switch to lazy calibrated Jungfrau 01.
+            r_v1 = session.handle(
+                {
+                    "op": "open_run",
+                    "proposal": 11658,
+                    "run": 900,
+                    "data": "all",
+                    "source": f"{v1}::data.image.pixels",
+                    "detectorLock": True,
+                    "pulsePicker": {"enabled": True, "check": False},
+                    "autoDark": {"enabled": True, "frames": 3},
+                }
+            )
+            self.assertTrue(r_v1["ok"])
+            self.assertTrue(r_v1["euxfel"]["autoDark"]["enabled"])
+            lazy_jf1 = next(s["dataset"] for s in session.sources if s["source"] == jf1)
+            self.assertTrue(lazy_jf1.startswith("__lazy_other__::"))
+
+            r_jf1 = session.handle({"op": "get_frame", "source": lazy_jf1, "frame": 0})
+            self.assertTrue(r_jf1["ok"])
+            self.assertEqual(r_jf1["selectedSource"], f"{jf1}::image.data")
+            self.assertFalse(r_jf1["euxfel"]["autoDark"]["enabled"])
+            self.assertEqual(r_jf1["euxfel"]["autoDark"]["usedFrames"], 0)
+            self.assertAlmostEqual(float(np.load(r_jf1["dataPath"])[0, 0]), 12.0, places=3)
+
+            # H2: With Varex 1 loaded on a fresh incomplete run, sourceHint selects Varex 2.
+            session2 = ew.EuxfelSession()
+            try:
+                r_init = session2.handle(
+                    {
+                        "op": "open_run",
+                        "proposal": 11658,
+                        "run": 901,
+                        "data": "all",
+                        "source": f"{v1}::data.image.pixels",
+                        "detectorLock": True,
+                    }
+                )
+                self.assertTrue(r_init["ok"])
+                r_hint = session2.handle(
+                    {
+                        "op": "open_run",
+                        "proposal": 11658,
+                        "run": 901,
+                        "data": "all",
+                        "detector": "varex",
+                        "sourceHint": f"{v2}::data.image.pixels",
+                        "detectorLock": True,
+                    }
+                )
+                self.assertTrue(r_hint["ok"])
+                self.assertEqual(r_hint["selectedSource"], f"{v2}::data.image.pixels")
+
+                # M1: Active Varex 2 + companion Varex 1 still discovers requested detector="jungfrau".
+                session2.handle({"op": "sync_config", "action": "add", "fromIndex": 0, "newIndex": 1})
+                session2.config_states[0]["selected_source"] = f"{v1}::data.image.pixels"
+                r_req_jf = session2.handle(
+                    {
+                        "op": "open_run",
+                        "proposal": 11658,
+                        "run": 902,
+                        "data": "all",
+                        "detector": "jungfrau",
+                        "detectorLock": True,
+                    }
+                )
+                self.assertTrue(r_req_jf["ok"])
+                self.assertIn("JNGFR", r_req_jf["selectedSource"])
+
+                # M5: Selecting an old remembered __lazy_other__:: identifier after expansion works.
+                r_lazy_after = session2.handle(
+                    {"op": "get_frame", "source": f"__lazy_other__::{jf2}", "frame": 0}
+                )
+                self.assertTrue(r_lazy_after["ok"])
+                self.assertEqual(r_lazy_after["selectedSource"], f"{jf2}::image.data")
+
+                # L5: Incomplete cache rejects explicit detector="xrd" when only varex is real.
+                entry = ew._RunCacheEntry(
+                    key=("p11658", 903, "all"),
+                    run_obj=run,
+                    run_dirs=[],
+                    snapshot=None,
+                    active_sources=[
+                        {
+                            "dataset": f"{v1}::data.image.pixels",
+                            "source": v1,
+                            "key": "data.image.pixels",
+                            "detector": "varex",
+                            "category": "xrd",
+                            "calibrated": False,
+                        }
+                    ],
+                    empty_sources=[],
+                    pp_priority=[],
+                    pp_other=[],
+                    sources_complete=False,
+                    pp_complete=True,
+                )
+                ok_xrd, _ = session2._cached_entry_satisfies_request(
+                    entry,
+                    force_full_discover=False,
+                    requested_source="",
+                    requested_detector="xrd",
+                    detector_lock=True,
+                    companion_sources=[],
+                    pp_enabled=False,
+                    requested_pp_channel="",
+                    companion_pp_channels=[],
+                )
+                self.assertFalse(ok_xrd)
+                ok_empty, _ = session2._cached_entry_satisfies_request(
+                    entry,
+                    force_full_discover=False,
+                    requested_source="",
+                    requested_detector="",
+                    detector_lock=True,
+                    companion_sources=[],
+                    pp_enabled=False,
+                    requested_pp_channel="",
+                    companion_pp_channels=[],
+                )
+                self.assertFalse(ok_empty)
+            finally:
+                session2.cleanup()
+        finally:
+            session.cleanup()
+            ew._find_proposal_dir = orig_find
+            ew.extra_data = orig_extra
+
+    def test_wave8_codex_m2_m3_raw_fast_other_proc_unlock_and_companion_mode(self) -> None:
+        tids = [100, 101]
+        v1 = "HED_EXP_VAREX/CAM/1:daqOutput"
+        v2 = "HED_EXP_VAREX/CAM/2:daqOutput"
+        eiger = "HED_DET_EIGER/CORR/EIGER:output"
+        v1_arr = np.full((2, 16, 16), 10, dtype=np.uint16)
+        v2_arr = np.full((2, 16, 16), 20, dtype=np.uint16)
+        eiger_arr = np.full((2, 16, 16), 30.0, dtype=np.float32)
+
+        raw_run = _FakeRun(
+            instrument={
+                v1: {"data.image.pixels": _FakeKeyData(tids, v1_arr, (16, 16))},
+                v2: {"data.image.pixels": _FakeKeyData(tids, v2_arr, (16, 16))},
+            },
+            control={},
+        )
+        all_run = _FakeRun(
+            instrument={
+                v1: {"data.image.pixels": _FakeKeyData(tids, v1_arr, (16, 16))},
+                v2: {"data.image.pixels": _FakeKeyData(tids, v2_arr, (16, 16))},
+                eiger: {"image.data": _FakeKeyData(tids, eiger_arr, (16, 16))},
+            },
+            control={},
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            prop_dir = Path(tmp) / "p011658"
+            raw_dir = prop_dir / "raw" / "r0910"
+            proc_dir = prop_dir / "proc" / "r0910"
+            raw_dir.mkdir(parents=True)
+            proc_dir.mkdir(parents=True)
+            (raw_dir / "RAW-R0910-VAREX1-S00000.h5").write_bytes(b"")
+            (raw_dir / "RAW-R0910-VAREX2-S00000.h5").write_bytes(b"")
+            (proc_dir / "CORR-R0910-EIGER-S00000.h5").write_bytes(b"")
+
+            orig_find = ew._find_proposal_dir
+            orig_extra = ew.extra_data
+            ew._find_proposal_dir = lambda p: prop_dir
+            ew.extra_data = types.SimpleNamespace(
+                __version__="test",
+                open_run=lambda proposal=None, run=None, data="all", **kw: raw_run if data == "raw" else all_run,
+                RunDirectory=lambda path: raw_run if "/raw/" in str(path) else all_run,
+                by_id=type("_ById", (), {"__getitem__": staticmethod(lambda ids: ids)})(),
+            )
+            session = ew.EuxfelSession()
+            try:
+                # M2: Single processed Eiger file stays visible as __lazy_proc__::EIGER on raw-fast.
+                r0 = session.handle(
+                    {
+                        "op": "open_run",
+                        "proposal": 11658,
+                        "run": 910,
+                        "data": "all",
+                        "source": f"{v1}::data.image.pixels",
+                        "detectorLock": True,
+                    }
+                )
+                self.assertTrue(r0["ok"])
+                self.assertEqual(session._loaded_data_type, "raw")
+                self.assertTrue(
+                    any(s["dataset"] == "__lazy_proc__::EIGER" for s in session.sources)
+                )
+
+                # M3: Adding a second Varex companion (both data="all") and stepping on raw-fast
+                # preserves companion saved data_type == "all".
+                session.handle({"op": "sync_config", "action": "add", "fromIndex": 0, "newIndex": 1})
+                r_v2 = session.handle(
+                    {"op": "get_frame", "source": f"{v2}::data.image.pixels", "frame": 0}
+                )
+                self.assertTrue(r_v2["ok"])
+                session.handle({"op": "sync_config", "action": "select", "index": 0})
+                r_sync = session.handle({"op": "get_frame", "frame": 1})
+                self.assertTrue(r_sync["ok"])
+                self.assertEqual(session.config_states[1]["data_type"], "all")
+
+                # M2: Unlocking detectorLock reopens data="all" so Eiger becomes a real source.
+                r_unlock = session.handle({"op": "configure", "detectorLock": False})
+                self.assertTrue(r_unlock["ok"])
+                self.assertEqual(session._loaded_data_type, "all")
+                self.assertTrue(
+                    any(s["source"] == eiger and not s.get("lazyProc") for s in session.sources)
+                )
+            finally:
+                session.cleanup()
+                ew._find_proposal_dir = orig_find
+                ew.extra_data = orig_extra
+
     def test_first_shot_tid_cached_and_shared_dark_probe_and_mt_trim(self) -> None:
         n_trains = 20
         tids = list(range(10000, 10000 + n_trains))

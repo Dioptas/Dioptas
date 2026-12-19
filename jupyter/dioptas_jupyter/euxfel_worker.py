@@ -615,7 +615,7 @@ _FRAME_CACHE_MAX = _safe_env_int("DIOPTAS_EUXFEL_FRAME_CACHE_MAX", 16, 1, 64)
 _MAX_TEMP_FILES = 16
 _SIBLING_RUNS_TTL_SEC = 15.0
 _INSPECT_CACHE_TTL_SEC = 5.0
-_PREFER_RAW_FAST_PROC_H5_THRESHOLD = 8
+_PREFER_RAW_FAST_PROC_H5_THRESHOLD = 0
 _RUN_SETTLED_AGE_SEC = 120.0
 _RUN_SETTLED_RECHECK_SEC = 30.0
 _DISK_CACHE_MIN_FREE_BYTES = 1024 * 1024 * 1024
@@ -2534,6 +2534,8 @@ def _scan_run_dir_filenames(
     h5_count = 0
     varex_units: set[str] = set()
     jf_units: set[str] = set()
+    other_proc_units: set[str] = set()
+    has_unparsed_h5 = False
     scan_ok = False
     try:
         with os.scandir(run_dir) as it:
@@ -2543,7 +2545,7 @@ def _scan_run_dir_filenames(
                     continue
                 h5_count += 1
                 parts = name.split("-")
-                if len(parts) >= 3:
+                if len(parts) >= 3 and parts[2]:
                     agg = parts[2].upper()
                     if "VAREX" in agg:
                         varex_units.add(agg)
@@ -2551,6 +2553,10 @@ def _scan_run_dir_filenames(
                         agg.startswith("JF") and "CTRL" not in agg
                     ):
                         jf_units.add(agg)
+                    elif "CTRL" not in agg:
+                        other_proc_units.add(agg)
+                else:
+                    has_unparsed_h5 = True
         scan_ok = True
     except OSError:
         pass
@@ -2559,6 +2565,8 @@ def _scan_run_dir_filenames(
         "newestMtime": dir_mtime,
         "varexUnits": frozenset(varex_units),
         "jfUnits": frozenset(jf_units),
+        "otherProcUnits": frozenset(other_proc_units),
+        "hasUnparsedH5": has_unparsed_h5,
     }
     settled = dir_mtime is not None and (time.time() - dir_mtime) >= _RUN_DIR_SCAN_SETTLE_S
     if scan_ok and mtime_ns is not None and h5_count > 0 and settled:
@@ -2969,6 +2977,7 @@ def _discover_sources_from_run(
     include_pp: bool = True,
     xrd_only: bool = False,
     extra_instrument_sources: set[str] | frozenset[str] | None = None,
+    locked_instrument_sources: set[str] | frozenset[str] | None = None,
     locked_pp_channel: str = "",
     locked_pp_channels: set[str] | list[str] | tuple[str, ...] | None = None,
     allow_pp_shortcut: bool = True,
@@ -2979,9 +2988,12 @@ def _discover_sources_from_run(
     When `xrd_only=True`, only XRD instrument sources (plus any
     `extra_instrument_sources`) are probed via HDF5; other cameras are emitted as
     zero-I/O `__lazy_other__::` placeholders so the dropdown remains complete and
-    upgrades transparently if selected. When `allow_pp_shortcut=True` and every
-    requested locked PP channel exists in the run and is scalar, scanning all PPU
-    control keys is skipped (`pp_complete=False`).
+    upgrades transparently if selected. When `locked_instrument_sources` is also
+    provided and intersects the run's instrument sources, only those locked
+    sources (plus `extra_instrument_sources`) are probed initially, falling back
+    to all XRD sources (and then all sources) if none are active. When
+    `allow_pp_shortcut=True` and every requested locked PP channel exists in the
+    run and is scalar, scanning all PPU control keys is skipped (`pp_complete=False`).
 
     Returns `(active_sources, empty_xrd_sources, pp_priority, pp_other)`, or a
     6-tuple appending `(sources_complete, pp_complete)` when `return_completeness=True`.
@@ -2991,6 +3003,8 @@ def _discover_sources_from_run(
     pp_priority: list[str] = []
     pp_other: list[str] = []
     extra_instr = set(extra_instrument_sources or ())
+    locked_instr = set(locked_instrument_sources or ())
+    probed_sources: set[str] = set()
 
     all_instr = sorted(getattr(run, "instrument_sources", ()))
     primary_instr: list[str] = []
@@ -3003,28 +3017,41 @@ def _discover_sources_from_run(
         else:
             primary_instr.append(src)
 
-    def _scan_instrument_list(src_list: list[str], *, only_xrd: bool = False) -> None:
+    def _scan_instrument_list(
+        src_list: list[str],
+        *,
+        only_xrd: bool = False,
+        allowed_sources: set[str] | None = None,
+    ) -> None:
         lazy_placeholders: list[dict[str, Any]] = []
         for src in src_list:
-            detector_kind, category, friendly_label = _classify_detector_source(src, "")
-            if only_xrd and category != "xrd" and src not in extra_instr:
-                lazy_placeholders.append(
-                    {
-                        "dataset": f"__lazy_other__::{src}",
-                        "source": src,
-                        "key": "",
-                        "label": friendly_label,
-                        "detector": detector_kind,
-                        "category": category,
-                        "shape": [0, 0],
-                        "pulsesPerEntry": 1,
-                        "frames": 1,
-                        "dtype": "",
-                        "calibrated": False,
-                        "lazyOther": True,
-                    }
-                )
+            if src in probed_sources:
                 continue
+            detector_kind, category, friendly_label = _classify_detector_source(src, "")
+            if only_xrd:
+                if allowed_sources is not None:
+                    skip_src = src not in allowed_sources
+                else:
+                    skip_src = category != "xrd" and src not in extra_instr
+                if skip_src:
+                    lazy_placeholders.append(
+                        {
+                            "dataset": f"__lazy_other__::{src}",
+                            "source": src,
+                            "key": "",
+                            "label": friendly_label,
+                            "detector": detector_kind,
+                            "category": category,
+                            "shape": [0, 0],
+                            "pulsesPerEntry": 1,
+                            "frames": 1,
+                            "dtype": "",
+                            "calibrated": False,
+                            "lazyOther": True,
+                        }
+                    )
+                    continue
+            probed_sources.add(src)
             try:
                 keys = sorted(run.keys_for_source(src))
             except Exception:
@@ -3119,7 +3146,24 @@ def _discover_sources_from_run(
         if only_xrd and active_sources:
             active_sources.extend(lazy_placeholders)
 
-    _scan_instrument_list(primary_instr, only_xrd=xrd_only)
+    allowed_locked_instr = (locked_instr | extra_instr) if locked_instr else None
+    use_locked_fast = bool(
+        xrd_only
+        and allowed_locked_instr
+        and (allowed_locked_instr & set(primary_instr))
+    )
+    if use_locked_fast:
+        _scan_instrument_list(
+            primary_instr,
+            only_xrd=True,
+            allowed_sources=allowed_locked_instr,
+        )
+        if not any(s.get("category") == "xrd" for s in active_sources):
+            # Locked source(s) missing/empty (or only non-XRD companion active):
+            # fall back to all XRD sources first.
+            _scan_instrument_list(primary_instr, only_xrd=True)
+    else:
+        _scan_instrument_list(primary_instr, only_xrd=xrd_only)
     if xrd_only and not active_sources:
         # No active XRD sources found: fall back to scanning all primary sources.
         _scan_instrument_list(primary_instr, only_xrd=False)
@@ -3496,18 +3540,22 @@ class EuxfelSession:
         if not same_run:
             return False
         cfg_dtype = str(cfg.get("data_type") or "")
+        raw_fast_view = (
+            self.detector_lock
+            and self._loaded_data_type == "raw"
+            and self.data_type == "all"
+            and cfg_dtype == "all"
+        )
         if (
             self._loaded_data_type != "all"
             and cfg_dtype
             and cfg_dtype != self._loaded_data_type
+            and not raw_fast_view
         ):
             return False
         cfg_src = str(cfg.get("selected_source") or "")
         if cfg_src and not any(s["dataset"] == cfg_src for s in self.sources):
-            if cfg_src.startswith("__lazy_other__::"):
-                return False
-            if not (self._loaded_data_type == "raw" and self.data_type == "all"):
-                return False
+            return False
         if cfg_src and any(
             s["dataset"] == cfg_src and (s.get("lazyProc") or s.get("lazyOther"))
             for s in self.sources
@@ -4305,7 +4353,12 @@ class EuxfelSession:
         pinned_objs: set[int] = {id(base_run_obj)}
         self._pin_run_obj(base_run_obj)
 
-        def _get_alt_run(alt_dtype: str) -> _RunCacheEntry | None:
+        def _get_alt_run(
+            alt_dtype: str,
+            *,
+            required_source: str = "",
+            pp_channel: str = "",
+        ) -> _RunCacheEntry | None:
             if alt_dtype in alt_missing:
                 return None
             if self.proposal is None or self.run_number is None:
@@ -4324,6 +4377,31 @@ class EuxfelSession:
                 ),
             )
             if cached is not None:
+                s_ok, p_ok = self._cached_entry_satisfies_request(
+                    cached,
+                    force_full_discover=False,
+                    requested_source=required_source,
+                    detector_lock=True,
+                    companion_sources=[],
+                    pp_enabled=bool(pp_channel),
+                    requested_pp_channel=pp_channel,
+                    companion_pp_channels=[],
+                )
+                if not s_ok or not p_ok:
+                    u_act, u_emp, u_pp_p, u_pp_o, u_sc, u_pc = _discover_sources_from_run(
+                        cached.run_obj,
+                        data_type=alt_dtype,
+                        include_pp=True,
+                        xrd_only=False,
+                        return_completeness=True,
+                    )
+                    cached.active_sources = [s for s in u_act if not s.get("lazyProc")]
+                    cached.empty_sources = list(u_emp)
+                    cached.pp_priority = list(u_pp_p)
+                    cached.pp_other = list(u_pp_o)
+                    cached.sources_complete = bool(u_sc)
+                    cached.pp_complete = bool(u_pc)
+                    cached.persisted_meta = False
                 if key is not None and key not in self._run_cache:
                     self._store_cached_run(cached, pin_run_objs=pinned_objs)
                 pinned_objs.add(id(cached.run_obj))
@@ -4492,12 +4570,26 @@ class EuxfelSession:
                 if src_meta is None:
                     alt_dtype = self._alt_data_type_for_companion(cfg, base_loaded_data_type)
                     if alt_dtype:
-                        alt_entry = _get_alt_run(alt_dtype)
+                        cfg_pp = cfg.get("pp_config")
+                        cfg_pp_ch = (
+                            str(cfg_pp.get("channel") or "")
+                            if isinstance(cfg_pp, dict) and cfg_pp.get("enabled")
+                            else ""
+                        )
+                        alt_entry = _get_alt_run(
+                            alt_dtype,
+                            required_source=cfg_src,
+                            pp_channel=cfg_pp_ch,
+                        )
                         if alt_entry is not None:
                             alt_active = list(alt_entry.active_sources)
                             alt_empty = list(alt_entry.empty_sources)
                             alt_pp = alt_entry.pp_priority + alt_entry.pp_other[:120]
-                            alt_real = [s for s in alt_active if not s.get("lazyProc")]
+                            alt_real = [
+                                s
+                                for s in alt_active
+                                if not s.get("lazyProc") and not s.get("lazyOther")
+                            ]
                             alt_match = next(
                                 (s for s in alt_real if s["dataset"] == cfg_src), None
                             )
@@ -4533,7 +4625,9 @@ class EuxfelSession:
                 if not using_alt_run:
                     saved_dtype = str(cfg.get("data_type") or "")
                     is_cal = bool(src_meta.get("calibrated", False))
-                    if base_loaded_data_type == "all":
+                    if base_loaded_data_type == "all" or (
+                        base_loaded_data_type == "raw" and base_data_type == "all"
+                    ):
                         if saved_dtype == "all":
                             use_cfg_dtype = "all"
                         elif saved_dtype == "raw" and not is_cal:
@@ -5034,12 +5128,23 @@ class EuxfelSession:
         self._store_cached_run(entry)
         return True
 
+    def _disable_auto_dark_if_calibrated(self, prev_calibrated: bool) -> None:
+        if (
+            self.locked_calibrated
+            and not prev_calibrated
+            and self.auto_dark.get("enabled")
+        ):
+            self.auto_dark["enabled"] = False
+
     def _cached_entry_satisfies_request(
         self,
         entry: _RunCacheEntry,
         *,
         force_full_discover: bool,
         requested_source: str,
+        requested_detector: str = "",
+        source_hint: str = "",
+        target_unit: str = "",
         detector_lock: bool,
         companion_sources: set[str] | list[str],
         pp_enabled: bool,
@@ -5053,25 +5158,56 @@ class EuxfelSession:
         elif force_full_discover or not detector_lock:
             sources_ok = False
         else:
-            real_datasets = {
-                s["dataset"]
+            real_entries = [
+                s
                 for s in entry.active_sources
                 if not s.get("lazyProc") and not s.get("lazyOther")
-            }
-            has_real_xrd = any(
-                s.get("category") == "xrd"
-                and not s.get("lazyProc")
-                and not s.get("lazyOther")
-                for s in entry.active_sources
-            )
-            needed_srcs = {
-                s
-                for s in [requested_source, *companion_sources]
-                if s and not s.startswith("__lazy_")
-            }
-            if requested_source and requested_source.startswith("__lazy_other__::"):
+            ]
+            real_datasets = {s["dataset"] for s in real_entries}
+            has_real_xrd = any(s.get("category") == "xrd" for s in real_entries)
+            needed_companions = [
+                s for s in companion_sources if s and not s.startswith("__lazy_")
+            ]
+            companions_ok = all(s in real_datasets for s in needed_companions)
+            req_det_norm = str(requested_detector or "").strip().lower()
+            target_unit_norm = str(target_unit or "").strip().upper()
+            hint_norm = str(source_hint or "").strip()
+            if requested_source and requested_source.startswith("__lazy_"):
+                sources_ok = False
+            elif target_unit_norm:
+                candidates = (
+                    [s for s in real_entries if s.get("detector") == req_det_norm]
+                    if req_det_norm
+                    else real_entries
+                )
+                sources_ok = companions_ok and any(
+                    target_unit_norm in s["source"].upper() and s.get("calibrated")
+                    for s in candidates
+                )
+            elif hint_norm and not requested_source:
+                candidates = (
+                    [s for s in real_entries if s.get("detector") == req_det_norm]
+                    if req_det_norm
+                    else real_entries
+                )
+                sources_ok = (
+                    companions_ok
+                    and self._match_dark_source(candidates, hint_norm) is not None
+                )
+            elif req_det_norm:
+                sources_ok = companions_ok and any(
+                    s.get("detector") == req_det_norm for s in real_entries
+                )
+            elif not requested_source:
+                # Reopen without an explicit primary source/detector must not rely
+                # on a partial cache that might omit the preferred default unit.
                 sources_ok = False
             else:
+                needed_srcs = {
+                    s
+                    for s in [requested_source, *needed_companions]
+                    if s and not s.startswith("__lazy_")
+                }
                 sources_ok = has_real_xrd and all(s in real_datasets for s in needed_srcs)
 
         if entry.pp_complete:
@@ -7324,9 +7460,15 @@ class EuxfelSession:
                 if cand_proc.is_dir():
                     proc_run_dir = cand_proc
             # Fast-path: when locked onto a raw-only detector (e.g. Varex) under
-            # data="all" AND proc/rXXXX has many (>8) .h5 files (like r0313 with 42
-            # proc files), open only "raw" first (~35x faster!). Calibrated proc
-            # detectors remain selectable via lazy upgrade placeholders.
+            # data="all" AND proc/rXXXX has > _PREFER_RAW_FAST_PROC_H5_THRESHOLD
+            # (currently > 0) recognized .h5 files, open only "raw" first. All
+            # processed detectors remain selectable via lazy upgrade placeholders,
+            # and unlocking detector_lock forces a full data="all" reopen.
+            proc_scan_early = (
+                _scan_run_dir_filenames(proc_run_dir)
+                if proc_run_dir is not None
+                else None
+            )
             prefer_raw_fast = (
                 not disable_raw_fast
                 and (
@@ -7335,8 +7477,9 @@ class EuxfelSession:
                 )
                 and data_type == "all"
                 and effective_lock_early
-                and proc_run_dir is not None
-                and _count_h5_files_fast(proc_run_dir) > _PREFER_RAW_FAST_PROC_H5_THRESHOLD
+                and proc_scan_early is not None
+                and proc_scan_early["h5Count"] > _PREFER_RAW_FAST_PROC_H5_THRESHOLD
+                and not proc_scan_early["hasUnparsedH5"]
                 and (
                     (not requested_source_early and requested_detector_early == "varex")
                     or (
@@ -7577,6 +7720,7 @@ class EuxfelSession:
         companion_sources_disc: list[str] = []
         companion_pp_disc: list[str] = []
         extra_instr_disc: set[str] = set()
+        locked_instr_disc: set[str] = set()
         for c_idx, c_state in self.config_states.items():
             if c_idx == self.active_config or c_idx in self._suspended_configs:
                 continue
@@ -7585,6 +7729,8 @@ class EuxfelSession:
                 companion_sources_disc.append(c_src)
             if c_src and "::" in c_src and not c_src.startswith("__lazy_"):
                 c_instr = c_src.split("::", 1)[0]
+                if want_xrd_fast:
+                    locked_instr_disc.add(c_instr)
                 if _classify_detector_source(c_instr, "")[1] != "xrd":
                     extra_instr_disc.add(c_instr)
             c_pp = c_state.get("pp_config")
@@ -7592,10 +7738,30 @@ class EuxfelSession:
                 c_pp_ch = str(c_pp.get("channel") or "")
                 if c_pp_ch and "::" in c_pp_ch:
                     companion_pp_disc.append(c_pp_ch)
+        req_src_hint_disc = str(req.get("sourceHint") or "").strip()
+        req_target_unit_disc = str(req.get("_targetUnit") or "").strip().upper()
+        primary_locked_ok = False
         if req_src_disc and "::" in req_src_disc and not req_src_disc.startswith("__lazy_"):
             r_instr = req_src_disc.split("::", 1)[0]
-            if _classify_detector_source(r_instr, "")[1] != "xrd":
+            r_det_kind, r_cat, _ = _classify_detector_source(r_instr, "")
+            if r_cat != "xrd":
                 extra_instr_disc.add(r_instr)
+            explicit_src = bool(req.get("source"))
+            if want_xrd_fast and (
+                explicit_src
+                or (
+                    not req_src_hint_disc
+                    and not req_target_unit_disc
+                    and (not req_det_disc or r_det_kind == req_det_disc)
+                )
+            ):
+                locked_instr_disc.add(r_instr)
+                primary_locked_ok = True
+        if want_xrd_fast and not primary_locked_ok:
+            # Explicit detector/hint/targetUnit without a matching concrete primary
+            # source (or no concrete primary source at all): never restrict discovery
+            # to unrelated companion instruments alone.
+            locked_instr_disc.clear()
         pp_req_early = req.get("pulsePicker") if isinstance(req.get("pulsePicker"), dict) else {}
         pp_enabled_disc = (
             bool(pp_req_early["enabled"])
@@ -7668,7 +7834,18 @@ class EuxfelSession:
             s_ok, p_ok = self._cached_entry_satisfies_request(
                 c_entry,
                 force_full_discover=force_full_discover,
-                requested_source=str(req.get("source") or self.selected_source or ""),
+                requested_source=str(
+                    req.get("source")
+                    if req.get("source")
+                    else (
+                        ""
+                        if (req_det_disc or req_src_hint_disc or req_target_unit_disc)
+                        else (self.selected_source or "")
+                    )
+                ),
+                requested_detector=req_det_disc if not req.get("source") else "",
+                source_hint=req_src_hint_disc if not req.get("source") else "",
+                target_unit=req_target_unit_disc if not req.get("source") else "",
                 detector_lock=eff_lock_disc,
                 companion_sources=companion_sources_disc,
                 pp_enabled=pp_enabled_disc,
@@ -7750,6 +7927,7 @@ class EuxfelSession:
                     include_pp=True,
                     xrd_only=want_xrd_fast,
                     extra_instrument_sources=extra_instr_disc,
+                    locked_instrument_sources=locked_instr_disc or None,
                     locked_pp_channels=locked_pp_list_disc,
                     allow_pp_shortcut=allow_pp_shortcut_disc,
                     return_completeness=True,
@@ -7819,6 +7997,7 @@ class EuxfelSession:
                             include_pp=True,
                             xrd_only=want_xrd_fast,
                             extra_instrument_sources=extra_instr_disc,
+                            locked_instrument_sources=locked_instr_disc or None,
                             locked_pp_channels=locked_pp_list_disc,
                             allow_pp_shortcut=allow_pp_shortcut_disc,
                             return_completeness=True,
@@ -7827,6 +8006,24 @@ class EuxfelSession:
                     # Keep processed detectors visible in the dropdown as lazy entries
                     # so switching to calibrated Jungfrau upgrades transparently.
                     proc_meta = _scan_run_dir_filenames(proc_run_dir)
+                    for unit in sorted(proc_meta["otherProcUnits"]):
+                        u_det, u_cat, u_lbl = _classify_detector_source(unit, "")
+                        active.append(
+                            {
+                                "dataset": f"__lazy_proc__::{unit}",
+                                "source": unit,
+                                "key": "",
+                                "label": f"{u_lbl or unit} (proc)",
+                                "detector": u_det,
+                                "category": u_cat,
+                                "shape": [0, 0],
+                                "pulsesPerEntry": 1,
+                                "frames": 1,
+                                "dtype": "float32",
+                                "calibrated": True,
+                                "lazyProc": True,
+                            }
+                        )
                     for unit in sorted(proc_meta["jfUnits"]):
                         active.append(
                             {
@@ -8248,6 +8445,8 @@ class EuxfelSession:
                 str(chosen_meta["label"]) if chosen_meta and chosen_meta.get("label") else chosen_source
             )
             self.locked_calibrated = bool(chosen_meta.get("calibrated", False)) if chosen_meta else False
+            if req.get("_autoDisableAutoDarkOnCalibrated"):
+                self._disable_auto_dark_if_calibrated(False)
 
             self._rebuild_frame_index()
             if req.get("_skipRender"):
@@ -8385,6 +8584,13 @@ class EuxfelSession:
             return None
         if detector_lock is not None:
             open_req["detectorLock"] = detector_lock
+        if (
+            source is not None
+            and source != self.selected_source
+            and not self.locked_calibrated
+            and self.auto_dark.get("enabled")
+        ):
+            open_req["_autoDisableAutoDarkOnCalibrated"] = True
         return self.open_run(open_req)
 
     def _handle_restore_session(self, req: dict[str, Any]) -> dict[str, Any]:
@@ -8757,14 +8963,48 @@ class EuxfelSession:
                     src_meta = next(
                         (s for s in self.sources if s["dataset"] == source), None
                     )
+                    # If another configuration already expanded a `__lazy_other__::`
+                    # placeholder in the shared source list, resolve it by instrument.
+                    if (
+                        src_meta is None
+                        and isinstance(source, str)
+                        and source.startswith("__lazy_other__::")
+                    ):
+                        target_instr_old = source.split("::", 1)[1]
+                        expanded_meta = next(
+                            (
+                                s
+                                for s in self.sources
+                                if s.get("source") == target_instr_old
+                                and not s.get("lazyOther")
+                                and not s.get("lazyProc")
+                            ),
+                            None,
+                        )
+                        if expanded_meta is not None:
+                            src_meta = expanded_meta
+                            source = expanded_meta["dataset"]
                     # Transparently upgrade from raw-only fast-path or lazyOther XRD-only discovery
                     # when user selects a calibrated proc detector or non-XRD camera.
                     is_lazy_other = bool(src_meta is not None and src_meta.get("lazyOther"))
                     is_lazy_proc = bool(src_meta is not None and src_meta.get("lazyProc"))
-                    if is_lazy_other and self.run_obj is not None:
+                    needs_full_discover = (
+                        src_meta is None
+                        and self._active_run_entry is not None
+                        and not self._active_run_entry.sources_complete
+                    )
+                    expand_in_place = bool(
+                        (is_lazy_other or (needs_full_discover and self.proposal is None))
+                        and self.run_obj is not None
+                    )
+                    if expand_in_place:
                         # Atomically expand lazyOther placeholders in-place (works for
                         # both proposal and path-opened runs; preserves lazyProc entries).
-                        target_instr = str(src_meta.get("source") or "")
+                        target_instr = (
+                            str(src_meta.get("source") or "")
+                            if src_meta is not None
+                            else str(source).split("::", 1)[0]
+                        )
                         (
                             full_active,
                             full_empty,
@@ -8779,14 +9019,25 @@ class EuxfelSession:
                             xrd_only=False,
                             return_completeness=True,
                         )
-                        resolved = next(
-                            (s for s in full_active if s["source"] == target_instr),
-                            None,
+                        resolved = (
+                            next(
+                                (s for s in full_active if s["dataset"] == source),
+                                None,
+                            )
+                            if src_meta is None
+                            else next(
+                                (s for s in full_active if s["source"] == target_instr),
+                                None,
+                            )
                         )
                         if resolved is None:
                             return {
                                 "ok": False,
-                                "error": f"No 2D frames found for {target_instr}.",
+                                "error": (
+                                    f"No 2D frames found for {target_instr}."
+                                    if src_meta is not None
+                                    else f"Unknown source: {source}"
+                                ),
                             }
                         merged_active = list(full_active)
                         if self._loaded_data_type == "raw" and self.data_type == "all":
@@ -8810,6 +9061,7 @@ class EuxfelSession:
                             else None
                         )
                         try:
+                            prev_calibrated = self.locked_calibrated
                             self.sources = merged_active
                             self.empty_sources = full_empty
                             self.pp_channels = full_pp_pri + full_pp_oth[:120]
@@ -8820,6 +9072,7 @@ class EuxfelSession:
                             self.locked_calibrated = bool(
                                 resolved.get("calibrated", False)
                             )
+                            self._disable_auto_dark_if_calibrated(prev_calibrated)
                             self._rebuild_frame_index()
                             reply = self._read_frame(int(req.get("frame", 0)))
                             if prev_entry is not None:
@@ -8849,11 +9102,6 @@ class EuxfelSession:
                                     prev_entry.persisted_meta,
                                 ) = prev_entry_fields
                             raise
-                    needs_full_discover = (
-                        src_meta is None
-                        and self._active_run_entry is not None
-                        and not self._active_run_entry.sources_complete
-                    )
                     if (
                         is_lazy_proc
                         or needs_full_discover
@@ -8880,13 +9128,18 @@ class EuxfelSession:
                             "averageRun": self.average_run,
                             "strictSource": False,
                             "_disableRawFast": True,
-                            "_forceFullDiscover": needs_full_discover,
+                            "_forceFullDiscover": bool(needs_full_discover or is_lazy_proc),
+                            "_autoDisableAutoDarkOnCalibrated": bool(
+                                src_meta is None
+                                and not prev_calibrated
+                                and next_auto_dark.get("enabled")
+                            ),
                             "_syncCompanions": False,
                         }
                         if src_meta is not None and src_meta.get("lazyProc"):
-                            upgrade_req["detector"] = (
-                                src_meta.get("detector") or "jungfrau"
-                            )
+                            lazy_det = str(src_meta.get("detector") or "").strip().lower()
+                            if lazy_det in ("varex", "jungfrau", "xrd"):
+                                upgrade_req["detector"] = lazy_det
                             target_unit = str(src_meta.get("source") or "").upper()
                             if target_unit:
                                 upgrade_req["_targetUnit"] = target_unit
@@ -8925,12 +9178,7 @@ class EuxfelSession:
                         self.locked_calibrated = bool(
                             src_meta.get("calibrated", False)
                         )
-                        if (
-                            self.locked_calibrated
-                            and not prev_calibrated
-                            and self.auto_dark.get("enabled")
-                        ):
-                            self.auto_dark["enabled"] = False
+                        self._disable_auto_dark_if_calibrated(prev_calibrated)
                         self._rebuild_frame_index()
                         reply = self._read_frame(
                             int(req.get("frame", self.current_frame))

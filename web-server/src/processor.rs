@@ -1,7 +1,9 @@
 //! Native processor session supporting both in-process execution inside
 //! `dioptas-web` and isolated `dioptas-processor` subprocess stdio transport.
 
-use dioptas_backend::protocol::{MAX_PACKET_BUFFER_BYTES, MAX_PACKET_HEADER_BYTES};
+use dioptas_backend::protocol::{
+    EncodedPacket, MAX_PACKET_BUFFER_BYTES, MAX_PACKET_BUFFER_COUNT, MAX_PACKET_HEADER_BYTES,
+};
 use dioptas_contract::command_contract::{MAX_REQUEST_BYTES, REQUEST_SIZE_ERROR};
 use dioptas_contract::wire_contract;
 use serde_json::{Value, json};
@@ -43,46 +45,67 @@ struct WireHeader {
     _result: serde::de::IgnoredAny,
 }
 
-pub fn metadata_packet(result: Value) -> Vec<u8> {
+pub fn metadata_packet(result: Value) -> EncodedPacket {
     let header = json!({ "result": result, "buffers": [] })
         .to_string()
         .into_bytes();
     let mut bytes = Vec::with_capacity(4 + header.len());
     bytes.extend_from_slice(&(header.len() as u32).to_le_bytes());
     bytes.extend_from_slice(&header);
-    bytes
+    EncodedPacket::metadata_only(bytes)
 }
 
-fn read_packet(reader: &mut impl Read) -> Result<(u64, Vec<u8>), String> {
+fn read_packet(reader: &mut impl Read) -> Result<(u64, EncodedPacket), String> {
     let mut prefix = [0u8; 4];
     reader.read_exact(&mut prefix).map_err(|e| e.to_string())?;
     let length = u32::from_le_bytes(prefix) as usize;
     if length > MAX_HEADER {
         return Err("Oversized processing header".into());
     }
-    let mut header = vec![0u8; length];
-    reader.read_exact(&mut header).map_err(|e| e.to_string())?;
-    let value: WireHeader = serde_json::from_slice(&header).map_err(|e| e.to_string())?;
-    let id = value.id;
-    let total = value.buffers.iter().try_fold(0usize, |size, buffer| {
-        let n = usize::try_from(buffer.length).map_err(|_| "Invalid binary buffer length")?;
-        size.checked_add(n)
-            .filter(|v| *v <= MAX_BUFFERS)
-            .ok_or("Oversized processing buffers")
-    })?;
-    let mut bytes = vec![0u8; 4 + length + total];
-    bytes[..4].copy_from_slice(&prefix);
-    bytes[4..4 + length].copy_from_slice(&header);
+    let mut header = vec![0u8; 4 + length];
+    header[..4].copy_from_slice(&prefix);
     reader
-        .read_exact(&mut bytes[4 + length..])
+        .read_exact(&mut header[4..])
         .map_err(|e| e.to_string())?;
-    Ok((id, bytes))
+    let value: WireHeader = serde_json::from_slice(&header[4..]).map_err(|e| e.to_string())?;
+    let id = value.id;
+    if value.buffers.len() > MAX_PACKET_BUFFER_COUNT {
+        return Err("Too many processing buffers".into());
+    }
+    let mut total = 0usize;
+    let mut lengths = Vec::new();
+    lengths
+        .try_reserve_exact(value.buffers.len())
+        .map_err(|_| "Out of memory reading processing descriptors")?;
+    for buffer in value.buffers {
+        let n = usize::try_from(buffer.length).map_err(|_| "Invalid binary buffer length")?;
+        total = total
+            .checked_add(n)
+            .filter(|v| *v <= MAX_BUFFERS)
+            .ok_or("Oversized processing buffers")?;
+        lengths.push(n);
+    }
+    let mut buffers = Vec::new();
+    buffers
+        .try_reserve_exact(lengths.len())
+        .map_err(|_| "Out of memory reading processing buffers")?;
+    for n in lengths {
+        let mut buf = Vec::new();
+        buf.try_reserve_exact(n)
+            .map_err(|_| "Out of memory reading processing buffer")?;
+        buf.resize(n, 0);
+        if n > 0 {
+            reader.read_exact(&mut buf).map_err(|e| e.to_string())?;
+        }
+        buffers.push(Arc::new(buf));
+    }
+    Ok((id, EncodedPacket { header, buffers }))
 }
 
 #[derive(Default)]
 struct Replies {
     failed: Option<String>,
-    waiting: HashMap<u64, oneshot::Sender<Result<Vec<u8>, String>>>,
+    waiting: HashMap<u64, oneshot::Sender<Result<EncodedPacket, String>>>,
 }
 
 enum ProcessorTransport {
@@ -206,7 +229,7 @@ impl ProcessorSession {
         payload: Value,
         cached_buffers: Vec<String>,
         cached_products: Option<Value>,
-    ) -> Result<Vec<u8>, String> {
+    ) -> Result<EncodedPacket, String> {
         if let Err(error) = wire_contract::validate_payload(action, &payload) {
             return Ok(metadata_packet(wire_contract::failure_metadata(error)));
         }
@@ -237,7 +260,7 @@ impl ProcessorSession {
         let (tx, rx) = oneshot::channel();
         match &self.transport {
             ProcessorTransport::InProcess(proc) => {
-                proc.submit(
+                proc.submit_packet(
                     &frame,
                     Box::new(move |res| {
                         let _ = tx.send(res);
@@ -342,19 +365,17 @@ mod tests {
         };
         let session = ProcessorSession::spawn(&cfg).unwrap();
         assert!(session.is_alive());
-        let bytes = session
+        let pkt = session
             .call("state", json!({}), Vec::new(), None)
             .await
             .unwrap();
-        let hlen = u32::from_le_bytes(bytes[..4].try_into().unwrap()) as usize;
-        let hdr: Value = serde_json::from_slice(&bytes[4..4 + hlen]).unwrap();
+        let hdr: Value = serde_json::from_slice(pkt.header_json().unwrap()).unwrap();
         assert_eq!(hdr["result"]["ok"], true);
-        let host_bytes = session
+        let host_pkt = session
             .call("__host__", json!({}), Vec::new(), None)
             .await
             .unwrap();
-        let host_hlen = u32::from_le_bytes(host_bytes[..4].try_into().unwrap()) as usize;
-        let host_hdr: Value = serde_json::from_slice(&host_bytes[4..4 + host_hlen]).unwrap();
+        let host_hdr: Value = serde_json::from_slice(host_pkt.header_json().unwrap()).unwrap();
         assert_eq!(host_hdr["result"]["transport"], "in-process");
         session.close();
         assert!(!session.is_alive());

@@ -21,6 +21,8 @@ use axum::{
     response::{Html, IntoResponse, Response},
     routing::{get, post},
 };
+use dioptas_backend::display::{encode_bf16_block_mean_parallel, encode_bf16_full_parallel};
+use dioptas_backend::protocol::EncodedPacket;
 use dioptas_contract::{command_contract::MAX_REQUEST_BYTES, file_choices};
 use flate2::{Compression, write::DeflateEncoder};
 use futures_util::{SinkExt, StreamExt};
@@ -302,13 +304,9 @@ impl SessionPool {
                             None,
                         )
                         .await;
-                    let parsed_hdr = restored.ok().and_then(|pkt| {
-                        if pkt.len() < 4 {
-                            return None;
-                        }
-                        let len = u32::from_le_bytes(pkt[..4].try_into().ok()?) as usize;
-                        serde_json::from_slice::<Value>(pkt.get(4..4 + len)?).ok()
-                    });
+                    let parsed_hdr = restored
+                        .ok()
+                        .and_then(|pkt| serde_json::from_slice::<Value>(pkt.header_json()?).ok());
                     let ok = parsed_hdr
                         .as_ref()
                         .and_then(|hdr| hdr["result"]["ok"].as_bool())
@@ -589,7 +587,7 @@ struct WsRequest {
 /// Strip the redundant `rawImage` field and its trailing binary buffer when the
 /// client is displaying the processed `image` and both have distinct buffer IDs.
 #[cfg(test)]
-fn strip_unused_raw_image(packet: Vec<u8>) -> Vec<u8> {
+fn strip_unused_raw_image(packet: EncodedPacket) -> EncodedPacket {
     euxfel::rewrite_packet(packet, None, None, true)
 }
 
@@ -623,18 +621,7 @@ struct ProgressiveRasterSpec {
     buffer_id: String,
     width: usize,
     height: usize,
-    offset: usize,
-    length: usize,
-}
-
-#[inline]
-fn f32_bits_to_bf16(bits: u32) -> u16 {
-    if (bits & 0x7f80_0000) == 0x7f80_0000 && (bits & 0x007f_ffff) != 0 {
-        0x7fc0 // canonical quiet NaN
-    } else {
-        let round = bits.wrapping_add(0x7fff + ((bits >> 16) & 1));
-        (round >> 16) as u16
-    }
+    bytes: Arc<Vec<u8>>,
 }
 
 fn collect_f32_rasters(
@@ -683,17 +670,10 @@ fn collect_f32_rasters(
 /// `ProgressiveRasterSpec` entries for Pass 2 (full 1x1 `bf16`). Desktop Tauri IPC
 /// never runs this path.
 fn encode_bf16_packet_with_mode(
-    packet: &[u8],
+    packet: &EncodedPacket,
     progressive: bool,
 ) -> Option<(Vec<u8>, Vec<ProgressiveRasterSpec>)> {
-    if packet.len() < 4 {
-        return None;
-    }
-    let header_len = u32::from_le_bytes(packet[..4].try_into().ok()?) as usize;
-    if 4 + header_len > packet.len() {
-        return None;
-    }
-    let mut header: Value = serde_json::from_slice(&packet[4..4 + header_len]).ok()?;
+    let mut header: Value = serde_json::from_slice(packet.header_json()?).ok()?;
     let mut f32_rasters = std::collections::HashMap::new();
     let mut progressive_ids = std::collections::HashSet::new();
     let mut primary_image_id: Option<String> = None;
@@ -719,24 +699,22 @@ fn encode_bf16_packet_with_mode(
         return None;
     }
     let buffers = header.get_mut("buffers")?.as_array_mut()?;
+    if buffers.len() != packet.buffers.len() {
+        return None;
+    }
     let mut any_encoded = false;
     let mut progressive_specs = Vec::new();
-    let mut src_offset = 4 + header_len;
+    let src_total: usize = packet.buffers.iter().map(|b| b.len()).sum();
     let mut out_payload = Vec::with_capacity(if progressive {
-        (packet.len() - src_offset) / 8 + 4096
+        src_total / 8 + 4096
     } else {
-        (packet.len() - src_offset) / 2 + 1024
+        src_total / 2 + 1024
     });
 
-    for entry in buffers.iter_mut() {
+    for (entry, buf_arc) in buffers.iter_mut().zip(packet.buffers.iter()) {
         let id = entry.get("id").and_then(Value::as_str)?.to_owned();
-        let len = entry.get("length").and_then(Value::as_u64)? as usize;
-        if src_offset + len > packet.len() {
-            return None;
-        }
-        let slice_start = src_offset;
-        let slice = &packet[src_offset..src_offset + len];
-        src_offset += len;
+        let slice = buf_arc.as_slice();
+        let len = slice.len();
 
         let dims = f32_rasters.get(&id).copied().flatten();
         if progressive
@@ -748,52 +726,15 @@ fn encode_bf16_packet_with_mode(
             && (PROGRESSIVE_MIN_BYTES..=PROGRESSIVE_MAX_BYTES).contains(&len)
         {
             any_encoded = true;
-            let p1_start = out_payload.len();
-            let row_bytes = w * 4;
             let block = if w.saturating_mul(h) >= 4_000_000 {
                 4usize
             } else {
                 2usize
             };
             let wire_encoding = if block == 4 { "bf16-p4m" } else { "bf16-p2m" };
-            for r in (0..h).step_by(block) {
-                let r_end = (r + block).min(h);
-                for c in (0..w).step_by(block) {
-                    let c_end = (c + block).min(w);
-                    let mut sum = 0.0f32;
-                    let mut finite_count = 0u32;
-                    let mut first_bits = 0u32;
-                    let mut have_first = false;
-                    for rr in r..r_end {
-                        let row = &slice[rr * row_bytes..(rr + 1) * row_bytes];
-                        for cc in c..c_end {
-                            let off = cc * 4;
-                            let bits = u32::from_le_bytes([
-                                row[off],
-                                row[off + 1],
-                                row[off + 2],
-                                row[off + 3],
-                            ]);
-                            if !have_first {
-                                first_bits = bits;
-                                have_first = true;
-                            }
-                            let val = f32::from_bits(bits);
-                            if val.is_finite() {
-                                sum += val;
-                                finite_count += 1;
-                            }
-                        }
-                    }
-                    let out_bits = if finite_count > 0 {
-                        (sum / (finite_count as f32)).to_bits()
-                    } else {
-                        first_bits
-                    };
-                    out_payload.extend_from_slice(&f32_bits_to_bf16(out_bits).to_le_bytes());
-                }
-            }
-            let p1_len = out_payload.len() - p1_start;
+            let preview = encode_bf16_block_mean_parallel(slice, w, h, block);
+            let p1_len = preview.len();
+            out_payload.extend_from_slice(&preview);
             if let Some(obj) = entry.as_object_mut() {
                 obj.insert("length".into(), json!(p1_len));
                 obj.insert("wireEncoding".into(), json!(wire_encoding));
@@ -804,17 +745,15 @@ fn encode_bf16_packet_with_mode(
                 buffer_id: id,
                 width: w,
                 height: h,
-                offset: slice_start,
-                length: len,
+                bytes: Arc::clone(buf_arc),
             });
         } else if f32_rasters.contains_key(&id) && len >= 65_536 && len.is_multiple_of(4) {
             any_encoded = true;
-            for chunk in slice.as_chunks::<4>().0 {
-                let bits = u32::from_le_bytes(*chunk);
-                out_payload.extend_from_slice(&f32_bits_to_bf16(bits).to_le_bytes());
-            }
+            let encoded = encode_bf16_full_parallel(slice);
+            let enc_len = encoded.len();
+            out_payload.extend_from_slice(&encoded);
             if let Some(obj) = entry.as_object_mut() {
-                obj.insert("length".into(), json!(len / 2));
+                obj.insert("length".into(), json!(enc_len));
                 obj.insert("wireEncoding".into(), json!("bf16"));
             }
         } else {
@@ -843,25 +782,22 @@ fn encode_bf16_packet_with_mode(
 }
 
 #[cfg(test)]
-fn encode_bf16_packet(packet: &[u8]) -> Option<Vec<u8>> {
+fn encode_bf16_packet(packet: &EncodedPacket) -> Option<Vec<u8>> {
     encode_bf16_packet_with_mode(packet, false).map(|(out, _)| out)
 }
 
-fn encode_progressive_pass(spec: &ProgressiveRasterSpec, packet: &[u8], pass: u8) -> Vec<u8> {
-    let slice = &packet[spec.offset..spec.offset + spec.length];
+fn encode_progressive_pass(spec: &ProgressiveRasterSpec, pass: u8) -> Vec<u8> {
     let w = spec.width;
     let h = spec.height;
     let id_bytes = spec.buffer_id.as_bytes();
-    let mut out = Vec::with_capacity(11 + id_bytes.len() + w * h * 2);
+    let encoded = encode_bf16_full_parallel(spec.bytes.as_slice());
+    let mut out = Vec::with_capacity(11 + id_bytes.len() + encoded.len());
     out.push(pass);
     out.extend_from_slice(&(w as u32).to_le_bytes());
     out.extend_from_slice(&(h as u32).to_le_bytes());
     out.extend_from_slice(&(id_bytes.len() as u16).to_le_bytes());
     out.extend_from_slice(id_bytes);
-    for chunk in slice.as_chunks::<4>().0 {
-        let bits = u32::from_le_bytes(*chunk);
-        out.extend_from_slice(&f32_bits_to_bf16(bits).to_le_bytes());
-    }
+    out.extend_from_slice(&encoded);
     out
 }
 
@@ -939,7 +875,7 @@ fn frame_body_timed(
 
 fn frame_reply_timed(
     client_id: u64,
-    packet: &[u8],
+    packet: &EncodedPacket,
     allow_deflate: bool,
     allow_bf16: bool,
     allow_progressive: bool,
@@ -955,7 +891,23 @@ fn frame_reply_timed(
         Some((buf, specs)) => (Some(buf), specs),
         None => (None, Vec::new()),
     };
-    let effective = bf16_buf.as_deref().unwrap_or(packet);
+    let fallback_flat;
+    let effective = match bf16_buf.as_deref() {
+        Some(buf) => buf,
+        None => {
+            if packet.buffers.is_empty() {
+                packet.header.as_slice()
+            } else {
+                fallback_flat = packet.try_to_vec().unwrap_or_else(|_| {
+                    metadata_packet(
+                        json!({ "ok": false, "error": "Response exceeds packet size limit." }),
+                    )
+                    .header
+                });
+                fallback_flat.as_slice()
+            }
+        }
+    };
     let (frames, deflate_ms, wire_bytes) =
         frame_body_timed(client_id, effective, allow_deflate, false);
     (frames, progressive_specs, bf16_ms, deflate_ms, wire_bytes)
@@ -963,7 +915,7 @@ fn frame_reply_timed(
 
 fn frame_reply(
     client_id: u64,
-    packet: &[u8],
+    packet: &EncodedPacket,
     allow_deflate: bool,
     allow_bf16: bool,
 ) -> Vec<Vec<u8>> {
@@ -1039,7 +991,7 @@ fn action_supersedes_progressive(action: &str) -> bool {
 fn refinement_generation(
     generation: &std::sync::atomic::AtomicU64,
     action: &str,
-    packet: &[u8],
+    packet: &EncodedPacket,
 ) -> u64 {
     if (action_supersedes_progressive(action) || action == "live_stream_poll")
         && euxfel::packet_replaced_detector(packet)
@@ -1655,7 +1607,7 @@ enum EuxfelAction {
 async fn send_encoded_reply(
     req_id: u64,
     action: &str,
-    packet: Vec<u8>,
+    packet: EncodedPacket,
     proc_ms: f64,
     allow_deflate: bool,
     allow_bf16: bool,
@@ -1668,18 +1620,10 @@ async fn send_encoded_reply(
     progressive_send_lock: &Arc<tokio::sync::Mutex<()>>,
     trace: bool,
 ) {
-    let raw_bytes = packet.len();
-    let packet = Arc::new(packet);
-    let packet_for_p1 = packet.clone();
+    let raw_bytes = packet.total_len();
     let (framed, progressive_specs, bf16_ms, deflate_ms, wire_bytes) =
         tokio::task::spawn_blocking(move || {
-            frame_reply_timed(
-                req_id,
-                &packet_for_p1,
-                allow_deflate,
-                allow_bf16,
-                use_progressive,
-            )
+            frame_reply_timed(req_id, &packet, allow_deflate, allow_bf16, use_progressive)
         })
         .await
         .unwrap_or_else(|_| {
@@ -1724,8 +1668,22 @@ async fn send_encoded_reply(
         let progressive_msg_id = progressive_msg_id.clone();
         let progressive_send_lock = progressive_send_lock.clone();
         tokio::spawn(async move {
-            let _send_guard = progressive_send_lock.lock().await;
             let pass = 2u8;
+            let _send_guard = loop {
+                if progressive_gen.load(std::sync::atomic::Ordering::Acquire) != pass_gen {
+                    if trace {
+                        eprintln!(
+                            "[dioptas-web] progressive pass={} cancelled (superseded)",
+                            pass
+                        );
+                    }
+                    return;
+                }
+                if let Ok(guard) = progressive_send_lock.try_lock() {
+                    break guard;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            };
             if progressive_gen.load(std::sync::atomic::Ordering::Acquire) != pass_gen {
                 if trace {
                     eprintln!(
@@ -1735,16 +1693,14 @@ async fn send_encoded_reply(
                 }
                 return;
             }
-            for spec in &progressive_specs {
+            for spec in progressive_specs {
                 if progressive_gen.load(std::sync::atomic::Ordering::Acquire) != pass_gen {
                     break;
                 }
-                let spec_c = spec.clone();
-                let pkt_c = packet.clone();
                 let stream_id =
                     progressive_msg_id.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 let Ok((p_frames, p_deflate_ms, p_wire)) = tokio::task::spawn_blocking(move || {
-                    let body = encode_progressive_pass(&spec_c, &pkt_c, pass);
+                    let body = encode_progressive_pass(&spec, pass);
                     frame_body_timed(stream_id, &body, allow_deflate, true)
                 })
                 .await
@@ -1776,13 +1732,8 @@ async fn send_encoded_reply(
     }
 }
 
-fn packet_error_message(packet: &[u8]) -> Option<String> {
-    if packet.len() < 4 {
-        return None;
-    }
-    let header_len = u32::from_le_bytes(packet[..4].try_into().ok()?) as usize;
-    let end = 4usize.checked_add(header_len)?;
-    let header: Value = serde_json::from_slice(packet.get(4..end)?).ok()?;
+fn packet_error_message(packet: &EncodedPacket) -> Option<String> {
+    let header: Value = serde_json::from_slice(packet.header_json()?).ok()?;
     header["result"]["error"].as_str().map(str::to_owned)
 }
 
@@ -1837,7 +1788,7 @@ async fn run_euxfel_step(
     cached_buffers: Vec<String>,
     cached_products: Option<Value>,
     skip_raw_image: bool,
-) -> (Vec<u8>, Option<u64>) {
+) -> (EncodedPacket, Option<u64>) {
     // Hold per-session lock across (worker temp write -> processor open_external_frame)
     // so rapid clicks compute from the latest frame and never unlink an unread temp file.
     let _guard = euxfel_bridge.step_lock.lock().await;
@@ -1972,7 +1923,7 @@ async fn run_euxfel_step(
 
     let keep_active_image = reply["keepActiveImage"].as_bool() == Some(true);
     let mut companion_errors: Vec<String> = Vec::new();
-    let mut restored_active_packet: Option<Vec<u8>> = None;
+    let mut restored_active_packet: Option<EncodedPacket> = None;
 
     // Update companion configurations FIRST so the active configuration's final
     // `open_external_frame` (or restored snapshot) immediately computes up-to-date
@@ -3986,6 +3937,7 @@ async fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use dioptas_backend::display::f32_bits_to_bf16;
 
     #[test]
     fn refinement_survives_failed_cancelled_and_metadata_only_navigation() {
@@ -4321,7 +4273,11 @@ mod tests {
     #[test]
     fn frame_reply_chunks_large_payloads_under_two_mib() {
         let payload = vec![42u8; 5 * 1024 * 1024];
-        let frames = frame_reply(7, &payload, false, false);
+        let pkt = EncodedPacket {
+            header: payload.clone(),
+            buffers: Vec::new(),
+        };
+        let frames = frame_reply(7, &pkt, false, false);
         assert_eq!(frames.len(), 3);
         let mut reassembled = Vec::new();
         for (i, frame) in frames.iter().enumerate() {
@@ -4361,6 +4317,7 @@ mod tests {
         let mut packet = (header.len() as u32).to_le_bytes().to_vec();
         packet.extend_from_slice(&header);
         packet.extend_from_slice(&raw);
+        let packet = EncodedPacket::from_flat_bytes(&packet).unwrap();
 
         let encoded = encode_bf16_packet(&packet).expect("expected bf16 encoding");
         let enc_hdr_len = u32::from_le_bytes(encoded[..4].try_into().unwrap()) as usize;
@@ -4407,6 +4364,7 @@ mod tests {
         let mut packet = (header.len() as u32).to_le_bytes().to_vec();
         packet.extend_from_slice(&header);
         packet.extend_from_slice(&raw);
+        let packet = EncodedPacket::from_flat_bytes(&packet).unwrap();
 
         let (p1_pkt, specs) =
             encode_bf16_packet_with_mode(&packet, true).expect("expected progressive encoding");
@@ -4434,7 +4392,7 @@ mod tests {
         assert_eq!(actual_last, f32_bits_to_bf16(values[count - 1].to_bits()));
 
         // Pass 2 must equal contiguous 1x1 bf16 bit-for-bit.
-        let p2_pkt = encode_progressive_pass(&specs[0], &packet, 2);
+        let p2_pkt = encode_progressive_pass(&specs[0], 2);
         assert_eq!(p2_pkt[0], 2);
         let p2_id_len = u16::from_le_bytes([p2_pkt[9], p2_pkt[10]]) as usize;
         let p2_bytes = &p2_pkt[11 + p2_id_len..];
@@ -4473,6 +4431,7 @@ mod tests {
         let mut packet = (header.len() as u32).to_le_bytes().to_vec();
         packet.extend_from_slice(&header);
         packet.extend_from_slice(&raw);
+        let packet = EncodedPacket::from_flat_bytes(&packet).unwrap();
 
         let (p1_pkt, specs) =
             encode_bf16_packet_with_mode(&packet, true).expect("expected p4m encoding");
@@ -4560,6 +4519,7 @@ mod tests {
         let mut f64_only_pkt = (header.len() as u32).to_le_bytes().to_vec();
         f64_only_pkt.extend_from_slice(&header);
         f64_only_pkt.extend_from_slice(&f64_bytes);
+        let f64_only_pkt = EncodedPacket::from_flat_bytes(&f64_only_pkt).unwrap();
         assert!(
             encode_bf16_packet(&f64_only_pkt).is_none(),
             "f64le-only Glassure packets must bypass bf16 encoding untouched"
@@ -4586,6 +4546,7 @@ mod tests {
         mixed_pkt.extend_from_slice(&mixed_hdr);
         mixed_pkt.extend_from_slice(&f32_bytes);
         mixed_pkt.extend_from_slice(&f64_bytes);
+        let mixed_pkt = EncodedPacket::from_flat_bytes(&mixed_pkt).unwrap();
 
         let encoded = encode_bf16_packet(&mixed_pkt).expect("f32 raster triggers bf16");
         let enc_hdr_len = u32::from_le_bytes(encoded[..4].try_into().unwrap()) as usize;
@@ -4623,6 +4584,7 @@ mod tests {
         pkt.extend_from_slice(&header);
         pkt.extend_from_slice(&raster_bytes);
         pkt.extend_from_slice(&raster_bytes);
+        let pkt = EncodedPacket::from_flat_bytes(&pkt).unwrap();
 
         let (_encoded, progressive) = encode_bf16_packet_with_mode(&pkt, true)
             .expect("large f32 rasters produce progressive specs");
@@ -4765,15 +4727,17 @@ mod tests {
         pkt.extend_from_slice(&hdr);
         pkt.extend_from_slice(&raw_bytes);
         pkt.extend_from_slice(&proc_bytes);
+        let pkt = EncodedPacket::from_flat_bytes(&pkt).unwrap();
+        let proc_arc = Arc::clone(&pkt.buffers[1]);
 
         let stripped = strip_unused_raw_image(pkt);
-        let hlen = u32::from_le_bytes(stripped[..4].try_into().unwrap()) as usize;
-        let parsed: Value = serde_json::from_slice(&stripped[4..4 + hlen]).unwrap();
+        assert!(Arc::ptr_eq(&stripped.buffers[0], &proc_arc));
+        let parsed: Value = serde_json::from_slice(stripped.header_json().unwrap()).unwrap();
         assert!(parsed["result"].get("rawImage").is_none());
         assert_eq!(parsed["result"]["image"]["bufferId"], "proc-id");
         assert_eq!(parsed["buffers"].as_array().unwrap().len(), 1);
         assert_eq!(parsed["buffers"][0]["id"], "proc-id");
-        assert_eq!(&stripped[4 + hlen..], proc_bytes.as_slice());
+        assert_eq!(stripped.buffers[0].as_slice(), proc_bytes.as_slice());
 
         // When rawImage and image share the same bufferId, packet is untouched.
         let shared_hdr = serde_json::to_vec(&json!({
@@ -4791,8 +4755,11 @@ mod tests {
         let mut shared_pkt = (shared_hdr.len() as u32).to_le_bytes().to_vec();
         shared_pkt.extend_from_slice(&shared_hdr);
         shared_pkt.extend_from_slice(&raw_bytes);
-        let kept = strip_unused_raw_image(shared_pkt.clone());
-        assert_eq!(kept, shared_pkt);
+        let shared_pkt = EncodedPacket::from_flat_bytes(&shared_pkt).unwrap();
+        let shared_arc = Arc::clone(&shared_pkt.buffers[0]);
+        let kept = strip_unused_raw_image(shared_pkt);
+        assert!(Arc::ptr_eq(&kept.buffers[0], &shared_arc));
+        assert_eq!(kept.buffers.len(), 1);
     }
 
     #[test]
@@ -4816,6 +4783,8 @@ mod tests {
         pkt.extend_from_slice(&hdr);
         pkt.extend_from_slice(&raw_bytes);
         pkt.extend_from_slice(&proc_bytes);
+        let pkt = EncodedPacket::from_flat_bytes(&pkt).unwrap();
+        let proc_arc = Arc::clone(&pkt.buffers[1]);
 
         let rewritten = euxfel::rewrite_packet(
             pkt,
@@ -4823,9 +4792,10 @@ mod tests {
             Some(json!([{ "configIndex": 0 }])),
             true,
         );
-        let hlen = u32::from_le_bytes(rewritten[..4].try_into().unwrap()) as usize;
+        assert!(Arc::ptr_eq(&rewritten.buffers[0], &proc_arc));
+        let hlen = u32::from_le_bytes(rewritten.header[..4].try_into().unwrap()) as usize;
         assert_eq!(hlen % 4, 0);
-        let parsed: Value = serde_json::from_slice(&rewritten[4..4 + hlen]).unwrap();
+        let parsed: Value = serde_json::from_slice(rewritten.header_json().unwrap()).unwrap();
         assert!(parsed["result"].get("rawImage").is_none());
         assert_eq!(parsed["result"]["euxfel"]["run"], json!(100));
         assert_eq!(
@@ -4834,7 +4804,7 @@ mod tests {
         );
         assert_eq!(parsed["buffers"].as_array().unwrap().len(), 1);
         assert_eq!(parsed["buffers"][0]["id"], "proc-id");
-        assert_eq!(&rewritten[4 + hlen..], proc_bytes.as_slice());
+        assert_eq!(rewritten.buffers[0].as_slice(), proc_bytes.as_slice());
 
         // Shared buffer retains rawImage and its buffer alongside injected metadata.
         let shared_hdr = serde_json::to_vec(&json!({
@@ -4850,15 +4820,17 @@ mod tests {
         let mut shared_pkt = (shared_hdr.len() as u32).to_le_bytes().to_vec();
         shared_pkt.extend_from_slice(&shared_hdr);
         shared_pkt.extend_from_slice(&raw_bytes);
+        let shared_pkt = EncodedPacket::from_flat_bytes(&shared_pkt).unwrap();
+        let shared_arc = Arc::clone(&shared_pkt.buffers[0]);
         let shared_rewritten =
             euxfel::rewrite_packet(shared_pkt, Some(Value::Null), Some(json!([])), true);
-        let shlen = u32::from_le_bytes(shared_rewritten[..4].try_into().unwrap()) as usize;
-        let sp: Value = serde_json::from_slice(&shared_rewritten[4..4 + shlen]).unwrap();
+        assert!(Arc::ptr_eq(&shared_rewritten.buffers[0], &shared_arc));
+        let sp: Value = serde_json::from_slice(shared_rewritten.header_json().unwrap()).unwrap();
         assert_eq!(sp["result"]["rawImage"]["bufferId"], "same-id");
         assert_eq!(sp["result"]["euxfel"], Value::Null);
         assert_eq!(sp["result"]["euxfelRemembered"], json!([]));
         assert_eq!(sp["buffers"].as_array().unwrap().len(), 1);
-        assert_eq!(&shared_rewritten[4 + shlen..], raw_bytes.as_slice());
+        assert_eq!(shared_rewritten.buffers[0].as_slice(), raw_bytes.as_slice());
     }
 
     #[test]
@@ -4935,7 +4907,7 @@ mod tests {
             let hdr = serde_json::to_vec(&json!({ "id": 1, "result": val })).unwrap();
             let mut pkt = (hdr.len() as u32).to_le_bytes().to_vec();
             pkt.extend_from_slice(&hdr);
-            pkt
+            EncodedPacket::metadata_only(pkt)
         };
         assert!(!euxfel::packet_committed_replacement(&packet_for(json!({
             "ok": true,
