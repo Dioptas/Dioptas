@@ -5,7 +5,7 @@ description: Calibrate a detector, mask an image, integrate powder patterns and 
 
 Dioptas is a desktop application for two-dimensional X-ray diffraction images. You calibrate the detector geometry with a standard, mask the pixels that should not count, and integrate images into one-dimensional patterns and cakes. Phase references, overlays, image series and scan maps are built around that pattern. All processing runs on your computer; no image or project is uploaded.
 
-This manual describes the Dioptas 0.15 Rust desktop edition and subsequent `develop` capabilities (marked where they were added after the 0.15.0 release). If you used the Qt edition, the modes, terminology and file formats will be familiar.
+This manual describes the Dioptas 0.16 Rust desktop edition. If you used the Qt edition, the modes, terminology and file formats will be familiar.
 
 ![Integration mode with the CeO2 example: mode bar on the left, detector image, task tabs at upper right and the integrated pattern below them.](../../assets/screenshots/workspace.jpg)
 
@@ -26,7 +26,7 @@ This manual describes the Dioptas 0.15 Rust desktop edition and subsequent `deve
 | Compare patterns or mark expected reflections | [Overlays](/Dioptas/manual/integration/overlays/) and [Phases](/Dioptas/manual/integration/phases/) |
 | Integrate many images at once | [Batch](/Dioptas/manual/guides/batch/) |
 | Turn a scan into a map | [Map](/Dioptas/manual/guides/map/) |
-| Stream live detector frames over ZeroMQ (Karabo Bridge / Metro, `develop`) | [Live ZeroMQ streaming](/Dioptas/manual/guides/live-streaming/) |
+| Stream live detector frames over ZeroMQ (Karabo Bridge / Metro) | [Live ZeroMQ streaming](/Dioptas/manual/guides/live-streaming/) |
 | Run Dioptas in a browser or JupyterLab (including EuXFEL runs and Glassure bridge) | [JupyterLab and Web](/Dioptas/manual/guides/jupyterlab/) |
 | Save your work or combine several detectors | [Projects and configurations](/Dioptas/manual/guides/projects-and-configurations/) |
 | Add a button for your own script | [Custom actions](/Dioptas/manual/guides/custom-actions/) |
@@ -49,4 +49,4 @@ Every screenshot shows the real application, driven through its own controls. Mo
 
 ## Scope of this edition
 
-This manual describes the Dioptas 0.15 native desktop edition and current `develop` features (capabilities added after the 0.15.0 installers, such as live ZeroMQ streaming, are noted explicitly). It is not a statement that every legacy Qt feature or detector format is covered; the release notes that accompany each download list the tested scope.
+This manual describes the Dioptas 0.16 native desktop edition. It is not a statement that every legacy Qt feature or detector format is covered; the release notes that accompany each download list the tested scope.

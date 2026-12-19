@@ -3,10 +3,6 @@ title: Live ZeroMQ streaming
 description: Stream live detector frames from Karabo Bridge or Metro ZeroMQ endpoints, scrub a ring buffer, capture live darks and combine live detectors.
 ---
 
-:::note[Development feature]
-Pure-Rust live ZeroMQ streaming was added on `develop` after the `0.15.0` release installers. It is available when building from `develop` and will be included in the next release.
-:::
-
 Dioptas can receive live detector frames directly over ZeroMQ without intermediate files, buffering incoming trains in memory and integrating the displayed shot for live monitoring. Both **Karabo Bridge (ZMQ)** and **Metro (metropc ZMQ)** protocols are supported in the native desktop application and in JupyterLab/Web mode.
 
 Because the interface polls the receiver roughly every 200 ms and selects the newest eligible buffered train per source (while older trains can be evicted when the ring buffer fills), intermediate shots may not be displayed or integrated. Treat live streaming as a live monitoring and inspection tool rather than a guaranteed every-shot archival pipeline.
