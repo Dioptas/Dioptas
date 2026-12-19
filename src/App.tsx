@@ -229,6 +229,19 @@ const VALIDATION_DIVIDER_HEIGHT = 8;
 const VALIDATION_TOP_MIN_PX = 180;
 const VALIDATION_PATTERN_MIN_PX = 160;
 
+function integrationDirtyKeyOf(s: State | null): string {
+  if (!s) return "";
+  return JSON.stringify([
+    s.revision,
+    s.configurationIndex,
+    s.imagePath,
+    s.calibrationName,
+    Boolean(s.combination?.patterns),
+    Boolean(s.combination?.cakes),
+    Boolean(s.combination?.autoMatch),
+  ]);
+}
+
 export default function App() {
   const responseSnapshot = useResponseSnapshot();
   const {
@@ -401,7 +414,9 @@ export default function App() {
   const [mode, setMode] = useState<
     "calibration" | "integration" | "mask" | "map" | "scxrd"
   >(() =>
-    readLayoutFlag(layoutKeys.batchOpen) ? "integration" : "calibration",
+    webBootstrap()?.initialProject || readLayoutFlag(layoutKeys.batchOpen)
+      ? "integration"
+      : "calibration",
   );
   const validationGridRef = useRef<HTMLDivElement>(null);
   const [preferredValidationPattern, setPreferredValidationPattern] = useState(
@@ -548,6 +563,11 @@ export default function App() {
   const bridge = useRef<Invoke | null>(null);
   const [commands] = useState(() => new CommandCoordinator());
   const currentState = useRef<State | null>(null);
+  const euxfelCommitEpoch = useRef(0);
+  const userSelectedMode = useRef(false);
+  const [cancelledIntegrationKey, setCancelledIntegrationKey] = useState<
+    string | null
+  >(null);
   const { cake: requestedCake, rings: requestedRings } =
     requestedDisplayProducts({
       mode,
@@ -563,7 +583,7 @@ export default function App() {
     rings: requestedRings,
   });
   requestedProductsRef.current = { cake: requestedCake, rings: requestedRings };
-  const supportsRequestedProducts = useRef(false);
+  const supportsRequestedProducts = useRef(Boolean(webBootstrap()));
   const requestingCake = useRef(false);
   const requestedRingContext = useRef<string | null>(null);
   const integrationDraft = useIntegrationSettingsDraft(state);
@@ -882,7 +902,8 @@ export default function App() {
             setBusy(message);
             // The automatic display refresh after a load must not wipe the
             // notice of the command that triggered it (e.g. Loaded calibration).
-            if (command !== "display_products") setNotice(null);
+            if (command !== "display_products" && command !== "integrate")
+              setNotice(null);
           }
           if (
             command !== "integration_autoprocess_poll" &&
@@ -902,8 +923,10 @@ export default function App() {
                 : s,
             );
           navigationTrace("command-start", { action: command });
+          const startEuxfelEpoch = euxfelCommitEpoch.current;
+          let superseded = false;
           try {
-            return await handleCommandResponse(
+            const outcome = await handleCommandResponse(
               {
                 command,
                 args,
@@ -936,6 +959,23 @@ export default function App() {
               },
               {
                 apply,
+                shouldApply: (result) => {
+                  if (command === "integrate" || command === "display_products") {
+                    const staleEpoch =
+                      euxfelCommitEpoch.current !== startEuxfelEpoch;
+                    const curRev = currentState.current?.revision;
+                    const nextRev = result.state?.revision;
+                    const staleRev =
+                      typeof nextRev === "number" &&
+                      typeof curRev === "number" &&
+                      nextRev < curRev;
+                    if (staleEpoch || staleRev) {
+                      superseded = true;
+                      return false;
+                    }
+                  }
+                  return true;
+                },
                 trace: (event, result) =>
                   navigationTrace(event, {
                     action: command,
@@ -1062,6 +1102,16 @@ export default function App() {
                 },
               },
             );
+            if (command === "integrate") {
+              if (outcome.status === "cancelled" && !superseded) {
+                setCancelledIntegrationKey(
+                  integrationDirtyKeyOf(currentState.current),
+                );
+              } else if (outcome.status === "applied") {
+                setCancelledIntegrationKey(null);
+              }
+            }
+            return outcome;
           } finally {
             if (quietBackgroundJob) {
               ++progressGeneration.current;
@@ -1329,6 +1379,7 @@ export default function App() {
           cleanPayload.operation !== "select_source" &&
           !isFileOpen &&
           !sizeChanged;
+        euxfelCommitEpoch.current += 1;
         apply(prepared, isFileOpen || sizeChanged, retainClick);
         return { ok: true };
       } finally {
@@ -1453,6 +1504,27 @@ export default function App() {
       if (timer) clearTimeout(timer);
     };
   }, [mode, liveConnected, livePaused, settingsOpen, run]);
+  const integrationDirtyKey = integrationDirtyKeyOf(state);
+  const autoIntegrateCancelled = Boolean(
+    cancelledIntegrationKey && cancelledIntegrationKey === integrationDirtyKey,
+  );
+  const combinationNeedsWarmup = Boolean(
+    state?.combination?.ready &&
+      (state.combination.patterns || state.combination.autoMatch),
+  );
+  const autoIntegratePaused =
+    settingsOpen ||
+    autoIntegrateCancelled ||
+    (mode === "map" && Boolean(map) && !combinationNeedsWarmup);
+  useEffect(() => {
+    if (
+      cancelledIntegrationKey &&
+      (!state?.integrationDirty ||
+        cancelledIntegrationKey !== integrationDirtyKey)
+    ) {
+      setCancelledIntegrationKey(null);
+    }
+  }, [cancelledIntegrationKey, state?.integrationDirty, integrationDirtyKey]);
   useEffect(() => {
     if (
       state?.integrationDirty &&
@@ -1460,20 +1532,26 @@ export default function App() {
       state.calibrated &&
       !busy &&
       !error &&
-      !settingsOpen &&
-      mode !== "mask" &&
-      (mode !== "map" || !map)
+      !autoIntegratePaused &&
+      mode !== "mask"
     )
-      void run("integrate", {}, "Integrating image and cake…");
+      void run(
+        "integrate",
+        {},
+        state.combination?.patterns && state.combination?.ready
+          ? "Updating combined pattern…"
+          : "Integrating image and cake…",
+      );
   }, [
     state?.integrationDirty,
     state?.hasImage,
     state?.calibrated,
+    state?.combination?.patterns,
+    state?.combination?.ready,
     busy,
     error,
-    settingsOpen,
+    autoIntegratePaused,
     mode,
-    map,
     run,
   ]);
   useEffect(() => {
@@ -1567,7 +1645,11 @@ export default function App() {
     },
     openStartup: async (action, path) => {
       if (action === "open_project")
-        await run("open_project", { path }, "Opening requested project…");
+        await run(
+          "open_project",
+          { path, defer_integration: true },
+          "Opening requested project…",
+        );
       else if (action === "open_calibration")
         await run(
           "open_calibration",
@@ -1640,7 +1722,11 @@ export default function App() {
                 resetGeometryDraft(result.state.calibration);
                 resetFitDraft(result.state.calibration);
                 setCleanRevision(result.state.revision);
-                if (result.state.calibrated) setMode("integration");
+                if (!userSelectedMode.current) {
+                  setMode(
+                    result.state.calibrated ? "integration" : "calibration",
+                  );
+                }
                 if ((result.state.configurationCount ?? 1) > 1) {
                   setShowConfigurationControls(true);
                 }
@@ -1803,7 +1889,11 @@ export default function App() {
             "Opening single-crystal recipe…",
           );
         } else {
-          void run("open_project", {}, "Opening project…");
+          void run(
+            "open_project",
+            { defer_integration: true },
+            "Opening project…",
+          );
         }
       } else if (action === "save") {
         if (curMode === "scxrd") {
@@ -2063,6 +2153,7 @@ export default function App() {
     progress,
     startupProject: webBootstrap()?.initialProject,
     integrationDirty: !!state?.integrationDirty,
+    integrationPaused: autoIntegratePaused,
     hasImage: !!state?.hasImage,
     calibrated: !!state?.calibrated,
     hasError: Boolean(error),
@@ -2916,6 +3007,7 @@ export default function App() {
           <WorkspaceModeButtons
             mode={settingsOpen ? null : mode}
             onSelect={(next) => {
+              userSelectedMode.current = true;
               setSettingsOpen(false);
               setMode(next);
             }}
@@ -2999,7 +3091,11 @@ export default function App() {
                           { operation: "open" },
                           "Opening single-crystal recipe…",
                         )
-                      : run("open_project", {}, "Opening project…")
+                      : run(
+                          "open_project",
+                          { defer_integration: true },
+                          "Opening project…",
+                        )
                   }
                 >
                   <FolderOpen size={18} />

@@ -27,6 +27,7 @@ export interface PlotLoadingInputs {
   progress?: ProcessingProgress;
   startupProject?: string | null;
   integrationDirty: boolean;
+  integrationPaused?: boolean;
   hasImage: boolean;
   calibrated: boolean;
   hasError: boolean;
@@ -267,7 +268,12 @@ export function resolvePlotLoading(
     (calibrated || CALIBRATION_OR_CONFIG_COMMANDS.has(activeCommand));
 
   const integrationPending =
-    integrationDirty && hasImage && calibrated && !hasError && mode !== "mask";
+    integrationDirty &&
+    !inputs.integrationPaused &&
+    hasImage &&
+    calibrated &&
+    !hasError &&
+    mode !== "mask";
 
   let pattern: PlotLoadingIndicator | null = null;
   let patternUpdating = false;

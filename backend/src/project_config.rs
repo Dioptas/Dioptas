@@ -309,16 +309,23 @@ fn migrate_legacy_window(parameters: &mut Value, det_z_mm: f64) {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+pub(super) struct LoadContext {
+    pub(super) index: usize,
+    pub(super) selected: usize,
+    #[cfg(feature = "dioptrin")]
+    pub(super) combination_patterns: bool,
+    #[cfg(feature = "dioptrin")]
+    pub(super) combination_cakes: bool,
+    #[cfg(feature = "dioptrin")]
+    pub(super) defer_integration: bool,
+}
+
 pub(super) fn load(
     s: &mut Session,
     file: &hdf5::File,
     doc: &Value,
     desktop: &Value,
-    index: usize,
-    selected: usize,
-    combination_patterns: bool,
-    combination_cakes: bool,
+    ctx: LoadContext,
     origins: &mut super::series_arrays::Origins,
 ) -> Result<(), String> {
     let p = with_defaults("params", &doc["params"]);
@@ -386,7 +393,7 @@ pub(super) fn load(
         1,
         1_000_000,
     )?;
-    let is_selected = index == selected;
+    let is_selected = ctx.index == ctx.selected;
     if let Some((shape, values)) = array(file, "cache", &doc["image_data"])? {
         let shape = <[usize; 2]>::try_from(shape)
             .map_err(|_| "Project detector cache must be two dimensional.")?;
@@ -812,7 +819,7 @@ pub(super) fn load(
     let local = &doc["native_desktop"];
     let metadata = if local["calibration"].is_object() {
         &local["calibration"]
-    } else if index == selected {
+    } else if is_selected {
         desktop
     } else {
         &Value::Null
@@ -825,7 +832,7 @@ pub(super) fn load(
         s.image_batch_mode = mode.into();
     }
     s.mask_filename = optional_string(&local["mask_filename"]);
-    series::load_configuration(s, file, doc, index, selected, origins)?;
+    series::load_configuration(s, file, doc, ctx.index, ctx.selected, origins)?;
     if let Some(image) = &s.image {
         s.settings.geometry.sync_shape(image.shape)?;
     }
@@ -868,7 +875,8 @@ pub(super) fn load(
                 }
                 s.rebuild_pattern()?;
             } else {
-                let need_standalone_cake = s.control.cake_requested() && !combination_cakes;
+                let need_standalone_cake =
+                    !ctx.defer_integration && s.control.cake_requested() && !ctx.combination_cakes;
                 if has_authoritative_stored {
                     s.patterns.raw = stored;
                     s.patterns.unit = stored_unit;
@@ -877,7 +885,9 @@ pub(super) fn load(
                     if need_standalone_cake {
                         s.ensure_cake()?;
                     }
-                } else if combination_patterns && !s.patterns.background.enabled {
+                } else if ctx.defer_integration
+                    || (ctx.combination_patterns && !s.patterns.background.enabled)
+                {
                     s.patterns.raw = None;
                     s.patterns
                         .set_identity(&s.settings.unit, saved_pattern_name, None, false);
@@ -903,7 +913,6 @@ pub(super) fn load(
     }
     #[cfg(not(feature = "dioptrin"))]
     {
-        let _ = (combination_patterns, combination_cakes);
         s.rebuild_pattern()?;
         if doc["native_desktop"]["version"] == 1 && stored.is_some() {
             s.patterns.raw = stored;

@@ -301,6 +301,7 @@ impl SessionPool {
                             "recovery_restore",
                             json!({
                                 "path": path.to_string_lossy(),
+                                "defer_integration": true,
                                 "requested_products": { "cake": false, "rings": false },
                             }),
                             Vec::new(),
@@ -366,6 +367,7 @@ impl SessionPool {
             }
             let mut open_payload = json!({
                 "path": proj_path.to_string_lossy(),
+                "defer_integration": true,
                 "requested_products": { "cake": false, "rings": false },
             });
             if euxfel.enabled() {

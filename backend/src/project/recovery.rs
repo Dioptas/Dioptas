@@ -33,13 +33,18 @@ impl Session {
     }
 
     pub(super) fn restore_recovery_checkpoint(&mut self, args: &Value) -> Result<Reply, String> {
-        check_keys(args, &["path"])?;
+        check_keys(args, &["path", "defer_integration"])?;
+        let defer_integration = args
+            .get("defer_integration")
+            .map(|v| boolean(v, "Defer integration"))
+            .transpose()?
+            .unwrap_or(false);
         // Validate everything in a candidate first. A corrupt checkpoint cannot
         // partially replace the live session or modify the recovery file.
         let mut candidate = Session::new(self.root.clone());
         candidate.control = self.control.clone();
         candidate.revision = self.revision;
-        candidate.open_native_project(path(args)?)?;
+        candidate.open_native_project_with_options(path(args)?, defer_integration)?;
         let file = &candidate.project.archive.as_ref().unwrap().file;
         let metadata = read_json_dataset(file, "native_recovery")?;
         if ![json!(1), json!(2)].contains(&metadata["version"])

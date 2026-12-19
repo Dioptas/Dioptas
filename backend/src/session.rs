@@ -1510,7 +1510,36 @@ impl Session {
                 if !cfg!(feature = "dioptrin") {
                     return Err("This native processor has no numerical engine. Build with --features dioptrin; Python will not be started.".into());
                 }
-                self.calculate(false)?;
+                let pending_match = self.pending_auto_match();
+                let preserve_existing_pattern = (self.patterns.imported
+                    && (self.combination_patterns_active() || pending_match))
+                    || (self.combination_patterns_active()
+                        && self.patterns.raw.is_some()
+                        && self.combination.pattern.is_none()
+                        && !self.settings.auto_save
+                        && !self.files.auto_process)
+                    || (!self.combination_patterns_active()
+                        && self.patterns.raw.is_some()
+                        && pending_match
+                        && !self.settings.auto_save
+                        && !self.files.auto_process);
+                if preserve_existing_pattern {
+                    self.control.check()?;
+                    if let Some(image) = &self.image {
+                        self.settings.geometry.sync_shape(image.shape)?;
+                    }
+                    self.prepare_processing()?;
+                    self.refresh_masks(&self.control.clone())?;
+                    #[cfg(feature = "dioptrin")]
+                    if self.control.cake_requested()
+                        && self.cake.is_none()
+                        && !self.combination_cakes_active()
+                    {
+                        self.ensure_cake()?;
+                    }
+                } else {
+                    self.calculate(false)?;
+                }
                 if let Some((img_gen, fh)) = self.last_external_file_hash.take()
                     && img_gen == self.image_generation
                     && !self.settings.auto_save
@@ -1518,6 +1547,7 @@ impl Session {
                 {
                     self.store_external_frame_cache(fh);
                 }
+                return Ok(self.snapshot(false));
             }
             "integration_roi" => {
                 check_keys(args, &["limits", "defer_integration"])?;
@@ -3576,6 +3606,7 @@ impl Session {
         }
         #[cfg(feature = "dioptrin")]
         {
+            self.run_pending_auto_match();
             if self.combination_cakes_active() {
                 if self.combination.cake.is_none() {
                     self.refresh_combination()?;
@@ -4055,7 +4086,7 @@ impl Session {
             "bins": if s.automatic_binning {Value::Null}else{json!(s.bins)}, "useMask": s.use_mask, "transparentMask": s.transparent_mask,
             "maskedPixels": self.mask_raster.as_ref().and_then(|r|r.cached_mask_count(&self.effective_mask)).unwrap_or_else(||self.effective_mask.iter().filter(|&&v| v != 0).count()), "canUndoMask": !self.undo.is_empty(), "canRedoMask": !self.redo.is_empty(),
             "maskDetails": {"mode": self.mask_mode, "filename": null, "plugins": self.plugins.details()}, "exampleAvailable": false,
-            "elapsedMs": self.elapsed_ms, "integrationDirty": self.image.is_some() && s.calibrated && self.patterns.raw.is_none() && !(self.combination_patterns_active() && self.combination.pattern.is_some()), "configurationCount": self.project.configurations.len(), "configurationIndex": self.project.selected,
+            "elapsedMs": self.elapsed_ms, "integrationDirty": self.integration_dirty(), "configurationCount": self.project.configurations.len(), "configurationIndex": self.project.selected,
             "configurationLabels": self.project.labels(),"configurationSummaries": self.configuration_summaries(),"configurationContext":self.project.active_id,
             "geometry": {"dist":g.dist,"poni1":g.poni1,"poni2":g.poni2,"rot1":g.rot1,"rot2":g.rot2,"rot3":g.rot3,"wavelength":g.wavelength},
             "integration": {

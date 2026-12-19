@@ -364,3 +364,22 @@ test("unexpected processor crashes report processor-stopped and skip redundant s
     [],
   );
 });
+
+test("shouldApply returning false drops superseded replies before apply, completion effects, or success", async () => {
+  const h = harness(
+    {
+      command: "integrate",
+      submit: async () => ({ ok: true, state: snapshot }),
+    },
+    {
+      shouldApply: () => false,
+    },
+  );
+  const outcome = await handleCommandResponse(h.context, h.ports);
+  assert.equal(outcome.status, "cancelled");
+  assert.equal(h.applied.length, 0);
+  assert.deepEqual(
+    h.events.map((e) => e[0]),
+    ["command-response", "command-prepared", "command-superseded"],
+  );
+});

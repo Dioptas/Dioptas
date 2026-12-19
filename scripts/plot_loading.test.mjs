@@ -124,6 +124,15 @@ test("integrationDirty in mask mode or error state yields to Pattern out of date
   });
   assert.equal(errored.workspace, null);
   assert.equal(errored.pattern, null);
+
+  const paused = resolvePlotLoading({
+    ...idleBase,
+    integrationDirty: true,
+    integrationPaused: true,
+  });
+  assert.equal(paused.workspace, null);
+  assert.equal(paused.pattern, null);
+  assert.equal(paused.patternUpdating, false);
 });
 
 test("opening an image shows the single workspace bar when visible and empty spinner when blank", () => {

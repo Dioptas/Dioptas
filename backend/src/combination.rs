@@ -1773,6 +1773,51 @@ impl Session {
         self.combination.fixed_reference = None;
     }
 
+    pub(super) fn pending_auto_match(&self) -> bool {
+        self.combination.auto_match
+            && self.combination.last_match.is_none()
+            && self.combination.last_match_error.is_none()
+            && self.combination_ready()
+    }
+
+    pub(super) fn integration_dirty(&self) -> bool {
+        if !(self.image.is_some() && self.settings.calibrated) {
+            return false;
+        }
+        if self.pending_auto_match() {
+            return true;
+        }
+        if self.combination_patterns_active() {
+            self.combination.pattern.is_none()
+        } else {
+            !self.patterns.imported && self.patterns.raw.is_none()
+        }
+    }
+
+    #[cfg(feature = "dioptrin")]
+    pub(super) fn run_pending_auto_match(&mut self) -> bool {
+        if !self.pending_auto_match() {
+            return false;
+        }
+        let current_indices = self.active_combination_indices();
+        let ref_idx = if current_indices.contains(&self.combination.match_reference) {
+            self.combination.match_reference
+        } else {
+            current_indices.first().copied().unwrap_or(0)
+        };
+        let prev_selected_factor = self.processing.factor;
+        match self.match_detector_factors(self.combination.match_method, ref_idx) {
+            Ok(_) => {
+                self.combination.last_match_error = None;
+                (self.processing.factor - prev_selected_factor).abs() > 0.0
+            }
+            Err(err) => {
+                self.combination.last_match_error = Some(err);
+                false
+            }
+        }
+    }
+
     pub(super) fn combination_ready(&self) -> bool {
         let active_indices = self.active_combination_indices();
         if self.project.configurations.len() < 2 || active_indices.len() < 2 {
@@ -2133,7 +2178,12 @@ impl Session {
             }
         }
         if selected_changed {
-            if self.combination_patterns_active()
+            if self.patterns.imported {
+                self.prepare_processing()?;
+                self.refresh_masks(&self.control.clone())?;
+                self.cake = None;
+                self.cake_values = None;
+            } else if self.combination_patterns_active()
                 && (!self.control.cake_requested() || self.combination_cakes_active())
             {
                 self.prepare_processing()?;
@@ -2583,6 +2633,8 @@ impl Session {
             self.combination.last_match_error = None;
             self.combination.active_indices = current_indices.clone();
         }
+        let deferred = args["defer_integration"] == true
+            && (self.pattern.is_none() || matches!(action, "open_project" | "recovery_restore"));
         if !skip_combination_update {
             let preserves_match = matches!(
                 action,
@@ -2600,32 +2652,23 @@ impl Session {
                 self.combination.last_match = None;
                 self.combination.last_match_error = None;
             }
-            let deferred = args["defer_integration"] == true && self.pattern.is_none();
-            if self.combination.auto_match
-                && self.combination.last_match.is_none()
-                && ready_now
-                && !deferred
-            {
+            if !deferred && self.pending_auto_match() {
                 #[cfg(feature = "dioptrin")]
                 {
-                    let ref_idx = if current_indices.contains(&self.combination.match_reference) {
-                        self.combination.match_reference
-                    } else {
-                        current_indices.first().copied().unwrap_or(0)
-                    };
-                    let prev_selected_factor = self.processing.factor;
-                    match self.match_detector_factors(self.combination.match_method, ref_idx) {
-                        Ok(_) => {
-                            self.combination.last_match_error = None;
-                            if !self.combination.patterns
-                                && (self.processing.factor - prev_selected_factor).abs() > 0.0
-                                && reply.result.get("pattern").is_some()
-                            {
-                                reply.result["pattern"] = json!(self.pattern);
-                            }
+                    if self.run_pending_auto_match() {
+                        if !self.combination.patterns && reply.result.get("pattern").is_some() {
+                            reply.result["pattern"] = json!(self.pattern);
                         }
-                        Err(err) => {
-                            self.combination.last_match_error = Some(err);
+                        if reply.result.get("image").is_none()
+                            && let Some(processed) = &self.processed_raster
+                        {
+                            reply.result["image"] = processed.metadata.clone();
+                            reply.buffers.push(processed.buffer.clone());
+                        }
+                        if reply.result["state"]["integration"].is_object() {
+                            for (key, value) in self.processing.details().as_object().unwrap() {
+                                reply.result["state"]["integration"][key] = value.clone();
+                            }
                         }
                     }
                 }
@@ -2644,7 +2687,7 @@ impl Session {
                 self.combination.matched_pattern_cache = None;
                 self.combination.cake_inputs = None;
             }
-        } else if args["defer_integration"] == true && self.pattern.is_none() {
+        } else if deferred {
             self.combination.pattern = None;
             self.combination.cake = None;
             self.combination.cake_values = None;
@@ -2750,12 +2793,7 @@ impl Session {
         }
         reply.result["state"]["combination"] = self.combination_state();
         if reply.result["state"].is_object() {
-            reply.result["state"]["integrationDirty"] = json!(
-                self.image.is_some()
-                    && self.settings.calibrated
-                    && self.patterns.raw.is_none()
-                    && !(self.combination_patterns_active() && self.combination.pattern.is_some())
-            );
+            reply.result["state"]["integrationDirty"] = json!(self.integration_dirty());
         }
         let live_inputs: Vec<_> = reply.result["state"]["combination"]["configurations"]
             .as_array().into_iter().flatten()
