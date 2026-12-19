@@ -19,8 +19,8 @@ pub(super) struct ExternalFrameCacheEntry {
     processed_raster: Option<Raster>,
     effective_mask: Arc<Vec<u8>>,
     mask_raster: Option<Raster>,
-    raw_curve: Option<Arc<crate::pattern::Curve>>,
-    cake: Option<Raster>,
+    pub(super) raw_curve: Option<Arc<crate::pattern::Curve>>,
+    pub(super) cake: Option<Raster>,
     cake_values: Option<Arc<Vec<f64>>>,
     #[cfg(feature = "dioptrin")]
     sigma: Option<Vec<f64>>,
@@ -289,18 +289,21 @@ impl Session {
                 sigma: self.sigma.clone(),
                 elapsed_ms: self.elapsed_ms,
             };
-            self.external_frame_cache.push_back(new_entry);
-            while self.external_frame_cache.len() > EXTERNAL_FRAME_CACHE_MAX
-                || (self.external_frame_cache.len() > 2
-                    && self
-                        .external_frame_cache
-                        .iter()
-                        .map(ExternalFrameCacheEntry::approx_bytes)
-                        .sum::<usize>()
-                        > EXTERNAL_FRAME_CACHE_MAX_BYTES)
-            {
-                self.external_frame_cache.pop_front();
-            }
+            self.push_external_frame_cache_entry(new_entry);
+        }
+    }
+    fn push_external_frame_cache_entry(&mut self, entry: ExternalFrameCacheEntry) {
+        self.external_frame_cache.push_back(entry);
+        while self.external_frame_cache.len() > EXTERNAL_FRAME_CACHE_MAX
+            || (self.external_frame_cache.len() > 2
+                && self
+                    .external_frame_cache
+                    .iter()
+                    .map(ExternalFrameCacheEntry::approx_bytes)
+                    .sum::<usize>()
+                    > EXTERNAL_FRAME_CACHE_MAX_BYTES)
+        {
+            self.external_frame_cache.pop_front();
         }
     }
     pub(super) fn open_external_frame(
@@ -460,7 +463,6 @@ impl Session {
                 let processing_details = self.processing.details();
                 let processing_factor_bits = self.processing.factor.to_bits();
                 let processing_planes = self.processing.cache_planes();
-                let need_cake = self.control.cake_requested();
                 if let Some(pos) = self.external_frame_cache.iter().position(|e| {
                     e.config_id == self.project.active_id
                         && e.file_hash == fh
@@ -474,7 +476,6 @@ impl Session {
                             .iter()
                             .zip(processing_planes.iter())
                             .all(|(a, b)| optional_arc_ptr_eq(a, b))
-                        && (!need_cake || !self.settings.calibrated || e.cake.is_some())
                         && self
                             .image
                             .as_ref()
@@ -564,11 +565,40 @@ impl Session {
                         self.extend_phase_reflections_for_range();
                         self.rebuild_pattern()?;
                     } else {
-                        self.patterns.raw = None;
-                        self.patterns.extracted = None;
+                        self.patterns
+                            .set_identity(&self.settings.unit, &pattern_name, None, false);
                         self.pattern = None;
                     }
-                    self.external_frame_cache.push_back(entry);
+                    // Evaluate product requirements against the newly installed image state
+                    // so readiness transitions never return missing standalone products.
+                    let need_cake_now = !silent
+                        && self.control.cake_requested()
+                        && !self.combination_cakes_active();
+                    let need_standalone_now = !defer
+                        && (!self.combination_patterns_active()
+                            || self.settings.auto_save
+                            || self.files.auto_process
+                            || self.patterns.background.enabled);
+                    if self.settings.calibrated
+                        && ((need_standalone_now && self.patterns.raw.is_none())
+                            || (need_cake_now && self.cake.is_none()))
+                    {
+                        if need_standalone_now && self.patterns.raw.is_none() {
+                            self.calculate_products_inner(defer, !silent, silent)?;
+                            entry.raw_curve = self.patterns.raw.clone();
+                            #[cfg(feature = "dioptrin")]
+                            {
+                                entry.sigma = self.sigma.clone();
+                            }
+                            entry.elapsed_ms = self.elapsed_ms;
+                        }
+                        if need_cake_now && self.cake.is_none() {
+                            self.ensure_cake()?;
+                        }
+                        entry.cake = self.cake.clone();
+                        entry.cake_values = self.cake_values.clone();
+                    }
+                    self.push_external_frame_cache_entry(entry);
                     return Ok(());
                 }
             }
@@ -609,7 +639,7 @@ impl Session {
             }
             let lazy_raw = silent || (skip_raw_image && self.processing.active());
             self.publish_image_inner(candidate, lazy_raw)?;
-            self.calculate_products_inner(defer, true, silent)?;
+            self.calculate_products_inner(defer, !silent, silent)?;
             if let Some(fh) = file_hash {
                 if !defer {
                     self.store_external_frame_cache(fh);

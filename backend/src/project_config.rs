@@ -309,6 +309,7 @@ fn migrate_legacy_window(parameters: &mut Value, det_z_mm: f64) {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn load(
     s: &mut Session,
     file: &hdf5::File,
@@ -316,6 +317,8 @@ pub(super) fn load(
     desktop: &Value,
     index: usize,
     selected: usize,
+    combination_patterns: bool,
+    combination_cakes: bool,
     origins: &mut super::series_arrays::Origins,
 ) -> Result<(), String> {
     let p = with_defaults("params", &doc["params"]);
@@ -383,24 +386,28 @@ pub(super) fn load(
         1,
         1_000_000,
     )?;
+    let is_selected = index == selected;
     if let Some((shape, values)) = array(file, "cache", &doc["image_data"])? {
         let shape = <[usize; 2]>::try_from(shape)
             .map_err(|_| "Project detector cache must be two dimensional.")?;
-        s.publish_image(Image::from_cached(
-            PathBuf::from(text(&img["filename"])),
-            frame,
-            frames,
-            shape,
-            values,
-            options,
-        )?)?;
+        s.publish_image_inner(
+            Image::from_cached(
+                PathBuf::from(text(&img["filename"])),
+                frame,
+                frames,
+                shape,
+                values,
+                options,
+            )?,
+            !is_selected,
+        )?;
     } else if !text(&img["filename"]).is_empty() {
         let mut options = options;
         options["frame"] = json!(frame);
-        s.publish_image(Image::open(
-            Path::new(img["filename"].as_str().unwrap()),
-            &options,
-        )?)?;
+        s.publish_image_inner(
+            Image::open(Path::new(img["filename"].as_str().unwrap()), &options)?,
+            !is_selected,
+        )?;
     }
     if let Some(image) = s.image.as_mut() {
         if let Some(sources) = doc["native_desktop"].get("image_sources") {
@@ -451,7 +458,7 @@ pub(super) fn load(
             .unwrap_or_default()
             .as_str()
     );
-    s.dispatch("integration_settings", &settings)?;
+    s.apply_integration_settings(&settings, false)?;
     s.processing.factor = finite(&img["factor"], "Image scale factor", -1e12, 1e12)?;
     if let Some(shape) = shape {
         #[cfg(feature = "dioptrin")]
@@ -822,27 +829,90 @@ pub(super) fn load(
     if let Some(image) = &s.image {
         s.settings.geometry.sync_shape(image.shape)?;
     }
-    s.prepare_processing()?;
+    s.prepare_processing_inner(!is_selected)?;
     s.refresh_masks(&s.control.clone())?;
     let stored = s.patterns.raw.clone();
     let stored_unit = s.patterns.unit.clone();
     let stored_name = s.patterns.name.clone();
-    #[cfg(feature = "dioptrin")]
-    if s.image.is_some() && s.settings.calibrated && !s.patterns.imported {
-        s.calculate(false)?;
+    let saved_pattern_name = if doc["native_desktop"]["version"] == 1 {
+        local["pattern_name"]
+            .as_str()
+            .filter(|n| !n.is_empty())
+            .unwrap_or(&stored_name)
     } else {
-        s.rebuild_pattern()?;
+        &stored_name
+    };
+    #[cfg(feature = "dioptrin")]
+    {
+        let legacy_absorption = (doc["native_desktop"]["sample_absorption"].is_null()
+            && ["cylinder", "sphere"]
+                .iter()
+                .any(|kind| doc["img"]["corrections"].get(kind).is_some()))
+            || (doc["native_desktop"]["detector_absorption"]["model"]
+                != "calibrated-pixel-incidence-v1"
+                && doc["img"]["corrections"].get("oiadac").is_some())
+            || (doc["native_desktop"]["window_absorption"]["model"] != "detector-mounted-v1"
+                && doc["img"]["corrections"].get("window").is_some());
+        let has_authoritative_stored =
+            doc["native_desktop"]["version"] == 1 && stored.is_some() && !legacy_absorption;
+        if s.image.is_some() && s.settings.calibrated && !s.patterns.imported {
+            if !is_selected {
+                if has_authoritative_stored {
+                    s.patterns.raw = stored;
+                    s.patterns.unit = stored_unit;
+                    s.patterns.name = saved_pattern_name.into();
+                } else {
+                    s.patterns.raw = None;
+                    s.patterns
+                        .set_identity(&s.settings.unit, saved_pattern_name, None, false);
+                }
+                s.rebuild_pattern()?;
+            } else {
+                let need_standalone_cake = s.control.cake_requested() && !combination_cakes;
+                if has_authoritative_stored {
+                    s.patterns.raw = stored;
+                    s.patterns.unit = stored_unit;
+                    s.patterns.name = saved_pattern_name.into();
+                    s.rebuild_pattern()?;
+                    if need_standalone_cake {
+                        s.ensure_cake()?;
+                    }
+                } else if combination_patterns && !s.patterns.background.enabled {
+                    s.patterns.raw = None;
+                    s.patterns
+                        .set_identity(&s.settings.unit, saved_pattern_name, None, false);
+                    s.rebuild_pattern()?;
+                    if need_standalone_cake {
+                        s.ensure_cake()?;
+                    }
+                } else {
+                    s.calculate_products(false, need_standalone_cake)?;
+                }
+            }
+        } else {
+            s.rebuild_pattern()?;
+            if doc["native_desktop"]["version"] == 1 && stored.is_some() {
+                s.patterns.raw = stored;
+                s.patterns.unit = stored_unit;
+                s.patterns.name = saved_pattern_name.into();
+                s.rebuild_pattern()?;
+            } else if doc["native_desktop"]["version"] == 1 {
+                s.patterns.name = saved_pattern_name.into();
+            }
+        }
     }
     #[cfg(not(feature = "dioptrin"))]
-    s.rebuild_pattern()?;
-    if doc["native_desktop"]["version"] == 1 && stored.is_some() {
-        s.patterns.raw = stored;
-        s.patterns.unit = stored_unit;
-        s.patterns.name = local["pattern_name"]
-            .as_str()
-            .unwrap_or(&stored_name)
-            .into();
+    {
+        let _ = (combination_patterns, combination_cakes);
         s.rebuild_pattern()?;
+        if doc["native_desktop"]["version"] == 1 && stored.is_some() {
+            s.patterns.raw = stored;
+            s.patterns.unit = stored_unit;
+            s.patterns.name = saved_pattern_name.into();
+            s.rebuild_pattern()?;
+        } else if doc["native_desktop"]["version"] == 1 {
+            s.patterns.name = saved_pattern_name.into();
+        }
     }
     Ok(())
 }

@@ -299,7 +299,10 @@ impl SessionPool {
                     let restored = processor
                         .call(
                             "recovery_restore",
-                            json!({ "path": path.to_string_lossy() }),
+                            json!({
+                                "path": path.to_string_lossy(),
+                                "requested_products": { "cake": false, "rings": false },
+                            }),
                             Vec::new(),
                             None,
                         )
@@ -361,7 +364,10 @@ impl SessionPool {
             if let Some(ckpt) = &checkpoint_path {
                 record_initial_project_marker(proj_path, ckpt);
             }
-            let mut open_payload = json!({ "path": proj_path.to_string_lossy() });
+            let mut open_payload = json!({
+                "path": proj_path.to_string_lossy(),
+                "requested_products": { "cake": false, "rings": false },
+            });
             if euxfel.enabled() {
                 open_payload["include_euxfel"] = json!(true);
             }
@@ -1964,6 +1970,7 @@ async fn run_euxfel_step(
                 "defer_integration": false,
                 "configuration_index": comp_idx,
                 "silent": true,
+                "requested_products": { "cake": false },
             });
             match session
                 .call("open_external_frame", c_ext_payload, Vec::new(), None)

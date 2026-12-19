@@ -474,6 +474,16 @@ impl Patterns {
         self.imported = imported;
         self.extracted = None;
     }
+    /// Update integrated-pattern identity without ingesting a standalone curve
+    /// (used when standalone integration is deferred or skipped for combination).
+    pub fn set_identity(&mut self, unit: &str, name: &str, path: Option<String>, imported: bool) {
+        self.raw = None;
+        self.unit = unit.into();
+        self.name = name.into();
+        self.path = path;
+        self.imported = imported;
+        self.extracted = None;
+    }
     pub fn details(&self) -> Value {
         json!({"patternName":self.name,"patternPath":if self.imported{self.path.clone().unwrap_or_default()}else{String::new()},"originalPatternColor":self.color,"originalPatternVisible":self.visible,
         "patternFileIteration":self.file_mode,"patternBackground":{"enabled":self.background.enabled,"smoothing":self.background.smoothing,"iterations":self.background.iterations,"order":self.background.order,"range":self.background.range,"overlay":self.background_uid.is_some()||self.anonymous_background.is_some()},

@@ -317,7 +317,7 @@ fn rings(candidate: &Snapshot, shape: [usize; 2], cache: &RefCell<Option<RingCac
     let Ok(native) = geometry(shape, &candidate.geometry) else {
         return json!([]);
     };
-    let field = Arc::new(native.calc_tth_all());
+    let field = Arc::new(crate::worker_pool::install(|| native.calc_tth_all()));
     let mut value = crate::peak_search::contours(&field, shape, &targets);
     if let Some(items) = value.as_array_mut() {
         for item in items {

@@ -201,6 +201,15 @@ impl Session {
             {
                 self.calculate(false)?;
             }
+            #[cfg(feature = "dioptrin")]
+            if self.image.is_some()
+                && self.settings.calibrated
+                && self.control.cake_requested()
+                && self.cake.is_none()
+                && !self.combination_cakes_active()
+            {
+                self.ensure_cake()?;
+            }
         }
         // Inspection belongs to the restored configuration, including its
         // geometry and image generation; keep valid clicks when switching.
@@ -547,6 +556,39 @@ impl Session {
             .get("euxfel")
             .filter(|v| v.is_object() && v.to_string().len() <= 256 * 1024)
             .cloned();
+        let mut groups = vec![Some(1_u8); docs.len()];
+        if let Some(arr) = desktop["combination"]["groups"].as_array() {
+            for (idx, val) in arr.iter().take(docs.len()).enumerate() {
+                match val {
+                    Value::Null => groups[idx] = None,
+                    v => {
+                        if let Some(g) = v.as_u64().filter(|&g| (1..=4).contains(&g)) {
+                            groups[idx] = Some(g as u8);
+                        }
+                    }
+                }
+            }
+        }
+        let selected_group = groups[selected];
+        let ready_in_group = docs
+            .iter()
+            .enumerate()
+            .filter(|(idx, doc)| {
+                groups[*idx] == selected_group
+                    && doc["calibration"]["is_calibrated"] == true
+                    && (!doc["image_data"].is_null()
+                        || !doc["img"]["filename"].as_str().unwrap_or("").is_empty())
+            })
+            .count();
+        let group_members = groups.iter().filter(|&&g| g == selected_group).count();
+        let selected_in_ready_group =
+            selected_group.is_some() && group_members >= 2 && ready_in_group == group_members;
+        let selected_comb_patterns = desktop["combination"]["patterns"]
+            .as_bool()
+            .unwrap_or(false)
+            && selected_in_ready_group;
+        let selected_comb_cakes =
+            desktop["combination"]["cakes"].as_bool().unwrap_or(false) && selected_in_ready_group;
         let mut configurations = Vec::new();
         for (i, doc) in docs.iter().enumerate() {
             self.control.check()?;
@@ -562,6 +604,8 @@ impl Session {
                 &desktop,
                 i,
                 selected,
+                selected_comb_patterns,
+                selected_comb_cakes,
                 &mut archive.series_origins,
             )?;
             let mut c = owner.capture_configuration();
@@ -577,6 +621,7 @@ impl Session {
             #[cfg(feature = "dioptrin")]
             if i == selected {
                 std::mem::swap(&mut candidate.engine, &mut owner.engine);
+                std::mem::swap(&mut candidate.ring_cache, &mut owner.ring_cache);
             }
             configurations.push(Some(Rc::new(c)));
         }
@@ -1115,5 +1160,319 @@ mod tests {
         });
         assert_eq!(opened2.result["ok"], json!(true));
         assert!(opened2.result.get("projectEuxfel").is_none());
+    }
+
+    #[cfg(feature = "dioptrin")]
+    #[test]
+    fn open_project_skips_redundant_cake_rings_and_inactive_work_and_materializes_on_switch() {
+        let dir = tempfile::tempdir().unwrap();
+        let dio = dir.path().join("combined_fast_open.dio");
+        let mut s = Session::new(dir.path().to_path_buf());
+        let load = |sess: &mut Session, val: f32, name: &str, tilt: f64| {
+            let mut img = crate::image::Image::from_in_memory(
+                dir.path().join(format!("{name}.tif")),
+                [16, 16],
+                vec![val; 256],
+                "F32".into(),
+                0,
+                1,
+                "raw",
+                vec![],
+                "det".into(),
+            )
+            .unwrap();
+            img.options = json!({});
+            sess.publish_image(img).unwrap();
+            sess.settings.calibrated = true;
+            sess.settings.geometry.dist = 0.2;
+            sess.settings.geometry.wavelength = 1.0e-10;
+            sess.settings.geometry.pixel1 = 1e-3;
+            sess.settings.geometry.pixel2 = 1e-3;
+            sess.settings.geometry.poni1 = 8e-3;
+            sess.settings.geometry.poni2 = 8e-3;
+            sess.settings.geometry.rot1 = tilt;
+            sess.settings.unit = "q_A^-1".into();
+            sess.settings.automatic_binning = false;
+            sess.settings.bins = 32;
+            sess.settings.cake_bins = 16;
+            sess.settings.solid_angle = true;
+        };
+        load(&mut s, 100.0, "c0", 0.0);
+        s.invoke(&Request {
+            id: 1,
+            action: "configuration".into(),
+            payload: json!({ "operation": "add" }),
+            cached_buffers: vec![],
+        });
+        load(&mut s, 50.0, "c1", 0.015);
+        s.invoke(&Request {
+            id: 2,
+            action: "configuration".into(),
+            payload: json!({ "operation": "select", "index": 0 }),
+            cached_buffers: vec![],
+        });
+        let r_comb = s.invoke(&Request {
+            id: 3,
+            action: "combination_settings".into(),
+            payload: json!({
+                "patterns": true,
+                "cakes": false,
+                "auto_match": true,
+                "match_method": "integral",
+                "match_reference": 0,
+            }),
+            cached_buffers: vec![],
+        });
+        assert_eq!(r_comb.result["ok"], true, "{}", r_comb.result);
+        let r_save = s.invoke(&Request {
+            id: 4,
+            action: "save_project".into(),
+            payload: json!({ "path": dio }),
+            cached_buffers: vec![],
+        });
+        assert_eq!(r_save.result["ok"], true, "{}", r_save.result);
+
+        let mut reopened = Session::new(dir.path().to_path_buf());
+        let r_open = reopened.invoke(&Request {
+            id: 5,
+            action: "open_project".into(),
+            payload: json!({
+                "path": dio,
+                "requested_products": { "cake": false, "rings": false },
+            }),
+            cached_buffers: vec![],
+        });
+        assert_eq!(r_open.result["ok"], true, "{}", r_open.result);
+        assert!(reopened.cake.is_none());
+        assert!(reopened.combination.cake.is_none());
+        assert!(reopened.combination.pattern.is_some());
+        let c1 = &reopened.project.configurations[1].as_ref().unwrap().state;
+        assert!(c1.image_raster.is_none());
+        assert!(c1.processed_raster.is_none());
+        assert!(c1.cake.is_none());
+
+        let r_sel = reopened.invoke(&Request {
+            id: 6,
+            action: "configuration".into(),
+            payload: json!({
+                "operation": "select",
+                "index": 1,
+                "requested_products": { "cake": true, "rings": false },
+            }),
+            cached_buffers: vec![],
+        });
+        assert_eq!(r_sel.result["ok"], true, "{}", r_sel.result);
+        assert!(reopened.image_raster.is_some());
+        assert!(reopened.cake.is_some());
+
+        let r_off = reopened.invoke(&Request {
+            id: 7,
+            action: "combination_settings".into(),
+            payload: json!({ "patterns": false }),
+            cached_buffers: vec![],
+        });
+        assert_eq!(r_off.result["ok"], true, "{}", r_off.result);
+        assert!(reopened.patterns.raw.is_some());
+        assert!(!r_off.result["pattern"]["x"].as_array().unwrap().is_empty());
+    }
+
+    #[cfg(feature = "dioptrin")]
+    #[test]
+    fn wave10_open_project_clears_non_authoritative_qt_curve_on_inactive_config() {
+        let dir = tempfile::tempdir().unwrap();
+        let dio = dir.path().join("qt_stale_inactive.dio");
+        let mut s = Session::new(dir.path().to_path_buf());
+        let load = |sess: &mut Session, val: f32, name: &str| {
+            let mut img = crate::image::Image::from_in_memory(
+                dir.path().join(format!("{name}.tif")),
+                [16, 16],
+                vec![val; 256],
+                "F32".into(),
+                0,
+                1,
+                "raw",
+                vec![],
+                "det".into(),
+            )
+            .unwrap();
+            img.options = json!({});
+            sess.publish_image(img).unwrap();
+            sess.settings.calibrated = true;
+            sess.settings.geometry.dist = 0.2;
+            sess.settings.geometry.wavelength = 1.0e-10;
+            sess.settings.geometry.pixel1 = 1e-3;
+            sess.settings.geometry.pixel2 = 1e-3;
+            sess.settings.geometry.poni1 = 8e-3;
+            sess.settings.geometry.poni2 = 8e-3;
+            sess.settings.unit = "q_A^-1".into();
+            sess.settings.automatic_binning = false;
+            sess.settings.bins = 32;
+            sess.calculate(false).unwrap();
+        };
+        load(&mut s, 100.0, "qt0");
+        s.invoke(&Request {
+            id: 1,
+            action: "configuration".into(),
+            payload: json!({ "operation": "add" }),
+            cached_buffers: vec![],
+        });
+        load(&mut s, 200.0, "qt1");
+        s.invoke(&Request {
+            id: 2,
+            action: "configuration".into(),
+            payload: json!({ "operation": "select", "index": 0 }),
+            cached_buffers: vec![],
+        });
+        assert_eq!(
+            s.invoke(&Request {
+                id: 3,
+                action: "save_project".into(),
+                payload: json!({ "path": dio }),
+                cached_buffers: vec![],
+            })
+            .result["ok"],
+            true
+        );
+
+        // Downgrade Config 1's native_desktop.version to simulate a Qt project with stale stored curve.
+        {
+            let f = hdf5::File::open_rw(&dio).unwrap();
+            let mut doc = read_json_dataset(&f, "state").unwrap();
+            doc["configurations"][1]["native_desktop"]["version"] = Value::Null;
+            write_json_dataset(&f, "state", &doc).unwrap();
+        }
+
+        let mut reopened = Session::new(dir.path().to_path_buf());
+        let r_open = reopened.invoke(&Request {
+            id: 4,
+            action: "open_project".into(),
+            payload: json!({
+                "path": dio,
+                "requested_products": { "cake": false, "rings": false },
+            }),
+            cached_buffers: vec![],
+        });
+        assert_eq!(r_open.result["ok"], true, "{}", r_open.result);
+        let c1 = &reopened.project.configurations[1].as_ref().unwrap().state;
+        assert!(
+            c1.patterns.raw.is_none(),
+            "non-authoritative Qt stored curve on inactive config must be cleared"
+        );
+        // Switching to Config 1 must recalculate fresh data.
+        let r_sel = reopened.invoke(&Request {
+            id: 5,
+            action: "configuration".into(),
+            payload: json!({ "operation": "select", "index": 1 }),
+            cached_buffers: vec![],
+        });
+        assert_eq!(r_sel.result["ok"], true, "{}", r_sel.result);
+        assert!(reopened.patterns.raw.is_some());
+    }
+
+    #[cfg(feature = "dioptrin")]
+    #[test]
+    fn wave10_open_project_3config_with_uncalibrated_member_materializes_standalone_products() {
+        let dir = tempfile::tempdir().unwrap();
+        let dio = dir.path().join("three_cfg_uncal.dio");
+        let mut s = Session::new(dir.path().to_path_buf());
+        let load = |sess: &mut Session, val: f32, name: &str, calibrated: bool| {
+            let mut img = crate::image::Image::from_in_memory(
+                dir.path().join(format!("{name}.tif")),
+                [16, 16],
+                vec![val; 256],
+                "F32".into(),
+                0,
+                1,
+                "raw",
+                vec![],
+                "det".into(),
+            )
+            .unwrap();
+            img.options = json!({});
+            sess.publish_image(img).unwrap();
+            sess.settings.calibrated = calibrated;
+            if calibrated {
+                sess.settings.geometry.dist = 0.2;
+                sess.settings.geometry.wavelength = 1.0e-10;
+                sess.settings.geometry.pixel1 = 1e-3;
+                sess.settings.geometry.pixel2 = 1e-3;
+                sess.settings.geometry.poni1 = 8e-3;
+                sess.settings.geometry.poni2 = 8e-3;
+                sess.settings.unit = "q_A^-1".into();
+                sess.settings.automatic_binning = false;
+                sess.settings.bins = 32;
+                sess.settings.cake_bins = 16;
+                sess.calculate(false).unwrap();
+            }
+        };
+        load(&mut s, 100.0, "u0", true);
+        s.invoke(&Request {
+            id: 1,
+            action: "configuration".into(),
+            payload: json!({ "operation": "add" }),
+            cached_buffers: vec![],
+        });
+        load(&mut s, 80.0, "u1", true);
+        s.invoke(&Request {
+            id: 2,
+            action: "configuration".into(),
+            payload: json!({ "operation": "add" }),
+            cached_buffers: vec![],
+        });
+        load(&mut s, 40.0, "u2", true);
+        s.invoke(&Request {
+            id: 3,
+            action: "configuration".into(),
+            payload: json!({ "operation": "select", "index": 0 }),
+            cached_buffers: vec![],
+        });
+        let r_comb = s.invoke(&Request {
+            id: 4,
+            action: "combination_settings".into(),
+            payload: json!({ "patterns": true, "cakes": true }),
+            cached_buffers: vec![],
+        });
+        assert_eq!(r_comb.result["ok"], true, "{}", r_comb.result);
+        assert_eq!(
+            s.invoke(&Request {
+                id: 5,
+                action: "save_project".into(),
+                payload: json!({ "path": dio }),
+                cached_buffers: vec![],
+            })
+            .result["ok"],
+            true
+        );
+        // Mark Config 2 uncalibrated in the saved archive and make Config 0 non-authoritative
+        // so open_project must fall back to standalone calculation after assembly.
+        {
+            let f = hdf5::File::open_rw(&dio).unwrap();
+            let mut doc = read_json_dataset(&f, "state").unwrap();
+            doc["configurations"][2]["calibration"]["is_calibrated"] = json!(false);
+            doc["configurations"][0]["native_desktop"]["version"] = Value::Null;
+            write_json_dataset(&f, "state", &doc).unwrap();
+        }
+
+        let mut reopened = Session::new(dir.path().to_path_buf());
+        let r_open = reopened.invoke(&Request {
+            id: 6,
+            action: "open_project".into(),
+            payload: json!({
+                "path": dio,
+                "requested_products": { "cake": true, "rings": false },
+            }),
+            cached_buffers: vec![],
+        });
+        assert_eq!(r_open.result["ok"], true, "{}", r_open.result);
+        assert!(reopened.combination.pattern.is_none());
+        assert!(
+            reopened.patterns.raw.is_some(),
+            "active config must materialize standalone pattern when group has uncalibrated member"
+        );
+        assert!(
+            reopened.cake.is_some(),
+            "active config must materialize standalone cake when requested and group is not ready"
+        );
+        assert!(r_open.result["cake"].is_object());
     }
 }

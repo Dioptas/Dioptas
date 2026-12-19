@@ -129,10 +129,12 @@ impl Session {
             };
             let cross_unit_reintegration = reintegrate && !integration && fit_unit != series.unit;
             let previous_patterns = cross_unit_reintegration.then(|| self.patterns.clone());
+            let prev_force = self.force_standalone_integration;
             if cross_unit_reintegration {
                 self.patterns.background.enabled = false;
                 self.patterns.background_uid = None;
                 self.patterns.anonymous_background = None;
+                self.force_standalone_integration = true;
             }
             let selection = self.select_series_mode(
                 &series,
@@ -142,24 +144,29 @@ impl Session {
                 Some(&fit_unit),
                 !integration,
             );
+            self.force_standalone_integration = prev_force;
             self.settings.unit = integration_unit;
             self.settings.trim_zeros = trim_zeros;
             if let Some(mut patterns) = previous_patterns {
                 let integrated = std::mem::replace(&mut self.patterns, patterns.clone());
-                if selection.is_ok()
-                    && self.image.is_some()
-                    && let Some(raw) = integrated.raw
-                {
-                    let mut curve = raw.as_ref().clone();
-                    curve.x = crate::pattern::convert_axis(
-                        &curve.x,
-                        &series.unit,
-                        &fit_unit,
-                        Some(self.settings.geometry.wavelength),
-                    )?;
-                    patterns.ingest(curve, &fit_unit, &integrated.name, integrated.path, false);
-                    self.patterns = patterns;
-                    self.rebuild_pattern()?;
+                if selection.is_ok() && self.image.is_some() {
+                    if let Some(raw) = integrated.raw {
+                        let mut curve = raw.as_ref().clone();
+                        curve.x = crate::pattern::convert_axis(
+                            &curve.x,
+                            &series.unit,
+                            &fit_unit,
+                            Some(self.settings.geometry.wavelength),
+                        )?;
+                        patterns.ingest(curve, &fit_unit, &integrated.name, integrated.path, false);
+                        self.patterns = patterns;
+                        self.rebuild_pattern()?;
+                    } else {
+                        patterns.raw = None;
+                        patterns.set_identity(&fit_unit, &integrated.name, integrated.path, false);
+                        self.patterns = patterns;
+                        self.pattern = None;
+                    }
                 }
             }
             let mut reply = selection?;
