@@ -936,7 +936,9 @@ impl EuxfelSessionBridge {
 
     pub fn close_worker(&self) {
         self.clear_active();
+        let _ = self.bump_prefetch_gen();
         let _ = self.worker.lock().unwrap().take();
+        let _ = self.prefetch_worker.lock().unwrap().take();
         self.worker_alive.store(false, Ordering::Release);
         self.state.lock().unwrap().latest_cache = None;
     }

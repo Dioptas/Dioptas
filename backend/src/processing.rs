@@ -488,6 +488,7 @@ impl Processing {
                 Key::Analytical(parameters, Box::new(geometry.clone()), image.shape),
             ));
         }
+        self.maps.ensure_previews_queued(&specs);
         self.maps.prepared(&specs)
     }
     #[cfg(feature = "dioptrin")]

@@ -233,8 +233,11 @@ impl Session {
         Ok(())
     }
     fn configuration_reply(&mut self) -> Reply {
+        self.configuration_reply_with_options(false)
+    }
+    fn configuration_reply_with_options(&mut self, skip_raw_image: bool) -> Reply {
         self.revision += 1;
-        let mut reply = self.snapshot(true);
+        let mut reply = self.snapshot_with_options(true, true, true, skip_raw_image);
         reply.result["clearImage"] = json!(self.image.is_none());
         reply
     }
@@ -314,7 +317,15 @@ impl Session {
                 Ok(Some(reply))
             }
             "open_project" => {
-                check_keys(args, &["path", "defer_integration", "include_euxfel"])?;
+                check_keys(
+                    args,
+                    &[
+                        "path",
+                        "defer_integration",
+                        "include_euxfel",
+                        "skip_raw_image",
+                    ],
+                )?;
                 let include_euxfel = match args.get("include_euxfel") {
                     None => false,
                     Some(Value::Bool(b)) => *b,
@@ -325,8 +336,16 @@ impl Session {
                     .map(|v| boolean(v, "Defer integration"))
                     .transpose()?
                     .unwrap_or(false);
-                let project_euxfel =
-                    self.open_native_project_with_options(path(args)?, defer_integration)?;
+                let skip_raw_image = args
+                    .get("skip_raw_image")
+                    .map(|v| boolean(v, "Skip raw image"))
+                    .transpose()?
+                    .unwrap_or(false);
+                let project_euxfel = self.open_native_project_with_options(
+                    path(args)?,
+                    defer_integration,
+                    skip_raw_image,
+                )?;
                 let legacy = self.project.document["configurations"]
                     .as_array()
                     .is_some_and(|docs| {
@@ -337,7 +356,7 @@ impl Session {
                                     .any(|kind| doc["img"]["corrections"].get(kind).is_some())
                         })
                     });
-                let mut reply = self.configuration_reply();
+                let mut reply = self.configuration_reply_with_options(skip_raw_image);
                 if include_euxfel && let Some(euxfel) = project_euxfel {
                     reply.result["projectEuxfel"] = euxfel;
                 }
@@ -521,13 +540,14 @@ impl Session {
     }
     #[cfg(any(test, debug_assertions))]
     fn open_native_project(&mut self, path: &Path) -> Result<(), String> {
-        self.open_native_project_with_options(path, false)
+        self.open_native_project_with_options(path, false, false)
             .map(|_| ())
     }
     fn open_native_project_with_options(
         &mut self,
         path: &Path,
         defer_integration: bool,
+        skip_raw_image: bool,
     ) -> Result<Option<Value>, String> {
         let path = dunce::canonicalize(path).map_err(|e| e.to_string())?;
         let source_identity = crate::image::FileIdentity::read(&path)?;
@@ -630,6 +650,7 @@ impl Session {
                     combination_cakes: selected_comb_cakes,
                     #[cfg(feature = "dioptrin")]
                     defer_integration,
+                    skip_raw_image,
                 },
                 &mut archive.series_origins,
             )?;
@@ -1916,5 +1937,115 @@ mod tests {
         );
         assert!(r_cake.result["cake"].is_object());
         assert_eq!(r_cake.result["state"]["integrationDirty"], false);
+    }
+
+    #[cfg(feature = "dioptrin")]
+    #[test]
+    fn open_project_skip_raw_image_and_lazy_correction_previews() {
+        let dir = tempfile::tempdir().unwrap();
+        let dio = dir.path().join("skip_raw_lazy_corr.dio");
+        let mut s = Session::new(dir.path().to_path_buf());
+        let mut img = crate::image::Image::from_in_memory(
+            dir.path().join("d0.tif"),
+            [16, 16],
+            vec![100.0; 256],
+            "F32".into(),
+            0,
+            1,
+            "raw",
+            vec![],
+            "det".into(),
+        )
+        .unwrap();
+        img.options = json!({});
+        s.publish_image(img).unwrap();
+        s.settings.calibrated = true;
+        s.settings.geometry.dist = 0.2;
+        s.settings.geometry.wavelength = 1.0e-10;
+        s.settings.geometry.pixel1 = 1e-3;
+        s.settings.geometry.pixel2 = 1e-3;
+        s.settings.geometry.poni1 = 8e-3;
+        s.settings.geometry.poni2 = 8e-3;
+        s.settings.unit = "q_A^-1".into();
+        s.settings.automatic_binning = false;
+        s.settings.bins = 32;
+        assert_eq!(
+            s.invoke(&Request {
+                id: 1,
+                action: "integration_correction".into(),
+                payload: json!({ "kind": "oiadac", "enabled": true }),
+                cached_buffers: vec![],
+            })
+            .result["ok"],
+            true
+        );
+        assert_eq!(
+            s.invoke(&Request {
+                id: 2,
+                action: "save_project".into(),
+                payload: json!({ "path": dio }),
+                cached_buffers: vec![],
+            })
+            .result["ok"],
+            true
+        );
+
+        let mut fast = Session::new(dir.path().to_path_buf());
+        let r_open = fast.invoke(&Request {
+            id: 3,
+            action: "open_project".into(),
+            payload: json!({
+                "path": dio,
+                "defer_integration": true,
+                "skip_raw_image": true,
+                "requested_products": { "cake": false, "rings": false },
+            }),
+            cached_buffers: vec![],
+        });
+        assert_eq!(r_open.result["ok"], true, "{}", r_open.result);
+        assert!(r_open.result["image"].is_object());
+        assert!(
+            r_open.result["rawImage"].is_null(),
+            "skip_raw_image must omit rawImage when processed image is distinct"
+        );
+        assert!(
+            fast.image_raster.is_none(),
+            "skip_raw_image must skip eager image_raster construction"
+        );
+
+        // Calling state without skip_raw_image materializes rawImage on demand.
+        let r_state = fast.invoke(&Request {
+            id: 4,
+            action: "state".into(),
+            payload: json!({ "requested_products": { "cake": false, "rings": false } }),
+            cached_buffers: vec![],
+        });
+        assert_eq!(r_state.result["ok"], true, "{}", r_state.result);
+        assert!(r_state.result["rawImage"].is_object());
+        assert!(fast.image_raster.is_some());
+
+        // Calling integration_correction_preload triggers lazy preview generation.
+        let start = std::time::Instant::now();
+        let mut ready = false;
+        while start.elapsed() < std::time::Duration::from_secs(5) {
+            let r_pre = fast.invoke(&Request {
+                id: 5,
+                action: "integration_correction_preload".into(),
+                payload: json!({}),
+                cached_buffers: vec![],
+            });
+            assert_eq!(r_pre.result["ok"], true, "{}", r_pre.result);
+            if r_pre.result["correctionPreviewPending"] != true {
+                ready = r_pre.result["preparedCorrections"]
+                    .as_array()
+                    .is_some_and(|a| !a.is_empty());
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(
+            ready,
+            "lazy preload must prepare enabled correction preview"
+        );
     }
 }

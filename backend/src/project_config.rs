@@ -318,6 +318,7 @@ pub(super) struct LoadContext {
     pub(super) combination_cakes: bool,
     #[cfg(feature = "dioptrin")]
     pub(super) defer_integration: bool,
+    pub(super) skip_raw_image: bool,
 }
 
 pub(super) fn load(
@@ -406,14 +407,14 @@ pub(super) fn load(
                 values,
                 options,
             )?,
-            !is_selected,
+            !is_selected || ctx.skip_raw_image,
         )?;
     } else if !text(&img["filename"]).is_empty() {
         let mut options = options;
         options["frame"] = json!(frame);
         s.publish_image_inner(
             Image::open(Path::new(img["filename"].as_str().unwrap()), &options)?,
-            !is_selected,
+            !is_selected || ctx.skip_raw_image,
         )?;
     }
     if let Some(image) = s.image.as_mut() {

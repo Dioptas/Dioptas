@@ -86,9 +86,21 @@ impl Raster {
             .map(Arc::new);
         trace.mark("shared count distribution");
         let mut metadata = base(shape, "f32le", &buffer);
-        let full_dist = statistics
-            .is_none()
-            .then(|| distribution_filtered(values, None));
+        let gap = (statistics.is_none() && filter_gaps && mode != "mean3std")
+            .then(|| gap_value(values, shape))
+            .flatten();
+        let (full_dist, filtered_dist) = if statistics.is_none() {
+            if let Some(g) = gap
+                && values.len() >= 4096
+            {
+                let (full, filtered) = distribution_pair(values, g);
+                (Some(full), Some(filtered))
+            } else {
+                (Some(distribution_filtered(values, None)), None)
+            }
+        } else {
+            (None, None)
+        };
         metadata["limits"] = json!(
             statistics
                 .as_ref()
@@ -96,18 +108,14 @@ impl Raster {
                 .or_else(|| {
                     if mode == "mean3std" {
                         levels(values, shape, mode, percentile, filter_gaps)
+                    } else if gap.is_none() {
+                        full_dist
+                            .as_ref()
+                            .and_then(|d| d.levels_filtered(values, None, mode, percentile))
+                    } else if let Some(filtered) = filtered_dist.as_ref() {
+                        filtered.levels_filtered(values, gap, mode, percentile)
                     } else {
-                        let gap = filter_gaps.then(|| gap_value(values, shape)).flatten();
-                        if gap.is_none() {
-                            full_dist
-                                .as_ref()
-                                .and_then(|d| d.levels_filtered(values, None, mode, percentile))
-                        } else if values.len() >= 4096 {
-                            distribution_filtered(values, gap)
-                                .levels_filtered(values, gap, mode, percentile)
-                        } else {
-                            levels(values, shape, mode, percentile, filter_gaps)
-                        }
+                        levels(values, shape, mode, percentile, filter_gaps)
                     }
                 })
                 .unwrap_or([0.0, 1.0])
@@ -459,24 +467,12 @@ fn compensated_sum(values: impl Iterator<Item = f64>) -> f64 {
     sum
 }
 /// Same gap rule as the existing desktop: repeated constant columns, then rows.
+/// Scans in row-major order to avoid strided column cache misses on large frames.
 fn gap_value(values: &[f64], [height, width]: [usize; 2]) -> Option<f64> {
-    for transpose in [false, true] {
-        let (rows, cols) = if transpose {
-            (width, height)
-        } else {
-            (height, width)
-        };
-        let at = |r, c| {
-            values[if transpose {
-                c * width + r
-            } else {
-                r * width + c
-            }]
-        };
-        let mut candidates: Vec<f64> = (0..cols)
-            .filter(|&c| (0..rows).all(|r| at(r, c) == at(0, c)))
-            .map(|c| at(0, c))
-            .collect();
+    if height == 0 || width == 0 {
+        return None;
+    }
+    let pick_mode = |mut candidates: Vec<f64>, limit: usize| -> Option<f64> {
         candidates.sort_by(f64::total_cmp);
         let mut best = None;
         let mut best_count = 1;
@@ -486,17 +482,38 @@ fn gap_value(values: &[f64], [height, width]: [usize; 2]) -> Option<f64> {
             while end < candidates.len() && candidates[end] == candidates[i] {
                 end += 1;
             }
-            if end - i > best_count && end - i < cols {
+            if end - i > best_count && end - i < limit {
                 best = Some(candidates[i]);
                 best_count = end - i;
             }
             i = end;
         }
-        if best.is_some() {
-            return best;
+        best
+    };
+    let row0 = &values[..width];
+    let mut active: Vec<usize> = (0..width).filter(|&c| !row0[c].is_nan()).collect();
+    for r in 1..height {
+        if active.len() <= 1 {
+            break;
+        }
+        let row = &values[r * width..(r + 1) * width];
+        active.retain(|&c| row[c] == row0[c]);
+    }
+    if active.len() > 1 {
+        let col_candidates: Vec<f64> = active.into_iter().map(|c| row0[c]).collect();
+        if let Some(found) = pick_mode(col_candidates, width) {
+            return Some(found);
         }
     }
-    None
+    let mut row_candidates = Vec::new();
+    for r in 0..height {
+        let row = &values[r * width..(r + 1) * width];
+        let first = row[0];
+        if row.iter().all(|&v| v == first) {
+            row_candidates.push(first);
+        }
+    }
+    pick_mode(row_candidates, height)
 }
 pub fn levels(
     values: &[f64],
@@ -741,6 +758,125 @@ impl Distribution {
 }
 fn distribution(values: &[f64]) -> Distribution {
     distribution_filtered(values, None)
+}
+/// Build full and gap-filtered distributions in one bounds pass and one bucket pass
+/// so `value.asinh()` is evaluated only once per finite pixel.
+fn distribution_pair(values: &[f64], gap: f64) -> (Distribution, Distribution) {
+    let scan_bounds = |chunk: &[f64]| -> (f64, f64, u64, f64, f64, u64) {
+        let mut f_low = f64::INFINITY;
+        let mut f_high = f64::NEG_INFINITY;
+        let mut f_count = 0u64;
+        let mut g_low = f64::INFINITY;
+        let mut g_high = f64::NEG_INFINITY;
+        let mut g_count = 0u64;
+        for &value in chunk {
+            if !value.is_finite() {
+                continue;
+            }
+            f_low = f_low.min(value);
+            f_high = f_high.max(value);
+            f_count += 1;
+            if value != gap {
+                g_low = g_low.min(value);
+                g_high = g_high.max(value);
+                g_count += 1;
+            }
+        }
+        (f_low, f_high, f_count, g_low, g_high, g_count)
+    };
+    let (f_low, f_high, f_count, g_low, g_high, g_count) = if values.len() >= 1_000_000 {
+        let workers = crate::worker_pool::threads();
+        let chunk_size = values.len().div_ceil(workers);
+        crate::worker_pool::install(|| {
+            values.par_chunks(chunk_size).map(scan_bounds).reduce(
+                || {
+                    (
+                        f64::INFINITY,
+                        f64::NEG_INFINITY,
+                        0,
+                        f64::INFINITY,
+                        f64::NEG_INFINITY,
+                        0,
+                    )
+                },
+                |(fl1, fh1, fc1, gl1, gh1, gc1), (fl2, fh2, fc2, gl2, gh2, gc2)| {
+                    (
+                        fl1.min(fl2),
+                        fh1.max(fh2),
+                        fc1 + fc2,
+                        gl1.min(gl2),
+                        gh1.max(gh2),
+                        gc1 + gc2,
+                    )
+                },
+            )
+        })
+    } else {
+        scan_bounds(values)
+    };
+    let (f_min, f_max) = (f_low, f_high);
+    let (g_min, g_max) = (g_low, g_high);
+    let (f_lo_r, f_hi_r) = histogram_range(f_low, f_high, f_count);
+    let (g_lo_r, g_hi_r) = histogram_range(g_low, g_high, g_count);
+    let f_span = f_hi_r - f_lo_r;
+    let g_span = g_hi_r - g_lo_r;
+    let buckets = |chunk: &[f64]| -> (Vec<u64>, Vec<u64>) {
+        let mut fc = vec![0_u64; 256];
+        let mut gc = vec![0_u64; 256];
+        for &value in chunk {
+            if !value.is_finite() {
+                continue;
+            }
+            let a = value.asinh();
+            let fi = (((a - f_lo_r) / f_span * 256.0) as usize).min(255);
+            fc[fi] += 1;
+            if value != gap {
+                let gi = (((a - g_lo_r) / g_span * 256.0) as usize).min(255);
+                gc[gi] += 1;
+            }
+        }
+        (fc, gc)
+    };
+    let (f_counts, g_counts) = if values.len() >= 1_000_000 {
+        let workers = crate::worker_pool::threads();
+        crate::worker_pool::install(|| {
+            let tables: Vec<_> = values
+                .par_chunks(values.len().div_ceil(workers))
+                .map(buckets)
+                .collect();
+            let mut fc = vec![0_u64; 256];
+            let mut gc = vec![0_u64; 256];
+            for (ft, gt) in tables {
+                for (a, b) in fc.iter_mut().zip(ft) {
+                    *a += b;
+                }
+                for (a, b) in gc.iter_mut().zip(gt) {
+                    *a += b;
+                }
+            }
+            (fc, gc)
+        })
+    } else {
+        buckets(values)
+    };
+    (
+        Distribution {
+            low: f_lo_r,
+            high: f_hi_r,
+            min: f_min,
+            max: f_max,
+            counts: f_counts,
+            count: f_count,
+        },
+        Distribution {
+            low: g_lo_r,
+            high: g_hi_r,
+            min: g_min,
+            max: g_max,
+            counts: g_counts,
+            count: g_count,
+        },
+    )
 }
 fn distribution_filtered(values: &[f64], gap: Option<f64>) -> Distribution {
     let scan_bounds = |chunk: &[f64]| -> (f64, f64, u64) {
@@ -1311,5 +1447,97 @@ mod statistics_tests {
         let mut neg_zero = vec![1.0_f64; 10_000];
         neg_zero[512] = -0.0;
         assert!(ImageStatistics::new(&neg_zero, [100, 100]).is_none());
+    }
+
+    #[test]
+    fn row_major_gap_value_and_distribution_pair_match_reference() {
+        // Constant columns beat nothing.
+        let mut col_gap = vec![0.0_f64; 8 * 6];
+        for r in 0..8 {
+            for c in 0..6 {
+                col_gap[r * 6 + c] = if c == 1 || c == 4 {
+                    -1.0
+                } else {
+                    (r * 10 + c) as f64 + 0.25
+                };
+            }
+        }
+        assert_eq!(gap_value(&col_gap, [8, 6]), Some(-1.0));
+
+        // Constant rows when no repeated constant column exists.
+        let mut row_gap = vec![0.0_f64; 6 * 8];
+        for r in 0..6 {
+            for c in 0..8 {
+                row_gap[r * 8 + c] = if r == 2 || r == 5 {
+                    -5.0
+                } else {
+                    (r * 10 + c) as f64 + 0.5
+                };
+            }
+        }
+        assert_eq!(gap_value(&row_gap, [6, 8]), Some(-5.0));
+
+        // All-constant frame has no gap (mode count equals cols/rows).
+        assert_eq!(gap_value(&[3.0; 16], [4, 4]), None);
+
+        // No repeated constant rows or columns.
+        let ramp: Vec<f64> = (0..16).map(|i| i as f64 + 0.1).collect();
+        assert_eq!(gap_value(&ramp, [4, 4]), None);
+
+        // Fused distribution_pair matches two independent distribution_filtered passes bit-for-bit.
+        let mut values = Vec::with_capacity(64 * 80);
+        for r in 0..64 {
+            for c in 0..80 {
+                let v = if c == 10 || c == 40 {
+                    -1.0
+                } else {
+                    ((r * 80 + c) as f64) * 0.37 + 0.1
+                };
+                values.push(v);
+            }
+        }
+        let (full, filt) = distribution_pair(&values, -1.0);
+        let ref_full = distribution_filtered(&values, None);
+        let ref_filt = distribution_filtered(&values, Some(-1.0));
+        assert_eq!(full.low.to_bits(), ref_full.low.to_bits());
+        assert_eq!(full.high.to_bits(), ref_full.high.to_bits());
+        assert_eq!(full.min.to_bits(), ref_full.min.to_bits());
+        assert_eq!(full.max.to_bits(), ref_full.max.to_bits());
+        assert_eq!(full.counts, ref_full.counts);
+        assert_eq!(full.count, ref_full.count);
+        assert_eq!(filt.low.to_bits(), ref_filt.low.to_bits());
+        assert_eq!(filt.high.to_bits(), ref_filt.high.to_bits());
+        assert_eq!(filt.min.to_bits(), ref_filt.min.to_bits());
+        assert_eq!(filt.max.to_bits(), ref_filt.max.to_bits());
+        assert_eq!(filt.counts, ref_filt.counts);
+        assert_eq!(filt.count, ref_filt.count);
+        let got_lim = filt
+            .levels_filtered(&values, Some(-1.0), "percentile", 2.5)
+            .unwrap();
+        let ref_lim = ref_filt
+            .levels_filtered(&values, Some(-1.0), "percentile", 2.5)
+            .unwrap();
+        assert_eq!(got_lim[0].to_bits(), ref_lim[0].to_bits());
+        assert_eq!(got_lim[1].to_bits(), ref_lim[1].to_bits());
+
+        // Exercise NaNs and mixed signed zeros at the 4096-element boundary.
+        let mut edge = vec![0.0_f64; 4096];
+        for (i, v) in edge.iter_mut().enumerate() {
+            *v = match i % 7 {
+                0 => -0.0,
+                1 => f64::NAN,
+                2 => -1.0,
+                _ => (i as f64) * 0.125,
+            };
+        }
+        let (ef, eg) = distribution_pair(&edge, -1.0);
+        let erf = distribution_filtered(&edge, None);
+        let erg = distribution_filtered(&edge, Some(-1.0));
+        assert_eq!(ef.low.to_bits(), erf.low.to_bits());
+        assert_eq!(ef.high.to_bits(), erf.high.to_bits());
+        assert_eq!(ef.counts, erf.counts);
+        assert_eq!(eg.low.to_bits(), erg.low.to_bits());
+        assert_eq!(eg.high.to_bits(), erg.high.to_bits());
+        assert_eq!(eg.counts, erg.counts);
     }
 }

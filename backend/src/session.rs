@@ -1095,7 +1095,12 @@ impl Session {
                 return Ok(self.snapshot(false));
             }
             "state" => {
-                return Ok(self.snapshot(true));
+                let skip_raw = args
+                    .get("skip_raw_image")
+                    .map(|v| boolean(v, "Skip raw image"))
+                    .transpose()?
+                    .unwrap_or(false);
+                return Ok(self.snapshot_with_options(true, true, true, skip_raw));
             }
             "cake_profile" | "save_cake_profile" => {
                 return self.cake_profile(args, action == "save_cake_profile");
@@ -3606,7 +3611,7 @@ impl Session {
         }
         #[cfg(feature = "dioptrin")]
         {
-            self.run_pending_auto_match();
+            self.run_pending_auto_match()?;
             if self.combination_cakes_active() {
                 if self.combination.cake.is_none() {
                     self.refresh_combination()?;

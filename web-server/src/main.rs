@@ -296,18 +296,17 @@ impl SessionPool {
                     .is_some_and(|proj| should_prefer_initial_project(proj, path));
                 if !prefer_project {
                     checkpoint_present = true;
-                    let restored = processor
-                        .call(
-                            "recovery_restore",
-                            json!({
-                                "path": path.to_string_lossy(),
-                                "defer_integration": true,
-                                "requested_products": { "cake": false, "rings": false },
-                            }),
-                            Vec::new(),
-                            None,
-                        )
-                        .await;
+                    let restored = call_startup_with_optional_skip_raw(
+                        &processor,
+                        "recovery_restore",
+                        json!({
+                            "path": path.to_string_lossy(),
+                            "defer_integration": true,
+                            "skip_raw_image": true,
+                            "requested_products": { "cake": false, "rings": false },
+                        }),
+                    )
+                    .await;
                     let parsed_hdr = restored
                         .ok()
                         .and_then(|pkt| serde_json::from_slice::<Value>(pkt.header_json()?).ok());
@@ -368,13 +367,13 @@ impl SessionPool {
             let mut open_payload = json!({
                 "path": proj_path.to_string_lossy(),
                 "defer_integration": true,
+                "skip_raw_image": true,
                 "requested_products": { "cake": false, "rings": false },
             });
             if euxfel.enabled() {
                 open_payload["include_euxfel"] = json!(true);
             }
-            match processor
-                .call("open_project", open_payload, Vec::new(), None)
+            match call_startup_with_optional_skip_raw(&processor, "open_project", open_payload)
                 .await
             {
                 Ok(pkt) if euxfel::packet_committed_replacement(&pkt) => {
@@ -1745,6 +1744,24 @@ fn packet_error_message(packet: &EncodedPacket) -> Option<String> {
     header["result"]["error"].as_str().map(str::to_owned)
 }
 
+async fn call_startup_with_optional_skip_raw(
+    processor: &ProcessorSession,
+    action: &str,
+    mut payload: Value,
+) -> Result<EncodedPacket, String> {
+    let pkt = processor
+        .call(action, payload.clone(), Vec::new(), None)
+        .await?;
+    if packet_error_message(&pkt)
+        .is_some_and(|msg| msg.contains("Argument skip_raw_image is not supported"))
+        && let Some(obj) = payload.as_object_mut()
+    {
+        obj.remove("skip_raw_image");
+        return processor.call(action, payload, Vec::new(), None).await;
+    }
+    Ok(pkt)
+}
+
 fn merge_companion_warnings(meta: &mut Value, extra: &[String]) {
     if extra.is_empty() {
         return;
@@ -2317,6 +2334,7 @@ fn spawn_euxfel_prefetch(
             }
         }
     }
+    let had_frame_targets = !frame_targets.is_empty();
     let run_ctx = euxfel_bridge.prefetch_run_context(active_cfg);
     tokio::spawn(async move {
         for target_frame in frame_targets {
@@ -2339,7 +2357,12 @@ fn spawn_euxfel_prefetch(
         if next_runs.is_empty() || euxfel_bridge.prefetch_gen() != expected_gen {
             return;
         }
-        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        let delay_ms = if had_frame_targets && run_dir == 0 {
+            300
+        } else {
+            75
+        };
+        tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
         for (next_run, next_path) in next_runs {
             if euxfel_bridge.prefetch_gen() != expected_gen {
                 break;
@@ -3156,8 +3179,12 @@ async fn handle_socket(
                         } else {
                             obj.remove("include_euxfel");
                         }
-                    } else if req.action == "live_stream_poll"
-                        && req.skip_raw_image
+                    }
+                    if req.skip_raw_image
+                        && matches!(
+                            req.action.as_str(),
+                            "live_stream_poll" | "state" | "open_project"
+                        )
                         && let Some(obj) = payload.as_object_mut()
                     {
                         obj.insert("skip_raw_image".into(), json!(true));

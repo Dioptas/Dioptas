@@ -1795,9 +1795,10 @@ impl Session {
     }
 
     #[cfg(feature = "dioptrin")]
-    pub(super) fn run_pending_auto_match(&mut self) -> bool {
+    pub(super) fn run_pending_auto_match(&mut self) -> Result<bool, String> {
+        self.control.check()?;
         if !self.pending_auto_match() {
-            return false;
+            return Ok(false);
         }
         let current_indices = self.active_combination_indices();
         let ref_idx = if current_indices.contains(&self.combination.match_reference) {
@@ -1809,11 +1810,14 @@ impl Session {
         match self.match_detector_factors(self.combination.match_method, ref_idx) {
             Ok(_) => {
                 self.combination.last_match_error = None;
-                (self.processing.factor - prev_selected_factor).abs() > 0.0
+                Ok((self.processing.factor - prev_selected_factor).abs() > 0.0)
             }
             Err(err) => {
+                if self.control.check().is_err() || err.starts_with("Operation cancelled") {
+                    return Err(err);
+                }
                 self.combination.last_match_error = Some(err);
-                false
+                Ok(false)
             }
         }
     }
@@ -2139,6 +2143,7 @@ impl Session {
             unit_name,
         )?;
         summary.reference_index = reference_index;
+        self.control.check()?;
 
         let mut selected_changed = false;
         let mut changed_with_plugin = false;
@@ -2655,7 +2660,7 @@ impl Session {
             if !deferred && self.pending_auto_match() {
                 #[cfg(feature = "dioptrin")]
                 {
-                    if self.run_pending_auto_match() {
+                    if self.run_pending_auto_match()? {
                         if !self.combination.patterns && reply.result.get("pattern").is_some() {
                             reply.result["pattern"] = json!(self.pattern);
                         }
@@ -3878,5 +3883,68 @@ mod tests {
         });
         assert_eq!(removed.result["ok"], true);
         assert_eq!(session.combination.match_reference, 1);
+    }
+
+    #[cfg(feature = "dioptrin")]
+    #[test]
+    fn cancelled_auto_match_propagates_cancellation_and_rolls_back_factors() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = Session::new(dir.path().to_path_buf());
+        let load = |sess: &mut Session, val: f32, name: &str, tilt: f64| {
+            let mut img = crate::image::Image::from_in_memory(
+                dir.path().join(format!("{name}.tif")),
+                [16, 16],
+                vec![val; 256],
+                "F32".into(),
+                0,
+                1,
+                "raw",
+                vec![],
+                "det".into(),
+            )
+            .unwrap();
+            img.options = json!({});
+            sess.publish_image(img).unwrap();
+            sess.settings.calibrated = true;
+            sess.settings.geometry.dist = 0.2;
+            sess.settings.geometry.wavelength = 1.0e-10;
+            sess.settings.geometry.pixel1 = 1e-3;
+            sess.settings.geometry.pixel2 = 1e-3;
+            sess.settings.geometry.poni1 = 8e-3;
+            sess.settings.geometry.poni2 = 8e-3;
+            sess.settings.geometry.rot1 = tilt;
+            sess.settings.unit = "q_A^-1".into();
+            sess.settings.automatic_binning = false;
+            sess.settings.bins = 32;
+            sess.settings.cake_bins = 16;
+            sess.settings.solid_angle = true;
+            sess.calculate(false).unwrap();
+        };
+        load(&mut s, 100.0, "d0", 0.0);
+        s.invoke(&Request {
+            id: 1,
+            action: "configuration".into(),
+            payload: json!({ "operation": "add" }),
+            cached_buffers: vec![],
+        });
+        load(&mut s, 50.0, "d1", 0.015);
+        s.combination.patterns = false;
+        s.combination.cakes = false;
+        s.combination.auto_match = true;
+        s.combination.match_reference = 0;
+        s.combination.last_match = None;
+        s.combination.last_match_error = None;
+        let orig_factor = s.processing.factor;
+
+        s.control.cancel();
+        let err = s
+            .run_pending_auto_match()
+            .expect_err("cancelled auto-match must propagate cancellation");
+        assert!(err.starts_with("Operation cancelled"), "{err}");
+        assert!(
+            s.combination.last_match_error.is_none(),
+            "cancellation must not be swallowed into last_match_error"
+        );
+        assert_eq!(s.processing.factor, orig_factor);
     }
 }

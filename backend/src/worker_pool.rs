@@ -173,6 +173,18 @@ pub(crate) fn current() -> Arc<ThreadPool> {
 fn single_frame_pool() -> Arc<ThreadPool> {
     active_pools().single_frame_pool()
 }
+pub(crate) fn current_pools() -> Option<Arc<SessionPools>> {
+    ACTIVE.with(|active| active.borrow().clone())
+}
+pub(crate) fn install_on_single_frame<R: Send>(
+    pools: Option<&Arc<SessionPools>>,
+    work: impl FnOnce() -> R + Send,
+) -> R {
+    let pool = pools
+        .map(|p| p.single_frame_pool())
+        .unwrap_or_else(single_frame_pool);
+    pool.install(work)
+}
 pub(crate) fn enter_session<R>(pools: Arc<SessionPools>, work: impl FnOnce() -> R) -> R {
     struct Restore(Option<Arc<SessionPools>>);
     impl Drop for Restore {

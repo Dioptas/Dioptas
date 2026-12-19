@@ -33,10 +33,15 @@ impl Session {
     }
 
     pub(super) fn restore_recovery_checkpoint(&mut self, args: &Value) -> Result<Reply, String> {
-        check_keys(args, &["path", "defer_integration"])?;
+        check_keys(args, &["path", "defer_integration", "skip_raw_image"])?;
         let defer_integration = args
             .get("defer_integration")
             .map(|v| boolean(v, "Defer integration"))
+            .transpose()?
+            .unwrap_or(false);
+        let skip_raw_image = args
+            .get("skip_raw_image")
+            .map(|v| boolean(v, "Skip raw image"))
             .transpose()?
             .unwrap_or(false);
         // Validate everything in a candidate first. A corrupt checkpoint cannot
@@ -44,7 +49,11 @@ impl Session {
         let mut candidate = Session::new(self.root.clone());
         candidate.control = self.control.clone();
         candidate.revision = self.revision;
-        candidate.open_native_project_with_options(path(args)?, defer_integration)?;
+        candidate.open_native_project_with_options(
+            path(args)?,
+            defer_integration,
+            skip_raw_image,
+        )?;
         let file = &candidate.project.archive.as_ref().unwrap().file;
         let metadata = read_json_dataset(file, "native_recovery")?;
         if ![json!(1), json!(2)].contains(&metadata["version"])
@@ -82,7 +91,7 @@ impl Session {
             std::mem::swap(&mut self.engine, &mut candidate.engine);
             self.combination_plans.clear();
         }
-        let mut reply = self.configuration_reply();
+        let mut reply = self.configuration_reply_with_options(skip_raw_image);
         reply.result["recoveryUi"] = metadata["ui"].clone();
         reply.result["missingSources"] = json!(missing);
         reply.result["recoveryNotice"] = json!(history_notice);
