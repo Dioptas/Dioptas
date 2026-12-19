@@ -901,9 +901,22 @@ try {
         await page.reload();
         await button("Integration").click();
         await tab("Image").click();
+        const optionsBtn = page.getByRole("button", {
+          name: "Combination settings",
+        });
+        const optionsDialog = page.getByRole("dialog", {
+          name: "Combination settings",
+        });
+        await optionsBtn.click();
         const group = page.getByRole("combobox", { name: "Combine group" });
         await group.waitFor();
         assert.equal(await group.inputValue(), "1");
+        await page.keyboard.press("Escape");
+        await optionsDialog.waitFor({ state: "hidden" });
+        assert.equal(
+          await optionsBtn.evaluate((el) => document.activeElement === el),
+          true,
+        );
         await streamTrigger.click();
         await endpointInput.fill(independent.endpoint);
         await dialog
@@ -931,9 +944,17 @@ try {
           (await native.invoke("state", {})).state.combination.ready,
           true,
         );
+        await optionsBtn.click();
+        await group.waitFor();
         await group.selectOption("");
         await page.getByText("Standalone detector", { exact: true }).waitFor();
         await group.selectOption("1");
+        await page.keyboard.press("Escape");
+        await optionsDialog.waitFor({ state: "hidden" });
+        assert.equal(
+          await optionsBtn.evaluate((el) => document.activeElement === el),
+          true,
+        );
         await allow.waitFor();
         assert.equal(
           (await native.invoke("state", {})).state.combination.ready,

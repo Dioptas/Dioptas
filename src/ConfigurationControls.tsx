@@ -82,7 +82,7 @@ export function ConfigurationControls({
       const cs = getComputedStyle(bar);
       const padX =
         (parseFloat(cs.paddingLeft) || 0) + (parseFloat(cs.paddingRight) || 0);
-      const colGap = parseFloat(cs.columnGap) || 6;
+      const colGap = parseFloat(cs.columnGap) || 7;
       const innerWidth = bar.clientWidth - padX;
       if (innerWidth <= 0) return;
       const buttonsWidth = Math.ceil(measure.getBoundingClientRect().width);
@@ -105,12 +105,6 @@ export function ConfigurationControls({
           continue;
         }
         row1OtherWidth += child.getBoundingClientRect().width + colGap;
-      }
-      const labelEl = bar.querySelector<HTMLElement>(
-        ".configuration-selector-label",
-      );
-      if (labelEl && labelEl.getBoundingClientRect().width > 0) {
-        row1OtherWidth += labelEl.getBoundingClientRect().width + 6;
       }
       setUseCombobox(buttonsWidth + row1OtherWidth > innerWidth);
     };
@@ -189,7 +183,6 @@ export function ConfigurationControls({
       </div>
 
       <div className="configuration-selector">
-        <span className="configuration-selector-label">Configuration</span>
         {(() => {
           if (useCombobox) {
             return (
