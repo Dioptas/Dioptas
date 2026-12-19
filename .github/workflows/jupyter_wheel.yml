@@ -45,6 +45,7 @@ jobs:
     runs-on: ubuntu-24.04
     container:
       image: quay.io/pypa/manylinux_2_28_x86_64
+      options: --shm-size=1g
     timeout-minutes: 90
     env:
       CARGO_BUILD_JOBS: '2'
