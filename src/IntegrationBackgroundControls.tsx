@@ -175,6 +175,9 @@ export function IntegrationBackgroundControls({
               filename={source.imageBackground.filename}
               disabled={!state.hasImage || detectorDark}
               onLoad={() => void run("integration_image_background")}
+              onUseCurrent={() =>
+                void run("integration_image_background", { use_current: true })
+              }
               onRemove={() =>
                 void run("integration_image_background", { reset: true })
               }

@@ -1,6 +1,6 @@
 import { Button, Input } from "./ui";
 import { useEffect, useRef, useState } from "react";
-import { FolderOpen, Trash2 } from "lucide-react";
+import { FolderOpen, ImageDown, Trash2 } from "lucide-react";
 import { Check, splitNumericLabel } from "./IntegrationFields";
 
 /** A complete, validated edit is committed once, leaving intermediate text local. */
@@ -98,15 +98,21 @@ export function ProcessingFile({
   disabled,
   onLoad,
   onRemove,
+  onUseCurrent,
+  useCurrentLabel = `Use current image as ${kind}`,
 }: {
   filename: string | null;
   kind: string;
   disabled: boolean;
   onLoad: () => void;
   onRemove: () => void;
+  onUseCurrent?: () => void;
+  useCurrentLabel?: string;
 }) {
   return (
-    <div className="processing-file">
+    <div
+      className={`processing-file${onUseCurrent ? " processing-file-with-action" : ""}`}
+    >
       <Button
         type="button"
         aria-label={`Load ${kind}…`}
@@ -119,6 +125,18 @@ export function ProcessingFile({
       <span className="integration-filename" title={filename ?? undefined}>
         {filename?.split(/[\\/]/).at(-1) || `No ${kind} loaded`}
       </span>
+      {onUseCurrent && (
+        <Button
+          type="button"
+          aria-label={useCurrentLabel}
+          title={useCurrentLabel}
+          disabled={disabled}
+          onClick={onUseCurrent}
+        >
+          <ImageDown aria-hidden="true" />
+          <span className="processing-tool-label">Use current</span>
+        </Button>
+      )}
       <Button
         type="button"
         aria-label={`Remove ${kind}`}

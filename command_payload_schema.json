@@ -173,6 +173,10 @@
           "type": "boolean",
           "optional": true
         },
+        "use_current": {
+          "type": "boolean",
+          "optional": true
+        },
         "reset": {
           "type": "boolean",
           "optional": true

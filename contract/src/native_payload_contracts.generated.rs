@@ -121,6 +121,7 @@ pub struct FlatFieldPayloadFields {
 #[allow(dead_code)]
 pub struct ImageBackgroundPayloadFields {
     pub enabled: Option<bool>,
+    pub use_current: Option<bool>,
     pub reset: Option<bool>,
     pub scale: Option<f64>,
     pub offset: Option<f64>,

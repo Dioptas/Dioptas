@@ -2285,3 +2285,170 @@ fn image_background_enable_disable_roundtrips_project_history_and_glassure() {
         json!(false)
     );
 }
+
+#[test]
+fn image_background_use_current_captures_raw_transformed_and_multiframe_planes() {
+    let assert_pixels_close = |s: &mut Session, coords: &[(usize, usize)], expected: f64| {
+        for &(x, y) in coords {
+            let px = call(s, "pixel", json!({"x": x, "y": y}));
+            let actual = px.result["pixel"]["value"].as_f64().unwrap();
+            assert!(
+                (actual - expected).abs() < 1e-12,
+                "pixel ({x}, {y}) expected {expected}, got {actual}"
+            );
+        }
+    };
+    let d = tempfile::tempdir().unwrap();
+    let cal = d.path().join("cal.poni");
+    let project = d.path().join("use_current.dio");
+    let h5_path = d.path().join("series.h5");
+    poni(&cal);
+
+    // 1. Rotated/transformed image captured as background gives zero residual pixels and pattern.
+    let single = d.path().join("single.npy");
+    let raw: Vec<f64> = (0..768).map(|i| 100. + (i % 19) as f64 * 2.).collect();
+    npy(&single, [24, 32], &raw);
+    let mut s = prepared(&single, &cal, "2th_deg");
+    call(
+        &mut s,
+        "image_transform",
+        json!({"operation": "rotate_right"}),
+    );
+    let rot_coords = [(0, 0), (11, 15), (23, 31)];
+    let baseline_pattern = call(&mut s, "state", json!({}));
+    let captured = call(
+        &mut s,
+        "integration_image_background",
+        json!({"use_current": true}),
+    );
+    assert_eq!(
+        captured.result["state"]["integration"]["imageBackground"]["enabled"],
+        json!(true)
+    );
+    assert!(
+        captured.result["state"]["integration"]["imageBackground"]["filename"]
+            .as_str()
+            .unwrap()
+            .ends_with("single.npy")
+    );
+    assert_pixels_close(&mut s, &rot_coords, 0.0);
+    assert!(
+        values(&captured, "y").iter().all(|v| v.abs() < 1e-12),
+        "expected zero integrated intensity after capturing rotated current image"
+    );
+
+    // 2. Replacing an active background with use_current captures raw unsubtracted pixels,
+    //    not already-subtracted pixels.
+    let other_bg = d.path().join("other_bg.npy");
+    npy(&other_bg, [24, 32], &vec![30.; 768]);
+    call(
+        &mut s,
+        "integration_image_background",
+        json!({"path": other_bg}),
+    );
+    let replaced = call(
+        &mut s,
+        "integration_image_background",
+        json!({"use_current": true}),
+    );
+    assert!(
+        replaced.result["state"]["integration"]["imageBackground"]["filename"]
+            .as_str()
+            .unwrap()
+            .ends_with("single.npy")
+    );
+    assert_pixels_close(&mut s, &rot_coords, 0.0);
+    assert!(values(&replaced, "y").iter().all(|v| v.abs() < 1e-12));
+
+    // Undo / redo restores the previous background and re-applies the captured one.
+    let undone = call(&mut s, "undo_calibration", json!({}));
+    assert!(
+        undone.result["state"]["integration"]["imageBackground"]["filename"]
+            .as_str()
+            .unwrap()
+            .ends_with("other_bg.npy")
+    );
+    let redone = call(&mut s, "redo_calibration", json!({}));
+    assert!(
+        redone.result["state"]["integration"]["imageBackground"]["filename"]
+            .as_str()
+            .unwrap()
+            .ends_with("single.npy")
+    );
+    assert_pixels_close(&mut s, &rot_coords, 0.0);
+
+    // Disabling returns to original baseline pattern.
+    let disabled = call(
+        &mut s,
+        "integration_image_background",
+        json!({"enabled": false}),
+    );
+    close(&values(&disabled, "y"), &values(&baseline_pattern, "y"));
+
+    // 3. Multi-frame HDF5 at frame 2 records "· frame 2" and persists offline in .dio.
+    {
+        let file = hdf5::File::create(&h5_path).unwrap();
+        let group = file.create_group("detector").unwrap();
+        let mut data = Vec::with_capacity(2 * 768);
+        data.extend(std::iter::repeat_n(120u16, 768)); // frame 1 (index 0)
+        data.extend(std::iter::repeat_n(20u16, 768)); // frame 2 (index 1)
+        group
+            .new_dataset::<u16>()
+            .shape((2, 24, 32))
+            .create("counts")
+            .unwrap()
+            .write_raw(&data)
+            .unwrap();
+    }
+    let mut mf = Session::new(root());
+    call(&mut mf, "open_calibration", json!({"path": cal}));
+    call(
+        &mut mf,
+        "open_image",
+        json!({"path": h5_path, "dataset": "/detector/counts"}),
+    );
+    call(&mut mf, "integration_navigation", json!({"frame": 2}));
+    let frame_bg = call(
+        &mut mf,
+        "integration_image_background",
+        json!({"use_current": true}),
+    );
+    let label = frame_bg.result["state"]["integration"]["imageBackground"]["filename"]
+        .as_str()
+        .unwrap();
+    assert!(
+        label.ends_with("series.h5 · frame 2"),
+        "unexpected multi-frame label: {label}"
+    );
+    let mf_coords = [(0, 0), (15, 11), (31, 23)];
+    assert_pixels_close(&mut mf, &mf_coords, 0.0);
+
+    // Stepping back to frame 1 subtracts frame 2's raw values (120 - 20 = 100).
+    call(&mut mf, "integration_navigation", json!({"frame": 1}));
+    assert_pixels_close(&mut mf, &mf_coords, 100.0);
+
+    // Save .dio project, delete source files, reopen offline and verify captured background persists.
+    call(&mut mf, "save_project", json!({"path": project}));
+    fs::remove_file(&h5_path).unwrap();
+    fs::remove_file(&cal).unwrap();
+    let mut reopened = Session::new(root());
+    let opened = call(&mut reopened, "open_project", json!({"path": project}));
+    assert_eq!(
+        opened.result["state"]["integration"]["imageBackground"]["enabled"],
+        json!(true)
+    );
+    assert!(
+        opened.result["state"]["integration"]["imageBackground"]["filename"]
+            .as_str()
+            .unwrap()
+            .ends_with("series.h5 · frame 2")
+    );
+    assert_pixels_close(&mut reopened, &mf_coords, 100.0);
+    let glassure = call(
+        &mut reopened,
+        "integration_glassure_patterns",
+        json!({"include_background": true}),
+    );
+    assert_eq!(glassure.result["backgroundKind"], json!("image2d"));
+    assert_eq!(glassure.result["backgroundName"], json!("series.h5 · frame 2"));
+}
