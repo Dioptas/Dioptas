@@ -7638,12 +7638,45 @@ class EuxfelSession:
         )
         return runs
 
+    def _current_shot_index(self) -> int | None:
+        if (
+            not self.pp_config.get("enabled")
+            or self.pp_no_shots
+            or self.current_frame < 0
+            or self.current_frame >= len(self.frame_entries)
+        ):
+            return None
+        shot_num = self.frame_entries[self.current_frame][3]
+        return int(shot_num) if shot_num is not None and int(shot_num) >= 1 else None
+
+    def _frame_index_for_shot(self, desired_shot: int) -> int:
+        if (
+            not self.pp_config.get("enabled")
+            or self.pp_no_shots
+            or self.total_shots <= 0
+            or not self.frame_entries
+        ):
+            return 0
+        clamped = max(1, min(int(desired_shot), self.total_shots))
+        for i, entry in enumerate(self.frame_entries):
+            if entry[3] is not None and int(entry[3]) == clamped:
+                return i
+        return 0
+
     def open_run(self, req: dict[str, Any]) -> dict[str, Any]:
         if extra_data is None:
             return {
                 "ok": False,
                 "error": "EXtra-data is not installed in this Python environment.",
             }
+        raw_shot: int | None = None
+        if req.get("shotIndex") is not None:
+            try:
+                parsed_shot = int(req["shotIndex"])
+                if parsed_shot >= 1:
+                    raw_shot = parsed_shot
+            except (TypeError, ValueError):
+                raw_shot = None
         path = req.get("path")
         proposal = req.get("proposal")
         run_num = req.get("run")
@@ -8091,6 +8124,7 @@ class EuxfelSession:
                         "averageRun": False,
                         "_syncCompanions": False,
                         "_returnCompanionState": True,
+                        **({"shotIndex": int(raw_shot)} if raw_shot is not None else {}),
                         **({"forceRefresh": True} if force_refresh else {}),
                     }
                     if root is not None:
@@ -8731,10 +8765,19 @@ class EuxfelSession:
                 self._bypass_disk_read = True
             try:
                 self._rebuild_frame_index()
+                if (
+                    raw_shot is not None
+                    and self.pp_config.get("enabled")
+                    and not self.pp_no_shots
+                    and self.total_shots > 0
+                ):
+                    target_frame = self._frame_index_for_shot(raw_shot)
+                else:
+                    target_frame = int(req.get("frame") or 0)
                 if req.get("_skipRender"):
                     if self.frame_entries:
                         self.current_frame = max(
-                            0, min(int(req.get("frame") or 0), len(self.frame_entries) - 1)
+                            0, min(target_frame, len(self.frame_entries) - 1)
                         )
                     else:
                         self.current_frame = 0
@@ -8744,7 +8787,6 @@ class EuxfelSession:
                         "frames": len(self.frame_entries),
                     }
                 else:
-                    target_frame = int(req.get("frame") or 0)
                     reply = (
                         self._read_frame(target_frame, no_write_npy=True)
                         if req.get("_noWriteNpy")
@@ -9623,6 +9665,7 @@ class EuxfelSession:
             if nxt < 0 or nxt >= len(self.sibling_runs):
                 return {"ok": False, "error": "Reached the end of available runs."}
             target = self.sibling_runs[nxt]
+            cur_shot = self._current_shot_index()
             return self.open_run(
                 {
                     "proposal": self.proposal,
@@ -9635,6 +9678,7 @@ class EuxfelSession:
                     "pulseMode": self.pulse_mode,
                     "averageRun": self.average_run,
                     "frame": 0,
+                    **({"shotIndex": cur_shot} if cur_shot is not None else {}),
                 }
             )
         if op == "open_latest":
@@ -9930,6 +9974,7 @@ class EuxfelSession:
         # Snapshot active session state so a failed or half-written run restores
         # cleanly without corrupting the currently displayed run.
         snap_state = self._snapshot_state()
+        cur_shot = self._current_shot_index()
         try:
             reply = self.open_run(
                 {
@@ -9943,6 +9988,7 @@ class EuxfelSession:
                     "pulseMode": self.pulse_mode,
                     "averageRun": self.average_run,
                     "frame": 0,
+                    **({"shotIndex": cur_shot} if cur_shot is not None else {}),
                 }
             )
         except Exception as exc:

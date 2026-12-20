@@ -6819,6 +6819,123 @@ class TestEuxfelWorker(unittest.TestCase):
                     else:
                         os.environ[k] = v
 
+    def test_step_and_open_run_preserves_shot_index_and_clamps(self) -> None:
+        orig_ed = ew.extra_data
+        orig_env = (
+            os.environ.get("DIOPTAS_EUXFEL_DISK_CACHE"),
+            os.environ.get("DIOPTAS_EUXFEL_SHARED_CACHE"),
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            raw_root = Path(tmp) / "exp" / "raw"
+            for r in (1, 2, 3, 4):
+                d = raw_root / f"r{r:04d}"
+                d.mkdir(parents=True)
+                (d / f"RAW-R{r:04d}-VAREX01-S00000.h5").write_bytes(b"stub")
+            os.environ["DIOPTAS_EUXFEL_DISK_CACHE"] = "0"
+            os.environ["DIOPTAS_EUXFEL_SHARED_CACHE"] = "0"
+
+            def _make_run(shot_offsets: list[int], base_tid: int, n_trains: int = 30):
+                tids = list(range(base_tid, base_tid + n_trains))
+                frames = np.full((n_trains, 16, 16), 5.0, dtype=np.float32)
+                seq = np.full(n_trains, base_tid - 100, dtype=np.int64)
+                for idx_s, off in enumerate(shot_offsets):
+                    arm = max(0, off - 2)
+                    end = shot_offsets[idx_s + 1] - 2 if idx_s + 1 < len(shot_offsets) else n_trains
+                    seq[arm:max(arm + 1, end)] = base_tid + off
+                nt = np.ones(n_trains, dtype=np.int64)
+                return _FakeRun(
+                    instrument={
+                        "HED_EXP_VAREX/CAM/1:daqOutput": {
+                            "data.image.pixels": _FakeKeyData(tids, frames, (16, 16))
+                        }
+                    },
+                    control={
+                        "HED_XTD6_PPU/MDL/PPU_TRIGGER": {
+                            "trainTrigger.sequenceStart.value": _FakeKeyData(tids, seq, ()),
+                            "trainTrigger.numberOfTrains.value": _FakeKeyData(tids, nt, ()),
+                        }
+                    },
+                )
+
+            runs_by_name = {
+                "r0001": _make_run([5, 15], 1000),        # 2 shots: 1005, 1015
+                "r0002": _make_run([4, 12, 22], 2000),    # 3 shots: 2004, 2012, 2022
+                "r0003": _make_run([10], 3000),           # 1 shot: 3010
+                "r0004": _make_run([], 4000),             # 0 shots (dark)
+            }
+
+            ew.extra_data = types.SimpleNamespace(
+                __version__="test",
+                RunDirectory=lambda p: runs_by_name[Path(p).name],
+                by_id=type("_ById", (), {"__getitem__": staticmethod(lambda ids: ids)})(),
+            )
+            sess = ew.EuxfelSession()
+            try:
+                # Open r0001 with window=1 (3 frames per shot), jump to Shot 2 (frame 3 = tid 1014).
+                r1 = sess.open_run({
+                    "path": str(raw_root / "r0001"),
+                    "pulsePicker": {"enabled": True, "window": 1, "check": False},
+                })
+                self.assertTrue(r1["ok"])
+                self.assertEqual(r1["euxfel"]["totalShots"], 2)
+                self.assertEqual(len(sess.frame_entries), 6)
+                j2 = sess.handle({"op": "get_frame", "frame": 4})  # inside Shot 2
+                self.assertEqual(j2["euxfel"]["shotIndex"], 2)
+
+                # step_run forward to r0002 (3 shots) preserves Shot 2 (first frame of Shot 2 = 2011).
+                s2 = sess.handle({"op": "step_run", "direction": 1})
+                self.assertTrue(s2["ok"])
+                self.assertEqual(s2["euxfel"]["run"], 2)
+                self.assertEqual(s2["euxfel"]["shotIndex"], 2)
+                self.assertEqual(s2["euxfel"]["totalShots"], 3)
+                self.assertEqual(s2["euxfel"]["trainId"], 2011)
+
+                # step_run forward to r0003 (1 shot) clamps Shot 2 -> Shot 1 (first frame = 3009).
+                s3 = sess.handle({"op": "step_run", "direction": 1})
+                self.assertTrue(s3["ok"])
+                self.assertEqual(s3["euxfel"]["run"], 3)
+                self.assertEqual(s3["euxfel"]["shotIndex"], 1)
+                self.assertEqual(s3["euxfel"]["totalShots"], 1)
+                self.assertEqual(s3["euxfel"]["trainId"], 3009)
+
+                # Explicit open_run with shotIndex=3 on 1-shot run clamps cleanly to Shot 1.
+                o3 = sess.open_run({"path": str(raw_root / "r0003"), "shotIndex": 3})
+                self.assertTrue(o3["ok"])
+                self.assertEqual(o3["euxfel"]["shotIndex"], 1)
+                self.assertEqual(o3["euxfel"]["trainId"], 3009)
+
+                # step_run forward to dark run r0004 falls back cleanly to frame 0.
+                s4 = sess.handle({"op": "step_run", "direction": 1})
+                self.assertTrue(s4["ok"])
+                self.assertEqual(s4["euxfel"]["run"], 4)
+                self.assertTrue(s4["euxfel"]["pulsePickerNoShots"])
+                self.assertEqual(s4["frame"], 0)
+
+                # open_latest preserves shotIndex when jumping from r0001 Shot 2 -> r0002 (Shot 2).
+                sess.open_run({"path": str(raw_root / "r0001"), "shotIndex": 2})
+                # Temporarily hide r0003/r0004 via sibling list to test open_latest to r0002.
+                orig_list = ew._list_runs_in_dir
+                try:
+                    ew._list_runs_in_dir = lambda p: [
+                        {"run": 1, "name": "r0001", "path": str(raw_root / "r0001")},
+                        {"run": 2, "name": "r0002", "path": str(raw_root / "r0002")},
+                    ]
+                    ol = sess.handle({"op": "open_latest", "onlyIfNewer": False})
+                    self.assertTrue(ol["ok"])
+                    self.assertEqual(ol["euxfel"]["run"], 2)
+                    self.assertEqual(ol["euxfel"]["shotIndex"], 2)
+                    self.assertEqual(ol["euxfel"]["trainId"], 2011)
+                finally:
+                    ew._list_runs_in_dir = orig_list
+            finally:
+                sess.cleanup()
+                ew.extra_data = orig_ed
+                for k, v in zip(("DIOPTAS_EUXFEL_DISK_CACHE", "DIOPTAS_EUXFEL_SHARED_CACHE"), orig_env):
+                    if v is None:
+                        os.environ.pop(k, None)
+                    else:
+                        os.environ[k] = v
+
 
 if __name__ == "__main__":
     unittest.main()

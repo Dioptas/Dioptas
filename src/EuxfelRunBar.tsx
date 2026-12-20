@@ -1442,13 +1442,19 @@ export function EuxfelRunBar() {
     setPendingTargetFrame(null);
     const seq = beginNavAction(averageRun ? "Averaging…" : "Loading…");
     try {
-      const res = await runEuxfelAction("euxfel_open_run", {
+      const payload: Record<string, unknown> = {
         proposal: state.proposal ?? undefined,
         run: runNumber,
         data: dataType ?? state.data,
         source: state.selectedSource || undefined,
         ...(strictSource !== undefined ? { strictSource } : {}),
-      });
+        ...(state.pulsePicker.enabled &&
+        !state.pulsePickerNoShots &&
+        state.shotIndex != null
+          ? { shotIndex: state.shotIndex }
+          : {}),
+      };
+      const res = await runEuxfelAction("euxfel_open_run", payload);
       if (seq === navSeqRef.current && !res.ok) {
         reportEuxfelError(res.error ?? "Could not switch EuXFEL run.");
       }
@@ -1678,6 +1684,11 @@ export function EuxfelRunBar() {
         forceRefresh: true,
         source: state.selectedSource || undefined,
         frame: state.frame,
+        ...(state.pulsePicker.enabled &&
+        !state.pulsePickerNoShots &&
+        state.shotIndex != null
+          ? { shotIndex: state.shotIndex }
+          : {}),
       };
       if (state.proposal != null && state.run != null) {
         payload.proposal = state.proposal;
