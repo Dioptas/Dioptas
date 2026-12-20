@@ -216,3 +216,6 @@ __pycache__/
 # Per-checkout Vite settings (e.g. VITE_DIOPTAS_SINGLE_CRYSTAL=1)
 .env.local
 .env.*.local
+
+# Ignore for nix build output 
+/result/
