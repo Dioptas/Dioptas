@@ -2450,5 +2450,8 @@ fn image_background_use_current_captures_raw_transformed_and_multiframe_planes()
         json!({"include_background": true}),
     );
     assert_eq!(glassure.result["backgroundKind"], json!("image2d"));
-    assert_eq!(glassure.result["backgroundName"], json!("series.h5 · frame 2"));
+    assert_eq!(
+        glassure.result["backgroundName"],
+        json!("series.h5 · frame 2")
+    );
 }
