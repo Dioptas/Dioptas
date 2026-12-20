@@ -2429,6 +2429,8 @@ fn image_background_use_current_captures_raw_transformed_and_multiframe_planes()
 
     // Save .dio project, delete source files, reopen offline and verify captured background persists.
     call(&mut mf, "save_project", json!({"path": project}));
+    drop(s);
+    drop(mf);
     fs::remove_file(&h5_path).unwrap();
     fs::remove_file(&cal).unwrap();
     let mut reopened = Session::new(root());
