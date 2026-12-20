@@ -218,4 +218,4 @@ __pycache__/
 .env.*.local
 
 # Ignore for nix build output 
-/result/
+/result
