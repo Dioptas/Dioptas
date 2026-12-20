@@ -1721,10 +1721,9 @@ impl Session {
                     self.refresh_combination()?;
                 }
                 let (displayed, capture_name) = if combine_active {
-                    let count = self.combination_configurations().len();
                     (
                         self.combination.pattern.as_deref(),
-                        Some(format!("Combined ({count} detectors)")),
+                        is_capture.then(|| self.combined_overlay_name()),
                     )
                 } else {
                     (self.pattern.as_deref(), None)
