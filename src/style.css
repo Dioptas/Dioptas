@@ -1665,6 +1665,7 @@ input[type="checkbox"] {
   font-weight: 550;
 }
 .histogram-container {
+  position: relative;
   flex: 1;
   min-height: 110px;
 }
@@ -2073,6 +2074,45 @@ input[type="checkbox"] {
 .image-intensity[data-orientation="vertical"] .histogram-container {
   min-height: 90px;
 }
+.intensity-limit {
+  position: absolute;
+  z-index: 2;
+  padding: 0 5px;
+  height: 15px;
+  min-height: 15px;
+  min-width: 24px;
+  width: auto;
+  max-width: calc(100% - 4px);
+  font-size: calc(var(--text-meta) - 0.5px);
+  line-height: 1;
+  letter-spacing: -0.01em;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  opacity: 0;
+  pointer-events: none;
+}
+.histogram-container:is(:hover, :focus-within, [data-dragging="true"])
+  .intensity-limit {
+  opacity: 1;
+  pointer-events: auto;
+}
+.histogram-container[data-dragging="true"] .intensity-limit {
+  pointer-events: none;
+}
+.app[data-text-size="large"] .intensity-limit {
+  height: 17px;
+  min-height: 17px;
+}
+.image-intensity[data-orientation="vertical"] .intensity-limit {
+  left: 2px;
+}
+.image-intensity[data-orientation="vertical"][data-mirrored="true"]
+  .intensity-limit {
+  left: auto;
+  right: 2px;
+}
 .detector-workspace:has(> .image-intensity[data-orientation="horizontal"]) {
   flex-direction: column;
 }
@@ -2086,6 +2126,9 @@ input[type="checkbox"] {
 .image-intensity[data-orientation="horizontal"] .histogram-container {
   min-height: 0;
   min-width: 100px;
+}
+.image-intensity[data-orientation="horizontal"] .intensity-limit {
+  bottom: 6px;
 }
 .image-intensity[data-orientation="horizontal"] .intensity-basic-controls {
   width: 24px;
@@ -2340,4 +2383,3 @@ input[type="checkbox"] {
     background: #ea882a;
   }
 }
-

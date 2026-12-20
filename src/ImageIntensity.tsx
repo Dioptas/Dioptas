@@ -12,6 +12,16 @@ import type {
 import { ColorMapPicker } from "./ColorMapPicker";
 import type { ColorMapPickerHandle } from "./ColorMapPicker";
 import { colorsFor } from "./colorMaps";
+import {
+  buildHistogramPaths,
+  formatIntensityLimit,
+  fromHistogramAxis,
+  histogramScaleFor,
+  positionLimitLabels,
+  resampleHistogramBins,
+  toHistogramAxis,
+  zoomHistogramRange,
+} from "./intensityHistogram";
 
 type WindowDrag = {
   kind: "min" | "max" | "window";
@@ -62,11 +72,22 @@ export function ImageIntensity({
   gapFiltering?: boolean;
 }) {
   const id = useId(),
-    container = useRef<HTMLDivElement>(null);
+    container = useRef<HTMLDivElement>(null),
+    svgRef = useRef<SVGSVGElement>(null);
   const settingsDialog = useRef<HTMLDialogElement>(null);
+  const minimumInputRef = useRef<HTMLInputElement>(null);
+  const maximumInputRef = useRef<HTMLInputElement>(null);
+  const minLimitRef = useRef<HTMLButtonElement>(null);
+  const maxLimitRef = useRef<HTMLButtonElement>(null);
   const dialogTrigger = useRef<HTMLElement | SVGElement | null>(null);
   const colorMapPicker = useRef<ColorMapPickerHandle>(null);
   const [size, setSize] = useState({ width: 136, height: 300 });
+  const [labelSizes, setLabelSizes] = useState({
+    minW: 28,
+    minH: 15,
+    maxW: 28,
+    maxH: 15,
+  });
   const horizontal = preferences.orientation === "horizontal";
   const auto = preferences.auto;
   const [percentileDraft, setPercentileDraft] = useState(
@@ -89,8 +110,10 @@ export function ImageIntensity({
     setLocalAutoActive(active);
     onAutoActiveChange?.(active);
   };
+  const [viewRange, setViewRange] = useState<[number, number] | null>(null);
   const applyAuto = (settings: AutoLevels) => {
     previousSource.current = raster.data;
+    setViewRange(null);
     setAutoActive(true);
     return onAuto(settings);
   };
@@ -100,7 +123,11 @@ export function ImageIntensity({
       orientation: horizontal ? "horizontal" : "vertical",
     });
   const setAuto = (auto: AutoLevels) => onPreferences({ ...preferences, auto });
-  const [dialog, setDialog] = useState<{ x: number; y: number } | null>(null);
+  const [dialog, setDialog] = useState<{
+    x: number;
+    y: number;
+    focusField?: "min" | "max";
+  } | null>(null);
   useLayoutEffect(() => {
     if (!dialog || !settingsDialog.current) return;
     const element = settingsDialog.current;
@@ -108,6 +135,19 @@ export function ImageIntensity({
     element.style.left = `${Math.max(8, Math.min(dialog.x, window.innerWidth - box.width - 8))}px`;
     element.style.top = `${Math.max(8, Math.min(dialog.y, window.innerHeight - box.height - 8))}px`;
   }, [dialog, auto.mode, gapFiltering]);
+  useEffect(() => {
+    if (!dialog?.focusField) return;
+    const input =
+      dialog.focusField === "min"
+        ? minimumInputRef.current
+        : maximumInputRef.current;
+    if (!input) return;
+    input.focus();
+    input.select();
+  }, [dialog]);
+  useEffect(() => {
+    setViewRange(null);
+  }, [raster.data]);
   const previousSource = useRef<Raster["data"] | null>(
     initialLevelsReady ? raster.data : null,
   );
@@ -126,9 +166,14 @@ export function ImageIntensity({
         : display === "cake"
           ? "Cake"
           : "Detector";
-  const open = (x: number, y: number, trigger: HTMLElement | SVGElement) => {
+  const open = (
+    x: number,
+    y: number,
+    trigger: HTMLElement | SVGElement,
+    focusField?: "min" | "max",
+  ) => {
     dialogTrigger.current = trigger;
-    setDialog({ x, y });
+    setDialog({ x, y, focusField });
   };
   useEffect(() => {
     const observer = new ResizeObserver(([entry]) =>
@@ -175,10 +220,13 @@ export function ImageIntensity({
   };
   const edges = raster.histogram?.edges ?? [0, Math.max(1, raster.limits[1])],
     counts = raster.histogram?.counts ?? [0];
+  const axisScale = histogramScaleFor(raster.histogram);
+  const fullMin = toHistogramAxis(Math.min(edges[0], limits[0]), axisScale),
+    fullMax = toHistogramAxis(Math.max(edges.at(-1)!, limits[1]), axisScale);
   // Freeze the axis during a gesture so extending the range does not change
   // the pointer-to-intensity mapping. Fit the extended limits on release.
-  const min = drag?.axisMin ?? Math.asinh(Math.min(edges[0], limits[0])),
-    max = drag?.axisMax ?? Math.asinh(Math.max(edges.at(-1)!, limits[1])),
+  const min = drag?.axisMin ?? viewRange?.[0] ?? fullMin,
+    max = drag?.axisMax ?? viewRange?.[1] ?? fullMax,
     span = Math.max(1e-9, max - min),
     gap = span / 1000;
   const padding = 10,
@@ -187,10 +235,122 @@ export function ImageIntensity({
   const offset = 38,
     thickness = 92;
   const y = (value: number) =>
-    padding + (1 - (Math.asinh(value) - min) / span) * plotLength;
+    padding +
+    (1 - (toHistogramAxis(value, axisScale) - min) / span) * plotLength;
   const upper = Math.max(padding, Math.min(length - padding, y(limits[1]))),
     lower = Math.max(padding, Math.min(length - padding, y(limits[0])));
-  const peak = Math.max(1, ...counts.map((n) => Math.log1p(n)));
+  const { bins, peak } = resampleHistogramBins(
+    edges,
+    counts,
+    axisScale,
+    min,
+    max,
+    plotLength,
+    padding,
+  );
+  const { fillPath, strokePath } = buildHistogramPaths(bins, peak, 42, 50);
+  const zeroY = y(0);
+  const showZeroLine =
+    fromHistogramAxis(min, axisScale) < 0 &&
+    fromHistogramAxis(max, axisScale) > 0 &&
+    zeroY >= padding &&
+    zeroY <= length - padding;
+  const limitSpan = limits[1] - limits[0];
+  const minText = formatIntensityLimit(limits[0], limitSpan);
+  const maxText = formatIntensityLimit(limits[1], limitSpan);
+  useLayoutEffect(() => {
+    const minRect = minLimitRef.current?.getBoundingClientRect();
+    const maxRect = maxLimitRef.current?.getBoundingClientRect();
+    if (!minRect || !maxRect) return;
+    const next = {
+      minW: Math.round(minRect.width),
+      minH: Math.round(minRect.height),
+      maxW: Math.round(maxRect.width),
+      maxH: Math.round(maxRect.height),
+    };
+    setLabelSizes((current) =>
+      current.minW === next.minW &&
+      current.minH === next.minH &&
+      current.maxW === next.maxW &&
+      current.maxH === next.maxH
+        ? current
+        : next,
+    );
+  }, [minText, maxText, horizontal]);
+  const [minLabelStyle, maxLabelStyle] = horizontal
+    ? (() => {
+        const [minLeft, maxLeft] = positionLimitLabels(
+          length - lower,
+          length - upper,
+          labelSizes.minW,
+          labelSizes.maxW,
+          length,
+        );
+        return [{ left: `${minLeft}px` }, { left: `${maxLeft}px` }];
+      })()
+    : (() => {
+        const [maxTop, minTop] = positionLimitLabels(
+          upper,
+          lower,
+          labelSizes.maxH,
+          labelSizes.minH,
+          length,
+        );
+        return [{ top: `${minTop}px` }, { top: `${maxTop}px` }];
+      })();
+  const wheelStateRef = useRef({
+    min,
+    max,
+    fullMin,
+    fullMax,
+    horizontal,
+    length,
+    padding,
+    plotLength,
+    span,
+  });
+  wheelStateRef.current = {
+    min,
+    max,
+    fullMin,
+    fullMax,
+    horizontal,
+    length,
+    padding,
+    plotLength,
+    span,
+  };
+  useEffect(() => {
+    const svg = svgRef.current;
+    if (!svg) return;
+    const onWheel = (event: WheelEvent) => {
+      event.preventDefault();
+      event.stopPropagation();
+      const s = wheelStateRef.current;
+      const box = svg.getBoundingClientRect();
+      if (box.width <= 0 || box.height <= 0 || s.plotLength <= 0) return;
+      const f = s.horizontal
+        ? (event.clientX - box.left) / box.width
+        : (event.clientY - box.top) / box.height;
+      const anchor =
+        s.min +
+        (s.horizontal
+          ? (f * s.length - s.padding) / s.plotLength
+          : 1 - (f * s.length - s.padding) / s.plotLength) *
+          s.span;
+      const next = zoomHistogramRange(
+        s.min,
+        s.max,
+        s.fullMin,
+        s.fullMax,
+        anchor,
+        event.deltaY,
+      );
+      setViewRange(next);
+    };
+    svg.addEventListener("wheel", onWheel, { passive: false });
+    return () => svg.removeEventListener("wheel", onWheel);
+  }, []);
   const update = (low: number, high: number) => {
     if (Number.isFinite(low) && Number.isFinite(high) && low < high) {
       setAutoActive(false);
@@ -232,8 +392,8 @@ export function ImageIntensity({
         offset;
     if (cross < 39 || cross > 94) return null;
     const value = coordinate(event),
-      a = Math.asinh(limits[0]),
-      b = Math.asinh(limits[1]),
+      a = toHistogramAxis(limits[0], axisScale),
+      b = toHistogramAxis(limits[1], axisScale),
       near = (span * 12) / plotLength;
     if (Math.min(Math.abs(value - a), Math.abs(value - b)) < near)
       return Math.abs(value - a) <= Math.abs(value - b) ? "min" : "max";
@@ -243,17 +403,44 @@ export function ImageIntensity({
   const move = (value: number, current: WindowDrag) => {
     if (current.kind === "min")
       update(
-        Math.sinh(Math.min(value, Math.asinh(limits[1]) - gap)),
+        fromHistogramAxis(
+          Math.min(value, toHistogramAxis(limits[1], axisScale) - gap),
+          axisScale,
+        ),
         limits[1],
       );
     else if (current.kind === "max")
       update(
         limits[0],
-        Math.sinh(Math.max(value, Math.asinh(limits[0]) + gap)),
+        fromHistogramAxis(
+          Math.max(value, toHistogramAxis(limits[0], axisScale) + gap),
+          axisScale,
+        ),
       );
     else {
       const shift = value - current.start;
-      update(Math.sinh(current.min + shift), Math.sinh(current.max + shift));
+      update(
+        fromHistogramAxis(current.min + shift, axisScale),
+        fromHistogramAxis(current.max + shift, axisScale),
+      );
+    }
+  };
+  const finishDrag = () => {
+    setDrag(null);
+    // The axis can refit on release; let the next move resolve hover.
+    setHover(null);
+    if (viewRange) {
+      const a = toHistogramAxis(limits[0], axisScale);
+      const b = toHistogramAxis(limits[1], axisScale);
+      const nextMin = Math.min(viewRange[0], a);
+      const nextMax = Math.max(viewRange[1], b);
+      const fitMin = Math.min(fullMin, a);
+      const fitMax = Math.max(fullMax, b);
+      if (nextMax - nextMin >= (fitMax - fitMin) * 0.98) {
+        setViewRange(null);
+      } else if (nextMin !== viewRange[0] || nextMax !== viewRange[1]) {
+        setViewRange([nextMin, nextMax]);
+      }
     }
   };
   return (
@@ -265,8 +452,13 @@ export function ImageIntensity({
         data-mirrored={mirrored && !horizontal}
         aria-label={`${title} intensity controls`}
       >
-        <div className="histogram-container" ref={container}>
+        <div
+          className="histogram-container"
+          data-dragging={!!drag}
+          ref={container}
+        >
           <svg
+            ref={svgRef}
             className="intensity-histogram"
             data-active-target={active ?? undefined}
             data-dragging={!!drag}
@@ -296,8 +488,8 @@ export function ImageIntensity({
               const kind = targetAt(event);
               if (!kind) return;
               const value = coordinate(event),
-                a = Math.asinh(limits[0]),
-                b = Math.asinh(limits[1]);
+                a = toHistogramAxis(limits[0], axisScale),
+                b = toHistogramAxis(limits[1], axisScale);
               const current: WindowDrag = {
                 kind,
                 start: value,
@@ -318,19 +510,16 @@ export function ImageIntensity({
             }}
             onPointerLeave={() => setHover(null)}
             onPointerUp={(event) => {
-              setDrag(null);
-              // The axis can refit on release; let the next move resolve hover.
-              setHover(null);
+              finishDrag();
               if (event.currentTarget.hasPointerCapture(event.pointerId))
                 event.currentTarget.releasePointerCapture(event.pointerId);
             }}
             onPointerCancel={() => {
-              setDrag(null);
-              setHover(null);
+              finishDrag();
             }}
             onLostPointerCapture={() => setDrag(null)}
           >
-            <title>{`${title} intensity. Drag the window or handles. Left or right click the colour scale to choose a colour map. Use the settings button, right-click or double-click the histogram for display settings.`}</title>
+            <title>{`${title} intensity. Drag the window or handles. Scroll to zoom histogram. Left or right click the colour scale to choose a colour map. Use the settings button, right-click or double-click the histogram for display settings.`}</title>
             <defs>
               <linearGradient id={`${id}-ramp`} x1="0" y1="1" x2="0" y2="0">
                 {colorsFor(palette).map((rgb, i, colors) => (
@@ -341,6 +530,14 @@ export function ImageIntensity({
                   />
                 ))}
               </linearGradient>
+              <clipPath id={`${id}-window-clip`}>
+                <rect
+                  x="41"
+                  y={upper}
+                  width="52"
+                  height={Math.max(0, lower - upper)}
+                />
+              </clipPath>
             </defs>
             <g
               transform={
@@ -359,27 +556,47 @@ export function ImageIntensity({
                 height={Math.max(0, lower - upper)}
                 fill="#ff95001a"
               />
-              {counts.map((count, i) => {
-                const top = Math.max(
-                    padding,
-                    Math.min(length - padding, y(edges[i + 1])),
-                  ),
-                  bottom = Math.max(
-                    padding,
-                    Math.min(length - padding, y(edges[i])),
-                  );
-                return (
-                  <rect
-                    key={i}
-                    x="42"
-                    y={top}
-                    width={(Math.log1p(count) / peak) * 50}
-                    height={Math.max(0.6, bottom - top)}
-                    fill="#829ba8"
-                    fillOpacity=".8"
+              {showZeroLine && (
+                <line
+                  x1="42"
+                  x2="92"
+                  y1={zeroY}
+                  y2={zeroY}
+                  stroke="#9fb1bd"
+                  strokeOpacity="0.35"
+                  strokeWidth="1"
+                  strokeDasharray="2 2"
+                  pointerEvents="none"
+                />
+              )}
+              {fillPath && (
+                <>
+                  <path
+                    d={fillPath}
+                    fill="#738d9c"
+                    fillOpacity="0.38"
+                    pointerEvents="none"
                   />
-                );
-              })}
+                  <path
+                    d={strokePath}
+                    fill="none"
+                    stroke="#8ea8b8"
+                    strokeOpacity="0.42"
+                    strokeWidth="0.9"
+                    pointerEvents="none"
+                  />
+                  <g clipPath={`url(#${id}-window-clip)`} pointerEvents="none">
+                    <path d={fillPath} fill="#8faec0" fillOpacity="0.84" />
+                    <path
+                      d={strokePath}
+                      fill="none"
+                      stroke="#c7dae6"
+                      strokeOpacity="0.92"
+                      strokeWidth="1.1"
+                    />
+                  </g>
+                </>
+              )}
               <rect
                 className="intensity-window-feedback"
                 x="42"
@@ -437,8 +654,8 @@ export function ImageIntensity({
                       : "Upper intensity handle",
                   )}
                   aria-orientation={horizontal ? "horizontal" : "vertical"}
-                  aria-valuemin={Math.sinh(min)}
-                  aria-valuemax={Math.sinh(max)}
+                  aria-valuemin={fromHistogramAxis(min, axisScale)}
+                  aria-valuemax={fromHistogramAxis(max, axisScale)}
                   aria-valuenow={value}
                   onKeyDown={(event) => {
                     if (
@@ -457,14 +674,18 @@ export function ImageIntensity({
                     )
                       ? 1
                       : -1;
-                    move(Math.asinh(value) + (direction * span) / 100, {
-                      kind,
-                      start: 0,
-                      min: 0,
-                      max: 0,
-                      axisMin: min,
-                      axisMax: max,
-                    });
+                    move(
+                      toHistogramAxis(value, axisScale) +
+                        (direction * span) / 100,
+                      {
+                        kind,
+                        start: 0,
+                        min: 0,
+                        max: 0,
+                        axisMin: min,
+                        axisMax: max,
+                      },
+                    );
                   }}
                 >
                   <title>{value.toLocaleString()}</title>
@@ -496,6 +717,48 @@ export function ImageIntensity({
               ))}
             </g>
           </svg>
+          <Button
+            ref={minLimitRef}
+            className="intensity-limit"
+            data-limit="min"
+            data-active={active === "min" || active === "window"}
+            data-testid={
+              display === "cake"
+                ? "cake-intensity-min-limit"
+                : "intensity-min-limit"
+            }
+            aria-label={label("Minimum scaling intensity")}
+            title={`Minimum: ${editableIntensity(limits[0])} (click to edit)`}
+            style={minLabelStyle}
+            onPointerDown={(event) => event.stopPropagation()}
+            onClick={(event) => {
+              const box = event.currentTarget.getBoundingClientRect();
+              open(box.left, box.bottom, event.currentTarget, "min");
+            }}
+          >
+            {minText}
+          </Button>
+          <Button
+            ref={maxLimitRef}
+            className="intensity-limit"
+            data-limit="max"
+            data-active={active === "max" || active === "window"}
+            data-testid={
+              display === "cake"
+                ? "cake-intensity-max-limit"
+                : "intensity-max-limit"
+            }
+            aria-label={label("Maximum scaling intensity")}
+            title={`Maximum: ${editableIntensity(limits[1])} (click to edit)`}
+            style={maxLabelStyle}
+            onPointerDown={(event) => event.stopPropagation()}
+            onClick={(event) => {
+              const box = event.currentTarget.getBoundingClientRect();
+              open(box.left, box.bottom, event.currentTarget, "max");
+            }}
+          >
+            {maxText}
+          </Button>
         </div>
         <div className="intensity-basic-controls">
           <div className="intensity-actions">
@@ -626,6 +889,7 @@ export function ImageIntensity({
               <label>
                 Minimum
                 <Input
+                  ref={minimumInputRef}
                   aria-label={label("Minimum intensity")}
                   type="number"
                   step="any"
@@ -643,6 +907,7 @@ export function ImageIntensity({
               <label>
                 Maximum
                 <Input
+                  ref={maximumInputRef}
                   aria-label={label("Maximum intensity")}
                   type="number"
                   step="any"

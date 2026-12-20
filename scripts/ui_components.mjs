@@ -404,8 +404,16 @@ try {
           );
         });
         const plot = page.locator(".intensity-histogram");
+        const plotBounds = await plot.boundingBox();
         const bar = page.getByTestId("intensity-colour-bar");
         const barBox = await bar.boundingBox();
+        const limitPrefix = display === "cake" ? "cake-" : "";
+        const minLimit = page.getByTestId(`${limitPrefix}intensity-min-limit`);
+        const maxLimit = page.getByTestId(`${limitPrefix}intensity-max-limit`);
+        const minBox = await minLimit.boundingBox();
+        const maxBox = await maxLimit.boundingBox();
+        assert.equal(await minLimit.innerText(), "0");
+        assert.equal(await maxLimit.innerText(), "100");
         const controlsBox = await page
           .locator(".intensity-basic-controls")
           .boundingBox();
@@ -414,11 +422,128 @@ try {
             ? controlsBox.x - barBox.x - barBox.width
             : controlsBox.y - barBox.y - barBox.height;
         assert.ok(gap >= 0 && gap <= 12.1, `${orientation} gap: ${gap}`);
+        await page.mouse.move(2, 2);
+        await page.waitForFunction((prefix) => {
+          const lo = document.querySelector(
+            `[data-testid="${prefix}intensity-min-limit"]`,
+          );
+          const hi = document.querySelector(
+            `[data-testid="${prefix}intensity-max-limit"]`,
+          );
+          return (
+            getComputedStyle(lo).opacity === "0" &&
+            getComputedStyle(lo).pointerEvents === "none" &&
+            getComputedStyle(hi).opacity === "0" &&
+            getComputedStyle(hi).pointerEvents === "none"
+          );
+        }, limitPrefix);
+        await page.mouse.move(
+          plotBounds.x + plotBounds.width / 2,
+          plotBounds.y + plotBounds.height / 2,
+        );
+        await page.waitForFunction((prefix) => {
+          const lo = document.querySelector(
+            `[data-testid="${prefix}intensity-min-limit"]`,
+          );
+          const hi = document.querySelector(
+            `[data-testid="${prefix}intensity-max-limit"]`,
+          );
+          return (
+            getComputedStyle(lo).opacity === "1" &&
+            getComputedStyle(hi).opacity === "1"
+          );
+        }, limitPrefix);
+        for (const [label, box] of [
+          ["min", minBox],
+          ["max", maxBox],
+        ]) {
+          assert.ok(
+            box.x >= plotBounds.x - 1 &&
+              box.x + box.width <= plotBounds.x + plotBounds.width + 1 &&
+              box.y >= plotBounds.y - 1 &&
+              box.y + box.height <= plotBounds.y + plotBounds.height + 1,
+            `${orientation} ${label} pill must stay inside histogram bounds: ${JSON.stringify({ box, plotBounds })}`,
+          );
+        }
+        if (orientation === "horizontal") {
+          assert.ok(
+            minBox.x + minBox.width <= maxBox.x,
+            `horizontal pills must not overlap: ${JSON.stringify({ minBox, maxBox })}`,
+          );
+          assert.ok(
+            minBox.y >= barBox.y + barBox.height - 1 &&
+              maxBox.y >= barBox.y + barBox.height - 1,
+            `horizontal pills must stay clear of the colour bar: ${JSON.stringify({ minBox, maxBox, barBox })}`,
+          );
+        } else {
+          assert.ok(
+            maxBox.y + maxBox.height <= minBox.y,
+            `vertical pills must not overlap: ${JSON.stringify({ maxBox, minBox })}`,
+          );
+        }
         const title = display[0].toUpperCase() + display.slice(1);
         const settings = page.getByRole("dialog", {
           name: `${title} display settings`,
           exact: true,
         });
+        await maxLimit.click();
+        await settings.waitFor();
+        const maxLabel =
+          display === "detector"
+            ? "Maximum intensity"
+            : `${title} maximum intensity`;
+        const maxInput = settings.getByLabel(maxLabel, { exact: true });
+        assert.equal(
+          await maxInput.evaluate((el) => document.activeElement === el),
+          true,
+          "Clicking the max limit readout must focus Maximum intensity input",
+        );
+        await page.keyboard.press("Escape");
+        await settings.waitFor({ state: "detached" });
+        const plotBoxForWheel = await plot.boundingBox();
+        const minBeforeWheel = await page
+          .getByRole("slider", {
+            name:
+              display === "detector"
+                ? "Lower intensity handle"
+                : `${title} lower intensity handle`,
+            exact: true,
+          })
+          .getAttribute("aria-valuemin");
+        await page.mouse.move(
+          plotBoxForWheel.x + plotBoxForWheel.width / 2,
+          plotBoxForWheel.y + plotBoxForWheel.height / 2,
+        );
+        await page.mouse.wheel(0, -180);
+        await page.waitForTimeout(80);
+        const minAfterZoomIn = await page
+          .getByRole("slider", {
+            name:
+              display === "detector"
+                ? "Lower intensity handle"
+                : `${title} lower intensity handle`,
+            exact: true,
+          })
+          .getAttribute("aria-valuemin");
+        assert.ok(
+          Number(minAfterZoomIn) > Number(minBeforeWheel),
+          "Histogram wheel zoom in must narrow the visible axis range",
+        );
+        await page.mouse.wheel(0, 600);
+        await page.waitForTimeout(80);
+        const minAfterZoomOut = await page
+          .getByRole("slider", {
+            name:
+              display === "detector"
+                ? "Lower intensity handle"
+                : `${title} lower intensity handle`,
+            exact: true,
+          })
+          .getAttribute("aria-valuemin");
+        assert.ok(
+          Math.abs(Number(minAfterZoomOut) - Number(minBeforeWheel)) < 1e-6,
+          "Histogram wheel zoom out must reset to full range",
+        );
         const position =
           orientation === "horizontal" ? { x: 60, y: 32 } : { x: 20, y: 60 };
         const before = await page
@@ -451,12 +576,41 @@ try {
         assert.equal(await settings.count(), 0);
         await page.keyboard.press("Escape");
         if (display === "detector" && !detached && !large) {
+          await page.evaluate(() => document.activeElement?.blur?.());
+          await page.mouse.move(2, 2);
+          await page.waitForFunction(
+            (prefix) =>
+              getComputedStyle(
+                document.querySelector(
+                  `[data-testid="${prefix}intensity-min-limit"]`,
+                ),
+              ).opacity === "0",
+            limitPrefix,
+          );
           await page.screenshot({
             path: fileURLToPath(
               new URL(
                 `${name}-histogram-${orientation}-compact.png`,
                 artifacts,
               ),
+            ),
+          });
+          await page.mouse.move(
+            plotBounds.x + plotBounds.width / 2,
+            plotBounds.y + plotBounds.height / 2,
+          );
+          await page.waitForFunction(
+            (prefix) =>
+              getComputedStyle(
+                document.querySelector(
+                  `[data-testid="${prefix}intensity-min-limit"]`,
+                ),
+              ).opacity === "1",
+            limitPrefix,
+          );
+          await page.screenshot({
+            path: fileURLToPath(
+              new URL(`${name}-histogram-${orientation}-hover.png`, artifacts),
             ),
           });
           await page.locator(".image-intensity").evaluate((el) => {
