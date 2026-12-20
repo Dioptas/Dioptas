@@ -1596,6 +1596,20 @@ class _RollingDiskCache:
 _ShmDiskCache = _RollingDiskCache
 
 
+def _close_file_access_handle(fa: Any) -> None:
+    h5f = getattr(fa, "_file", None)
+    if h5f is not None and hasattr(h5f, "close"):
+        try:
+            h5f.close()
+        except Exception:
+            pass
+    if hasattr(fa, "close"):
+        try:
+            fa.close()
+        except Exception:
+            pass
+
+
 def _close_run_obj(obj: Any) -> None:
     if obj is None:
         return
@@ -1603,10 +1617,7 @@ def _close_run_obj(obj: Any) -> None:
         obj.close()
         return
     for fa in getattr(obj, "files", ()):
-        try:
-            fa.close()
-        except Exception:
-            pass
+        _close_file_access_handle(fa)
 
 
 def _validate_within_root(path: Path | str, root: str | None) -> bool:
@@ -1965,6 +1976,7 @@ def _bypass_extra_data_file_registry(
     run_dirs: list[Path] | None = None,
     *,
     enabled: bool = True,
+    extra_run_objs: Any = None,
 ):
     """Temporarily evict matching entries from EXtra-data's global file_access_registry
     so forced refreshes obtain genuinely fresh HDF5 handles/metadata even while
@@ -2018,25 +2030,43 @@ def _bypass_extra_data_file_registry(
                 exact_files.add(os.path.realpath(ov_fallback))
             except OSError:
                 pass
+
+    def _matches_target(fname_str: str) -> bool:
+        if not (prefixes or exact_files):
+            return True
+        f_abs = os.path.abspath(fname_str)
+        try:
+            f_real = os.path.realpath(fname_str)
+        except OSError:
+            f_real = fname_str
+        in_exact = f_abs in exact_files or f_real in exact_files
+        in_prefix = any(
+            fname_str.startswith(pref) or f_real.startswith(pref) for pref in prefixes
+        )
+        return in_exact or in_prefix
+
     saved: dict[str, Any] = {}
     for fname in list(registry.keys()):
-        if prefixes or exact_files:
-            f_str = str(fname)
-            f_abs = os.path.abspath(f_str)
-            try:
-                f_real = os.path.realpath(f_str)
-            except OSError:
-                f_real = f_str
-            in_exact = f_abs in exact_files or f_real in exact_files
-            in_prefix = any(
-                f_str.startswith(pref) or f_real.startswith(pref) for pref in prefixes
-            )
-            if not (in_exact or in_prefix):
-                continue
+        if not _matches_target(str(fname)):
+            continue
         try:
-            saved[fname] = registry.pop(fname)
+            fa_entry = registry.pop(fname)
         except KeyError:
             continue
+        saved[fname] = fa_entry
+        _close_file_access_handle(fa_entry)
+
+    for obj in extra_run_objs or ():
+        if obj is None:
+            continue
+        raw_obj = obj._real if isinstance(obj, _LazyRunCollection) else obj
+        if raw_obj is None:
+            continue
+        for fa in getattr(raw_obj, "files", ()):
+            fa_name = str(getattr(fa, "filename", ""))
+            if _matches_target(fa_name):
+                _close_file_access_handle(fa)
+
     try:
         yield
     except Exception:
@@ -2053,6 +2083,7 @@ def _open_extra_data_run(
     root: str | None = None,
     attach_proc_controls: bool = True,
     bypass_file_registry: bool = False,
+    extra_run_objs: Any = None,
 ) -> Any:
     """Open an EXtra-data run, handling processed-only or raw-only runs when data='all'."""
     if root and not _validate_run_subdirs_within_root(prop_dir, run_int, data_type, root):
@@ -2063,7 +2094,11 @@ def _open_extra_data_run(
         else None
     )
     use_voview = not bypass_file_registry
-    with _bypass_extra_data_file_registry(refresh_dirs, enabled=bypass_file_registry):
+    with _bypass_extra_data_file_registry(
+        refresh_dirs,
+        enabled=bypass_file_registry,
+        extra_run_objs=extra_run_objs,
+    ):
         if prop_dir is not None:
             try:
                 fast_dc = _open_run_dirs_fast(
@@ -4145,6 +4180,18 @@ class EuxfelSession:
             pinned.add(id(self._active_run_entry.run_obj))
         return pinned
 
+    def _live_run_objs(self) -> list[Any]:
+        seen: set[int] = set()
+        out: list[Any] = []
+        candidates: list[Any] = [self.run_obj]
+        candidates.extend(c.get("run_obj") for c in self.config_states.values())
+        candidates.extend(e.run_obj for e in self._run_cache.values())
+        for obj in candidates:
+            if obj is not None and id(obj) not in seen:
+                seen.add(id(obj))
+                out.append(obj)
+        return out
+
     @staticmethod
     def _make_prop_loader(
         prop_int: int,
@@ -4155,6 +4202,7 @@ class EuxfelSession:
         *,
         fast_raw: bool = False,
         bypass_file_registry: bool = False,
+        extra_run_objs_getter: Callable[[], list[Any]] | None = None,
     ) -> Callable[[], Any]:
         eff_dtype = "raw" if fast_raw else data_type
 
@@ -4166,6 +4214,9 @@ class EuxfelSession:
                 prop_dir,
                 root=root,
                 bypass_file_registry=bypass_file_registry,
+                extra_run_objs=(
+                    extra_run_objs_getter() if extra_run_objs_getter is not None else None
+                ),
             )
 
         return _load
@@ -4178,11 +4229,15 @@ class EuxfelSession:
         *,
         bypass_file_registry: bool = False,
         run_dirs: list[Path] | None = None,
+        extra_run_objs_getter: Callable[[], list[Any]] | None = None,
     ) -> Callable[[], Any]:
         def _load() -> Any:
             with _bypass_extra_data_file_registry(
                 run_dirs if run_dirs is not None else [run_path],
                 enabled=bypass_file_registry,
+                extra_run_objs=(
+                    extra_run_objs_getter() if extra_run_objs_getter is not None else None
+                ),
             ):
                 obj = _open_run_directory(
                     str(run_path), use_voview=not bypass_file_registry
@@ -4469,7 +4524,11 @@ class EuxfelSession:
             if ev_entry is not None and id(ev_entry.run_obj) not in pinned_refresh:
                 _close_run_obj(ev_entry.run_obj)
         for e in all_entries:
-            e.refresh_gens = tuple(self._effective_refresh_gens(e.run_dirs))
+            e_gens = [
+                str(self._refresh_gens[c][1]) if c in self._refresh_gens else ""
+                for c in self._canonical_run_dirs(e.run_dirs)
+            ]
+            e.refresh_gens = tuple(e_gens) if any(e_gens) else ()
             e.persisted_meta = False
             self._store_cached_run(e, pin_run_objs=keep_obj_ids)
 
@@ -5050,7 +5109,8 @@ class EuxfelSession:
             run_int = int(self.run_number)
             key = self._make_run_cache_key(prop_int, run_int, alt_dtype)
             run_dirs = self._run_dirs_for_cache(self.proposal_dir, run_int, alt_dtype)
-            alt_has_refresh = bool(self._effective_refresh_gens(run_dirs))
+            pre_open_gens = tuple(self._effective_refresh_gens(run_dirs))
+            alt_has_refresh = bool(pre_open_gens)
             cached = (
                 None
                 if self._bypass_disk_read
@@ -5065,6 +5125,7 @@ class EuxfelSession:
                         self.proposal_dir,
                         self._root,
                         bypass_file_registry=alt_has_refresh,
+                        extra_run_objs_getter=self._live_run_objs,
                     ),
                 )
             )
@@ -5110,6 +5171,7 @@ class EuxfelSession:
                         or alt_has_refresh
                         or (key is not None and key in self._refreshed_run_keys)
                     ),
+                    extra_run_objs=self._live_run_objs(),
                 )
             except Exception:
                 alt_missing.add(alt_dtype)
@@ -5128,7 +5190,7 @@ class EuxfelSession:
                     empty_sources=alt_empty,
                     pp_priority=alt_pp_pri,
                     pp_other=alt_pp_oth,
-                    refresh_gens=self._effective_refresh_gens(run_dirs),
+                    refresh_gens=pre_open_gens,
                 )
                 entry.bypass_disk_read = bool(
                     self._bypass_disk_read
@@ -6478,8 +6540,8 @@ class EuxfelSession:
             ref_tids = [valid_tids[first_idx - 4], valid_tids[first_idx - 3]]
         elif (
             first_idx >= 2
-            and not _in_trigger(valid_tids[0], 0)
-            and not _in_trigger(valid_tids[1], 0)
+            and not _in_trigger(valid_tids[0], max_lag_trains)
+            and not _in_trigger(valid_tids[1], max_lag_trains)
         ):
             ref_tids = [valid_tids[0], valid_tids[1]]
         else:
@@ -6487,11 +6549,7 @@ class EuxfelSession:
             if len(dark_safe) >= 2:
                 ref_tids = [dark_safe[-2], dark_safe[-1]]
             else:
-                dark_strict = [t for t in valid_tids if not _in_trigger(t, 0)]
-                if len(dark_strict) >= 2:
-                    ref_tids = [dark_strict[-2], dark_strict[-1]]
-                else:
-                    return _build_unverified_fallback(None)
+                return _build_unverified_fallback(None)
 
         n_edges = len(center_indices)
         probe_deltas = (-1, 0, 1, 2)
@@ -6721,6 +6779,7 @@ class EuxfelSession:
         probed_hit_parities: set[int] = set()
         probed_close_parities: set[int] = set()
         probed_shifts: list[int] = []
+        overlap_probed_shifts: list[int] = []
         ambiguous_burst_entries: list[
             tuple[int, int, int, int | None, float | None, dict[str, Any]]
         ] = []
@@ -6900,6 +6959,14 @@ class EuxfelSession:
                         probed_open_shutter = True
 
                 prev_overlap, next_overlap = _edge_lag_overlaps(k)
+                prev_end_tid: int | None = None
+                if k > 0:
+                    pt = int(center_indices[k - 1][0])
+                    prev_end_tid = (
+                        int(burst_end_by_start[pt])
+                        if (burst_end_by_start and pt in burst_end_by_start)
+                        else pt
+                    )
                 shift_observed = (
                     not (chosen_idx == cidx and is_ambiguous_burst_start)
                     and not prev_overlap
@@ -6909,6 +6976,14 @@ class EuxfelSession:
                     probed_hit_parities.add(k & 1)
                     if shift_observed:
                         probed_shifts.append(chosen_shift)
+                    elif (
+                        not (chosen_idx == cidx and is_ambiguous_burst_start)
+                        and (
+                            prev_end_tid is None
+                            or int(chosen_tid) > prev_end_tid + max_lag_trains
+                        )
+                    ):
+                        overlap_probed_shifts.append(chosen_shift)
 
                 entry: dict[str, Any] = {
                     "tid": int(chosen_tid),
@@ -6965,9 +7040,10 @@ class EuxfelSession:
         # Propagate the learned shift, open/close parity, and open-shutter behavior
         # to remaining unprobed edges in large multi-shot runs (0 extra HDF5 reads).
         # Unprobed edges are explicitly marked inferred=True, verified=False, snr=None.
+        effective_shifts = probed_shifts or overlap_probed_shifts
         learned_shift = (
-            max(set(probed_shifts), key=probed_shifts.count)
-            if probed_shifts
+            max(set(effective_shifts), key=effective_shifts.count)
+            if effective_shifts
             else 0
         )
         if n_edges > len(probed_edge_set):
@@ -7001,18 +7077,20 @@ class EuxfelSession:
                     chosen_idx = bidx
                 else:
                     target_tid = int(orig_tid) + eff_shift
-                    bidx = bisect.bisect_left(valid_tids, target_tid)
-                    if bidx >= len(valid_tids):
-                        chosen_idx = len(valid_tids) - 1
-                    elif bidx > 0 and valid_tids[bidx] != target_tid:
-                        if (target_tid - valid_tids[bidx - 1]) <= (
-                            valid_tids[bidx] - target_tid
-                        ):
-                            chosen_idx = bidx - 1
-                        else:
-                            chosen_idx = bidx
+                    if has_verified_hits and probed_open_shutter:
+                        hi_tid = (
+                            int(next_orig_tid) - 1
+                            if next_orig_tid is not None
+                            else int(valid_tids[-1])
+                        )
                     else:
-                        chosen_idx = bidx
+                        hi_tid = int(orig_tid) + max(eff_shift, max_lag_trains)
+                        if next_orig_tid is not None and hi_tid >= int(next_orig_tid) + eff_shift:
+                            hi_tid = int(next_orig_tid) + eff_shift - 1
+                    bidx = bisect.bisect_left(valid_tids, target_tid)
+                    if bidx >= len(valid_tids) or valid_tids[bidx] > hi_tid:
+                        continue
+                    chosen_idx = bidx
                 chosen_tid = int(valid_tids[chosen_idx])
                 end_tid = None
                 span_frames = 1
@@ -8693,6 +8771,7 @@ class EuxfelSession:
         # When both proposal and run are explicitly provided, prefer extra_data.open_run
         # so data="all" cleanly merges proc + raw (calibrated Jungfrau + raw Varex + PP).
         proc_run_dir: Path | None = None
+        pre_open_gen_map: dict[str, str] = {}
         if proposal is not None and (run_num is not None or not path):
             prop_int = int(proposal)
             prop_dir = _find_proposal_dir(prop_int)
@@ -8814,6 +8893,7 @@ class EuxfelSession:
                         root,
                         fast_raw=bool(prefer_raw_fast),
                         bypass_file_registry=bool(self._effective_refresh_gens(cand_dirs)),
+                        extra_run_objs_getter=self._live_run_objs,
                     ),
                 )
                 if cached_entry is not None:
@@ -8825,9 +8905,15 @@ class EuxfelSession:
                 run_obj = cached_entry.run_obj
             else:
                 all_prop_dirs = self._run_dirs_for_cache(prop_dir, run_int, "all")
+                pre_open_all_gens = tuple(self._effective_refresh_gens(all_prop_dirs))
+                pre_open_gen_map = (
+                    dict(zip(self._canonical_run_dirs(all_prop_dirs), pre_open_all_gens))
+                    if pre_open_all_gens
+                    else {}
+                )
                 bypass_ed_registry = bool(
                     force_refresh
-                    or bool(self._effective_refresh_gens(all_prop_dirs))
+                    or bool(pre_open_all_gens)
                     or any(
                         self._make_run_cache_key(prop_int, run_int, dt_c)
                         in self._refreshed_run_keys
@@ -8846,6 +8932,7 @@ class EuxfelSession:
                                     root=root,
                                     attach_proc_controls=False,
                                     bypass_file_registry=True,
+                                    extra_run_objs=self._live_run_objs(),
                                 )
                             else:
                                 run_obj = extra_data.open_run(
@@ -8860,6 +8947,7 @@ class EuxfelSession:
                                 prop_dir,
                                 root=root,
                                 bypass_file_registry=bypass_ed_registry,
+                                extra_run_objs=self._live_run_objs(),
                             )
                     else:
                         run_obj = _open_extra_data_run(
@@ -8869,6 +8957,7 @@ class EuxfelSession:
                             prop_dir,
                             root=root,
                             bypass_file_registry=bypass_ed_registry,
+                            extra_run_objs=self._live_run_objs(),
                         )
                 except Exception as open_exc:
                     # If a single-side data mode (e.g. proc) doesn't exist yet for this run
@@ -8898,6 +8987,7 @@ class EuxfelSession:
                                         bypass_file_registry=bool(
                                             self._effective_refresh_gens(fb_dirs)
                                         ),
+                                        extra_run_objs_getter=self._live_run_objs,
                                     ),
                                 )
                             )
@@ -8914,6 +9004,7 @@ class EuxfelSession:
                                     prop_dir,
                                     root=root,
                                     bypass_file_registry=bypass_ed_registry,
+                                    extra_run_objs=self._live_run_objs(),
                                 )
                             fallback_opened = True
                         except Exception:
@@ -8983,7 +9074,13 @@ class EuxfelSession:
             path_key = self._make_run_cache_key(
                 None, None, new_data_type, run_path=run_path
             )
-            path_has_refresh = bool(self._effective_refresh_gens(cache_run_dirs))
+            pre_open_path_gens = tuple(self._effective_refresh_gens(cache_run_dirs))
+            pre_open_gen_map = (
+                dict(zip(self._canonical_run_dirs(cache_run_dirs), pre_open_path_gens))
+                if pre_open_path_gens
+                else {}
+            )
+            path_has_refresh = bool(pre_open_path_gens)
             cached_entry = (
                 None
                 if force_refresh
@@ -8996,6 +9093,7 @@ class EuxfelSession:
                         root,
                         bypass_file_registry=path_has_refresh,
                         run_dirs=cache_run_dirs,
+                        extra_run_objs_getter=self._live_run_objs,
                     ),
                 )
             )
@@ -9010,7 +9108,9 @@ class EuxfelSession:
                 )
                 try:
                     with _bypass_extra_data_file_registry(
-                        cache_run_dirs, enabled=bypass_path_registry
+                        cache_run_dirs,
+                        enabled=bypass_path_registry,
+                        extra_run_objs=self._live_run_objs(),
                     ):
                         run_obj = _open_run_directory(
                             str(run_path), use_voview=not bypass_path_registry
@@ -9333,6 +9433,7 @@ class EuxfelSession:
                                 bypass_file_registry=bool(
                                     self._effective_refresh_gens(all_dirs)
                                 ),
+                                extra_run_objs_getter=self._live_run_objs,
                             ),
                         )
                     )
@@ -9352,6 +9453,11 @@ class EuxfelSession:
                             pp_complete,
                         ) = _reuse_or_upgrade_cached(all_cached, new_data_type)
                     else:
+                        all_pre_gens = tuple(self._effective_refresh_gens(all_dirs))
+                        if all_pre_gens:
+                            pre_open_gen_map.update(
+                                zip(self._canonical_run_dirs(all_dirs), all_pre_gens)
+                            )
                         run_obj = _open_extra_data_run(
                             new_proposal,
                             new_run_number,
@@ -9360,6 +9466,7 @@ class EuxfelSession:
                             root=root,
                             bypass_file_registry=bool(
                                 force_refresh
+                                or bool(all_pre_gens)
                                 or (
                                     new_proposal is not None
                                     and new_run_number is not None
@@ -9372,6 +9479,7 @@ class EuxfelSession:
                                     )
                                 )
                             ),
+                            extra_run_objs=self._live_run_objs(),
                         )
                         run_entry = None
                         cached_entry = None
@@ -9466,6 +9574,7 @@ class EuxfelSession:
                         bypass_file_registry=bool(
                             self._effective_refresh_gens(alt_dirs)
                         ),
+                        extra_run_objs_getter=self._live_run_objs,
                     ),
                 )
             )
@@ -9494,6 +9603,7 @@ class EuxfelSession:
                         new_proposal_dir, "all", scan_detectors=False
                     )
             else:
+                alt_pre_gens = tuple(self._effective_refresh_gens(alt_dirs))
                 try:
                     alt_all_run = _open_extra_data_run(
                         new_proposal,
@@ -9503,6 +9613,7 @@ class EuxfelSession:
                         root=root,
                         bypass_file_registry=bool(
                             force_refresh
+                            or bool(alt_pre_gens)
                             or (
                                 new_proposal is not None
                                 and new_run_number is not None
@@ -9515,6 +9626,7 @@ class EuxfelSession:
                                 )
                             )
                         ),
+                        extra_run_objs=self._live_run_objs(),
                     )
                 except Exception:
                     alt_all_run = None
@@ -9526,6 +9638,10 @@ class EuxfelSession:
                             )
                         )
                         if alt_active:
+                            if alt_pre_gens:
+                                pre_open_gen_map.update(
+                                    zip(self._canonical_run_dirs(alt_dirs), alt_pre_gens)
+                                )
                             self._close_if_uncached(run_obj)
                             run_obj = alt_all_run
                             run_entry = None
@@ -9579,6 +9695,10 @@ class EuxfelSession:
                     run_path=new_run_dir if new_opened_by_path else None,
                 )
                 pure_active = [s for s in active if not s.get("lazyProc")]
+                entry_gens_list = [
+                    pre_open_gen_map.get(c, "")
+                    for c in self._canonical_run_dirs(entry_dirs)
+                ]
                 run_entry = _RunCacheEntry(
                     key=entry_key,
                     run_obj=run_obj,
@@ -9592,7 +9712,9 @@ class EuxfelSession:
                     pp_other=pp_other,
                     sources_complete=sources_complete,
                     pp_complete=pp_complete,
-                    refresh_gens=self._effective_refresh_gens(entry_dirs),
+                    refresh_gens=(
+                        tuple(entry_gens_list) if any(entry_gens_list) else ()
+                    ),
                 )
 
         requested_source = req.get("source")
