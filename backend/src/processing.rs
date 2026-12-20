@@ -2800,9 +2800,11 @@ mod background_tests {
         )
         .unwrap();
 
-        let mut proc = Processing::default();
-        proc.scale = 1.5;
-        proc.offset = 2.0;
+        let mut proc = Processing {
+            scale: 1.5,
+            offset: 2.0,
+            ..Default::default()
+        };
 
         // Reject invalid use_current type and conflicting options.
         assert_eq!(
