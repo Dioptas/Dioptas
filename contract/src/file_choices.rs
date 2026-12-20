@@ -159,6 +159,7 @@ pub fn file_choice(action: &str, payload: &Value) -> Option<FileChoice> {
     }
     if action == "integration_image_background"
         && (!payload["enabled"].is_null()
+            || !payload["use_current"].is_null()
             || !payload["scale"].is_null()
             || !payload["offset"].is_null()
             || !payload["poisson"].is_null())
@@ -608,6 +609,13 @@ mod tests {
     fn image_background_enable_toggle_skips_file_chooser() {
         assert!(file_choice("integration_image_background", &json!({"enabled": true})).is_none());
         assert!(file_choice("integration_image_background", &json!({"enabled": false})).is_none());
+        assert!(
+            file_choice(
+                "integration_image_background",
+                &json!({"use_current": true})
+            )
+            .is_none()
+        );
         assert!(file_choice("integration_image_background", &json!({})).is_some());
     }
 }

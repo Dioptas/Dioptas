@@ -271,6 +271,32 @@ try {
   assert.equal(await field("Subtract image background").isDisabled(), true);
   assert.equal(await field("Subtract image background").isChecked(), false);
   assert.equal(await field("Image background scale").isDisabled(), true);
+  await button("Use current image as background").click();
+  await ready();
+  assert.equal((await state()).integration.imageBackground.enabled, true);
+  assert.ok(
+    (await state()).integration.imageBackground.filename.endsWith(
+      "CeO2_Pilatus1M.tif",
+    ),
+  );
+  assert.equal(await field("Subtract image background").isDisabled(), false);
+  assert.equal(await field("Subtract image background").isChecked(), true);
+  assert.equal(
+    await type("Background", "Image")
+      .getByRole("img", { name: "Active", exact: true })
+      .count(),
+    1,
+  );
+  assert.equal(
+    await page
+      .getByRole("button", { name: "Show corrected image", exact: true })
+      .count(),
+    1,
+  );
+  await button("Remove background").click();
+  await ready();
+  assert.equal((await state()).integration.imageBackground.enabled, false);
+  assert.equal((await state()).integration.imageBackground.filename, null);
   await button("Load background…").click();
   await ready();
   assert.equal(await field("Subtract image background").isDisabled(), false);

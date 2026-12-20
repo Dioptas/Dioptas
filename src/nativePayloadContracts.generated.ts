@@ -63,6 +63,7 @@ export interface FlatFieldPayload {
 export interface ImageBackgroundPayload {
   path?: string | null;
   enabled?: boolean;
+  use_current?: boolean;
   reset?: boolean;
   scale?: number;
   offset?: number;

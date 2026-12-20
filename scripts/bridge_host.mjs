@@ -65,7 +65,7 @@ async function dispatch({ id, action, payload = {} }) {
       payload.reset ||
       payload.direction !== undefined ||
       (action === "integration_image_background" &&
-        ["enabled", "scale", "offset", "poisson"].some(
+        ["enabled", "use_current", "scale", "offset", "poisson"].some(
           (k) => payload[k] !== undefined,
         )) ||
       (["integration_flat_field", "integration_transfer"].includes(action) &&

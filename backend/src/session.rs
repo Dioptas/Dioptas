@@ -1592,6 +1592,7 @@ impl Session {
                             &[
                                 "path",
                                 "enabled",
+                                "use_current",
                                 "reset",
                                 "scale",
                                 "offset",
@@ -1599,13 +1600,21 @@ impl Session {
                                 "defer_integration",
                             ],
                         )?;
+                        let use_current = args
+                            .get("use_current")
+                            .map(|v| v.as_bool().ok_or("Use current image must be a boolean."))
+                            .transpose()?
+                            .unwrap_or(false);
                         if self.image.as_ref().is_some_and(Image::manages_dark)
-                            && (args.get("path").is_some() || args["enabled"] == true)
+                            && (args.get("path").is_some()
+                                || use_current
+                                || args["enabled"] == true)
                         {
                             return Err("Turn off detector dark before loading or enabling an image background.".into());
                         }
                         if args["enabled"] == true
                             && args.get("path").is_none()
+                            && !use_current
                             && self
                                 .image
                                 .as_ref()
@@ -1613,8 +1622,20 @@ impl Session {
                         {
                             return Err("The stored dark belongs to a different detector.".into());
                         }
-                        self.processing.background(
+                        let current_plane = if use_current {
+                            self.image.as_ref().map(|im| {
+                                (
+                                    im.background_source_label(),
+                                    im.source_shape,
+                                    Arc::clone(&im.source_values),
+                                )
+                            })
+                        } else {
+                            None
+                        };
+                        self.processing.background_with_current(
                             args,
+                            current_plane,
                             shape,
                             primary_orientation,
                             &self.settings.transformations,
@@ -4437,6 +4458,19 @@ mod external_frame_cache_tests {
             cached_buffers: vec![],
         });
         assert_eq!(rejected.result["ok"], false);
+        let rejected_current = s.invoke(&Request {
+            id: 2,
+            action: "integration_image_background".into(),
+            payload: json!({"use_current": true}),
+            cached_buffers: vec![],
+        });
+        assert_eq!(rejected_current.result["ok"], false);
+        assert!(
+            rejected_current.result["error"]
+                .as_str()
+                .unwrap()
+                .contains("Turn off detector dark")
+        );
         let path = dir.path().join("corrected.dio");
         call(&mut s, "save_project", json!({"path":path}));
         let restored = call(&mut s, "open_project", json!({"path":path}));
