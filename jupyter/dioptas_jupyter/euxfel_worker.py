@@ -76,8 +76,9 @@ _PP_IGNORED_KEY_PREFIXES = (
     "visibility",
 )
 _PP_PREFERRED_KEYS = (
-    "rotor.targetposition.value",
     "traintrigger.sequencestart.value",
+    "rotor.targetposition.value",
+    "sequencestart.value",
     "rotor.actualposition.value",
     "actualposition.value",
     "actualpulseevent.value",
@@ -2220,11 +2221,22 @@ def _collapse_ppu_rotor_close_edges(
                 if plausible_deg:
                     d1 = _angular_step_deg(v0, v1)
                     d2 = _angular_step_deg(v1, v2)
-                    if (
+                    normal_pair = (
                         20.0 <= abs(d1) <= 45.0
                         and 20.0 <= abs(d2) <= 45.0
                         and d1 * d2 > 0.0
-                    ):
+                    )
+                    stale_start_pair = (
+                        k == 0
+                        and "rotor.targetposition" in ch_low
+                        and abs(d1) >= 20.0
+                        and 20.0 <= abs(d2) <= 45.0
+                        and (
+                            k + 2 >= total
+                            or int(tids[transition_indices[k + 2]] - tids[i2]) > 1
+                        )
+                    )
+                    if normal_pair or stale_start_pair:
                         # Consume the paired closing step on T+1 as part of the same shot.
                         closed.add(i1)
                         k += 2
@@ -2233,15 +2245,116 @@ def _collapse_ppu_rotor_close_edges(
     return collapsed, closed
 
 
+def _is_sequence_start_channel(channel: str) -> bool:
+    key_low = channel.split("::", 1)[-1].lower() if "::" in channel else channel.lower()
+    return (
+        key_low in ("sequencestart", "sequencestart.value")
+        or key_low.endswith(".sequencestart")
+        or key_low.endswith(".sequencestart.value")
+    )
+
+
+def _align_scalar_series_to_tids(
+    src_tids: np.ndarray,
+    src_vals: np.ndarray,
+    target_tids: np.ndarray,
+    default: int,
+) -> np.ndarray:
+    n = len(target_tids)
+    out = np.full(n, default, dtype=np.int64)
+    st = np.asarray(src_tids, dtype=np.int64)
+    sv = np.asarray(src_vals)
+    m = min(len(st), len(sv))
+    if m == 0 or n == 0:
+        return out
+    st = st[:m]
+    sv = sv[:m]
+    if m == n and st[0] == target_tids[0] and st[-1] == target_tids[-1] and np.array_equal(st, target_tids):
+        try:
+            return sv.astype(np.int64)
+        except (TypeError, ValueError):
+            pass
+    lookup = {int(st[i]): sv[i] for i in range(m)}
+    for i in range(n):
+        v = lookup.get(int(target_tids[i]))
+        if v is not None:
+            try:
+                out[i] = int(v)
+            except (TypeError, ValueError):
+                pass
+    return out
+
+
+def _read_pp_sequence_aux(
+    run: Any,
+    pp_src: str,
+    pp_key: str,
+    pp_tids: np.ndarray,
+) -> tuple[np.ndarray | None, tuple[np.ndarray, np.ndarray, np.ndarray] | None]:
+    """Read sibling `numberOfTrains` and repetitive-mode arrays for a DAMNIT-style
+    `sequenceStart` PPU trigger channel, aligned to `pp_tids`."""
+    if run is None or not _is_sequence_start_channel(pp_key):
+        return None, None
+    tids = np.asarray(pp_tids, dtype=np.int64)
+    n_trains: np.ndarray | None = None
+    prefix = "trainTrigger." if "traintrigger." in pp_key.lower() else ""
+    for cand in (f"{prefix}numberOfTrains.value", f"{prefix}numberOfTrains"):
+        try:
+            kd = run[pp_src, cand]
+            raw = kd.ndarray()
+            nt_tids = kd.train_id_coordinates()
+            n_trains = np.maximum(
+                0,
+                _align_scalar_series_to_tids(nt_tids, raw, tids, default=1),
+            )
+            break
+        except Exception:
+            continue
+
+    rep_mode_data: tuple[np.ndarray, np.ndarray, np.ndarray] | None = None
+    rep_specs = (
+        ("trainTrigger.isRep.value", "trainTrigger.isRep"),
+        ("trainTrigger.lengthOfPeriod.value", "trainTrigger.lengthOfPeriod"),
+        ("trainTrigger.trainsPerPeriod.value", "trainTrigger.trainsPerPeriod"),
+    )
+    rep_arrays: list[np.ndarray] = []
+    for cands in rep_specs:
+        found_arr: np.ndarray | None = None
+        for cand in cands:
+            try:
+                kd = run[pp_src, cand]
+                raw = kd.ndarray()
+                rt_tids = kd.train_id_coordinates()
+                found_arr = _align_scalar_series_to_tids(rt_tids, raw, tids, default=0)
+                break
+            except Exception:
+                continue
+        if found_arr is None:
+            rep_arrays = []
+            break
+        rep_arrays.append(found_arr)
+    if len(rep_arrays) == 3:
+        rep_mode_data = (rep_arrays[0], rep_arrays[1], rep_arrays[2])
+    return n_trains, rep_mode_data
+
+
 def _detect_pulse_picker_transitions_detail(
     train_ids: list[int] | np.ndarray,
     values: list[Any] | np.ndarray,
     offset: int = 0,
     window: int = 0,
     channel: str = "",
+    *,
+    number_of_trains: Any = None,
+    rep_mode_data: tuple[np.ndarray, np.ndarray, np.ndarray] | None = None,
 ) -> tuple[list[tuple[int, int]], set[int]]:
     """Internal transition detector that also returns `closed_tids` for paired
-    single-train open+close PPU steps."""
+    single-train open+close PPU steps.
+
+    For DAMNIT-style `*sequenceStart` channels, evaluates the stored target
+    trainId range `(trainId >= start) & (trainId < start + numberOfTrains)`
+    (with optional repetitive-mode fallback) rather than detecting arming edges.
+    """
     tids = np.asarray(train_ids, dtype=np.int64)
     raw_vals = np.asarray(values)
     if tids.ndim != 1 or raw_vals.ndim != 1:
@@ -2254,6 +2367,70 @@ def _detect_pulse_picker_transitions_detail(
     raw_vals = raw_vals[:n]
     window = _clamp_int(window, 0, _MAX_PP_WINDOW, 0)
     offset = _clamp_int(offset, -_MAX_PP_OFFSET, _MAX_PP_OFFSET, 0)
+
+    if _is_sequence_start_channel(channel):
+        try:
+            vals = raw_vals.astype(np.float64)
+        except (TypeError, ValueError):
+            vals = None
+        if vals is not None:
+            if number_of_trains is None:
+                n_trains = np.ones(n, dtype=np.int64)
+            else:
+                nt_arr = np.asarray(number_of_trains)
+                if nt_arr.ndim == 0:
+                    try:
+                        n_trains = np.full(n, max(0, int(nt_arr)), dtype=np.int64)
+                    except (TypeError, ValueError):
+                        n_trains = np.ones(n, dtype=np.int64)
+                elif nt_arr.ndim == 1 and len(nt_arr) >= n:
+                    try:
+                        n_trains = np.maximum(0, nt_arr[:n].astype(np.int64))
+                    except (TypeError, ValueError):
+                        n_trains = np.ones(n, dtype=np.int64)
+                else:
+                    n_trains = np.ones(n, dtype=np.int64)
+
+            finite = np.isfinite(vals) & (vals > 0)
+            mask = finite & (tids >= vals) & (tids < vals + n_trains)
+            if not np.any(mask) and rep_mode_data is not None:
+                is_rep_raw, div_raw, rem_raw = rep_mode_data
+                is_rep = np.asarray(is_rep_raw, dtype=np.int64)[:n]
+                divisor = np.asarray(div_raw, dtype=np.int64)[:n]
+                remainder = np.asarray(rem_raw, dtype=np.int64)[:n]
+                if len(is_rep) == n and len(divisor) == n and len(remainder) == n:
+                    safe_div = np.where(divisor > 0, divisor, 1)
+                    mask = (
+                        (is_rep != 0)
+                        & (divisor > 0)
+                        & (((tids - 1) % safe_div) < remainder)
+                    )
+
+            selected: dict[int, int] = {}
+            closed_tids: set[int] = set()
+            hit_indices = np.flatnonzero(mask)
+            if len(hit_indices) > 0:
+                shot_num = 1
+                prev_idx: int | None = None
+                for raw_idx in hit_indices:
+                    idx = int(raw_idx)
+                    if prev_idx is not None and (
+                        idx > prev_idx + 1
+                        or int(tids[idx] - tids[prev_idx]) > 1
+                        or vals[idx] != vals[prev_idx]
+                    ):
+                        shot_num += 1
+                    prev_idx = idx
+                    center = idx + offset
+                    if 0 <= center < n:
+                        closed_tids.add(int(tids[center]))
+                    for delta in range(-window, window + 1):
+                        j = center + delta
+                        if 0 <= j < n:
+                            tid = int(tids[j])
+                            if tid not in selected:
+                                selected[tid] = shot_num
+            return sorted(selected.items(), key=lambda pair: pair[0]), closed_tids
 
     transition_indices: list[int] = []
     closed_indices: set[int] = set()
@@ -2304,14 +2481,24 @@ def detect_pulse_picker_transitions(
     offset: int = 0,
     window: int = 0,
     channel: str = "",
+    *,
+    number_of_trains: Any = None,
+    rep_mode_data: tuple[np.ndarray, np.ndarray, np.ndarray] | None = None,
 ) -> list[tuple[int, int]]:
-    """Detect trains where a pulse-picker index changes (e.g. 1 1 1 2 2 2 3 3).
+    """Detect trains where a pulse-picker index changes (e.g. 1 1 1 2 2 2 3 3),
+    or trains matching a DAMNIT-style `*sequenceStart` target range.
 
     Returns a sorted, deduplicated list of `(train_id, shot_number)` pairs
     (1-based shot number) shifted by `offset` and expanded by `±window` trains.
     """
     pairs, _ = _detect_pulse_picker_transitions_detail(
-        train_ids, values, offset=offset, window=window, channel=channel
+        train_ids,
+        values,
+        offset=offset,
+        window=window,
+        channel=channel,
+        number_of_trains=number_of_trains,
+        rep_mode_data=rep_mode_data,
     )
     return pairs
 
@@ -2328,12 +2515,29 @@ def _is_pp_ignored_key(key: str) -> bool:
     return head in _PP_IGNORED_KEY_PREFIXES
 
 
-def _pp_channel_rank(chan: str) -> tuple[int, str]:
-    key = chan.split("::", 1)[-1].lower()
+def _pp_channel_rank(chan: str) -> tuple[int, int, str]:
+    if "::" in chan:
+        src_part, key_part = chan.split("::", 1)
+    else:
+        src_part, key_part = "", chan
+    src_low = src_part.lower()
+    key_low = key_part.lower()
+    key_rank = len(_PP_PREFERRED_KEYS)
     for idx, pref in enumerate(_PP_PREFERRED_KEYS):
-        if key == pref or key.endswith(pref):
-            return (idx, chan)
-    return (len(_PP_PREFERRED_KEYS), chan)
+        if key_low == pref or key_low.endswith(pref):
+            key_rank = idx
+            break
+    if "ppu_trigger" in src_low:
+        src_rank = 0
+    elif "xtd" in src_low and "ppu" in src_low:
+        src_rank = 1
+    elif "master_timer_ppu" in src_low:
+        src_rank = 2
+    elif "dipole" not in src_low:
+        src_rank = 3
+    else:
+        src_rank = 4
+    return (key_rank, src_rank, chan)
 
 
 def _create_private_temp_dir() -> Path:
@@ -2860,8 +3064,15 @@ def _find_fast_pp_summary(
         kd = run[src, key]
         pp_tids = kd.train_id_coordinates()
         pp_vals = kd.ndarray()
+        n_trains, rep_mode_data = _read_pp_sequence_aux(run, src, key, pp_tids)
         transitions = detect_pulse_picker_transitions(
-            pp_tids, pp_vals, offset=0, window=0, channel=chan
+            pp_tids,
+            pp_vals,
+            offset=0,
+            window=0,
+            channel=chan,
+            number_of_trains=n_trains,
+            rep_mode_data=rep_mode_data,
         )
         if allowed_tids is not None:
             if not allowed_tids:
@@ -3317,6 +3528,7 @@ class EuxfelSession:
         self._shared_caches_by_dir: dict[str, _RollingDiskCache] = {}
         self._prop_dir_cache: dict[int, Path | None] = {}
         self._last_cache_hit: bool = False
+        self._bypass_disk_read: bool = False
         self._transient_pins: dict[int, int] = {}
         self._sibling_runs_cache: tuple[tuple[str, str], tuple[float, ...], float, list[dict[str, Any]], bool] | None = None
         self.shot_checks_by_tid: dict[int, dict[str, Any]] = {}
@@ -3799,7 +4011,7 @@ class EuxfelSession:
                 )
                 if (
                     isinstance(disk_meta, dict)
-                    and disk_meta.get("v") == 1
+                    and disk_meta.get("v") == 2
                     and isinstance(disk_meta.get("active_sources"), list)
                 ):
                     return _RunCacheEntry(
@@ -3851,7 +4063,7 @@ class EuxfelSession:
                     list(entry.snapshot),
                 ],
                 {
-                    "v": 1,
+                    "v": 2,
                     "active_sources": entry.active_sources,
                     "empty_sources": entry.empty_sources,
                     "pp_priority": entry.pp_priority,
@@ -4013,6 +4225,8 @@ class EuxfelSession:
         shareable: bool = False,
         run_dirs: list[Path] | None = None,
     ) -> dict[str, Any] | None:
+        if self._bypass_disk_read:
+            return None
         hit = self._disk_cache.get_json(kind, key_parts)
         if hit is not None:
             return hit
@@ -4065,6 +4279,8 @@ class EuxfelSession:
         shareable: bool = False,
         run_dirs: list[Path] | None = None,
     ) -> tuple[np.ndarray, dict[str, Any]] | None:
+        if self._bypass_disk_read:
+            return None
         hit = self._disk_cache.get_array(kind, key_parts)
         if hit is not None:
             return hit
@@ -4249,6 +4465,8 @@ class EuxfelSession:
             self._shot_check_cache.clear()
             self._frame_cache.clear()
             self._frame_index_cache.clear()
+            self._first_shot_tid_cache.clear()
+            self._probed_dark_planes.clear()
         self._disk_cache.clear()
         self._sibling_runs_cache = None
         self._inspect_cache = None
@@ -5302,7 +5520,7 @@ class EuxfelSession:
             disk_idx = self._disk_get_json("frame_idx", disk_idx_key, shareable=True)
             if (
                 isinstance(disk_idx, dict)
-                and disk_idx.get("v") == 2
+                and disk_idx.get("v") == 3
                 and isinstance(disk_idx.get("entries"), list)
             ):
                 try:
@@ -5374,6 +5592,9 @@ class EuxfelSession:
                 pp_kd = self.run_obj[pp_src, pp_key]
                 pp_tids = pp_kd.train_id_coordinates()
                 pp_vals = pp_kd.ndarray()
+                n_trains_aux, rep_mode_aux = _read_pp_sequence_aux(
+                    self.run_obj, pp_src, pp_key, pp_tids
+                )
                 offset = _clamp_int(
                     self.pp_config.get("offset", 0),
                     -_MAX_PP_OFFSET,
@@ -5385,7 +5606,13 @@ class EuxfelSession:
                 )
                 if self.pp_config.get("check", True):
                     raw_centers, closed_tids = _detect_pulse_picker_transitions_detail(
-                        pp_tids, pp_vals, offset=offset, window=0, channel=ch
+                        pp_tids,
+                        pp_vals,
+                        offset=offset,
+                        window=0,
+                        channel=ch,
+                        number_of_trains=n_trains_aux,
+                        rep_mode_data=rep_mode_aux,
                     )
                     self._first_shot_tid_cache[(ch, offset)] = (
                         int(raw_centers[0][0]) if raw_centers else None
@@ -5427,13 +5654,25 @@ class EuxfelSession:
                 else:
                     unexpanded = (
                         detect_pulse_picker_transitions(
-                            pp_tids, pp_vals, offset=offset, window=0, channel=ch
+                            pp_tids,
+                            pp_vals,
+                            offset=offset,
+                            window=0,
+                            channel=ch,
+                            number_of_trains=n_trains_aux,
+                            rep_mode_data=rep_mode_aux,
                         )
                         if window > 0
                         else None
                     )
                     transitions = detect_pulse_picker_transitions(
-                        pp_tids, pp_vals, offset=offset, window=window, channel=ch
+                        pp_tids,
+                        pp_vals,
+                        offset=offset,
+                        window=window,
+                        channel=ch,
+                        number_of_trains=n_trains_aux,
+                        rep_mode_data=rep_mode_aux,
                     )
                     base_transitions = unexpanded if unexpanded is not None else transitions
                     self._first_shot_tid_cache[(ch, offset)] = (
@@ -5489,7 +5728,7 @@ class EuxfelSession:
         )
         if disk_idx_key is not None:
             payload_idx: dict[str, Any] = {
-                "v": 2,
+                "v": 3,
                 "entries": [list(e) for e in entries],
                 "total_shots": self.total_shots,
                 "pp_no_shots": self.pp_no_shots,
@@ -6049,12 +6288,17 @@ class EuxfelSession:
             pp_kd = self.run_obj[pp_src, pp_key]
             pp_tids = pp_kd.train_id_coordinates()
             pp_vals = pp_kd.ndarray()
+            n_trains_aux, rep_mode_aux = _read_pp_sequence_aux(
+                self.run_obj, pp_src, pp_key, pp_tids
+            )
             transitions = detect_pulse_picker_transitions(
                 pp_tids,
                 pp_vals,
                 offset=offset,
                 window=0,
                 channel=ch,
+                number_of_trains=n_trains_aux,
+                rep_mode_data=rep_mode_aux,
             )
             result = int(transitions[0][0]) if transitions else None
             self._first_shot_tid_cache[cache_key] = result
@@ -7406,6 +7650,19 @@ class EuxfelSession:
         root = req.get("root")
         if root:
             self._root = str(root)
+        force_refresh = bool(req.get("forceRefresh", False))
+        if force_refresh and not path and proposal is None:
+            if self.opened_by_path and self.run_dir is not None:
+                path = str(self.run_dir)
+            elif self.proposal is not None and self.run_number is not None:
+                proposal = self.proposal
+                run_num = self.run_number
+                if req.get("data") is None:
+                    req = {**req, "data": self.data_type}
+            if req.get("source") is None and self.selected_source:
+                req = {**req, "source": self.selected_source}
+            if req.get("frame") is None:
+                req = {**req, "frame": self.current_frame}
         data_type = _validate_data_type(req.get("data"), default="all")
         disable_raw_fast = bool(req.get("_disableRawFast", False))
 
@@ -7417,6 +7674,10 @@ class EuxfelSession:
             prop_dir = _find_proposal_dir(prop_int)
             if root and (prop_dir is None or not _validate_within_root(prop_dir, root)):
                 return _forbidden_reply()
+            if force_refresh:
+                _RUN_DIR_SCAN_CACHE.clear()
+                self._sibling_runs_cache = None
+                self._inspect_cache = None
             if run_num is None:
                 if not prop_dir:
                     return {
@@ -7506,7 +7767,7 @@ class EuxfelSession:
             # Check LRU run cache before touching GPFS / EXtra-data.
             # If data="all" is already open in Tier-1 RAM cache, prefer it even when
             # prefer_raw_fast would otherwise open a raw-only view (0 ms hit, full coverage).
-            if prefer_raw_fast and data_type == "all":
+            if not force_refresh and prefer_raw_fast and data_type == "all":
                 all_dirs = self._run_dirs_for_cache(prop_dir, run_int, "all")
                 all_key = self._make_run_cache_key(prop_int, run_int, "all")
                 if all_key in self._run_cache:
@@ -7514,7 +7775,7 @@ class EuxfelSession:
                     if cached_entry is not None:
                         cache_hit = True
                         cache_run_dirs = all_dirs
-            if cached_entry is None:
+            if not force_refresh and cached_entry is None:
                 cand_dtype = "raw" if prefer_raw_fast else data_type
                 cand_dirs = self._run_dirs_for_cache(prop_dir, run_int, cand_dtype)
                 cand_key = self._make_run_cache_key(prop_int, run_int, cand_dtype)
@@ -7566,12 +7827,16 @@ class EuxfelSession:
                         try:
                             fb_dirs = self._run_dirs_for_cache(prop_dir, run_int, "all")
                             fb_key = self._make_run_cache_key(prop_int, run_int, "all")
-                            fb_cached = self._lookup_cached_run(
-                                fb_key,
-                                fb_dirs,
-                                lazy_loader=self._make_prop_loader(
-                                    prop_int, run_int, "all", prop_dir, root
-                                ),
+                            fb_cached = (
+                                None
+                                if force_refresh
+                                else self._lookup_cached_run(
+                                    fb_key,
+                                    fb_dirs,
+                                    lazy_loader=self._make_prop_loader(
+                                        prop_int, run_int, "all", prop_dir, root
+                                    ),
+                                )
                             )
                             if fb_cached is not None:
                                 cached_entry = fb_cached
@@ -7615,9 +7880,9 @@ class EuxfelSession:
                     cand = prop_dir / "raw" / f"r{run_int:04d}"
                 new_run_dir: Path | None = cand
                 new_sibling_runs = self._get_cached_proposal_runs(
-                    prop_dir, eff_dir_dtype, scan_detectors=False
+                    prop_dir, eff_dir_dtype, force_refresh=force_refresh, scan_detectors=False
                 )
-                if not any(r.get("run") == run_int for r in new_sibling_runs):
+                if not force_refresh and not any(r.get("run") == run_int for r in new_sibling_runs):
                     new_sibling_runs = self._get_cached_proposal_runs(
                         prop_dir, eff_dir_dtype, force_refresh=True, scan_detectors=False
                     )
@@ -7632,6 +7897,10 @@ class EuxfelSession:
             run_path = Path(path)
             if not _validate_within_root(run_path, root):
                 return _forbidden_reply()
+            if force_refresh:
+                _RUN_DIR_SCAN_CACHE.clear()
+                self._sibling_runs_cache = None
+                self._inspect_cache = None
             new_data_type = (
                 run_path.parent.name
                 if run_path.parent.name in ("proc", "raw")
@@ -7646,10 +7915,14 @@ class EuxfelSession:
             path_key = self._make_run_cache_key(
                 None, None, new_data_type, run_path=run_path
             )
-            cached_entry = self._lookup_cached_run(
-                path_key,
-                cache_run_dirs,
-                lazy_loader=self._make_path_loader(run_path, new_data_type, root),
+            cached_entry = (
+                None
+                if force_refresh
+                else self._lookup_cached_run(
+                    path_key,
+                    cache_run_dirs,
+                    lazy_loader=self._make_path_loader(run_path, new_data_type, root),
+                )
             )
             if cached_entry is not None:
                 run_obj = cached_entry.run_obj
@@ -7698,7 +7971,7 @@ class EuxfelSession:
             else ("all" if fallback_opened else new_data_type)
         )
         run_entry: _RunCacheEntry | None = cached_entry
-        force_full_discover = bool(req.get("_forceFullDiscover", False))
+        force_full_discover = force_refresh or bool(req.get("_forceFullDiscover", False))
         req_src_disc = str(req.get("source") or self.selected_source or "")
         req_det_disc = str(req.get("detector") or "").strip().lower()
         eff_lock_disc = (
@@ -7818,6 +8091,7 @@ class EuxfelSession:
                         "averageRun": False,
                         "_syncCompanions": False,
                         "_returnCompanionState": True,
+                        **({"forceRefresh": True} if force_refresh else {}),
                     }
                     if root is not None:
                         c_req["root"] = str(root)
@@ -7949,12 +8223,16 @@ class EuxfelSession:
                     all_key = self._make_run_cache_key(
                         new_proposal, new_run_number, new_data_type
                     )
-                    all_cached = self._lookup_cached_run(
-                        all_key,
-                        all_dirs,
-                        lazy_loader=self._make_prop_loader(
-                            new_proposal, new_run_number, new_data_type, new_proposal_dir, root
-                        ),
+                    all_cached = (
+                        None
+                        if force_refresh
+                        else self._lookup_cached_run(
+                            all_key,
+                            all_dirs,
+                            lazy_loader=self._make_prop_loader(
+                                new_proposal, new_run_number, new_data_type, new_proposal_dir, root
+                            ),
+                        )
                     )
                     if all_cached is not None:
                         run_entry = all_cached
@@ -8448,26 +8726,32 @@ class EuxfelSession:
             if req.get("_autoDisableAutoDarkOnCalibrated"):
                 self._disable_auto_dark_if_calibrated(False)
 
-            self._rebuild_frame_index()
-            if req.get("_skipRender"):
-                if self.frame_entries:
-                    self.current_frame = max(
-                        0, min(int(req.get("frame") or 0), len(self.frame_entries) - 1)
-                    )
+            prev_bypass = self._bypass_disk_read
+            if force_refresh:
+                self._bypass_disk_read = True
+            try:
+                self._rebuild_frame_index()
+                if req.get("_skipRender"):
+                    if self.frame_entries:
+                        self.current_frame = max(
+                            0, min(int(req.get("frame") or 0), len(self.frame_entries) - 1)
+                        )
+                    else:
+                        self.current_frame = 0
+                    reply = {
+                        "ok": True,
+                        "frame": self.current_frame,
+                        "frames": len(self.frame_entries),
+                    }
                 else:
-                    self.current_frame = 0
-                reply = {
-                    "ok": True,
-                    "frame": self.current_frame,
-                    "frames": len(self.frame_entries),
-                }
-            else:
-                target_frame = int(req.get("frame") or 0)
-                reply = (
-                    self._read_frame(target_frame, no_write_npy=True)
-                    if req.get("_noWriteNpy")
-                    else self._read_frame(target_frame)
-                )
+                    target_frame = int(req.get("frame") or 0)
+                    reply = (
+                        self._read_frame(target_frame, no_write_npy=True)
+                        if req.get("_noWriteNpy")
+                        else self._read_frame(target_frame)
+                    )
+            finally:
+                self._bypass_disk_read = prev_bypass
         except Exception:
             for pf_idx in list(preflight_futures.keys()):
                 self._retire_companion_worker(pf_idx)
@@ -8479,9 +8763,28 @@ class EuxfelSession:
             raise
         self._unpin_run_obj(old_run)
 
-        # Commit succeeded: store in LRU cache, advance latest_seen_run, and keep previous run cached.
+        # Commit succeeded: store in LRU cache, evict stale sibling data-type entries
+        # on forceRefresh, advance latest_seen_run, and keep previous run cached.
         if run_entry is not None:
             self._store_cached_run(run_entry)
+        if force_refresh:
+            self._close_all_companions(total_budget=0.35)
+            evict_keys: list[tuple[Any, ...]] = []
+            if not self.opened_by_path and self.proposal is not None and self.run_number is not None:
+                for dt_cand in ("all", "raw", "proc"):
+                    k_cand = self._make_run_cache_key(int(self.proposal), int(self.run_number), dt_cand)
+                    if k_cand is not None and (run_entry is None or k_cand != run_entry.key):
+                        evict_keys.append(k_cand)
+            elif self.run_dir is not None:
+                for dt_cand in ("all", "raw", "proc"):
+                    k_cand = self._make_run_cache_key(None, None, dt_cand, run_path=self.run_dir)
+                    if k_cand is not None and (run_entry is None or k_cand != run_entry.key):
+                        evict_keys.append(k_cand)
+            pinned_refresh = self._pinned_run_obj_ids()
+            for k_ev in evict_keys:
+                ev_entry = self._run_cache.pop(k_ev, None)
+                if ev_entry is not None and id(ev_entry.run_obj) not in pinned_refresh:
+                    _close_run_obj(ev_entry.run_obj)
         if isinstance(reply.get("euxfel"), dict):
             reply["euxfel"]["cache"] = self._cache_stats()
         scope = (
@@ -8506,15 +8809,21 @@ class EuxfelSession:
 
         if req.get("_syncCompanions", True):
             ex_meta = reply.get("euxfel") or {}
-            companions, warnings = self._sync_companion_configs(
-                int(ex_meta.get("trainId", 0)),
-                ex_meta.get("shotIndex"),
-                int(reply.get("frame", 0)),
-                require_same_run=False,
-                target_pulse=ex_meta.get("pulseIndex"),
-                no_write_npy=bool(req.get("_noWriteNpy", False)),
-                preflight_futures=preflight_futures or None,
-            )
+            prev_bypass_comp = self._bypass_disk_read
+            if force_refresh:
+                self._bypass_disk_read = True
+            try:
+                companions, warnings = self._sync_companion_configs(
+                    int(ex_meta.get("trainId", 0)),
+                    ex_meta.get("shotIndex"),
+                    int(reply.get("frame", 0)),
+                    require_same_run=False,
+                    target_pulse=ex_meta.get("pulseIndex"),
+                    no_write_npy=bool(req.get("_noWriteNpy", False)),
+                    preflight_futures=preflight_futures or None,
+                )
+            finally:
+                self._bypass_disk_read = prev_bypass_comp
             if companions:
                 reply["companionFrames"] = companions
             if warnings:

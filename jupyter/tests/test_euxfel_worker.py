@@ -2462,7 +2462,7 @@ class TestEuxfelWorker(unittest.TestCase):
         counter_vals = [1000.0, 1000.0, 1030.0, 1060.0, 1060.0, 1060.0, 1060.0, 1060.0, 1060.0, 1060.0, 1060.0, 1060.0]
         self.assertEqual(
             ew.detect_pulse_picker_transitions(
-                tids, counter_vals, channel="APP_DIPOLE/MDL/DIPOLE_PPU_TOD::trainTrigger.sequenceStart.value"
+                tids, counter_vals, channel="APP_DIPOLE/MDL/DIPOLE_PPU_TOD::trainTrigger.counter.value"
             ),
             [(5002, 1), (5003, 2)],
         )
@@ -6586,6 +6586,238 @@ class TestEuxfelWorker(unittest.TestCase):
         self.assertEqual(observed_tmp_exists, [False], "parent tmp_dir must be deleted before waiting on companions")
         self.assertFalse(tmp_path.exists())
         self.assertLess(elapsed, 0.8, f"cleanup took {elapsed:.3f}s")
+
+    def test_ppu_sequence_start_damnit_ranking_and_stale_rotor_start(self) -> None:
+        # 1. Channel ranking prefers HED_XTD6_PPU/MDL/PPU_TRIGGER::trainTrigger.sequenceStart.value
+        # ahead of APP_DIPOLE/MDL/DIPOLE_PPU_TOD, MASTER_TIMER_PPU, and rotor.targetPosition.
+        chans = [
+            "HED_XTD6_PPU/MDL/PPU_TRIGGER::rotor.targetPosition.value",
+            "APP_DIPOLE/MDL/DIPOLE_PPU_TOD::trainTrigger.sequenceStart.value",
+            "HED_PLAYGROUND/MDL/MASTER_TIMER_PPU::trainTrigger.sequenceStart.value",
+            "HED_XTD6_PPU/MDL/PPU_TRIGGER::trainTrigger.sequenceStart.value",
+            "HED_XTD6_PPU/MDL/PPU_TRIGGER::rotor.actualPosition.value",
+        ]
+        chans.sort(key=ew._pp_channel_rank)
+        self.assertEqual(
+            chans,
+            [
+                "HED_XTD6_PPU/MDL/PPU_TRIGGER::trainTrigger.sequenceStart.value",
+                "HED_PLAYGROUND/MDL/MASTER_TIMER_PPU::trainTrigger.sequenceStart.value",
+                "APP_DIPOLE/MDL/DIPOLE_PPU_TOD::trainTrigger.sequenceStart.value",
+                "HED_XTD6_PPU/MDL/PPU_TRIGGER::rotor.targetPosition.value",
+                "HED_XTD6_PPU/MDL/PPU_TRIGGER::rotor.actualPosition.value",
+            ],
+        )
+
+        # 2. DAMNIT sequenceStart matching: stale previous-run value, armed 50 trains early,
+        # multi-shot run (like p010476 r24), multi-train burst (numberOfTrains > 1),
+        # repetitive mode fallback, and dark run with only past sequenceStart.
+        tids = np.arange(1000, 1100, dtype=np.int64)
+        seq_single = np.where(tids < 1010, 950, 1060)
+        pairs, closed = ew._detect_pulse_picker_transitions_detail(
+            tids,
+            seq_single,
+            channel="HED_XTD6_PPU/MDL/PPU_TRIGGER::trainTrigger.sequenceStart.value",
+            number_of_trains=np.ones_like(tids),
+        )
+        self.assertEqual(pairs, [(1060, 1)])
+        self.assertEqual(closed, {1060})
+
+        seq_multi = np.where(tids < 1010, 950, np.where(tids < 1050, 1025, 1080))
+        pairs_m, closed_m = ew._detect_pulse_picker_transitions_detail(
+            tids,
+            seq_multi,
+            channel="HED_XTD6_PPU/MDL/PPU_TRIGGER::trainTrigger.sequenceStart.value",
+            number_of_trains=1,
+        )
+        self.assertEqual(pairs_m, [(1025, 1), (1080, 2)])
+        self.assertEqual(closed_m, {1025, 1080})
+
+        pairs_burst, closed_burst = ew._detect_pulse_picker_transitions_detail(
+            tids,
+            seq_single,
+            channel="HED_XTD6_PPU/MDL/PPU_TRIGGER::trainTrigger.sequenceStart.value",
+            number_of_trains=3,
+        )
+        self.assertEqual(pairs_burst, [(1060, 1), (1061, 1), (1062, 1)])
+        self.assertEqual(closed_burst, {1060, 1061, 1062})
+
+        rep_tids = np.arange(1, 21, dtype=np.int64)
+        rep_seq = np.full(20, 0, dtype=np.int64)
+        pairs_rep, _ = ew._detect_pulse_picker_transitions_detail(
+            rep_tids,
+            rep_seq,
+            channel="HED_XTD6_PPU/MDL/PPU_TRIGGER::trainTrigger.sequenceStart.value",
+            rep_mode_data=(
+                np.ones(20, dtype=np.int64),
+                np.full(20, 10, dtype=np.int64),
+                np.full(20, 1, dtype=np.int64),
+            ),
+        )
+        self.assertEqual(pairs_rep, [(1, 1), (11, 2)])
+
+        dark_seq = np.full(100, 900, dtype=np.int64)
+        pairs_dark, closed_dark = ew._detect_pulse_picker_transitions_detail(
+            tids,
+            dark_seq,
+            channel="HED_XTD6_PPU/MDL/PPU_TRIGGER::trainTrigger.sequenceStart.value",
+            number_of_trains=1,
+        )
+        self.assertEqual(pairs_dark, [])
+        self.assertEqual(closed_dark, set())
+
+        # Distinct consecutive sequenceStart shots (T, T+1) and train-ID gaps
+        # between adjacent indices must split into separate shot numbers.
+        consec_tids = np.array([100, 101, 102, 103, 104, 105], dtype=np.int64)
+        consec_seq = np.array([101, 101, 102, 104, 104, 104], dtype=np.int64)
+        pairs_consec, closed_consec = ew._detect_pulse_picker_transitions_detail(
+            consec_tids,
+            consec_seq,
+            channel="HED_XTD6_PPU/MDL/PPU_TRIGGER::trainTrigger.sequenceStart.value",
+            number_of_trains=1,
+        )
+        self.assertEqual(pairs_consec, [(101, 1), (102, 2), (104, 3)])
+        self.assertEqual(closed_consec, {101, 102, 104})
+
+        gap_tids = np.array([200, 201, 205, 206], dtype=np.int64)
+        gap_seq = np.array([201, 201, 201, 201], dtype=np.int64)
+        pairs_gap, closed_gap = ew._detect_pulse_picker_transitions_detail(
+            gap_tids,
+            gap_seq,
+            channel="HED_XTD6_PPU/MDL/PPU_TRIGGER::trainTrigger.sequenceStart.value",
+            number_of_trains=10,
+        )
+        self.assertEqual(pairs_gap, [(201, 1), (205, 2), (206, 2)])
+        self.assertEqual(closed_gap, {201, 205, 206})
+
+        # 3. Stale run-start rotor.targetPosition.value (e.g. 185 -> 35 -> 65 and
+        # 185 -> 95 -> 125 ... 155 -> 185) collapses cleanly into single shots.
+        rt_tids = list(range(2000, 2020))
+        r17_like = [185.0] * 5 + [35.0] + [65.0] * 14
+        p17, c17 = ew._detect_pulse_picker_transitions_detail(
+            rt_tids,
+            r17_like,
+            channel="HED_XTD6_PPU/MDL/PPU_TRIGGER::rotor.targetPosition.value",
+        )
+        self.assertEqual(p17, [(2005, 1)])
+        self.assertEqual(c17, {2005})
+
+        r24_like = [185.0] * 4 + [95.0] + [125.0] * 5 + [155.0] + [185.0] * 9
+        p24, c24 = ew._detect_pulse_picker_transitions_detail(
+            rt_tids,
+            r24_like,
+            channel="HED_XTD6_PPU/MDL/PPU_TRIGGER::rotor.targetPosition.value",
+        )
+        self.assertEqual(p24, [(2004, 1), (2010, 2)])
+        self.assertEqual(c24, {2004, 2010})
+
+    def test_open_run_force_refresh_bypasses_ram_and_disk_caches(self) -> None:
+        orig_ed = ew.extra_data
+        orig_env = (
+            os.environ.get("DIOPTAS_EUXFEL_DISK_CACHE"),
+            os.environ.get("DIOPTAS_EUXFEL_SHARED_CACHE"),
+        )
+        open_calls = 0
+        with tempfile.TemporaryDirectory() as tmp:
+            run_dir = Path(tmp) / "p010476" / "raw" / "r0024"
+            run_dir.mkdir(parents=True)
+            (run_dir / "RAW-R0024-VAREX01-S00000.h5").write_bytes(b"stub")
+            os.environ["DIOPTAS_EUXFEL_DISK_CACHE"] = "1"
+            os.environ["DIOPTAS_EUXFEL_SHARED_CACHE"] = "0"
+
+            tids = list(range(100, 110))
+            frames_v1 = np.full((10, 16, 16), 10.0, dtype=np.float32)
+            frames_v2 = np.full((10, 16, 16), 99.0, dtype=np.float32)
+            seq_vals = np.where(np.array(tids) < 102, 50, 105)
+            nt_vals = np.ones(10, dtype=np.int64)
+            state = {"frames": frames_v1}
+
+            def _fake_run_dir(_path: str):
+                nonlocal open_calls
+                open_calls += 1
+                return _FakeRun(
+                    instrument={
+                        "HED_EXP_VAREX/CAM/1:daqOutput": {
+                            "data.image.pixels": _FakeKeyData(tids, state["frames"], (16, 16))
+                        }
+                    },
+                    control={
+                        "HED_XTD6_PPU/MDL/PPU_TRIGGER": {
+                            "trainTrigger.sequenceStart.value": _FakeKeyData(tids, seq_vals, ()),
+                            "trainTrigger.numberOfTrains.value": _FakeKeyData(tids, nt_vals, ()),
+                        }
+                    },
+                )
+
+            ew.extra_data = types.SimpleNamespace(
+                __version__="test",
+                RunDirectory=_fake_run_dir,
+                by_id=type("_ById", (), {"__getitem__": staticmethod(lambda ids: ids)})(),
+            )
+            sess = ew.EuxfelSession()
+            sess._disk_cache = ew._RollingDiskCache(Path(tmp) / "cache", max_bytes=10_000_000)
+            try:
+                r1 = sess.open_run({
+                    "path": str(run_dir),
+                    "pulsePicker": {"enabled": True, "check": False},
+                })
+                self.assertTrue(r1["ok"])
+                self.assertEqual(open_calls, 1)
+                self.assertEqual(
+                    r1["euxfel"]["pulsePicker"]["channel"],
+                    "HED_XTD6_PPU/MDL/PPU_TRIGGER::trainTrigger.sequenceStart.value",
+                )
+                self.assertEqual(r1["euxfel"]["trainId"], 105)
+                self.assertEqual(float(np.load(r1["dataPath"]).mean()), 10.0)
+
+                # Mutate underlying data without changing file snapshot.
+                state["frames"] = frames_v2
+                r_cached = sess.open_run({"path": str(run_dir)})
+                self.assertTrue(r_cached["euxfel"]["cache"]["hit"])
+                self.assertEqual(open_calls, 1)
+                self.assertEqual(float(np.load(r_cached["dataPath"]).mean()), 10.0)
+
+                # Failed forceRefresh (forbidden root or open error) must preserve active cached state.
+                r_forbidden = sess.open_run({
+                    "path": str(run_dir),
+                    "root": str(Path(tmp) / "other_root"),
+                    "forceRefresh": True,
+                })
+                self.assertFalse(r_forbidden["ok"])
+                self.assertEqual(sess.run_number, 24)
+                self.assertEqual(sess.frame_entries, [(105, 0, 1, 1)])
+                self.assertEqual(open_calls, 1)
+
+                def _failing_run_dir(_path: str):
+                    nonlocal open_calls
+                    open_calls += 1
+                    raise RuntimeError("transient GPFS error")
+
+                ew.extra_data.RunDirectory = _failing_run_dir
+                r_fail = sess.open_run({"forceRefresh": True})
+                self.assertFalse(r_fail["ok"])
+                self.assertEqual(open_calls, 2)
+                self.assertEqual(sess.frame_entries, [(105, 0, 1, 1)])
+                self.assertIsNotNone(sess._active_run_entry)
+                self.assertEqual(len(sess._run_cache), 1)
+                ew.extra_data.RunDirectory = _fake_run_dir
+
+                # forceRefresh=True must bypass RAM & disk caches and load v2!
+                r_fresh = sess.open_run({"forceRefresh": True})
+                self.assertTrue(r_fresh["ok"])
+                self.assertFalse(r_fresh["euxfel"]["cache"]["hit"])
+                self.assertEqual(open_calls, 3)
+                self.assertEqual(r_fresh["euxfel"]["trainId"], 105)
+                self.assertEqual(float(np.load(r_fresh["dataPath"]).mean()), 99.0)
+                self.assertFalse(sess._bypass_disk_read)
+            finally:
+                sess.cleanup()
+                ew.extra_data = orig_ed
+                for k, v in zip(("DIOPTAS_EUXFEL_DISK_CACHE", "DIOPTAS_EUXFEL_SHARED_CACHE"), orig_env):
+                    if v is None:
+                        os.environ.pop(k, None)
+                    else:
+                        os.environ[k] = v
 
 
 if __name__ == "__main__":

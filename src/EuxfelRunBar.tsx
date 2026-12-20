@@ -1667,6 +1667,36 @@ export function EuxfelRunBar() {
     }
   };
 
+  const refreshCurrentRun = async () => {
+    pendingTargetRunRef.current = null;
+    setPendingTargetRun(null);
+    pendingTargetFrameRef.current = null;
+    setPendingTargetFrame(null);
+    const seq = beginNavAction("Refreshing…");
+    try {
+      const payload: Record<string, unknown> = {
+        forceRefresh: true,
+        source: state.selectedSource || undefined,
+        frame: state.frame,
+      };
+      if (state.proposal != null && state.run != null) {
+        payload.proposal = state.proposal;
+        payload.run = state.run;
+        payload.data = state.data;
+      }
+      const res = await runEuxfelAction("euxfel_open_run", payload);
+      if (seq === navSeqRef.current && !res.ok) {
+        reportEuxfelError(res.error ?? "Could not refresh EuXFEL run.");
+      }
+    } catch (err) {
+      if (seq === navSeqRef.current) {
+        reportEuxfelError(err instanceof Error ? err.message : String(err));
+      }
+    } finally {
+      endNavAction(seq);
+    }
+  };
+
   const proposalLabel =
     state.proposal != null
       ? `p${String(state.proposal).padStart(6, "0")}`
@@ -2016,12 +2046,22 @@ export function EuxfelRunBar() {
               </Button>
               <Button
                 type="button"
-                className="euxfel-run-icon-btn euxfel-seg-end"
+                className="euxfel-run-icon-btn"
                 aria-label="Jump to latest EuXFEL run"
                 title="Jump to latest EuXFEL run"
                 onClick={() => void openLatestRun()}
               >
                 <SkipForward size={13} />
+              </Button>
+              <Button
+                type="button"
+                className="euxfel-run-icon-btn euxfel-seg-end"
+                aria-label="Refresh current EuXFEL run"
+                title="Reload current run from GPFS, bypassing cached metadata, shots, and frames"
+                disabled={busy}
+                onClick={() => void refreshCurrentRun()}
+              >
+                <RefreshCw size={13} />
               </Button>
             </div>
 
