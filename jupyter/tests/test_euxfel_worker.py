@@ -4483,7 +4483,7 @@ class TestEuxfelWorker(unittest.TestCase):
 
             # Dark cache hit clears _probed_dark_planes.
             session.run_obj = _FakeRun(instrument={"DET": {"data": kd_ok}}, control={})
-            session._dark_cache[("DET::data", 6, "", 0, "trimmed_mean_v1")] = (
+            session._dark_cache[("DET::data", 6, "", 0, "trimmed_mean_v2")] = (
                 np.zeros((16, 16), dtype=np.float32),
                 6,
                 "first",
@@ -6935,6 +6935,2934 @@ class TestEuxfelWorker(unittest.TestCase):
                         os.environ.pop(k, None)
                     else:
                         os.environ[k] = v
+
+    def test_codex_review_regressions_burst_single_train_dark_and_refresh(self) -> None:
+        # 1. Single-train sequenceStart run (n == 1) must still match.
+        p1, c1 = ew._detect_pulse_picker_transitions_detail(
+            [105],
+            [105],
+            channel="HED_XTD6_PPU/MDL/PPU_TRIGGER::trainTrigger.sequenceStart.value",
+            number_of_trains=1,
+        )
+        self.assertEqual(p1, [(105, 1)])
+        self.assertEqual(c1, {105})
+        # Edge-based channel still requires >= 2 trains.
+        p_edge, c_edge = ew._detect_pulse_picker_transitions_detail(
+            [105],
+            [185.0],
+            channel="HED_XTD6_PPU/MDL/PPU_TRIGGER::rotor.targetPosition.value",
+        )
+        self.assertEqual(p_edge, [])
+        self.assertEqual(c_edge, set())
+
+        orig_ed = ew.extra_data
+        orig_env = (
+            os.environ.get("DIOPTAS_EUXFEL_DISK_CACHE"),
+            os.environ.get("DIOPTAS_EUXFEL_SHARED_CACHE"),
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            os.environ["DIOPTAS_EUXFEL_DISK_CACHE"] = "1"
+            os.environ["DIOPTAS_EUXFEL_SHARED_CACHE"] = "0"
+            run_dir = Path(tmp) / "exp" / "raw" / "r0010"
+            run_dir.mkdir(parents=True)
+            (run_dir / "RAW-R0010-VAREX01-S00000.h5").write_bytes(b"stub")
+
+            tids = list(range(500, 520))
+            frames_v1 = np.full((20, 16, 16), 10.0, dtype=np.float32)
+            # Strong signal on 3-train burst (510, 511, 512)
+            frames_v1[10:13] = 500.0
+            frames_v2 = np.full((20, 16, 16), 20.0, dtype=np.float32)
+            frames_v2[10:13] = 777.0
+            seq = np.full(20, 400, dtype=np.int64)
+            seq[8:] = 510
+            nt = np.full(20, 3, dtype=np.int64)
+            state = {"v1": frames_v1, "v2": frames_v1}
+
+            def _make_run():
+                return _FakeRun(
+                    instrument={
+                        "HED_EXP_VAREX/CAM/1:daqOutput": {
+                            "data.image.pixels": _FakeKeyData(tids, state["v1"], (16, 16))
+                        },
+                        "HED_EXP_VAREX/CAM/2:daqOutput": {
+                            "data.image.pixels": _FakeKeyData(tids, state["v2"], (16, 16))
+                        },
+                    },
+                    control={
+                        "HED_XTD6_PPU/MDL/PPU_TRIGGER": {
+                            "trainTrigger.sequenceStart.value": _FakeKeyData(tids, seq, ()),
+                            "trainTrigger.numberOfTrains.value": _FakeKeyData(tids, nt, ()),
+                        }
+                    },
+                )
+
+            ew.extra_data = types.SimpleNamespace(
+                __version__="test",
+                RunDirectory=lambda _p: _make_run(),
+                by_id=type("_ById", (), {"__getitem__": staticmethod(lambda ids: ids)})(),
+            )
+            sess = ew.EuxfelSession()
+            sess._disk_cache = ew._RollingDiskCache(Path(tmp) / "cache", max_bytes=10_000_000)
+            try:
+                # 2. Multi-train burst grouping preserved with check=True (1 shot, 3 frames)
+                r_chk = sess.open_run({
+                    "path": str(run_dir),
+                    "pulsePicker": {"enabled": True, "window": 0, "check": True},
+                })
+                self.assertTrue(r_chk["ok"])
+                self.assertEqual(r_chk["euxfel"]["totalShots"], 1)
+                self.assertEqual(len(sess.frame_entries), 3)
+                self.assertEqual(
+                    [(e[0], e[3]) for e in sess.frame_entries],
+                    [(510, 1), (511, 1), (512, 1)],
+                )
+                r_nochk = sess.open_run({
+                    "path": str(run_dir),
+                    "pulsePicker": {"enabled": True, "window": 0, "check": False},
+                })
+                self.assertEqual(r_nochk["euxfel"]["totalShots"], 1)
+                self.assertEqual(len(sess.frame_entries), 3)
+
+                # Warm disk cache for frames 0 and 1 (tids 500 -> 510, 511)
+                f0_old = sess.handle({"op": "get_frame", "frame": 0})
+                f1_old = sess.handle({"op": "get_frame", "frame": 1})
+                self.assertEqual(float(np.load(f0_old["dataPath"]).mean()), 500.0)
+                self.assertEqual(float(np.load(f1_old["dataPath"]).mean()), 500.0)
+
+                # 3. Legacy trimmed_mean_v1 dark cache entry must be ignored.
+                scope = sess._disk_cache_scope()
+                sess._disk_put_array(
+                    "dark",
+                    [scope, sess.selected_source, 5, sess.pp_config["channel"], 0, "trimmed_mean_v1"],
+                    np.full((16, 16), 9999.0, dtype=np.float32),
+                    {"used": 5, "basis": "first"},
+                    shareable=True,
+                )
+                sess._dark_cache.clear()
+                sess.auto_dark = {"enabled": True, "frames": 5}
+                _, _, legacy_hit = sess._lookup_cached_dark()
+                self.assertIsNone(legacy_hit)
+                sess.auto_dark = {"enabled": False, "frames": 5}
+
+                # 4. Configure a companion detector + stale companion worker, mutate underlying
+                # data without changing file snapshot, then forceRefresh on frame 0 and step to frame 1.
+                sess.config_states[1] = {
+                    "selected_source": "HED_EXP_VAREX/CAM/2:daqOutput::data.image.pixels",
+                    "detector_lock": True,
+                    "locked_label": "Varex 2",
+                    "locked_calibrated": False,
+                    "auto_dark": {"enabled": False, "frames": 5},
+                    "pulse_mode": "step",
+                    "average_run": False,
+                    "pp_config": dict(sess.pp_config),
+                    "current_frame": 0,
+                    "proposal": None,
+                    "run_number": 10,
+                    "data_type": "raw",
+                    "run_dir": str(run_dir),
+                }
+
+                stale_closed = {"v": False}
+
+                class _StaleCompanion:
+                    def is_alive(self) -> bool:
+                        return not stale_closed["v"]
+
+                    def is_busy(self) -> bool:
+                        return False
+
+                    def start_request(self, _req):
+                        raise AssertionError("forceRefresh must not start stale companion preflight")
+
+                    def initiate_close(self) -> None:
+                        stale_closed["v"] = True
+
+                    def terminate_if_running(self) -> None:
+                        stale_closed["v"] = True
+
+                    def finalize_close(self) -> None:
+                        stale_closed["v"] = True
+
+                sess._companion_workers[1] = _StaleCompanion()
+                state["v1"] = frames_v2
+                state["v2"] = frames_v2
+
+                r_ref = sess.open_run({
+                    "path": str(run_dir),
+                    "frame": 0,
+                    "forceRefresh": True,
+                    "_syncCompanions": True,
+                })
+                self.assertTrue(r_ref["ok"])
+                self.assertTrue(stale_closed["v"])
+                self.assertEqual(float(np.load(r_ref["dataPath"]).mean()), 777.0)
+                comps = r_ref.get("companionFrames") or []
+                self.assertEqual(len(comps), 1)
+                self.assertTrue(Path(comps[0]["dataPath"]).is_file())
+                self.assertEqual(float(np.load(comps[0]["dataPath"]).mean()), 777.0)
+
+                # Subsequent frame navigation on the force-refreshed run MUST bypass stale disk cache!
+                f1_new = sess.handle({"op": "get_frame", "frame": 1})
+                self.assertEqual(float(np.load(f1_new["dataPath"]).mean()), 777.0)
+            finally:
+                sess.cleanup()
+                ew.extra_data = orig_ed
+                for k, v in zip(("DIOPTAS_EUXFEL_DISK_CACHE", "DIOPTAS_EUXFEL_SHARED_CACHE"), orig_env):
+                    if v is None:
+                        os.environ.pop(k, None)
+                    else:
+                        os.environ[k] = v
+
+    def test_shot_check_detects_weak_diffuse_second_shot_and_preserves_closed_shots(self) -> None:
+        orig_ed = ew.extra_data
+        fake_ed = types.SimpleNamespace(
+            __version__="test",
+            by_id=type("_ById", (), {"__getitem__": staticmethod(lambda ids: ids)})(),
+            RunDirectory=lambda path: None,
+        )
+        ew.extra_data = fake_ed
+        try:
+            # 1. Weak diffuse second shot (+3.2 ADU, no Bragg peaks) on top of +1.5 ADU dark drift
+            # must be verified with shift=0 (drifted dark frame at +1 must not falsely trigger).
+            rng = np.random.default_rng(123)
+            n = 32
+            tids = list(range(8000, 8000 + n))
+            frames = 20000.0 + rng.normal(0.0, 9.5, size=(n, 256, 256)).astype(np.float32)
+            # Slow dark pedestal drift starting before Shot 2
+            frames[20:] += 1.5
+            # Shot 1 at idx=10 (tid 8010): sharp Bragg spots + weak +3.2 ADU mean
+            frames[10] += 3.2
+            for r in range(5):
+                for c in range(5):
+                    frames[10, 40 + r * 30, 40 + c * 30] += 260.0
+            # Shot 2 at idx=25 (tid 8025): purely diffuse +3.2 ADU (no Bragg spots)
+            frames[25] += 3.2
+
+            seq = np.full(n, 7900, dtype=np.int64)
+            seq[2:18] = 8010
+            seq[18:] = 8025
+            fake_run = _FakeRun(
+                instrument={
+                    "HED_EXP_VAREX/CAM/1:daqOutput": {
+                        "data.image.pixels": _FakeKeyData(tids, frames, (256, 256)),
+                    }
+                },
+                control={
+                    "HED_XTD6_PPU/MDL/PPU_TRIGGER": {
+                        "trainTrigger.sequenceStart.value": _FakeKeyData(tids, seq, ()),
+                        "trainTrigger.numberOfTrains.value": _FakeKeyData(tids, np.ones(n, dtype=np.int64), ()),
+                    }
+                },
+            )
+            fake_ed.open_run = lambda proposal, run, data="all": fake_run
+            sess = ew.EuxfelSession()
+            try:
+                res = sess.open_run({
+                    "proposal": 10476,
+                    "run": 44,
+                    "data": "raw",
+                    "pulsePicker": {"enabled": True, "check": True},
+                })
+                self.assertTrue(res["ok"])
+                self.assertEqual(res["frames"], 2)
+                self.assertEqual([e[0] for e in sess.frame_entries], [8010, 8025])
+                self.assertTrue(sess.shot_checks_by_tid[8010]["verified"])
+                self.assertEqual(sess.shot_checks_by_tid[8010]["shift"], 0)
+                self.assertTrue(sess.shot_checks_by_tid[8025]["verified"])
+                self.assertEqual(sess.shot_checks_by_tid[8025]["shift"], 0)
+            finally:
+                sess.cleanup()
+
+            # 2. Explicit discrete PPU shot triggers (closed_tids) preserve a below-threshold
+            # second shot and apply the learned +1 lag shift from Shot 1.
+            frames2 = 20000.0 + rng.normal(0.0, 9.5, size=(n, 64, 64)).astype(np.float32)
+            frames2[11] += 50.0  # strong Shot 1 lagged +1 from tid 8010
+            frames2[26] += 0.1   # below-threshold Shot 2 at tid 8025+1
+            fake_run2 = _FakeRun(
+                instrument={
+                    "HED_EXP_VAREX/CAM/1:daqOutput": {
+                        "data.image.pixels": _FakeKeyData(tids, frames2, (64, 64)),
+                    }
+                },
+                control={
+                    "HED_XTD6_PPU/MDL/PPU_TRIGGER": {
+                        "trainTrigger.sequenceStart.value": _FakeKeyData(tids, seq, ()),
+                        "trainTrigger.numberOfTrains.value": _FakeKeyData(tids, np.ones(n, dtype=np.int64), ()),
+                    }
+                },
+            )
+            fake_ed.open_run = lambda proposal, run, data="all": fake_run2
+            sess2 = ew.EuxfelSession()
+            try:
+                res2 = sess2.open_run({
+                    "proposal": 10476,
+                    "run": 45,
+                    "data": "raw",
+                    "pulsePicker": {"enabled": True, "check": True},
+                })
+                self.assertTrue(res2["ok"])
+                self.assertEqual(res2["frames"], 2)
+                self.assertEqual([e[0] for e in sess2.frame_entries], [8011, 8026])
+                self.assertTrue(sess2.shot_checks_by_tid[8011]["verified"])
+                self.assertEqual(sess2.shot_checks_by_tid[8011]["shift"], 1)
+                self.assertFalse(sess2.shot_checks_by_tid[8026]["verified"])
+                self.assertEqual(sess2.shot_checks_by_tid[8026]["shift"], 1)
+            finally:
+                sess2.cleanup()
+        finally:
+            ew.extra_data = orig_ed
+
+    def test_codex_burst_and_refresh_regressions(self) -> None:
+        orig_ed = ew.extra_data
+        orig_find_prop = ew._find_proposal_dir
+        fake_ed = types.SimpleNamespace(
+            __version__="test",
+            by_id=type("_ById", (), {"__getitem__": staticmethod(lambda ids: ids)})(),
+            RunDirectory=lambda path: None,
+            open_run=lambda proposal, run, data="all": None,
+        )
+        ew.extra_data = fake_ed
+        try:
+            # 1. Burst starting before first_valid_tid keeps its overlapping frames (511, 512).
+            det_tids = list(range(511, 518))
+            det_frames = np.full((len(det_tids), 16, 16), 100.0, dtype=np.float32)
+            det_frames[0:2] += 30.0  # 511, 512 exposed
+            pp_tids = list(range(508, 518))
+            seq_vals = np.full(len(pp_tids), 510, dtype=np.int64)
+            nt_vals = np.full(len(pp_tids), 3, dtype=np.int64)
+            fake_run_1 = _FakeRun(
+                instrument={
+                    "HED_EXP_VAREX/CAM/1:daqOutput": {
+                        "data.image.pixels": _FakeKeyData(det_tids, det_frames, (16, 16)),
+                    }
+                },
+                control={
+                    "HED_XTD6_PPU/MDL/PPU_TRIGGER": {
+                        "trainTrigger.sequenceStart.value": _FakeKeyData(pp_tids, seq_vals, ()),
+                        "trainTrigger.numberOfTrains.value": _FakeKeyData(pp_tids, nt_vals, ()),
+                    }
+                },
+            )
+            fake_ed.open_run = lambda proposal, run, data="all": fake_run_1
+            sess = ew.EuxfelSession()
+            try:
+                r1 = sess.open_run({
+                    "proposal": 10476,
+                    "run": 101,
+                    "data": "raw",
+                    "pulsePicker": {"enabled": True, "window": 0, "check": True},
+                })
+                self.assertTrue(r1["ok"])
+                self.assertEqual(r1["euxfel"]["totalShots"], 1)
+                self.assertEqual([e[0] for e in sess.frame_entries], [511, 512])
+            finally:
+                sess.cleanup()
+
+            # 2. Brighter interior train inside a burst (20, 100, 20) does NOT shift the burst to 511-513.
+            rng = np.random.default_rng(7)
+            tids_2 = list(range(505, 518))
+            frames_2 = 100.0 + rng.normal(0.0, 2.0, size=(len(tids_2), 32, 32)).astype(np.float32)
+            # Burst 510..512 at indices 5..7
+            frames_2[5] += 20.0
+            frames_2[6] += 100.0
+            frames_2[7] += 20.0
+            seq_2 = np.full(len(tids_2), 510, dtype=np.int64)
+            nt_2 = np.full(len(tids_2), 3, dtype=np.int64)
+            fake_run_2 = _FakeRun(
+                instrument={
+                    "HED_EXP_VAREX/CAM/1:daqOutput": {
+                        "data.image.pixels": _FakeKeyData(tids_2, frames_2, (32, 32)),
+                    }
+                },
+                control={
+                    "HED_XTD6_PPU/MDL/PPU_TRIGGER": {
+                        "trainTrigger.sequenceStart.value": _FakeKeyData(tids_2, seq_2, ()),
+                        "trainTrigger.numberOfTrains.value": _FakeKeyData(tids_2, nt_2, ()),
+                    }
+                },
+            )
+            fake_ed.open_run = lambda proposal, run, data="all": fake_run_2
+            sess2 = ew.EuxfelSession()
+            try:
+                r2 = sess2.open_run({
+                    "proposal": 10476,
+                    "run": 102,
+                    "data": "raw",
+                    "pulsePicker": {"enabled": True, "window": 0, "check": True},
+                })
+                self.assertTrue(r2["ok"])
+                self.assertEqual(r2["euxfel"]["totalShots"], 1)
+                self.assertEqual([e[0] for e in sess2.frame_entries], [510, 511, 512])
+                self.assertEqual(sess2.shot_checks_by_tid[510]["shift"], 0)
+            finally:
+                sess2.cleanup()
+
+            # 3. Two consecutive explicit sequenceStart bursts (20 then 3 above dark) both survive.
+            tids_3 = list(range(505, 520))
+            frames_3 = 100.0 + rng.normal(0.0, 2.0, size=(len(tids_3), 32, 32)).astype(np.float32)
+            frames_3[5:8] += 20.0   # 510..512
+            frames_3[8:11] += 3.0   # 513..515
+            seq_3 = np.where(np.array(tids_3) < 513, 510, 513).astype(np.int64)
+            nt_3 = np.full(len(tids_3), 3, dtype=np.int64)
+            fake_run_3 = _FakeRun(
+                instrument={
+                    "HED_EXP_VAREX/CAM/1:daqOutput": {
+                        "data.image.pixels": _FakeKeyData(tids_3, frames_3, (32, 32)),
+                    }
+                },
+                control={
+                    "HED_XTD6_PPU/MDL/PPU_TRIGGER": {
+                        "trainTrigger.sequenceStart.value": _FakeKeyData(tids_3, seq_3, ()),
+                        "trainTrigger.numberOfTrains.value": _FakeKeyData(tids_3, nt_3, ()),
+                    }
+                },
+            )
+            fake_ed.open_run = lambda proposal, run, data="all": fake_run_3
+            sess3 = ew.EuxfelSession()
+            try:
+                r3 = sess3.open_run({
+                    "proposal": 10476,
+                    "run": 103,
+                    "data": "raw",
+                    "pulsePicker": {"enabled": True, "window": 0, "check": True},
+                })
+                self.assertTrue(r3["ok"])
+                self.assertEqual(r3["euxfel"]["totalShots"], 2)
+                self.assertEqual(
+                    [e[0] for e in sess3.frame_entries],
+                    [510, 511, 512, 513, 514, 515],
+                )
+            finally:
+                sess3.cleanup()
+
+            # 4. Early fallback on probe read failure retains burst span (510..512).
+            class _FailingKD(_FakeKeyData):
+                def select_trains(self, _sel):
+                    raise RuntimeError("simulated read failure")
+
+            sess4 = ew.EuxfelSession()
+            try:
+                tids_4 = list(range(505, 516))
+                kd_fail = _FailingKD(tids_4, np.zeros((len(tids_4), 8, 8), dtype=np.float32), (8, 8))
+                fb = sess4._verify_shot_centers(
+                    kd_fail,
+                    tids_4,
+                    {t: 1 for t in tids_4},
+                    [(510, 1)],
+                    "HED_XTD6_PPU/MDL/PPU_TRIGGER::trainTrigger.sequenceStart.value",
+                    0,
+                    closed_tids={510},
+                    burst_end_by_start={510: 512},
+                )
+                self.assertEqual(len(fb), 1)
+                self.assertEqual(fb[0]["tid"], 510)
+                self.assertEqual(fb[0]["endTid"], 512)
+                self.assertEqual(fb[0]["spanFrames"], 3)
+                self.assertFalse(fb[0]["verified"])
+            finally:
+                sess4.cleanup()
+
+            # 5. Config-aware path-based forceRefresh reloads the active config's saved dir.
+            with tempfile.TemporaryDirectory() as tmp:
+                dir_a = Path(tmp) / "run_a"
+                dir_b = Path(tmp) / "run_b"
+                dir_a.mkdir()
+                dir_b.mkdir()
+                (dir_a / "RAW-R0001-VAREX01-S00000.h5").write_bytes(b"a")
+                (dir_b / "RAW-R0002-VAREX01-S00000.h5").write_bytes(b"b")
+                opened_paths: list[str] = []
+
+                def _fake_rd(p: str):
+                    opened_paths.append(str(p))
+                    val = 111.0 if "run_a" in str(p) else 222.0
+                    return _FakeRun(
+                        instrument={
+                            "HED_EXP_VAREX/CAM/1:daqOutput": {
+                                "data.image.pixels": _FakeKeyData(
+                                    [100, 101], np.full((2, 16, 16), val, dtype=np.float32), (16, 16)
+                                )
+                            }
+                        },
+                        control={},
+                    )
+
+                fake_ed.RunDirectory = _fake_rd
+                sess5 = ew.EuxfelSession()
+                try:
+                    ra = sess5.open_run({"path": str(dir_a)})
+                    self.assertTrue(ra["ok"])
+                    sess5._handle_sync_config({"action": "add", "fromIndex": 0, "newIndex": 1})
+                    sess5._handle_sync_config({"action": "select", "index": 1})
+                    rb = sess5.open_run({"path": str(dir_b), "_syncCompanions": False})
+                    self.assertTrue(rb["ok"])
+                    # Switch back to config 0 (whose loaded run may still be dir_b).
+                    sess5._handle_sync_config({"action": "select", "index": 0})
+                    opened_paths.clear()
+                    rref = sess5.open_run({"forceRefresh": True})
+                    self.assertTrue(rref["ok"])
+                    self.assertEqual(opened_paths, [str(dir_a)])
+                    self.assertEqual(float(np.load(rref["dataPath"]).mean()), 111.0)
+                finally:
+                    sess5.cleanup()
+
+            # 6. Companion preflight runs on proposal-based open (forceRefresh=False)
+            # and is skipped on forceRefresh=True while closing stale companion workers.
+            with tempfile.TemporaryDirectory() as tmp:
+                prop_dir = Path(tmp) / "p010476"
+                run_dir = prop_dir / "raw" / "r0010"
+                run_dir.mkdir(parents=True)
+                (run_dir / "RAW-R0010-VAREX01-S00000.h5").write_bytes(b"v")
+                ew._find_proposal_dir = lambda _p: prop_dir
+                preflight_calls = 0
+                closed_workers = 0
+
+                class _CountingCompanion:
+                    def __init__(self) -> None:
+                        self.closed = False
+
+                    def is_alive(self) -> bool:
+                        return not self.closed
+
+                    def is_busy(self) -> bool:
+                        return False
+
+                    def start_request(self, _req):
+                        nonlocal preflight_calls
+                        preflight_calls += 1
+                        fut = ew.Future()
+                        fut.set_result({"ok": False, "error": "stub"})
+                        return fut
+
+                    def initiate_close(self) -> None:
+                        nonlocal closed_workers
+                        if not self.closed:
+                            self.closed = True
+                            closed_workers += 1
+
+                    def terminate_if_running(self) -> None:
+                        self.initiate_close()
+
+                    def finalize_close(self) -> None:
+                        self.initiate_close()
+
+                def _fake_open_comp(proposal: int, run: int, data: str = "all"):
+                    return _FakeRun(
+                        instrument={
+                            "HED_EXP_VAREX/CAM/1:daqOutput": {
+                                "data.image.pixels": _FakeKeyData(
+                                    [200, 201], np.full((2, 16, 16), 50.0, dtype=np.float32), (16, 16)
+                                )
+                            },
+                            "HED_EXP_VAREX/CAM/2:daqOutput": {
+                                "data.image.pixels": _FakeKeyData(
+                                    [200, 201], np.full((2, 16, 16), 60.0, dtype=np.float32), (16, 16)
+                                )
+                            },
+                        },
+                        control={},
+                    )
+
+                fake_ed.open_run = _fake_open_comp
+                sess6 = ew.EuxfelSession()
+                sess6._companion_worker_factory = lambda _idx: _CountingCompanion()
+                try:
+                    sess6.config_states[1] = {
+                        "selected_source": "HED_EXP_VAREX/CAM/2:daqOutput::data.image.pixels",
+                        "detector_lock": True,
+                        "locked_label": "Varex 2",
+                        "locked_calibrated": False,
+                        "auto_dark": {"enabled": False, "frames": 5},
+                        "pulse_mode": "step",
+                        "average_run": False,
+                        "pp_config": dict(sess6.pp_config),
+                        "current_frame": 0,
+                        "proposal": 10476,
+                        "run_number": 10,
+                        "data_type": "raw",
+                        "run_dir": str(run_dir),
+                    }
+                    r_norm = sess6.open_run({
+                        "proposal": 10476,
+                        "run": 10,
+                        "data": "raw",
+                        "source": "HED_EXP_VAREX/CAM/1:daqOutput::data.image.pixels",
+                        "_syncCompanions": True,
+                    })
+                    self.assertTrue(r_norm["ok"])
+                    self.assertGreaterEqual(preflight_calls, 1)
+                    calls_after_norm = preflight_calls
+                    r_force = sess6.open_run({
+                        "proposal": 10476,
+                        "run": 10,
+                        "data": "raw",
+                        "source": "HED_EXP_VAREX/CAM/1:daqOutput::data.image.pixels",
+                        "forceRefresh": True,
+                        "_syncCompanions": True,
+                    })
+                    self.assertTrue(r_force["ok"])
+                    self.assertEqual(preflight_calls, calls_after_norm)
+                    self.assertGreaterEqual(closed_workers, 1)
+                finally:
+                    sess6.cleanup()
+        finally:
+            ew.extra_data = orig_ed
+            ew._find_proposal_dir = orig_find_prop
+
+    def test_codex_followup_regressions(self) -> None:
+        orig_ed = ew.extra_data
+        orig_find_prop = ew._find_proposal_dir
+        fake_ed = types.SimpleNamespace(
+            __version__="test",
+            by_id=type("_ById", (), {"__getitem__": staticmethod(lambda ids: ids)})(),
+            RunDirectory=lambda path: None,
+            open_run=lambda proposal, run, data="all": None,
+        )
+        ew.extra_data = fake_ed
+        try:
+            rng = np.random.default_rng(19)
+
+            # 1. Shifted burst 510..512 with +1 lag across detector gap 512 -> 540
+            # must NOT include train 540.
+            tids_1 = [505, 506, 507, 508, 509, 510, 511, 512, 540, 541]
+            frames_1 = 100.0 + rng.normal(0.0, 2.0, size=(len(tids_1), 16, 16)).astype(np.float32)
+            # Signal lagged +1: 511, 512, 540 (540 is unrelated post-gap frame)
+            frames_1[6] += 40.0  # 511
+            frames_1[7] += 40.0  # 512
+            frames_1[8] += 40.0  # 540
+            pp_tids_1 = list(range(505, 516))
+            seq_1 = np.full(len(pp_tids_1), 510, dtype=np.int64)
+            nt_1 = np.full(len(pp_tids_1), 3, dtype=np.int64)
+            fake_run_1 = _FakeRun(
+                instrument={
+                    "HED_EXP_VAREX/CAM/1:daqOutput": {
+                        "data.image.pixels": _FakeKeyData(tids_1, frames_1, (16, 16)),
+                    }
+                },
+                control={
+                    "HED_XTD6_PPU/MDL/PPU_TRIGGER": {
+                        "trainTrigger.sequenceStart.value": _FakeKeyData(pp_tids_1, seq_1, ()),
+                        "trainTrigger.numberOfTrains.value": _FakeKeyData(pp_tids_1, nt_1, ()),
+                    }
+                },
+            )
+            fake_ed.open_run = lambda proposal, run, data="all": fake_run_1
+            sess1 = ew.EuxfelSession()
+            try:
+                r1 = sess1.open_run({
+                    "proposal": 10476,
+                    "run": 201,
+                    "data": "raw",
+                    "pulsePicker": {"enabled": True, "window": 0, "check": True},
+                })
+                self.assertTrue(r1["ok"])
+                self.assertEqual([e[0] for e in sess1.frame_entries], [511, 512])
+            finally:
+                sess1.cleanup()
+
+            # 2. Missing trigger train at 520 with detector gap through 539 (next train 540)
+            # must NOT retain train 540 as shot 2.
+            tids_2 = list(range(505, 513)) + [540, 541]
+            frames_2 = 100.0 + rng.normal(0.0, 2.0, size=(len(tids_2), 16, 16)).astype(np.float32)
+            frames_2[5] += 50.0  # verified shot at 510
+            pp_tids_2 = list(range(505, 525))
+            seq_2 = np.where(np.array(pp_tids_2) < 515, 510, 520).astype(np.int64)
+            nt_2 = np.ones(len(pp_tids_2), dtype=np.int64)
+            fake_run_2 = _FakeRun(
+                instrument={
+                    "HED_EXP_VAREX/CAM/1:daqOutput": {
+                        "data.image.pixels": _FakeKeyData(tids_2, frames_2, (16, 16)),
+                    }
+                },
+                control={
+                    "HED_XTD6_PPU/MDL/PPU_TRIGGER": {
+                        "trainTrigger.sequenceStart.value": _FakeKeyData(pp_tids_2, seq_2, ()),
+                        "trainTrigger.numberOfTrains.value": _FakeKeyData(pp_tids_2, nt_2, ()),
+                    }
+                },
+            )
+            fake_ed.open_run = lambda proposal, run, data="all": fake_run_2
+            sess2 = ew.EuxfelSession()
+            try:
+                r2 = sess2.open_run({
+                    "proposal": 10476,
+                    "run": 202,
+                    "data": "raw",
+                    "pulsePicker": {"enabled": True, "window": 0, "check": True},
+                })
+                self.assertTrue(r2["ok"])
+                self.assertEqual(r2["euxfel"]["totalShots"], 1)
+                self.assertEqual([e[0] for e in sess2.frame_entries], [510])
+            finally:
+                sess2.cleanup()
+
+            # 3. Adjacent 2-train bursts 510-511 (dark) and 512-513 (bright) must NOT
+            # allow burst 1's +2 probe to consume burst 2 and make shot 2 unreachable.
+            tids_3 = list(range(505, 518))
+            frames_3 = 100.0 + rng.normal(0.0, 2.0, size=(len(tids_3), 16, 16)).astype(np.float32)
+            frames_3[7] += 40.0  # 512
+            frames_3[8] += 40.0  # 513
+            seq_3 = np.where(np.array(tids_3) < 512, 510, 512).astype(np.int64)
+            nt_3 = np.full(len(tids_3), 2, dtype=np.int64)
+            fake_run_3 = _FakeRun(
+                instrument={
+                    "HED_EXP_VAREX/CAM/1:daqOutput": {
+                        "data.image.pixels": _FakeKeyData(tids_3, frames_3, (16, 16)),
+                    }
+                },
+                control={
+                    "HED_XTD6_PPU/MDL/PPU_TRIGGER": {
+                        "trainTrigger.sequenceStart.value": _FakeKeyData(tids_3, seq_3, ()),
+                        "trainTrigger.numberOfTrains.value": _FakeKeyData(tids_3, nt_3, ()),
+                    }
+                },
+            )
+            fake_ed.open_run = lambda proposal, run, data="all": fake_run_3
+            sess3 = ew.EuxfelSession()
+            try:
+                r3 = sess3.open_run({
+                    "proposal": 10476,
+                    "run": 203,
+                    "data": "raw",
+                    "pulsePicker": {"enabled": True, "window": 0, "check": True},
+                })
+                self.assertTrue(r3["ok"])
+                self.assertEqual(r3["euxfel"]["totalShots"], 2)
+                self.assertEqual(
+                    [(e[0], e[3]) for e in sess3.frame_entries],
+                    [(510, 1), (511, 1), (512, 2), (513, 2)],
+                )
+            finally:
+                sess3.cleanup()
+
+            # 4 & 5. Path-opened raw run with proc companion cached under proposal key:
+            # forceRefresh invalidates alternate cache entries (returning 20.0, bypass_disk_read=True)
+            # AND preserves opened_by_path across companion sync so refreshing the companion uses RunDirectory.
+            with tempfile.TemporaryDirectory() as tmp:
+                prop_dir = Path(tmp) / "p010476"
+                raw_dir = prop_dir / "raw" / "r0001"
+                proc_dir = prop_dir / "proc" / "r0001"
+                raw_dir.mkdir(parents=True)
+                proc_dir.mkdir(parents=True)
+                (raw_dir / "RAW-R0001-VAREX01-S00000.h5").write_bytes(b"r")
+                (proc_dir / "CORR-R0001-VAREX02-S00000.h5").write_bytes(b"p")
+                ew._find_proposal_dir = lambda _p: prop_dir
+                val_box = {"v": 10.0}
+                calls: list[tuple[str, Any]] = []
+
+                def _fake_rd(p: str):
+                    calls.append(("path", str(p)))
+                    return _FakeRun(
+                        instrument={
+                            "HED_EXP_VAREX/CAM/1:daqOutput": {
+                                "data.image.pixels": _FakeKeyData(
+                                    [100], np.full((1, 16, 16), val_box["v"], dtype=np.float32), (16, 16)
+                                )
+                            }
+                        },
+                        control={},
+                    )
+
+                def _fake_open_prop(proposal: int, run: int, data: str = "all"):
+                    calls.append(("prop", (proposal, run, data)))
+                    return _FakeRun(
+                        instrument={
+                            "HED_EXP_VAREX/CAM/2:daqOutput": {
+                                "data.image.pixels": _FakeKeyData(
+                                    [100], np.full((1, 16, 16), val_box["v"], dtype=np.float32), (16, 16)
+                                )
+                            }
+                        },
+                        control={},
+                    )
+
+                fake_ed.RunDirectory = _fake_rd
+                fake_ed.open_run = _fake_open_prop
+                sess4 = ew.EuxfelSession()
+                try:
+                    sess4.config_states[1] = {
+                        "selected_source": "HED_EXP_VAREX/CAM/2:daqOutput::data.image.pixels",
+                        "detector_lock": True,
+                        "locked_label": "Varex 2",
+                        "locked_calibrated": True,
+                        "auto_dark": {"enabled": False, "frames": 5},
+                        "pulse_mode": "step",
+                        "average_run": False,
+                        "pp_config": dict(sess4.pp_config),
+                        "current_frame": 0,
+                        "proposal": 10476,
+                        "run_number": 1,
+                        "data_type": "proc",
+                    }
+                    r_init = sess4.open_run({
+                        "path": str(raw_dir),
+                        "source": "HED_EXP_VAREX/CAM/1:daqOutput::data.image.pixels",
+                    })
+                    self.assertTrue(r_init["ok"])
+                    self.assertEqual(float(np.load(r_init["dataPath"]).mean()), 10.0)
+                    self.assertEqual(float(np.load(r_init["companionFrames"][0]["dataPath"]).mean()), 10.0)
+
+                    val_box["v"] = 20.0
+                    r_ref = sess4.open_run({
+                        "path": str(raw_dir),
+                        "source": "HED_EXP_VAREX/CAM/1:daqOutput::data.image.pixels",
+                        "forceRefresh": True,
+                    })
+                    self.assertTrue(r_ref["ok"])
+                    self.assertEqual(float(np.load(r_ref["dataPath"]).mean()), 20.0)
+                    self.assertEqual(float(np.load(r_ref["companionFrames"][0]["dataPath"]).mean()), 20.0)
+                    for k_cache, entry in sess4._run_cache.items():
+                        if k_cache[0] == "prop" and k_cache[1:3] == (10476, 1):
+                            self.assertTrue(entry.bypass_disk_read)
+                    # Now test opened_by_path preservation when both configs share raw_dir
+                    sess4.config_states[1] = {
+                        "selected_source": "HED_EXP_VAREX/CAM/1:daqOutput::data.image.pixels",
+                        "detector_lock": True,
+                        "locked_label": "Varex 1",
+                        "locked_calibrated": False,
+                        "auto_dark": {"enabled": False, "frames": 5},
+                        "pulse_mode": "step",
+                        "average_run": False,
+                        "pp_config": dict(sess4.pp_config),
+                        "current_frame": 0,
+                        "proposal": 10476,
+                        "run_number": 1,
+                        "data_type": "raw",
+                        "run_dir": str(raw_dir),
+                    }
+                    sess4.open_run({
+                        "path": str(raw_dir),
+                        "source": "HED_EXP_VAREX/CAM/1:daqOutput::data.image.pixels",
+                    })
+                    self.assertTrue(sess4.config_states[1].get("opened_by_path"))
+                    sess4._handle_sync_config({"action": "select", "index": 1})
+                    calls.clear()
+                    r_comp_ref = sess4.open_run({"forceRefresh": True})
+                    self.assertTrue(r_comp_ref["ok"])
+                    self.assertEqual(calls, [("path", str(raw_dir))])
+                finally:
+                    sess4.cleanup()
+        finally:
+            ew.extra_data = orig_ed
+            ew._find_proposal_dir = orig_find_prop
+
+    def test_codex_round3_regressions(self) -> None:
+        orig_ed = ew.extra_data
+        orig_find_prop = ew._find_proposal_dir
+        fake_ed = types.SimpleNamespace(
+            __version__="test",
+            by_id=type("_ById", (), {"__getitem__": staticmethod(lambda ids: ids)})(),
+            RunDirectory=lambda path: None,
+            open_run=lambda proposal, run, data="all": None,
+        )
+        ew.extra_data = fake_ed
+        try:
+            rng = np.random.default_rng(29)
+
+            def _run_case(det_tids, starts, burst_len, bright_tids):
+                frames = 100.0 + rng.normal(0.0, 2.0, size=(len(det_tids), 16, 16)).astype(np.float32)
+                for i, t in enumerate(det_tids):
+                    if t in bright_tids:
+                        frames[i] += 50.0
+                pp_tids = list(range(min(det_tids[0], min(starts)) - 2, max(det_tids[-1], max(starts) + burst_len) + 2))
+                seq = np.full(len(pp_tids), starts[0] - 100, dtype=np.int64)
+                for s_tid in starts:
+                    seq = np.where(np.array(pp_tids) >= s_tid - 1, s_tid, seq)
+                nt = np.full(len(pp_tids), burst_len, dtype=np.int64)
+                fake_run = _FakeRun(
+                    instrument={
+                        "HED_EXP_VAREX/CAM/1:daqOutput": {
+                            "data.image.pixels": _FakeKeyData(det_tids, frames, (16, 16)),
+                        }
+                    },
+                    control={
+                        "HED_XTD6_PPU/MDL/PPU_TRIGGER": {
+                            "trainTrigger.sequenceStart.value": _FakeKeyData(pp_tids, seq, ()),
+                            "trainTrigger.numberOfTrains.value": _FakeKeyData(pp_tids, nt, ()),
+                        }
+                    },
+                )
+                fake_ed.open_run = lambda proposal, run, data="all": fake_run
+                s = ew.EuxfelSession()
+                try:
+                    r = s.open_run({
+                        "proposal": 10476,
+                        "run": 300,
+                        "data": "raw",
+                        "pulsePicker": {"enabled": True, "window": 0, "check": True},
+                    })
+                    self.assertTrue(r["ok"])
+                    return r, list(s.frame_entries), dict(s.shot_checks_by_tid)
+                finally:
+                    s.cleanup()
+
+            # 1. Shifted burst must not extend across the next explicit trigger.
+            r1, entries1, _ = _run_case(
+                list(range(505, 514)),
+                [510, 512],
+                2,
+                {511, 512},
+            )
+            self.assertEqual(r1["euxfel"]["totalShots"], 2)
+            self.assertEqual([(e[0], e[3]) for e in entries1], [(511, 1), (512, 2), (513, 2)])
+
+            # 2. Unprobed burst that only overlaps detector trains after applying +1 lag is retained.
+            r2, entries2, checks2 = _run_case(
+                list(range(505, 518)) + list(range(520, 525)),
+                [510, 514, 518],
+                2,
+                {511, 512, 515, 516, 520},
+            )
+            self.assertEqual(r2["euxfel"]["totalShots"], 3)
+            self.assertEqual(
+                [(e[0], e[3]) for e in entries2],
+                [(511, 1), (512, 1), (515, 2), (516, 2), (520, 3)],
+            )
+            self.assertEqual(checks2[520]["shift"], 1)
+
+            # 3. Missing train 511 inside burst lag uses train-ID difference (+2), not index (+1).
+            r3, entries3, checks3 = _run_case(
+                list(range(505, 511)) + list(range(512, 518)),
+                [510],
+                3,
+                {512, 513, 514},
+            )
+            self.assertEqual(r3["euxfel"]["totalShots"], 1)
+            self.assertEqual([(e[0], e[3]) for e in entries3], [(512, 1), (513, 1), (514, 1)])
+            self.assertEqual(checks3[512]["shift"], 2)
+
+            # 4. Companion-only open from a proposal-based session opening a directory
+            # preserves opened_by_path=True on the synced companion.
+            with tempfile.TemporaryDirectory() as tmp:
+                prop_dir = Path(tmp) / "p010476"
+                dir_run = prop_dir / "raw" / "r0002"
+                dir_run.mkdir(parents=True)
+                (dir_run / "RAW-R0002-VAREX02-S00000.h5").write_bytes(b"v2")
+                prop_r1 = prop_dir / "raw" / "r0001"
+                prop_r1.mkdir(parents=True)
+                (prop_r1 / "RAW-R0001-VAREX01-S00000.h5").write_bytes(b"v1")
+                ew._find_proposal_dir = lambda _p: prop_dir
+                open_calls: list[tuple[str, Any]] = []
+
+                def _fake_prop_open(proposal: int, run: int, data: str = "all"):
+                    open_calls.append(("prop", (proposal, run, data)))
+                    return _FakeRun(
+                        instrument={
+                            "HED_EXP_VAREX/CAM/1:daqOutput": {
+                                "data.image.pixels": _FakeKeyData(
+                                    [100], np.full((1, 16, 16), 10.0, dtype=np.float32), (16, 16)
+                                )
+                            }
+                        },
+                        control={},
+                    )
+
+                def _fake_dir_open(p: str):
+                    open_calls.append(("path", str(p)))
+                    return _FakeRun(
+                        instrument={
+                            "HED_EXP_VAREX/CAM/2:daqOutput": {
+                                "data.image.pixels": _FakeKeyData(
+                                    [100], np.full((1, 16, 16), 25.0, dtype=np.float32), (16, 16)
+                                )
+                            }
+                        },
+                        control={},
+                    )
+
+                fake_ed.open_run = _fake_prop_open
+                fake_ed.RunDirectory = _fake_dir_open
+                s4 = ew.EuxfelSession()
+                try:
+                    # Start with a proposal-based active session locked to VAREX1.
+                    rp = s4.open_run({
+                        "proposal": 10476,
+                        "run": 1,
+                        "data": "raw",
+                        "source": "HED_EXP_VAREX/CAM/1:daqOutput::data.image.pixels",
+                    })
+                    self.assertTrue(rp["ok"])
+                    # Companion config 1 locked to VAREX2.
+                    s4.config_states[1] = {
+                        "selected_source": "HED_EXP_VAREX/CAM/2:daqOutput::data.image.pixels",
+                        "detector_lock": True,
+                        "locked_label": "Varex 2",
+                        "locked_calibrated": False,
+                        "auto_dark": {"enabled": False, "frames": 5},
+                        "pulse_mode": "step",
+                        "average_run": False,
+                        "pp_config": dict(s4.pp_config),
+                        "current_frame": 0,
+                        "proposal": 10476,
+                        "run_number": 1,
+                        "data_type": "raw",
+                        "run_dir": str(prop_r1),
+                        "opened_by_path": False,
+                    }
+                    # Open directory lacking VAREX1 but containing VAREX2 -> companion-only open.
+                    r_dir = s4.open_run({"path": str(dir_run)})
+                    self.assertTrue(r_dir["ok"])
+                    self.assertTrue(r_dir.get("keepActiveImage"))
+                    self.assertTrue(r_dir["companionFrames"][0]["euxfel"]["openedByPath"])
+                    self.assertTrue(s4.config_states[1]["opened_by_path"])
+                    # Switching to config 1 and refreshing must use RunDirectory(dir_run).
+                    s4._handle_sync_config({"action": "select", "index": 1})
+                    open_calls.clear()
+                    r_ref = s4.open_run({"forceRefresh": True})
+                    self.assertTrue(r_ref["ok"])
+                    self.assertEqual(open_calls[0], ("path", str(dir_run)))
+                finally:
+                    s4.cleanup()
+
+            # 5. Binary-search inference stays fast (non-quadratic) on 5,000+ closed triggers.
+            import time as _t
+            n_big = 10_000
+            tids_big = list(range(1000, 1000 + n_big))
+            raw_big = [(t, i + 1) for i, t in enumerate(range(1010, 1000 + n_big, 2))]
+            closed_big = {t for t, _ in raw_big}
+            probe_data = np.full((n_big, 8, 8), 10.0, dtype=np.float32)
+            probe_data[10] = 60.0
+            probe_data[12] = 60.0
+            kd_big = _FakeKeyData(tids_big, probe_data, (8, 8))
+            s5 = ew.EuxfelSession()
+            try:
+                t0_wall = _t.monotonic()
+                res_big = s5._verify_shot_centers(
+                    kd_big,
+                    tids_big,
+                    {t: 1 for t in tids_big},
+                    raw_big,
+                    "PP::seq",
+                    0,
+                    closed_tids=closed_big,
+                )
+                elapsed = _t.monotonic() - t0_wall
+                self.assertEqual(len(res_big), len(raw_big))
+                self.assertLess(elapsed, 0.5)
+            finally:
+                s5.cleanup()
+        finally:
+            ew.extra_data = orig_ed
+            ew._find_proposal_dir = orig_find_prop
+
+    def test_codex_round4_regressions(self) -> None:
+        import time as _t
+
+        orig_ed = ew.extra_data
+        fake_ed = types.SimpleNamespace(
+            __version__="test",
+            by_id=type("_ById", (), {"__getitem__": staticmethod(lambda ids: ids)})(),
+            RunDirectory=lambda path: None,
+            open_run=lambda proposal, run, data="all": None,
+        )
+        ew.extra_data = fake_ed
+        try:
+            rng = np.random.default_rng(37)
+
+            # 1. Offset +1 burst 510..512 across PPU train gap 512 -> 540 must NOT include 513..539.
+            det_tids_1 = list(range(508, 543))
+            det_frames_1 = 100.0 + rng.normal(0.0, 2.0, size=(len(det_tids_1), 16, 16)).astype(np.float32)
+            for t in (511, 512, 540):
+                det_frames_1[det_tids_1.index(t)] += 40.0
+            pp_tids_1 = [508, 509, 510, 511, 512, 540, 541]
+            seq_1 = np.full(len(pp_tids_1), 510, dtype=np.int64)
+            nt_1 = np.full(len(pp_tids_1), 3, dtype=np.int64)
+            fake_run_1 = _FakeRun(
+                instrument={
+                    "HED_EXP_VAREX/CAM/1:daqOutput": {
+                        "data.image.pixels": _FakeKeyData(det_tids_1, det_frames_1, (16, 16)),
+                    }
+                },
+                control={
+                    "HED_XTD6_PPU/MDL/PPU_TRIGGER": {
+                        "trainTrigger.sequenceStart.value": _FakeKeyData(pp_tids_1, seq_1, ()),
+                        "trainTrigger.numberOfTrains.value": _FakeKeyData(pp_tids_1, nt_1, ()),
+                    }
+                },
+            )
+            fake_ed.open_run = lambda proposal, run, data="all": fake_run_1
+            s1 = ew.EuxfelSession()
+            try:
+                r1 = s1.open_run({
+                    "proposal": 10476,
+                    "run": 401,
+                    "data": "raw",
+                    "pulsePicker": {"enabled": True, "offset": 1, "window": 0, "check": True},
+                })
+                self.assertTrue(r1["ok"])
+                entry_tids_1 = [e[0] for e in s1.frame_entries]
+                self.assertEqual(entry_tids_1, [511, 512, 540])
+                self.assertEqual(r1["euxfel"]["totalShots"], 1)
+                self.assertEqual([e[3] for e in s1.frame_entries], [1, 1, 1])
+            finally:
+                s1.cleanup()
+
+            # 2. Consecutive single-train triggers 510, 511 with detector starting at bright 511:
+            # trigger 510 must not claim 511 as shot 1 with unreachable shot 2.
+            det_tids_2 = list(range(511, 516))
+            det_frames_2 = 100.0 + rng.normal(0.0, 2.0, size=(len(det_tids_2), 16, 16)).astype(np.float32)
+            det_frames_2[0] += 50.0  # bright 511
+            pp_tids_2 = list(range(508, 516))
+            seq_2 = np.where(np.array(pp_tids_2) < 511, 510, 511).astype(np.int64)
+            nt_2 = np.ones(len(pp_tids_2), dtype=np.int64)
+            fake_run_2 = _FakeRun(
+                instrument={
+                    "HED_EXP_VAREX/CAM/1:daqOutput": {
+                        "data.image.pixels": _FakeKeyData(det_tids_2, det_frames_2, (16, 16)),
+                    }
+                },
+                control={
+                    "HED_XTD6_PPU/MDL/PPU_TRIGGER": {
+                        "trainTrigger.sequenceStart.value": _FakeKeyData(pp_tids_2, seq_2, ()),
+                        "trainTrigger.numberOfTrains.value": _FakeKeyData(pp_tids_2, nt_2, ()),
+                    }
+                },
+            )
+            fake_ed.open_run = lambda proposal, run, data="all": fake_run_2
+            s2 = ew.EuxfelSession()
+            try:
+                r2 = s2.open_run({
+                    "proposal": 10476,
+                    "run": 402,
+                    "data": "raw",
+                    "pulsePicker": {"enabled": True, "window": 0, "check": True},
+                })
+                self.assertTrue(r2["ok"])
+                self.assertEqual(r2["euxfel"]["totalShots"], 1)
+                self.assertEqual([e[0] for e in s2.frame_entries], [511])
+            finally:
+                s2.cleanup()
+
+            # 3. Ambiguous unobserved burst start (518-519 missing, 520 bright) must NOT
+            # vote shift=0 against verified +1 lag on burst 510-511.
+            det_tids_3 = list(range(505, 518)) + list(range(520, 536))
+            det_frames_3 = 100.0 + rng.normal(0.0, 2.0, size=(len(det_tids_3), 16, 16)).astype(np.float32)
+            for t in (511, 512, 520, 531, 532):
+                det_frames_3[det_tids_3.index(t)] += 50.0
+            pp_tids_3 = list(range(505, 536))
+            seq_3 = np.where(
+                np.array(pp_tids_3) < 517,
+                510,
+                np.where(np.array(pp_tids_3) < 529, 518, 530),
+            ).astype(np.int64)
+            nt_3 = np.full(len(pp_tids_3), 2, dtype=np.int64)
+            fake_run_3 = _FakeRun(
+                instrument={
+                    "HED_EXP_VAREX/CAM/1:daqOutput": {
+                        "data.image.pixels": _FakeKeyData(det_tids_3, det_frames_3, (16, 16)),
+                    }
+                },
+                control={
+                    "HED_XTD6_PPU/MDL/PPU_TRIGGER": {
+                        "trainTrigger.sequenceStart.value": _FakeKeyData(pp_tids_3, seq_3, ()),
+                        "trainTrigger.numberOfTrains.value": _FakeKeyData(pp_tids_3, nt_3, ()),
+                    }
+                },
+            )
+            fake_ed.open_run = lambda proposal, run, data="all": fake_run_3
+            s3 = ew.EuxfelSession()
+            try:
+                r3 = s3.open_run({
+                    "proposal": 10476,
+                    "run": 403,
+                    "data": "raw",
+                    "pulsePicker": {"enabled": True, "window": 0, "check": True},
+                })
+                self.assertTrue(r3["ok"])
+                self.assertEqual(r3["euxfel"]["totalShots"], 3)
+                self.assertEqual(
+                    [(e[0], e[3]) for e in s3.frame_entries],
+                    [(511, 1), (512, 1), (520, 2), (531, 3), (532, 3)],
+                )
+            finally:
+                s3.cleanup()
+
+            # 4. Burst 510..512 with all-dark detector data starting at 513 must report
+            # pulsePickerNoShots=True instead of retaining lag-only train 513.
+            det_tids_4 = list(range(513, 520))
+            det_frames_4 = 100.0 + rng.normal(0.0, 2.0, size=(len(det_tids_4), 16, 16)).astype(np.float32)
+            pp_tids_4 = list(range(508, 520))
+            seq_4 = np.full(len(pp_tids_4), 510, dtype=np.int64)
+            nt_4 = np.full(len(pp_tids_4), 3, dtype=np.int64)
+            fake_run_4 = _FakeRun(
+                instrument={
+                    "HED_EXP_VAREX/CAM/1:daqOutput": {
+                        "data.image.pixels": _FakeKeyData(det_tids_4, det_frames_4, (16, 16)),
+                    }
+                },
+                control={
+                    "HED_XTD6_PPU/MDL/PPU_TRIGGER": {
+                        "trainTrigger.sequenceStart.value": _FakeKeyData(pp_tids_4, seq_4, ()),
+                        "trainTrigger.numberOfTrains.value": _FakeKeyData(pp_tids_4, nt_4, ()),
+                    }
+                },
+            )
+            fake_ed.open_run = lambda proposal, run, data="all": fake_run_4
+            s4 = ew.EuxfelSession()
+            try:
+                r4 = s4.open_run({
+                    "proposal": 10476,
+                    "run": 404,
+                    "data": "raw",
+                    "pulsePicker": {"enabled": True, "window": 0, "check": True},
+                })
+                self.assertTrue(r4["ok"])
+                self.assertTrue(r4["euxfel"]["pulsePickerNoShots"])
+            finally:
+                s4.cleanup()
+
+            # 5. Probe-read-failure fallback on 5,000 two-train bursts over 10,000 detector
+            # trains completes quickly (O(N log N)) and preserves burst spans.
+            class _FailingKD(_FakeKeyData):
+                def select_trains(self, _sel):
+                    raise RuntimeError("simulated read failure")
+
+            n_big = 10_000
+            tids_big = list(range(1000, 1000 + n_big))
+            raw_big = [(t, i + 1) for i, t in enumerate(range(1000, 1000 + n_big, 2))]
+            burst_end_big = {t: t + 1 for t, _ in raw_big}
+            kd_fail = _FailingKD(tids_big, np.zeros((n_big, 8, 8), dtype=np.float32), (8, 8))
+            s5 = ew.EuxfelSession()
+            try:
+                t0_wall = _t.monotonic()
+                fb = s5._verify_shot_centers(
+                    kd_fail,
+                    tids_big,
+                    {t: 1 for t in tids_big},
+                    raw_big,
+                    "PP::seq",
+                    0,
+                    closed_tids={t for t, _ in raw_big},
+                    burst_end_by_start=burst_end_big,
+                )
+                elapsed = _t.monotonic() - t0_wall
+                self.assertEqual(len(fb), len(raw_big))
+                self.assertEqual(fb[0]["endTid"], fb[0]["tid"] + 1)
+                self.assertEqual(fb[0]["spanFrames"], 2)
+                self.assertLess(elapsed, 0.25)
+            finally:
+                s5.cleanup()
+
+            # 6. Ambiguous burst start with missing trigger train 520 still applies
+            # learned +1 lag from burst 510-511 so exposed tail 522 is preserved.
+            det_tids_6 = list(range(505, 520)) + list(range(521, 526))
+            det_frames_6 = 100.0 + rng.normal(0.0, 2.0, size=(len(det_tids_6), 16, 16)).astype(np.float32)
+            for t in (511, 512, 521, 522):
+                det_frames_6[det_tids_6.index(t)] += 50.0
+            pp_tids_6 = list(range(505, 526))
+            seq_6 = np.where(np.array(pp_tids_6) < 519, 510, 520).astype(np.int64)
+            nt_6 = np.full(len(pp_tids_6), 2, dtype=np.int64)
+            fake_run_6 = _FakeRun(
+                instrument={
+                    "HED_EXP_VAREX/CAM/1:daqOutput": {
+                        "data.image.pixels": _FakeKeyData(det_tids_6, det_frames_6, (16, 16)),
+                    }
+                },
+                control={
+                    "HED_XTD6_PPU/MDL/PPU_TRIGGER": {
+                        "trainTrigger.sequenceStart.value": _FakeKeyData(pp_tids_6, seq_6, ()),
+                        "trainTrigger.numberOfTrains.value": _FakeKeyData(pp_tids_6, nt_6, ()),
+                    }
+                },
+            )
+            fake_ed.open_run = lambda proposal, run, data="all": fake_run_6
+            s6 = ew.EuxfelSession()
+            try:
+                r6 = s6.open_run({
+                    "proposal": 10476,
+                    "run": 406,
+                    "data": "raw",
+                    "pulsePicker": {"enabled": True, "window": 0, "check": True},
+                })
+                self.assertTrue(r6["ok"])
+                self.assertEqual(r6["euxfel"]["totalShots"], 2)
+                self.assertEqual(
+                    [(e[0], e[3]) for e in s6.frame_entries],
+                    [(511, 1), (512, 1), (521, 2), (522, 2)],
+                )
+            finally:
+                s6.cleanup()
+
+            # 7. Missing singleton trigger 520 in an all-dark run with detector trains
+            # 500-503 and 540-543 must report pulsePickerNoShots=True (not claim 540).
+            det_tids_7 = [500, 501, 502, 503, 540, 541, 542, 543]
+            det_frames_7 = 100.0 + rng.normal(0.0, 2.0, size=(len(det_tids_7), 16, 16)).astype(np.float32)
+            pp_tids_7 = [518, 519, 520, 521]
+            seq_7 = np.full(len(pp_tids_7), 520, dtype=np.int64)
+            nt_7 = np.ones(len(pp_tids_7), dtype=np.int64)
+            fake_run_7 = _FakeRun(
+                instrument={
+                    "HED_EXP_VAREX/CAM/1:daqOutput": {
+                        "data.image.pixels": _FakeKeyData(det_tids_7, det_frames_7, (16, 16)),
+                    }
+                },
+                control={
+                    "HED_XTD6_PPU/MDL/PPU_TRIGGER": {
+                        "trainTrigger.sequenceStart.value": _FakeKeyData(pp_tids_7, seq_7, ()),
+                        "trainTrigger.numberOfTrains.value": _FakeKeyData(pp_tids_7, nt_7, ()),
+                    }
+                },
+            )
+            fake_ed.open_run = lambda proposal, run, data="all": fake_run_7
+            s7 = ew.EuxfelSession()
+            try:
+                r7 = s7.open_run({
+                    "proposal": 10476,
+                    "run": 407,
+                    "data": "raw",
+                    "pulsePicker": {"enabled": True, "window": 0, "check": True},
+                })
+                self.assertTrue(r7["ok"])
+                self.assertTrue(r7["euxfel"]["pulsePickerNoShots"])
+            finally:
+                s7.cleanup()
+        finally:
+            ew.extra_data = orig_ed
+
+    def test_codex_round5_regressions(self) -> None:
+        orig_ed = ew.extra_data
+        orig_find_prop = ew._find_proposal_dir
+        fake_ed = types.SimpleNamespace(
+            __version__="test",
+            by_id=type("_ById", (), {"__getitem__": staticmethod(lambda ids: ids)})(),
+            RunDirectory=lambda path: None,
+            open_run=lambda proposal, run, data="all": None,
+        )
+        ew.extra_data = fake_ed
+        try:
+            rng = np.random.default_rng(2026)
+
+            # 1. Ambiguous 2-train burst with missing first train + verified +2 lag
+            # must bound BOTH ends of the shifted interval ([517, 518], excluding dark 516).
+            det_tids_1 = [505, 506, 507, 508, 509, 510, 511, 512, 513, 514, 516, 517, 518, 519]
+            det_frames_1 = 100.0 + rng.normal(0.0, 2.0, size=(len(det_tids_1), 16, 16)).astype(np.float32)
+            for t in (512, 513, 517, 518):
+                det_frames_1[det_tids_1.index(t)] += 50.0
+            pp_tids_1 = list(range(505, 520))
+            seq_1 = np.where(np.array(pp_tids_1) < 514, 510, 515).astype(np.int64)
+            nt_1 = np.full(len(pp_tids_1), 2, dtype=np.int64)
+            fake_run_1 = _FakeRun(
+                instrument={
+                    "HED_EXP_VAREX/CAM/1:daqOutput": {
+                        "data.image.pixels": _FakeKeyData(det_tids_1, det_frames_1, (16, 16)),
+                    }
+                },
+                control={
+                    "HED_XTD6_PPU/MDL/PPU_TRIGGER": {
+                        "trainTrigger.sequenceStart.value": _FakeKeyData(pp_tids_1, seq_1, ()),
+                        "trainTrigger.numberOfTrains.value": _FakeKeyData(pp_tids_1, nt_1, ()),
+                    }
+                },
+            )
+            fake_ed.open_run = lambda proposal, run, data="all": fake_run_1
+            s1 = ew.EuxfelSession()
+            try:
+                r1 = s1.open_run({
+                    "proposal": 10476,
+                    "run": 501,
+                    "data": "raw",
+                    "pulsePicker": {"enabled": True, "window": 0, "check": True},
+                })
+                self.assertTrue(r1["ok"])
+                self.assertEqual(r1["euxfel"]["totalShots"], 2)
+                self.assertEqual(
+                    [(e[0], e[3]) for e in s1.frame_entries],
+                    [(512, 1), (513, 1), (517, 2), (518, 2)],
+                )
+            finally:
+                s1.cleanup()
+
+            # Ambiguous burst whose shifted interval has zero overlap must be dropped.
+            det_tids_1b = [505, 506, 507, 508, 509, 510, 511, 512, 513, 514, 516]
+            det_frames_1b = 100.0 + rng.normal(0.0, 2.0, size=(len(det_tids_1b), 16, 16)).astype(np.float32)
+            for t in (512, 513, 516):
+                det_frames_1b[det_tids_1b.index(t)] += 50.0
+            fake_run_1b = _FakeRun(
+                instrument={
+                    "HED_EXP_VAREX/CAM/1:daqOutput": {
+                        "data.image.pixels": _FakeKeyData(det_tids_1b, det_frames_1b, (16, 16)),
+                    }
+                },
+                control={
+                    "HED_XTD6_PPU/MDL/PPU_TRIGGER": {
+                        "trainTrigger.sequenceStart.value": _FakeKeyData(pp_tids_1, seq_1, ()),
+                        "trainTrigger.numberOfTrains.value": _FakeKeyData(pp_tids_1, nt_1, ()),
+                    }
+                },
+            )
+            fake_ed.open_run = lambda proposal, run, data="all": fake_run_1b
+            s1b = ew.EuxfelSession()
+            try:
+                r1b = s1b.open_run({
+                    "proposal": 10476,
+                    "run": 502,
+                    "data": "raw",
+                    "pulsePicker": {"enabled": True, "window": 0, "check": True},
+                })
+                self.assertTrue(r1b["ok"])
+                self.assertEqual(r1b["euxfel"]["totalShots"], 1)
+                self.assertEqual(
+                    [(e[0], e[3]) for e in s1b.frame_entries],
+                    [(512, 1), (513, 1)],
+                )
+            finally:
+                s1b.cleanup()
+
+            # 2. Overlapping window=1 preserves explicit shot centers for both
+            # sequenceStart triggers, non-sequenceStart triggers, and checked rebuild.
+            seq_tids = np.array([508, 509, 510, 511, 512, 513], dtype=np.int64)
+            seq_vals = np.array([510, 510, 510, 511, 511, 511], dtype=np.int64)
+            seq_nt = np.ones(len(seq_tids), dtype=np.int64)
+            pairs_seq = ew.detect_pulse_picker_transitions(
+                seq_tids,
+                seq_vals,
+                offset=0,
+                window=1,
+                channel="HED_XTD6_PPU/MDL/PPU_TRIGGER::trainTrigger.sequenceStart.value",
+                number_of_trains=seq_nt,
+            )
+            self.assertEqual(pairs_seq, [(509, 1), (510, 1), (511, 2), (512, 2)])
+
+            gen_vals = np.array([0, 0, 1, 2, 2, 2], dtype=np.int64)
+            pairs_gen = ew.detect_pulse_picker_transitions(
+                seq_tids,
+                gen_vals,
+                offset=0,
+                window=1,
+                channel="HED_XTD6_PPU/MDL/PPU_TRIGGER::rotor.targetPosition.value",
+            )
+            self.assertEqual(pairs_gen, [(509, 1), (510, 1), (511, 2), (512, 2)])
+
+            det_frames_2 = 100.0 + rng.normal(0.0, 2.0, size=(len(seq_tids), 16, 16)).astype(np.float32)
+            det_frames_2[2] += 50.0  # 510
+            det_frames_2[3] += 50.0  # 511
+            fake_run_2 = _FakeRun(
+                instrument={
+                    "HED_EXP_VAREX/CAM/1:daqOutput": {
+                        "data.image.pixels": _FakeKeyData(seq_tids.tolist(), det_frames_2, (16, 16)),
+                    }
+                },
+                control={
+                    "HED_XTD6_PPU/MDL/PPU_TRIGGER": {
+                        "trainTrigger.sequenceStart.value": _FakeKeyData(seq_tids.tolist(), seq_vals, ()),
+                        "trainTrigger.numberOfTrains.value": _FakeKeyData(seq_tids.tolist(), seq_nt, ()),
+                    }
+                },
+            )
+            fake_ed.open_run = lambda proposal, run, data="all": fake_run_2
+            s2 = ew.EuxfelSession()
+            try:
+                r2 = s2.open_run({
+                    "proposal": 10476,
+                    "run": 503,
+                    "data": "raw",
+                    "pulsePicker": {"enabled": True, "window": 1, "check": True},
+                })
+                self.assertTrue(r2["ok"])
+                self.assertEqual(
+                    [(e[0], e[3]) for e in s2.frame_entries],
+                    [(509, 1), (510, 1), (511, 2), (512, 2)],
+                )
+            finally:
+                s2.cleanup()
+
+            # 3. Unchecked open_run clamps requested shotIndex to available detector entries.
+            det_tids_3 = [509, 510, 514, 515]  # trigger 520 missing on detector
+            det_frames_3 = np.full((len(det_tids_3), 16, 16), 10.0, dtype=np.float32)
+            pp_tids_3 = list(range(508, 523))
+            seq_3 = np.array(
+                [510 if t < 513 else (515 if t < 518 else 520) for t in pp_tids_3],
+                dtype=np.int64,
+            )
+            nt_3 = np.ones(len(pp_tids_3), dtype=np.int64)
+            fake_run_3 = _FakeRun(
+                instrument={
+                    "HED_EXP_VAREX/CAM/1:daqOutput": {
+                        "data.image.pixels": _FakeKeyData(det_tids_3, det_frames_3, (16, 16)),
+                    }
+                },
+                control={
+                    "HED_XTD6_PPU/MDL/PPU_TRIGGER": {
+                        "trainTrigger.sequenceStart.value": _FakeKeyData(pp_tids_3, seq_3, ()),
+                        "trainTrigger.numberOfTrains.value": _FakeKeyData(pp_tids_3, nt_3, ()),
+                    }
+                },
+            )
+            fake_ed.open_run = lambda proposal, run, data="all": fake_run_3
+            s3 = ew.EuxfelSession()
+            try:
+                r3 = s3.open_run({
+                    "proposal": 10476,
+                    "run": 504,
+                    "data": "raw",
+                    "shotIndex": 3,
+                    "pulsePicker": {"enabled": True, "window": 0, "check": False},
+                })
+                self.assertTrue(r3["ok"])
+                self.assertEqual(r3["euxfel"]["shotIndex"], 2)
+                self.assertEqual(r3["euxfel"]["trainId"], 515)
+                # Missing middle shot falls back to preceding available shot.
+                s3.frame_entries = [(510, None, 1, 1), (520, None, 1, 3)]
+                s3.total_shots = 3
+                self.assertEqual(s3._frame_index_for_shot(2), 0)
+            finally:
+                s3.cleanup()
+
+            # 4 & 5. forceRefresh invalidates alternate data-type disk cache and
+            # applies refresh bypass + atomic rollback on companion-only opens.
+            with tempfile.TemporaryDirectory() as tmpdir:
+                prop_dir = Path(tmpdir) / "p010476"
+                raw_dir = prop_dir / "raw" / "r0505"
+                proc_dir = prop_dir / "proc" / "r0505"
+                raw_dir.mkdir(parents=True)
+                proc_dir.mkdir(parents=True)
+                (raw_dir / "RAW-R0505.h5").write_bytes(b"r")
+                (proc_dir / "CORR-R0505.h5").write_bytes(b"p")
+                ew._find_proposal_dir = lambda prop, root=None: prop_dir
+
+                proc_state = {"val": 11.0}
+                raw_state = {"val": 21.0}
+                include_primary_in_raw = {"yes": True}
+
+                def _fake_open_refresh(proposal, run, data="all"):
+                    inst: dict[str, Any] = {}
+                    if data in ("raw", "all") and include_primary_in_raw["yes"]:
+                        inst["HED_EXP_VAREX/CAM/1:daqOutput"] = {
+                            "data.image.pixels": _FakeKeyData(
+                                [600],
+                                np.full((1, 16, 16), raw_state["val"], dtype=np.float32),
+                                (16, 16),
+                            )
+                        }
+                    if data in ("proc", "all"):
+                        inst["HED_EXP_JF1M/DET/1:daqOutput"] = {
+                            "data.image.pixels": _FakeKeyData(
+                                [600],
+                                np.full((1, 16, 16), proc_state["val"], dtype=np.float32),
+                                (16, 16),
+                            )
+                        }
+                    return _FakeRun(instrument=inst, control={})
+
+                fake_ed.open_run = _fake_open_refresh
+                s4 = ew.EuxfelSession()
+                s4._disk_cache = ew._RollingDiskCache(
+                    cache_dir=Path(tmpdir) / "disk-cache-4", max_bytes=10_000_000
+                )
+                try:
+                    # Warm both raw and proc into RAM and disk caches.
+                    r_raw0 = s4.open_run({
+                        "proposal": 10476,
+                        "run": 505,
+                        "data": "raw",
+                        "source": "HED_EXP_VAREX/CAM/1:daqOutput::data.image.pixels",
+                        "_syncCompanions": False,
+                    })
+                    self.assertTrue(r_raw0["ok"])
+                    r_proc0 = s4.open_run({
+                        "proposal": 10476,
+                        "run": 505,
+                        "data": "proc",
+                        "source": "HED_EXP_JF1M/DET/1:daqOutput::data.image.pixels",
+                        "_syncCompanions": False,
+                    })
+                    self.assertTrue(r_proc0["ok"])
+                    # Wait for async disk cache writes to settle and confirm stale entry exists.
+                    s4._disk_cache.flush(timeout=5.0)
+                    proc_dirs_4 = s4._run_dirs_for_cache(prop_dir, 505, "proc")
+                    proc_key_4 = s4._make_run_cache_key(10476, 505, "proc")
+                    self.assertIsNotNone(
+                        s4._disk_cache.get_json(
+                            "run_meta",
+                            [
+                                list(proc_key_4),
+                                s4._canonical_run_dirs(proc_dirs_4),
+                                list(ew._combined_run_snapshot(proc_dirs_4)),
+                            ],
+                        )
+                    )
+                    # Change backing values without altering filesystem snapshot.
+                    raw_state["val"] = 99.0
+                    proc_state["val"] = 77.0
+                    # Force-refresh raw; must invalidate proc disk cache as well.
+                    r_ref = s4.open_run({
+                        "proposal": 10476,
+                        "run": 505,
+                        "data": "raw",
+                        "source": "HED_EXP_VAREX/CAM/1:daqOutput::data.image.pixels",
+                        "forceRefresh": True,
+                        "_syncCompanions": False,
+                    })
+                    self.assertTrue(r_ref["ok"])
+                    # Switch to proc WITHOUT forceRefresh; must see fresh 77.0, not stale disk 11.0.
+                    r_proc1 = s4.open_run({
+                        "proposal": 10476,
+                        "run": 505,
+                        "data": "proc",
+                        "source": "HED_EXP_JF1M/DET/1:daqOutput::data.image.pixels",
+                        "_syncCompanions": False,
+                    })
+                    self.assertTrue(r_proc1["ok"])
+                    arr_proc1 = np.load(r_proc1["dataPath"])
+                    self.assertAlmostEqual(float(np.mean(arr_proc1)), 77.0, places=3)
+                finally:
+                    s4.cleanup()
+
+                # 5. Companion-only open with forceRefresh=True bypasses stale cache on
+                # companion, commits invalidation on success, and rolls back cleanly on failure.
+                raw_state["val"] = 30.0
+                proc_state["val"] = 40.0
+                include_primary_in_raw["yes"] = True
+                s5 = ew.EuxfelSession()
+                s5._disk_cache = ew._RollingDiskCache(
+                    cache_dir=Path(tmpdir) / "disk-cache-5", max_bytes=10_000_000
+                )
+                try:
+                    # Seed primary (cfg 0) on raw and companion (cfg 1) on proc.
+                    r_seed0 = s5.open_run({
+                        "proposal": 10476,
+                        "run": 505,
+                        "data": "raw",
+                        "source": "HED_EXP_VAREX/CAM/1:daqOutput::data.image.pixels",
+                        "detectorLock": True,
+                        "_syncCompanions": False,
+                    })
+                    self.assertTrue(r_seed0["ok"])
+                    s5.config_states[1] = {
+                        "selected_source": "HED_EXP_JF1M/DET/1:daqOutput::data.image.pixels",
+                        "detector_lock": True,
+                        "locked_label": "JF1M",
+                        "locked_calibrated": False,
+                        "auto_dark": {"enabled": False, "frames": 5},
+                        "pulse_mode": "step",
+                        "average_run": False,
+                        "pp_config": dict(s5.pp_config),
+                        "current_frame": 0,
+                        "proposal": 10476,
+                        "run_number": 505,
+                        "data_type": "proc",
+                        "run_dir": str(proc_dir),
+                    }
+                    # Warm proc into RAM and disk caches.
+                    proc_key = s5._make_run_cache_key(10476, 505, "proc")
+                    proc_alt = _fake_open_refresh(10476, 505, "proc")
+                    proc_act, proc_emp, proc_ppp, proc_ppo = ew._discover_sources_from_run(
+                        proc_alt, data_type="proc", include_pp=True
+                    )
+                    s5._store_cached_run(
+                        ew._RunCacheEntry(
+                            key=proc_key,
+                            run_obj=proc_alt,
+                            run_dirs=s5._run_dirs_for_cache(prop_dir, 505, "proc"),
+                            snapshot=ew._combined_run_snapshot(
+                                s5._run_dirs_for_cache(prop_dir, 505, "proc")
+                            ),
+                            active_sources=proc_act,
+                            empty_sources=proc_emp,
+                            pp_priority=proc_ppp,
+                            pp_other=proc_ppo,
+                        )
+                    )
+                    s5._disk_cache.flush(timeout=5.0)
+                    proc_dirs_5 = s5._run_dirs_for_cache(prop_dir, 505, "proc")
+                    self.assertIsNotNone(
+                        s5._disk_cache.get_json(
+                            "run_meta",
+                            [
+                                list(proc_key),
+                                s5._canonical_run_dirs(proc_dirs_5),
+                                list(ew._combined_run_snapshot(proc_dirs_5)),
+                            ],
+                        )
+                    )
+
+                    # Primary disappears in raw; companion changes to 88.0 without snapshot change.
+                    include_primary_in_raw["yes"] = False
+                    proc_state["val"] = 88.0
+
+                    # First test rollback: force _sync_companion_configs to return empty companions.
+                    orig_sync = s5._sync_companion_configs
+                    s5._refreshed_run_keys.clear()
+                    before_cache_keys = set(s5._run_cache.keys())
+                    s5._sync_companion_configs = lambda *a, **kw: ([], [])
+                    r_fail = s5.open_run({
+                        "proposal": 10476,
+                        "run": 505,
+                        "data": "all",
+                        "source": "HED_EXP_VAREX/CAM/1:daqOutput::data.image.pixels",
+                        "detectorLock": True,
+                        "forceRefresh": True,
+                        "_syncCompanions": True,
+                    })
+                    self.assertFalse(r_fail["ok"])
+                    self.assertEqual(set(s5._run_cache.keys()), before_cache_keys)
+                    self.assertEqual(s5._refreshed_run_keys, set())
+
+                    # Now succeed via companion-only open; companion must read fresh 88.0.
+                    s5._sync_companion_configs = orig_sync
+                    r_comp = s5.open_run({
+                        "proposal": 10476,
+                        "run": 505,
+                        "data": "all",
+                        "source": "HED_EXP_VAREX/CAM/1:daqOutput::data.image.pixels",
+                        "detectorLock": True,
+                        "forceRefresh": True,
+                        "_syncCompanions": True,
+                    })
+                    self.assertTrue(r_comp["ok"])
+                    self.assertTrue(r_comp.get("keepActiveImage"))
+                    comp_frames = r_comp.get("companionFrames") or []
+                    self.assertEqual(len(comp_frames), 1)
+                    arr_comp = np.load(comp_frames[0]["dataPath"])
+                    self.assertAlmostEqual(float(np.mean(arr_comp)), 88.0, places=3)
+                    self.assertIn(proc_key, s5._refreshed_run_keys)
+                finally:
+                    s5.cleanup()
+        finally:
+            ew.extra_data = orig_ed
+            ew._find_proposal_dir = orig_find_prop
+
+    def test_codex_round6_regressions(self) -> None:
+        orig_ed = ew.extra_data
+        orig_find_prop = ew._find_proposal_dir
+        fake_ed = types.SimpleNamespace(
+            __version__="test",
+            by_id=type("_ById", (), {"__getitem__": staticmethod(lambda ids: ids)})(),
+            RunDirectory=lambda path: None,
+            open_run=lambda proposal, run, data="all": None,
+        )
+        ew.extra_data = fake_ed
+        try:
+            rng = np.random.default_rng(2027)
+
+            # 1. EXtra-data file_access_registry bypass during forceRefresh (proposal + path + rollback).
+            with tempfile.TemporaryDirectory() as tmpdir:
+                prop_dir = Path(tmpdir) / "p010476"
+                raw_dir = prop_dir / "raw" / "r0601"
+                raw_dir.mkdir(parents=True)
+                raw_file = raw_dir / "RAW-R0601.h5"
+                raw_file.write_bytes(b"r")
+                ew._find_proposal_dir = lambda prop, root=None: prop_dir
+
+                reg: dict[str, Any] = {}
+                fake_ed.file_access = types.SimpleNamespace(file_access_registry=reg)
+                backing_val = {"val": 10.0, "fail": False}
+
+                def _make_reg_run(path_str: str) -> _FakeRun:
+                    if backing_val["fail"]:
+                        raise RuntimeError("boom")
+                    abs_f = os.path.abspath(path_str)
+                    cached_obj = reg.get(abs_f)
+                    if cached_obj is not None:
+                        return cached_obj
+                    run_obj = _FakeRun(
+                        instrument={
+                            "HED_EXP_VAREX/CAM/1:daqOutput": {
+                                "data.image.pixels": _FakeKeyData(
+                                    [100],
+                                    np.full((1, 16, 16), backing_val["val"], dtype=np.float32),
+                                    (16, 16),
+                                )
+                            }
+                        },
+                        control={},
+                    )
+                    reg[abs_f] = run_obj
+                    return run_obj
+
+                fake_ed.open_run = lambda proposal, run, data="all": _make_reg_run(str(raw_file))
+                fake_ed.RunDirectory = lambda path: _make_reg_run(str(raw_file))
+                s_reg = ew.EuxfelSession()
+                try:
+                    r0 = s_reg.open_run({
+                        "proposal": 10476,
+                        "run": 601,
+                        "data": "raw",
+                        "_syncCompanions": False,
+                    })
+                    self.assertTrue(r0["ok"])
+                    self.assertAlmostEqual(float(np.mean(np.load(r0["dataPath"]))), 10.0, places=3)
+                    old_reg_obj = reg[os.path.abspath(raw_file)]
+
+                    # Failing forceRefresh must restore the original file_access_registry entry.
+                    backing_val["val"] = 25.0
+                    backing_val["fail"] = True
+                    r_err = s_reg.open_run({
+                        "proposal": 10476,
+                        "run": 601,
+                        "data": "raw",
+                        "forceRefresh": True,
+                        "_syncCompanions": False,
+                    })
+                    self.assertFalse(r_err["ok"])
+                    self.assertIs(reg.get(os.path.abspath(raw_file)), old_reg_obj)
+
+                    # Proposal forceRefresh bypasses file_access_registry and reads fresh 25.0.
+                    backing_val["fail"] = False
+                    r1 = s_reg.open_run({
+                        "proposal": 10476,
+                        "run": 601,
+                        "data": "raw",
+                        "forceRefresh": True,
+                        "_syncCompanions": False,
+                    })
+                    self.assertTrue(r1["ok"])
+                    self.assertAlmostEqual(float(np.mean(np.load(r1["dataPath"]))), 25.0, places=3)
+
+                    # Path forceRefresh also bypasses file_access_registry and reads fresh 42.0.
+                    backing_val["val"] = 42.0
+                    r2 = s_reg.open_run({
+                        "path": str(raw_dir),
+                        "forceRefresh": True,
+                        "_syncCompanions": False,
+                    })
+                    self.assertTrue(r2["ok"])
+                    self.assertAlmostEqual(float(np.mean(np.load(r2["dataPath"]))), 42.0, places=3)
+                finally:
+                    s_reg.cleanup()
+                delattr(fake_ed, "file_access")
+
+            # 2. Missing singleton trigger trains preserve observed lag (+1) across all 4 shots.
+            det_tids_2 = [505, 506, 507, 508, 509, 511, 512, 519, 521, 522, 529, 531, 532, 539, 541, 542]
+            det_frames_2 = 100.0 + rng.normal(0.0, 2.0, size=(len(det_tids_2), 16, 16)).astype(np.float32)
+            for t in (511, 521, 531, 541):
+                det_frames_2[det_tids_2.index(t)] += 50.0
+            pp_tids_2 = list(range(505, 546))
+            seq_2 = np.array(
+                [
+                    510 if t < 515 else (520 if t < 525 else (530 if t < 535 else 540))
+                    for t in pp_tids_2
+                ],
+                dtype=np.int64,
+            )
+            nt_2 = np.ones(len(pp_tids_2), dtype=np.int64)
+            fake_run_2 = _FakeRun(
+                instrument={
+                    "HED_EXP_VAREX/CAM/1:daqOutput": {
+                        "data.image.pixels": _FakeKeyData(det_tids_2, det_frames_2, (16, 16)),
+                    }
+                },
+                control={
+                    "HED_XTD6_PPU/MDL/PPU_TRIGGER": {
+                        "trainTrigger.sequenceStart.value": _FakeKeyData(pp_tids_2, seq_2, ()),
+                        "trainTrigger.numberOfTrains.value": _FakeKeyData(pp_tids_2, nt_2, ()),
+                    }
+                },
+            )
+            fake_ed.open_run = lambda proposal, run, data="all": fake_run_2
+            s2 = ew.EuxfelSession()
+            try:
+                r2 = s2.open_run({
+                    "proposal": 10476,
+                    "run": 602,
+                    "data": "raw",
+                    "pulsePicker": {"enabled": True, "window": 0, "check": True},
+                })
+                self.assertTrue(r2["ok"])
+                self.assertEqual(r2["euxfel"]["totalShots"], 4)
+                self.assertEqual([e[0] for e in s2.frame_entries], [511, 521, 531, 541])
+                for tid in (511, 521, 531, 541):
+                    self.assertEqual(s2.shot_checks_by_tid[tid]["shift"], 1)
+            finally:
+                s2.cleanup()
+
+            # 3. Revalidate ambiguous burst moved by learned_shift (+2):
+            # burst 2 nominal 515..516 (missing 515, bright 516, dark 517..518) -> moved to
+            # 517..518 must NOT keep verified=True or 516's high SNR.
+            det_tids_3 = [505, 506, 507, 508, 509, 510, 511, 512, 513, 514, 516, 517, 518, 519]
+            det_frames_3 = 100.0 + rng.normal(0.0, 2.0, size=(len(det_tids_3), 16, 16)).astype(np.float32)
+            for t in (512, 513, 516):
+                det_frames_3[det_tids_3.index(t)] += 50.0
+            pp_tids_3 = list(range(505, 520))
+            seq_3 = np.where(np.array(pp_tids_3) < 514, 510, 515).astype(np.int64)
+            nt_3 = np.full(len(pp_tids_3), 2, dtype=np.int64)
+            fake_run_3 = _FakeRun(
+                instrument={
+                    "HED_EXP_VAREX/CAM/1:daqOutput": {
+                        "data.image.pixels": _FakeKeyData(det_tids_3, det_frames_3, (16, 16)),
+                    }
+                },
+                control={
+                    "HED_XTD6_PPU/MDL/PPU_TRIGGER": {
+                        "trainTrigger.sequenceStart.value": _FakeKeyData(pp_tids_3, seq_3, ()),
+                        "trainTrigger.numberOfTrains.value": _FakeKeyData(pp_tids_3, nt_3, ()),
+                    }
+                },
+            )
+            fake_ed.open_run = lambda proposal, run, data="all": fake_run_3
+            s3 = ew.EuxfelSession()
+            try:
+                r3 = s3.open_run({
+                    "proposal": 10476,
+                    "run": 603,
+                    "data": "raw",
+                    "pulsePicker": {"enabled": True, "window": 0, "check": True},
+                })
+                self.assertTrue(r3["ok"])
+                self.assertEqual(
+                    [(e[0], e[3]) for e in s3.frame_entries],
+                    [(512, 1), (513, 1), (517, 2), (518, 2)],
+                )
+                chk_517 = s3.shot_checks_by_tid[517]
+                self.assertFalse(chk_517["verified"])
+                self.assertTrue(chk_517["inferred"])
+                self.assertLess(chk_517["snr"], 1.5)
+            finally:
+                s3.cleanup()
+
+            # 4. Overlapping window=2 stays chronologically contiguous in unchecked
+            # (sequenceStart and non-sequenceStart) and checked paths.
+            w_tids = np.array([508, 509, 510, 511, 512, 513], dtype=np.int64)
+            w_seq = np.array([510, 510, 510, 511, 511, 511], dtype=np.int64)
+            w_nt = np.ones(len(w_tids), dtype=np.int64)
+            self.assertEqual(
+                ew.detect_pulse_picker_transitions(
+                    w_tids,
+                    w_seq,
+                    offset=0,
+                    window=2,
+                    channel="HED_XTD6_PPU/MDL/PPU_TRIGGER::trainTrigger.sequenceStart.value",
+                    number_of_trains=w_nt,
+                ),
+                [(508, 1), (509, 1), (510, 1), (511, 2), (512, 2), (513, 2)],
+            )
+            w_gen = np.array([0, 0, 1, 2, 2, 2], dtype=np.int64)
+            self.assertEqual(
+                ew.detect_pulse_picker_transitions(
+                    w_tids,
+                    w_gen,
+                    offset=0,
+                    window=2,
+                    channel="HED_XTD6_PPU/MDL/PPU_TRIGGER::rotor.targetPosition.value",
+                ),
+                [(508, 1), (509, 1), (510, 1), (511, 2), (512, 2), (513, 2)],
+            )
+            det_frames_4 = 100.0 + rng.normal(0.0, 2.0, size=(len(w_tids), 16, 16)).astype(np.float32)
+            det_frames_4[2] += 50.0  # 510
+            det_frames_4[3] += 50.0  # 511
+            fake_run_4 = _FakeRun(
+                instrument={
+                    "HED_EXP_VAREX/CAM/1:daqOutput": {
+                        "data.image.pixels": _FakeKeyData(w_tids.tolist(), det_frames_4, (16, 16)),
+                    }
+                },
+                control={
+                    "HED_XTD6_PPU/MDL/PPU_TRIGGER": {
+                        "trainTrigger.sequenceStart.value": _FakeKeyData(w_tids.tolist(), w_seq, ()),
+                        "trainTrigger.numberOfTrains.value": _FakeKeyData(w_tids.tolist(), w_nt, ()),
+                    }
+                },
+            )
+            fake_ed.open_run = lambda proposal, run, data="all": fake_run_4
+            s4 = ew.EuxfelSession()
+            try:
+                r4 = s4.open_run({
+                    "proposal": 10476,
+                    "run": 604,
+                    "data": "raw",
+                    "pulsePicker": {"enabled": True, "window": 2, "check": True},
+                })
+                self.assertTrue(r4["ok"])
+                self.assertEqual(
+                    [(e[0], e[3]) for e in s4.frame_entries],
+                    [(508, 1), (509, 1), (510, 1), (511, 2), (512, 2), (513, 2)],
+                )
+            finally:
+                s4.cleanup()
+
+            # 5. Companion-only run change preserves requested shotIndex.
+            with tempfile.TemporaryDirectory() as tmpdir:
+                prop_dir = Path(tmpdir) / "p010476"
+                for rnum in (605, 606):
+                    rd = prop_dir / "raw" / f"r{rnum:04d}"
+                    rd.mkdir(parents=True)
+                    (rd / f"RAW-R{rnum:04d}.h5").write_bytes(b"r")
+                ew._find_proposal_dir = lambda prop, root=None: prop_dir
+
+                pp_tids_5 = list(range(700, 720))
+                seq_5 = np.where(np.array(pp_tids_5) < 710, 705, 715).astype(np.int64)
+                nt_5 = np.ones(len(pp_tids_5), dtype=np.int64)
+
+                def _fake_open_comp_shot(proposal, run, data="all"):
+                    inst: dict[str, Any] = {}
+                    if run == 605:
+                        inst["HED_EXP_VAREX/CAM/1:daqOutput"] = {
+                            "data.image.pixels": _FakeKeyData(
+                                pp_tids_5,
+                                np.full((len(pp_tids_5), 16, 16), 10.0, dtype=np.float32),
+                                (16, 16),
+                            )
+                        }
+                    comp_frames = np.full((len(pp_tids_5), 16, 16), 20.0, dtype=np.float32)
+                    comp_frames[pp_tids_5.index(715)] = 95.0
+                    inst["HED_EXP_VAREX/CAM/2:daqOutput"] = {
+                        "data.image.pixels": _FakeKeyData(pp_tids_5, comp_frames, (16, 16))
+                    }
+                    return _FakeRun(
+                        instrument=inst,
+                        control={
+                            "HED_XTD6_PPU/MDL/PPU_TRIGGER": {
+                                "trainTrigger.sequenceStart.value": _FakeKeyData(pp_tids_5, seq_5, ()),
+                                "trainTrigger.numberOfTrains.value": _FakeKeyData(pp_tids_5, nt_5, ()),
+                            }
+                        },
+                    )
+
+                fake_ed.open_run = _fake_open_comp_shot
+                s5 = ew.EuxfelSession()
+                try:
+                    r_init = s5.open_run({
+                        "proposal": 10476,
+                        "run": 605,
+                        "data": "raw",
+                        "source": "HED_EXP_VAREX/CAM/1:daqOutput::data.image.pixels",
+                        "detectorLock": True,
+                        "pulsePicker": {"enabled": True, "window": 0, "check": False},
+                        "_syncCompanions": False,
+                    })
+                    self.assertTrue(r_init["ok"])
+                    s5.config_states[1] = {
+                        "selected_source": "HED_EXP_VAREX/CAM/2:daqOutput::data.image.pixels",
+                        "detector_lock": True,
+                        "locked_label": "Varex 2",
+                        "locked_calibrated": False,
+                        "auto_dark": {"enabled": False, "frames": 5},
+                        "pulse_mode": "step",
+                        "average_run": False,
+                        "pp_config": {
+                            "enabled": True,
+                            "channel": "HED_XTD6_PPU/MDL/PPU_TRIGGER::trainTrigger.sequenceStart.value",
+                            "offset": 0,
+                            "window": 0,
+                            "check": False,
+                        },
+                        "current_frame": 0,
+                        "proposal": 10476,
+                        "run_number": 605,
+                        "data_type": "raw",
+                        "run_dir": str(prop_dir / "raw" / "r0605"),
+                    }
+                    r_next = s5.open_run({
+                        "proposal": 10476,
+                        "run": 606,
+                        "data": "raw",
+                        "source": "HED_EXP_VAREX/CAM/1:daqOutput::data.image.pixels",
+                        "detectorLock": True,
+                        "shotIndex": 2,
+                        "_syncCompanions": True,
+                    })
+                    self.assertTrue(r_next["ok"])
+                    self.assertTrue(r_next.get("keepActiveImage"))
+                    comp_frames_out = r_next.get("companionFrames") or []
+                    self.assertEqual(len(comp_frames_out), 1)
+                    self.assertEqual(comp_frames_out[0]["euxfel"]["shotIndex"], 2)
+                    self.assertEqual(comp_frames_out[0]["euxfel"]["trainId"], 715)
+                    self.assertAlmostEqual(
+                        float(np.mean(np.load(comp_frames_out[0]["dataPath"]))),
+                        95.0,
+                        places=3,
+                    )
+                finally:
+                    s5.cleanup()
+        finally:
+            ew.extra_data = orig_ed
+            ew._find_proposal_dir = orig_find_prop
+
+    def test_codex_round7_regressions(self) -> None:
+        orig_ed = ew.extra_data
+        orig_find_prop = ew._find_proposal_dir
+        fake_ed = types.SimpleNamespace(
+            __version__="test",
+            by_id=type("_ById", (), {"__getitem__": staticmethod(lambda ids: ids)})(),
+            RunDirectory=lambda path: None,
+            open_run=lambda proposal, run, data="all": None,
+        )
+        ew.extra_data = fake_ed
+        try:
+            rng = np.random.default_rng(2028)
+
+            # 1. Ambiguous burst bounds enforced even when learned_shift == 0:
+            # bursts 510-511 (verified lag 0) and 520-521, gap ending at bright 523 ->
+            # shot 2 must be dropped (not accept 523 with shift=0).
+            det_tids_1 = [505, 506, 507, 508, 509, 510, 511, 512, 513, 523, 524]
+            det_frames_1 = 100.0 + rng.normal(0.0, 2.0, size=(len(det_tids_1), 16, 16)).astype(np.float32)
+            for t in (510, 511, 523):
+                det_frames_1[det_tids_1.index(t)] += 50.0
+            pp_tids_1 = list(range(505, 525))
+            seq_1 = np.where(np.array(pp_tids_1) < 518, 510, 520).astype(np.int64)
+            nt_1 = np.full(len(pp_tids_1), 2, dtype=np.int64)
+            fake_run_1 = _FakeRun(
+                instrument={
+                    "HED_EXP_VAREX/CAM/1:daqOutput": {
+                        "data.image.pixels": _FakeKeyData(det_tids_1, det_frames_1, (16, 16)),
+                    }
+                },
+                control={
+                    "HED_XTD6_PPU/MDL/PPU_TRIGGER": {
+                        "trainTrigger.sequenceStart.value": _FakeKeyData(pp_tids_1, seq_1, ()),
+                        "trainTrigger.numberOfTrains.value": _FakeKeyData(pp_tids_1, nt_1, ()),
+                    }
+                },
+            )
+            fake_ed.open_run = lambda proposal, run, data="all": fake_run_1
+            s1 = ew.EuxfelSession()
+            try:
+                r1 = s1.open_run({
+                    "proposal": 10476,
+                    "run": 701,
+                    "data": "raw",
+                    "pulsePicker": {"enabled": True, "window": 0, "check": True},
+                })
+                self.assertTrue(r1["ok"])
+                self.assertEqual(r1["euxfel"]["totalShots"], 1)
+                self.assertEqual(
+                    [(e[0], e[3]) for e in s1.frame_entries],
+                    [(510, 1), (511, 1)],
+                )
+            finally:
+                s1.cleanup()
+
+            # 2. Virtual overview files in <proposal>/usr/.extra_data/ are evicted
+            # (and restored on exception), and RunDirectory refresh passes _use_voview=False.
+            with tempfile.TemporaryDirectory() as tmpdir:
+                prop_dir = Path(tmpdir) / "p010476"
+                raw_dir = prop_dir / "raw" / "r0701"
+                ov_dir = prop_dir / "usr" / ".extra_data"
+                raw_dir.mkdir(parents=True)
+                ov_dir.mkdir(parents=True)
+                ov_file = ov_dir / "RAW-R0701-OVERVIEW.h5"
+                ov_file.write_bytes(b"ov")
+                ov_abs = os.path.abspath(ov_file)
+
+                reg: dict[str, Any] = {ov_abs: "OLD_OVERVIEW_HANDLE"}
+                fake_ed.file_access = types.SimpleNamespace(file_access_registry=reg)
+                with self.assertRaises(RuntimeError):
+                    with ew._bypass_extra_data_file_registry([raw_dir], enabled=True):
+                        self.assertNotIn(ov_abs, reg)
+                        raise RuntimeError("abort")
+                self.assertEqual(reg.get(ov_abs), "OLD_OVERVIEW_HANDLE")
+
+                with ew._bypass_extra_data_file_registry([raw_dir], enabled=True):
+                    self.assertNotIn(ov_abs, reg)
+                self.assertNotIn(ov_abs, reg)
+                delattr(fake_ed, "file_access")
+
+                seen_kwargs: list[dict[str, Any]] = []
+                def _fake_rd(p: str, **kw: Any) -> _FakeRun:
+                    seen_kwargs.append(dict(kw))
+                    return _FakeRun(
+                        instrument={
+                            "HED_EXP_VAREX/CAM/1:daqOutput": {
+                                "data.image.pixels": _FakeKeyData(
+                                    [100],
+                                    np.full((1, 16, 16), 12.0, dtype=np.float32),
+                                    (16, 16),
+                                )
+                            }
+                        },
+                        control={},
+                    )
+
+                fake_ed.RunDirectory = _fake_rd
+                ew._open_run_directory(str(raw_dir), use_voview=False)
+                self.assertEqual(seen_kwargs, [{"_use_voview": False}])
+
+            # 3. Shot cursor preserved across companion-only run change:
+            # run 1 shot 2 -> run 2 (companion-only, picks shot 2) -> run 3 (primary returns, shot 2).
+            with tempfile.TemporaryDirectory() as tmpdir:
+                prop_dir = Path(tmpdir) / "p010476"
+                for rnum in (710, 711, 712):
+                    rd = prop_dir / "raw" / f"r{rnum:04d}"
+                    rd.mkdir(parents=True)
+                    (rd / f"RAW-R{rnum:04d}.h5").write_bytes(b"r")
+                ew._find_proposal_dir = lambda prop, root=None: prop_dir
+
+                pp_tids_3 = list(range(800, 820))
+                seq_3 = np.where(np.array(pp_tids_3) < 810, 805, 815).astype(np.int64)
+                nt_3 = np.ones(len(pp_tids_3), dtype=np.int64)
+
+                def _fake_open_step(proposal, run, data="all"):
+                    inst: dict[str, Any] = {}
+                    if run in (710, 712):
+                        prim = np.full((len(pp_tids_3), 16, 16), 10.0, dtype=np.float32)
+                        prim[pp_tids_3.index(815)] = 70.0
+                        inst["HED_EXP_VAREX/CAM/1:daqOutput"] = {
+                            "data.image.pixels": _FakeKeyData(pp_tids_3, prim, (16, 16))
+                        }
+                    comp = np.full((len(pp_tids_3), 16, 16), 20.0, dtype=np.float32)
+                    comp[pp_tids_3.index(815)] = 90.0
+                    inst["HED_EXP_VAREX/CAM/2:daqOutput"] = {
+                        "data.image.pixels": _FakeKeyData(pp_tids_3, comp, (16, 16))
+                    }
+                    return _FakeRun(
+                        instrument=inst,
+                        control={
+                            "HED_XTD6_PPU/MDL/PPU_TRIGGER": {
+                                "trainTrigger.sequenceStart.value": _FakeKeyData(pp_tids_3, seq_3, ()),
+                                "trainTrigger.numberOfTrains.value": _FakeKeyData(pp_tids_3, nt_3, ()),
+                            }
+                        },
+                    )
+
+                fake_ed.open_run = _fake_open_step
+                s3 = ew.EuxfelSession()
+                try:
+                    r_1 = s3.open_run({
+                        "proposal": 10476,
+                        "run": 710,
+                        "data": "raw",
+                        "source": "HED_EXP_VAREX/CAM/1:daqOutput::data.image.pixels",
+                        "detectorLock": True,
+                        "shotIndex": 2,
+                        "pulsePicker": {"enabled": True, "window": 0, "check": False},
+                        "_syncCompanions": False,
+                    })
+                    self.assertTrue(r_1["ok"])
+                    self.assertEqual(r_1["euxfel"]["shotIndex"], 2)
+                    s3.config_states[1] = {
+                        "selected_source": "HED_EXP_VAREX/CAM/2:daqOutput::data.image.pixels",
+                        "detector_lock": True,
+                        "locked_label": "Varex 2",
+                        "locked_calibrated": False,
+                        "auto_dark": {"enabled": False, "frames": 5},
+                        "pulse_mode": "step",
+                        "average_run": False,
+                        "pp_config": {
+                            "enabled": True,
+                            "channel": "HED_XTD6_PPU/MDL/PPU_TRIGGER::trainTrigger.sequenceStart.value",
+                            "offset": 0,
+                            "window": 0,
+                            "check": False,
+                        },
+                        "current_frame": 0,
+                        "proposal": 10476,
+                        "run_number": 710,
+                        "data_type": "raw",
+                        "run_dir": str(prop_dir / "raw" / "r0710"),
+                    }
+                    r_2 = s3.handle({"op": "step_run", "direction": 1})
+                    self.assertTrue(r_2["ok"])
+                    self.assertTrue(r_2.get("keepActiveImage"))
+                    self.assertEqual(r_2["companionFrames"][0]["euxfel"]["shotIndex"], 2)
+                    r_3 = s3.handle({"op": "step_run", "direction": 1})
+                    self.assertTrue(r_3["ok"])
+                    self.assertEqual(r_3["euxfel"]["run"], 712)
+                    self.assertEqual(r_3["euxfel"]["shotIndex"], 2)
+                    self.assertEqual(r_3["euxfel"]["trainId"], 815)
+                finally:
+                    s3.cleanup()
+
+            # 4. Custom run path (parent neither raw nor proc) retains data_type='proc'
+            # across refresh when request omits path and data.
+            with tempfile.TemporaryDirectory() as tmpdir:
+                custom_dir = Path(tmpdir) / "custom_folder" / "my_run"
+                custom_dir.mkdir(parents=True)
+                (custom_dir / "DATA-R0001.h5").write_bytes(b"p")
+                fake_ed.RunDirectory = lambda path, **kw: _FakeRun(
+                    instrument={
+                        "HED_EXP_JF1M/DET/1:daqOutput": {
+                            "data.image.pixels": _FakeKeyData(
+                                [300],
+                                np.full((1, 16, 16), 33.0, dtype=np.float32),
+                                (16, 16),
+                            )
+                        }
+                    },
+                    control={},
+                )
+                s4 = ew.EuxfelSession()
+                try:
+                    r_init = s4.open_run({
+                        "path": str(custom_dir),
+                        "data": "proc",
+                        "_syncCompanions": False,
+                    })
+                    self.assertTrue(r_init["ok"])
+                    self.assertEqual(s4.data_type, "proc")
+                    r_ref = s4.open_run({"forceRefresh": True, "_syncCompanions": False})
+                    self.assertTrue(r_ref["ok"])
+                    self.assertEqual(s4.data_type, "proc")
+                    self.assertTrue(s4.opened_by_path)
+                finally:
+                    s4.cleanup()
+
+            # 5. Failed forceRefresh must NOT leak frame_idx or frame writes to disk cache.
+            with tempfile.TemporaryDirectory() as tmpdir:
+                prop_dir = Path(tmpdir) / "p010476"
+                raw_dir = prop_dir / "raw" / "r0720"
+                raw_dir.mkdir(parents=True)
+                (raw_dir / "RAW-R0720.h5").write_bytes(b"r")
+                ew._find_proposal_dir = lambda prop, root=None: prop_dir
+
+                pp_tids_5 = [900, 901, 902, 903, 904]
+                seq_5 = np.full(len(pp_tids_5), 902, dtype=np.int64)
+                nt_5 = np.ones(len(pp_tids_5), dtype=np.int64)
+                frames_5 = 100.0 + rng.normal(0.0, 2.0, size=(len(pp_tids_5), 16, 16)).astype(np.float32)
+                frames_5[2] += 50.0
+                fake_ed.open_run = lambda proposal, run, data="all": _FakeRun(
+                    instrument={
+                        "HED_EXP_VAREX/CAM/1:daqOutput": {
+                            "data.image.pixels": _FakeKeyData(pp_tids_5, frames_5, (16, 16))
+                        }
+                    },
+                    control={
+                        "HED_XTD6_PPU/MDL/PPU_TRIGGER": {
+                            "trainTrigger.sequenceStart.value": _FakeKeyData(pp_tids_5, seq_5, ()),
+                            "trainTrigger.numberOfTrains.value": _FakeKeyData(pp_tids_5, nt_5, ()),
+                        }
+                    },
+                )
+                s5 = ew.EuxfelSession()
+                s5._disk_cache = ew._RollingDiskCache(
+                    cache_dir=Path(tmpdir) / "disk-cache-7", max_bytes=10_000_000
+                )
+                try:
+                    def _boom_read_frame(*a: Any, **kw: Any) -> dict[str, Any]:
+                        raise RuntimeError("read failed")
+
+                    s5._read_frame = _boom_read_frame
+                    with self.assertRaises(RuntimeError):
+                        s5.open_run({
+                            "proposal": 10476,
+                            "run": 720,
+                            "data": "raw",
+                            "forceRefresh": True,
+                            "pulsePicker": {"enabled": True, "window": 0, "check": True},
+                            "_syncCompanions": False,
+                        })
+                    s5._disk_cache.flush(timeout=5.0)
+                    cache_files = [
+                        p.name
+                        for p in (Path(tmpdir) / "disk-cache-7").rglob("*")
+                        if p.is_file()
+                        and p.suffix in (".json", ".npy", ".npz")
+                        and not p.name.startswith("sibling_runs")
+                    ]
+                    self.assertEqual(cache_files, [])
+                finally:
+                    s5.cleanup()
+
+            # 6. _build_unverified_fallback filters missing singleton triggers.
+            fake_ed.open_run = lambda proposal, run, data="all": _FakeRun(
+                instrument={
+                    "HED_EXP_VAREX/CAM/1:daqOutput": {
+                        "data.image.pixels": _FakeKeyData(
+                            [520],
+                            np.full((1, 16, 16), 25.0, dtype=np.float32),
+                            (16, 16),
+                        )
+                    }
+                },
+                control={
+                    "HED_XTD6_PPU/MDL/PPU_TRIGGER": {
+                        "trainTrigger.sequenceStart.value": _FakeKeyData(
+                            [510, 520], np.array([510, 520], dtype=np.int64), ()
+                        ),
+                        "trainTrigger.numberOfTrains.value": _FakeKeyData(
+                            [510, 520], np.array([1, 1], dtype=np.int64), ()
+                        ),
+                    }
+                },
+            )
+            s6 = ew.EuxfelSession()
+            try:
+                r6 = s6.open_run({
+                    "proposal": 10476,
+                    "run": 721,
+                    "data": "raw",
+                    "pulsePicker": {"enabled": True, "window": 0, "check": True},
+                    "_syncCompanions": False,
+                })
+                self.assertTrue(r6["ok"])
+                self.assertEqual(r6["euxfel"]["totalShots"], 1)
+                self.assertEqual([(e[0], e[3]) for e in s6.frame_entries], [(520, 1)])
+            finally:
+                s6.cleanup()
+        finally:
+            ew.extra_data = orig_ed
+            ew._find_proposal_dir = orig_find_prop
+
+    def test_codex_round8_regressions(self) -> None:
+        orig_ed = ew.extra_data
+        orig_find_prop = ew._find_proposal_dir
+        fake_ed = types.SimpleNamespace(
+            __version__="test",
+            by_id=type("_ById", (), {"__getitem__": staticmethod(lambda ids: ids)})(),
+            RunDirectory=lambda path: None,
+            open_run=lambda proposal, run, data="all": None,
+        )
+        ew.extra_data = fake_ed
+        try:
+            # 1. Exclude known shot/burst trains from verification dark references:
+            # [100, 101, 102], burst 100..101, intensities [50, 50, 0] -> preserve unverified
+            # burst [100, 101] instead of reporting dark 102 as a verified +2 shot.
+            det_tids_1 = [100, 101, 102]
+            det_frames_1 = np.stack([
+                np.full((16, 16), 50.0, dtype=np.float32),
+                np.full((16, 16), 50.0, dtype=np.float32),
+                np.zeros((16, 16), dtype=np.float32),
+            ])
+            pp_tids_1 = [100, 101, 102]
+            seq_1 = np.array([100, 100, 100], dtype=np.int64)
+            nt_1 = np.array([2, 2, 2], dtype=np.int64)
+            fake_ed.open_run = lambda proposal, run, data="all": _FakeRun(
+                instrument={
+                    "HED_EXP_VAREX/CAM/1:daqOutput": {
+                        "data.image.pixels": _FakeKeyData(det_tids_1, det_frames_1, (16, 16)),
+                    }
+                },
+                control={
+                    "HED_XTD6_PPU/MDL/PPU_TRIGGER": {
+                        "trainTrigger.sequenceStart.value": _FakeKeyData(pp_tids_1, seq_1, ()),
+                        "trainTrigger.numberOfTrains.value": _FakeKeyData(pp_tids_1, nt_1, ()),
+                    }
+                },
+            )
+            s1 = ew.EuxfelSession()
+            try:
+                r1 = s1.open_run({
+                    "proposal": 10476,
+                    "run": 801,
+                    "data": "raw",
+                    "pulsePicker": {"enabled": True, "window": 0, "check": True},
+                    "_syncCompanions": False,
+                })
+                self.assertTrue(r1["ok"])
+                self.assertEqual(r1["euxfel"]["totalShots"], 1)
+                self.assertEqual(
+                    [(e[0], e[3]) for e in s1.frame_entries],
+                    [(100, 1), (101, 1)],
+                )
+                self.assertFalse(s1.shot_checks_by_tid[100]["verified"])
+            finally:
+                s1.cleanup()
+
+            # 2. Consecutive sequenceStart triggers 105, 110, 115, 116 with +1 lag
+            # must preserve all 4 exposed trains [106, 111, 116, 117].
+            rng = np.random.default_rng(2029)
+            det_tids_2 = list(range(100, 120))
+            det_frames_2 = 100.0 + rng.normal(0.0, 2.0, size=(len(det_tids_2), 16, 16)).astype(np.float32)
+            for t in (106, 111, 116, 117):
+                det_frames_2[det_tids_2.index(t)] += 50.0
+            pp_tids_2 = list(range(100, 120))
+            seq_2 = np.array(
+                [
+                    105 if t < 109 else (110 if t < 114 else (115 if t < 116 else 116))
+                    for t in pp_tids_2
+                ],
+                dtype=np.int64,
+            )
+            nt_2 = np.ones(len(pp_tids_2), dtype=np.int64)
+            fake_ed.open_run = lambda proposal, run, data="all": _FakeRun(
+                instrument={
+                    "HED_EXP_VAREX/CAM/1:daqOutput": {
+                        "data.image.pixels": _FakeKeyData(det_tids_2, det_frames_2, (16, 16)),
+                    }
+                },
+                control={
+                    "HED_XTD6_PPU/MDL/PPU_TRIGGER": {
+                        "trainTrigger.sequenceStart.value": _FakeKeyData(pp_tids_2, seq_2, ()),
+                        "trainTrigger.numberOfTrains.value": _FakeKeyData(pp_tids_2, nt_2, ()),
+                    }
+                },
+            )
+            s2 = ew.EuxfelSession()
+            try:
+                r2 = s2.open_run({
+                    "proposal": 10476,
+                    "run": 802,
+                    "data": "raw",
+                    "pulsePicker": {"enabled": True, "window": 0, "check": True},
+                    "_syncCompanions": False,
+                })
+                self.assertTrue(r2["ok"])
+                self.assertEqual(r2["euxfel"]["totalShots"], 4)
+                self.assertEqual(
+                    [e[0] for e in s2.frame_entries],
+                    [106, 111, 116, 117],
+                )
+            finally:
+                s2.cleanup()
+
+            # 3. Non-closed inference applies learned lag in train-ID space:
+            # transitions at 105, 115, 125; missing 106, 116, 126; bright 107, 117, 127.
+            det_tids_3 = [
+                100, 101, 102, 103, 104, 105, 107, 108,
+                114, 115, 117, 118,
+                124, 125, 127, 128,
+            ]
+            det_frames_3 = 100.0 + rng.normal(0.0, 2.0, size=(len(det_tids_3), 16, 16)).astype(np.float32)
+            for t in (107, 117, 127):
+                det_frames_3[det_tids_3.index(t)] += 50.0
+            pp_tids_3 = list(range(100, 129))
+            pp_vals_3 = np.array(
+                [0 if t < 105 else (1 if t < 115 else (2 if t < 125 else 3)) for t in pp_tids_3],
+                dtype=np.int64,
+            )
+            fake_ed.open_run = lambda proposal, run, data="all": _FakeRun(
+                instrument={
+                    "HED_EXP_VAREX/CAM/1:daqOutput": {
+                        "data.image.pixels": _FakeKeyData(det_tids_3, det_frames_3, (16, 16)),
+                    }
+                },
+                control={
+                    "HED_XTD6_PPU/MDL/PPU_TRIGGER": {
+                        "rotor.actualPosition.value": _FakeKeyData(pp_tids_3, pp_vals_3, ()),
+                    }
+                },
+            )
+            s3 = ew.EuxfelSession()
+            try:
+                r3 = s3.open_run({
+                    "proposal": 10476,
+                    "run": 803,
+                    "data": "raw",
+                    "pulsePicker": {"enabled": True, "window": 0, "check": True},
+                    "_syncCompanions": False,
+                })
+                self.assertTrue(r3["ok"])
+                self.assertEqual(r3["euxfel"]["totalShots"], 3)
+                self.assertEqual([e[0] for e in s3.frame_entries], [107, 117, 127])
+            finally:
+                s3.cleanup()
+
+            # 4. Uncached DataCollection.from_paths(_files_map=None) on forced RunDirectory
+            # open and _use_voview=False on prefer_raw_fast refresh.
+            with tempfile.TemporaryDirectory() as tmpdir:
+                prop_dir = Path(tmpdir) / "p010476"
+                raw_dir = prop_dir / "raw" / "r0804"
+                proc_dir = prop_dir / "proc" / "r0804"
+                raw_dir.mkdir(parents=True)
+                proc_dir.mkdir(parents=True)
+                (raw_dir / "RAW-R0804.h5").write_bytes(b"r")
+                (proc_dir / "CORR-R0804.h5").write_bytes(b"p")
+                (raw_dir / "karabo_data_map.json").write_text("[]", encoding="utf-8")
+                ew._find_proposal_dir = lambda prop, root=None: prop_dir
+
+                from_paths_calls: list[dict[str, Any]] = []
+                class _FakeDC:
+                    @staticmethod
+                    def from_paths(files, _files_map=None, is_single_run=False):
+                        from_paths_calls.append(
+                            {"files": list(files), "_files_map": _files_map, "is_single_run": is_single_run}
+                        )
+                        return _FakeRun(
+                            instrument={
+                                "HED_EXP_VAREX/CAM/1:daqOutput": {
+                                    "data.image.pixels": _FakeKeyData(
+                                        [100], np.full((1, 16, 16), 15.0, dtype=np.float32), (16, 16)
+                                    )
+                                }
+                            },
+                            control={},
+                        )
+
+                fake_ed.DataCollection = _FakeDC
+                ew._open_run_directory(str(raw_dir), use_voview=False)
+                self.assertEqual(len(from_paths_calls), 1)
+                self.assertIsNone(from_paths_calls[0]["_files_map"])
+                self.assertTrue(from_paths_calls[0]["is_single_run"])
+                delattr(fake_ed, "DataCollection")
+
+                open_run_kwargs: list[dict[str, Any]] = []
+                def _fake_open_voview(proposal, run, data="all", **kw):
+                    open_run_kwargs.append({"data": data, **kw})
+                    return _FakeRun(
+                        instrument={
+                            "HED_EXP_VAREX/CAM/1:daqOutput": {
+                                "data.image.pixels": _FakeKeyData(
+                                    [100], np.full((1, 16, 16), 22.0, dtype=np.float32), (16, 16)
+                                )
+                            }
+                        },
+                        control={},
+                    )
+
+                fake_ed.open_run = _fake_open_voview
+                s4 = ew.EuxfelSession()
+                try:
+                    r4 = s4.open_run({
+                        "proposal": 10476,
+                        "run": 804,
+                        "data": "all",
+                        "source": "HED_EXP_VAREX/CAM/1:daqOutput::data.image.pixels",
+                        "detectorLock": True,
+                        "forceRefresh": True,
+                        "_syncCompanions": False,
+                    })
+                    self.assertTrue(r4["ok"])
+                    self.assertTrue(open_run_kwargs)
+                    self.assertTrue(all(kw.get("_use_voview") is False for kw in open_run_kwargs))
+                finally:
+                    s4.cleanup()
+
+            # 5. Persisted refresh_gen invalidates stale disk cache across worker restart.
+            with tempfile.TemporaryDirectory() as tmpdir:
+                prop_dir = Path(tmpdir) / "p010476"
+                raw_dir = prop_dir / "raw" / "r0805"
+                proc_dir = prop_dir / "proc" / "r0805"
+                raw_dir.mkdir(parents=True)
+                proc_dir.mkdir(parents=True)
+                (raw_dir / "RAW-R0805.h5").write_bytes(b"r")
+                (proc_dir / "CORR-R0805.h5").write_bytes(b"p")
+                cache_dir = Path(tmpdir) / "shared-disk-cache"
+                ew._find_proposal_dir = lambda prop, root=None: prop_dir
+
+                state = {"raw0": 10.0, "raw1": 11.0, "proc0": 20.0}
+                def _fake_open_gen(proposal, run, data="all", **kw):
+                    inst: dict[str, Any] = {}
+                    if data in ("raw", "all"):
+                        inst["HED_EXP_VAREX/CAM/1:daqOutput"] = {
+                            "data.image.pixels": _FakeKeyData(
+                                [200, 201],
+                                np.stack([
+                                    np.full((16, 16), state["raw0"], dtype=np.float32),
+                                    np.full((16, 16), state["raw1"], dtype=np.float32),
+                                ]),
+                                (16, 16),
+                            )
+                        }
+                    if data in ("proc", "all"):
+                        inst["HED_EXP_JF1M/DET/1:daqOutput"] = {
+                            "data.image.pixels": _FakeKeyData(
+                                [200],
+                                np.full((1, 16, 16), state["proc0"], dtype=np.float32),
+                                (16, 16),
+                            )
+                        }
+                    return _FakeRun(instrument=inst, control={})
+
+                fake_ed.open_run = _fake_open_gen
+                s_old = ew.EuxfelSession()
+                s_old._disk_cache = ew._RollingDiskCache(cache_dir=cache_dir, max_bytes=10_000_000)
+                try:
+                    # Warm raw frame 0, raw frame 1, and proc frame 0 into disk cache.
+                    r0 = s_old.open_run({
+                        "proposal": 10476,
+                        "run": 805,
+                        "data": "raw",
+                        "source": "HED_EXP_VAREX/CAM/1:daqOutput::data.image.pixels",
+                        "frame": 0,
+                        "_syncCompanions": False,
+                    })
+                    self.assertTrue(r0["ok"])
+                    r1 = s_old.handle({"op": "get_frame", "frame": 1})
+                    self.assertTrue(r1["ok"])
+                    rp = s_old.open_run({
+                        "proposal": 10476,
+                        "run": 805,
+                        "data": "proc",
+                        "source": "HED_EXP_JF1M/DET/1:daqOutput::data.image.pixels",
+                        "frame": 0,
+                        "_syncCompanions": False,
+                    })
+                    self.assertTrue(rp["ok"])
+                    s_old._disk_cache.flush(timeout=5.0)
+
+                    # Change backing values without changing filesystem snapshot, then forceRefresh raw frame 0.
+                    state["raw0"] = 50.0
+                    state["raw1"] = 51.0
+                    state["proc0"] = 60.0
+                    r_ref = s_old.open_run({
+                        "proposal": 10476,
+                        "run": 805,
+                        "data": "raw",
+                        "source": "HED_EXP_VAREX/CAM/1:daqOutput::data.image.pixels",
+                        "frame": 0,
+                        "forceRefresh": True,
+                        "_syncCompanions": False,
+                    })
+                    self.assertTrue(r_ref["ok"])
+                    self.assertAlmostEqual(float(np.mean(np.load(r_ref["dataPath"]))), 50.0, places=3)
+                    s_old._disk_cache.flush(timeout=5.0)
+                finally:
+                    s_old.cleanup()
+
+                # Brand-new session (simulating restart) must NOT read stale raw1=11.0 or proc0=20.0.
+                s_new = ew.EuxfelSession()
+                s_new._disk_cache = ew._RollingDiskCache(cache_dir=cache_dir, max_bytes=10_000_000)
+                try:
+                    rn_raw1 = s_new.open_run({
+                        "proposal": 10476,
+                        "run": 805,
+                        "data": "raw",
+                        "source": "HED_EXP_VAREX/CAM/1:daqOutput::data.image.pixels",
+                        "frame": 1,
+                        "_syncCompanions": False,
+                    })
+                    self.assertTrue(rn_raw1["ok"])
+                    self.assertAlmostEqual(float(np.mean(np.load(rn_raw1["dataPath"]))), 51.0, places=3)
+
+                    rn_proc0 = s_new.open_run({
+                        "proposal": 10476,
+                        "run": 805,
+                        "data": "proc",
+                        "source": "HED_EXP_JF1M/DET/1:daqOutput::data.image.pixels",
+                        "frame": 0,
+                        "_syncCompanions": False,
+                    })
+                    self.assertTrue(rn_proc0["ok"])
+                    self.assertAlmostEqual(float(np.mean(np.load(rn_proc0["dataPath"]))), 60.0, places=3)
+                finally:
+                    s_new.cleanup()
+        finally:
+            ew.extra_data = orig_ed
+            ew._find_proposal_dir = orig_find_prop
+
+    def test_codex_round9_regressions(self) -> None:
+        orig_ed = ew.extra_data
+        orig_find_prop = ew._find_proposal_dir
+        fake_ed = types.SimpleNamespace(
+            __version__="test",
+            by_id=type("_ById", (), {"__getitem__": staticmethod(lambda ids: ids)})(),
+            RunDirectory=lambda path: None,
+            open_run=lambda proposal, run, data="all": None,
+        )
+        ew.extra_data = fake_ed
+        try:
+            rng = np.random.default_rng(2030)
+
+            # 1. Shifted burst 110-111 cannot consume next verified shot 112 (bright 111 and 112).
+            det_tids_1 = [105, 106, 107, 108, 109, 110, 111, 112, 113]
+            det_frames_1 = 100.0 + rng.normal(0.0, 2.0, size=(len(det_tids_1), 16, 16)).astype(np.float32)
+            for t in (111, 112):
+                det_frames_1[det_tids_1.index(t)] += 50.0
+            pp_tids_1 = list(range(105, 114))
+            seq_1 = np.array([110 if t < 112 else 112 for t in pp_tids_1], dtype=np.int64)
+            nt_1 = np.array([2 if t < 112 else 1 for t in pp_tids_1], dtype=np.int64)
+            fake_ed.open_run = lambda proposal, run, data="all": _FakeRun(
+                instrument={
+                    "HED_EXP_VAREX/CAM/1:daqOutput": {
+                        "data.image.pixels": _FakeKeyData(det_tids_1, det_frames_1, (16, 16)),
+                    }
+                },
+                control={
+                    "HED_XTD6_PPU/MDL/PPU_TRIGGER": {
+                        "trainTrigger.sequenceStart.value": _FakeKeyData(pp_tids_1, seq_1, ()),
+                        "trainTrigger.numberOfTrains.value": _FakeKeyData(pp_tids_1, nt_1, ()),
+                    }
+                },
+            )
+            s1 = ew.EuxfelSession()
+            try:
+                r1 = s1.open_run({
+                    "proposal": 10476,
+                    "run": 901,
+                    "data": "raw",
+                    "pulsePicker": {"enabled": True, "window": 0, "check": True},
+                    "_syncCompanions": False,
+                })
+                self.assertTrue(r1["ok"])
+                self.assertEqual(r1["euxfel"]["totalShots"], 2)
+                self.assertEqual(
+                    [(e[0], e[3]) for e in s1.frame_entries],
+                    [(111, 1), (112, 2)],
+                )
+            finally:
+                s1.cleanup()
+
+            # 2. Adjacent initial triggers 105, 106, 115, 125 with consistent +1 lag:
+            # isolated probes establish +1 lag and all 4 exposed trains [106, 107, 116, 126] are returned.
+            det_tids_2 = list(range(100, 129))
+            det_frames_2 = 100.0 + rng.normal(0.0, 2.0, size=(len(det_tids_2), 16, 16)).astype(np.float32)
+            for t in (106, 107, 116, 126):
+                det_frames_2[det_tids_2.index(t)] += 50.0
+            pp_tids_2 = list(range(100, 129))
+            seq_2 = np.array(
+                [
+                    105 if t < 106 else (106 if t < 114 else (115 if t < 124 else 125))
+                    for t in pp_tids_2
+                ],
+                dtype=np.int64,
+            )
+            nt_2 = np.ones(len(pp_tids_2), dtype=np.int64)
+            fake_ed.open_run = lambda proposal, run, data="all": _FakeRun(
+                instrument={
+                    "HED_EXP_VAREX/CAM/1:daqOutput": {
+                        "data.image.pixels": _FakeKeyData(det_tids_2, det_frames_2, (16, 16)),
+                    }
+                },
+                control={
+                    "HED_XTD6_PPU/MDL/PPU_TRIGGER": {
+                        "trainTrigger.sequenceStart.value": _FakeKeyData(pp_tids_2, seq_2, ()),
+                        "trainTrigger.numberOfTrains.value": _FakeKeyData(pp_tids_2, nt_2, ()),
+                    }
+                },
+            )
+            s2 = ew.EuxfelSession()
+            try:
+                r2 = s2.open_run({
+                    "proposal": 10476,
+                    "run": 902,
+                    "data": "raw",
+                    "pulsePicker": {"enabled": True, "window": 0, "check": True},
+                    "_syncCompanions": False,
+                })
+                self.assertTrue(r2["ok"])
+                self.assertEqual(r2["euxfel"]["totalShots"], 4)
+                self.assertEqual(
+                    [e[0] for e in s2.frame_entries],
+                    [106, 107, 116, 126],
+                )
+            finally:
+                s2.cleanup()
+
+            # 3. Unverified all-dark bursts stay bounded to trigger interval:
+            # 5 all-dark 2-train bursts 105, 110, 115, 120, 125; detector missing 125 ->
+            # shot 5 must contain [126] only (never unrelated 124).
+            det_tids_3 = [t for t in range(100, 128) if t != 125]
+            det_frames_3 = 100.0 + rng.normal(0.0, 2.0, size=(len(det_tids_3), 16, 16)).astype(np.float32)
+            pp_tids_3 = list(range(100, 128))
+            seq_3 = np.array(
+                [
+                    105 if t < 109 else (
+                        110 if t < 114 else (
+                            115 if t < 119 else (120 if t < 124 else 125)
+                        )
+                    )
+                    for t in pp_tids_3
+                ],
+                dtype=np.int64,
+            )
+            nt_3 = np.full(len(pp_tids_3), 2, dtype=np.int64)
+            fake_ed.open_run = lambda proposal, run, data="all": _FakeRun(
+                instrument={
+                    "HED_EXP_VAREX/CAM/1:daqOutput": {
+                        "data.image.pixels": _FakeKeyData(det_tids_3, det_frames_3, (16, 16)),
+                    }
+                },
+                control={
+                    "HED_XTD6_PPU/MDL/PPU_TRIGGER": {
+                        "trainTrigger.sequenceStart.value": _FakeKeyData(pp_tids_3, seq_3, ()),
+                        "trainTrigger.numberOfTrains.value": _FakeKeyData(pp_tids_3, nt_3, ()),
+                    }
+                },
+            )
+            s3 = ew.EuxfelSession()
+            try:
+                r3 = s3.open_run({
+                    "proposal": 10476,
+                    "run": 903,
+                    "data": "raw",
+                    "pulsePicker": {"enabled": True, "window": 0, "check": True},
+                    "_syncCompanions": False,
+                })
+                self.assertTrue(r3["ok"])
+                shot5_tids = [e[0] for e in s3.frame_entries if e[3] == 5]
+                self.assertEqual(shot5_tids, [126])
+            finally:
+                s3.cleanup()
+
+            # 4 & 5. Stale RAM entry in Worker A cannot write under Worker B's newer
+            # refresh generation and is evicted on next lookup; restarted Worker C
+            # propagates persisted refresh_gen to lazy EXtra-data loader (_use_voview=False).
+            with tempfile.TemporaryDirectory() as tmpdir:
+                prop_dir = Path(tmpdir) / "p010476"
+                raw_dir = prop_dir / "raw" / "r0904"
+                raw_dir.mkdir(parents=True)
+                (raw_dir / "RAW-R0904.h5").write_bytes(b"r")
+                cache_dir = Path(tmpdir) / "shared-cache-9"
+                ew._find_proposal_dir = lambda prop, root=None: prop_dir
+
+                state = {"f0": 10.0, "f1": 11.0}
+                open_calls: list[dict[str, Any]] = []
+
+                def _fake_open_9(proposal, run, data="all", **kw):
+                    open_calls.append({"data": data, **kw})
+                    return _FakeRun(
+                        instrument={
+                            "HED_EXP_VAREX/CAM/1:daqOutput": {
+                                "data.image.pixels": _FakeKeyData(
+                                    [300, 301],
+                                    np.stack([
+                                        np.full((16, 16), state["f0"], dtype=np.float32),
+                                        np.full((16, 16), state["f1"], dtype=np.float32),
+                                    ]),
+                                    (16, 16),
+                                )
+                            }
+                        },
+                        control={},
+                    )
+
+                fake_ed.open_run = _fake_open_9
+                sa = ew.EuxfelSession()
+                sb = ew.EuxfelSession()
+                sa._disk_cache = ew._RollingDiskCache(cache_dir=cache_dir, max_bytes=10_000_000)
+                sb._disk_cache = ew._RollingDiskCache(cache_dir=cache_dir, max_bytes=10_000_000)
+                try:
+                    ra0 = sa.open_run({
+                        "proposal": 10476,
+                        "run": 904,
+                        "data": "raw",
+                        "source": "HED_EXP_VAREX/CAM/1:daqOutput::data.image.pixels",
+                        "frame": 0,
+                        "_syncCompanions": False,
+                    })
+                    self.assertTrue(ra0["ok"])
+                    self.assertAlmostEqual(float(np.mean(np.load(ra0["dataPath"]))), 10.0, places=3)
+                    sa._disk_cache.flush(timeout=5.0)
+
+                    # Worker B updates backing data and force-refreshes frame 0.
+                    state["f0"] = 80.0
+                    state["f1"] = 81.0
+                    rb_ref = sb.open_run({
+                        "proposal": 10476,
+                        "run": 904,
+                        "data": "raw",
+                        "source": "HED_EXP_VAREX/CAM/1:daqOutput::data.image.pixels",
+                        "frame": 0,
+                        "forceRefresh": True,
+                        "_syncCompanions": False,
+                    })
+                    self.assertTrue(rb_ref["ok"])
+                    self.assertAlmostEqual(float(np.mean(np.load(rb_ref["dataPath"]))), 80.0, places=3)
+                    sb._disk_cache.flush(timeout=5.0)
+
+                    # Worker A reads uncached frame 1 on its OLD active entry:
+                    # scope MUST stay bound to old generation (not pollute Worker B's new gen).
+                    old_scope = sa._disk_cache_scope()
+                    new_gen = sb._effective_refresh_gens([raw_dir])
+                    self.assertTrue(new_gen)
+                    self.assertNotIn(new_gen, old_scope)
+
+                    # Worker A's next open_run must evict stale RAM entry and see refreshed 80.0.
+                    ra_next = sa.open_run({
+                        "proposal": 10476,
+                        "run": 904,
+                        "data": "raw",
+                        "source": "HED_EXP_VAREX/CAM/1:daqOutput::data.image.pixels",
+                        "frame": 0,
+                        "_syncCompanions": False,
+                    })
+                    self.assertTrue(ra_next["ok"])
+                    self.assertAlmostEqual(float(np.mean(np.load(ra_next["dataPath"]))), 80.0, places=3)
+                finally:
+                    sa.cleanup()
+                    sb.cleanup()
+
+                # Restarted Worker C loads refreshed run_meta lazily and must pass
+                # _use_voview=False when materializing uncached frame 1.
+                open_calls.clear()
+                sc = ew.EuxfelSession()
+                sc._disk_cache = ew._RollingDiskCache(cache_dir=cache_dir, max_bytes=10_000_000)
+                try:
+                    rc = sc.open_run({
+                        "proposal": 10476,
+                        "run": 904,
+                        "data": "raw",
+                        "source": "HED_EXP_VAREX/CAM/1:daqOutput::data.image.pixels",
+                        "frame": 1,
+                        "_syncCompanions": False,
+                    })
+                    self.assertTrue(rc["ok"])
+                    self.assertAlmostEqual(float(np.mean(np.load(rc["dataPath"]))), 81.0, places=3)
+                    self.assertTrue(open_calls)
+                    self.assertTrue(all(kw.get("_use_voview") is False for kw in open_calls))
+                finally:
+                    sc.cleanup()
+        finally:
+            ew.extra_data = orig_ed
+            ew._find_proposal_dir = orig_find_prop
 
 
 if __name__ == "__main__":

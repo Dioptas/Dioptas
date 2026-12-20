@@ -182,10 +182,10 @@ export function EuxfelRunBar() {
               next.pulsePicker.enabled &&
               !next.pulsePickerNoShots &&
               avgShots > 0
-                ? 1
+                ? (next.shotIndex ?? 1)
                 : null,
             totalShots: avgShots,
-            frame: 0,
+            frame: next.frame,
             frames: Math.max(1, avgFrames),
           };
         }
@@ -1591,6 +1591,47 @@ export function EuxfelRunBar() {
     effTotalShots >= 1;
   const frameInputWidth = `calc(${Math.max(1.2, String(effTotalFrames).length + 0.35)}ch + 7px)`;
 
+  const renderFrameNavigation = () => (
+    <span
+      className={`euxfel-shot-stepper${averageRun ? " euxfel-shot-stepper-inactive" : ""}`}
+      role="group"
+      aria-label="Frame navigation"
+    >
+      <Button
+        type="button"
+        className="euxfel-run-icon-btn"
+        aria-label="Previous frame"
+        title="Previous frame"
+        disabled={averageRun || displayedFrame <= 0}
+        onClick={() => void jumpToFrame(displayedFrame - 1)}
+      >
+        <ChevronLeft size={14} />
+      </Button>
+      <span
+        className="euxfel-frame-jump"
+        title={
+          averageRun
+            ? `Averaging ${effTotalFrames} frames`
+            : `Image ${displayedFrame + 1} of ${effTotalFrames} — enter number to jump`
+        }
+      >
+        <span className="euxfel-frame-prefix">Frm</span>
+        {renderFrameJumpInput("Jump to image number")}
+        <span className="euxfel-frame-total">/{effTotalFrames}</span>
+      </span>
+      <Button
+        type="button"
+        className="euxfel-run-icon-btn"
+        aria-label="Next frame"
+        title="Next frame"
+        disabled={averageRun || displayedFrame + 1 >= effTotalFrames}
+        onClick={() => void jumpToFrame(displayedFrame + 1)}
+      >
+        <ChevronRight size={14} />
+      </Button>
+    </span>
+  );
+
   const renderFrameJumpInput = (ariaLabel: string) => (
     <Input
       type="text"
@@ -1684,13 +1725,8 @@ export function EuxfelRunBar() {
         forceRefresh: true,
         source: state.selectedSource || undefined,
         frame: state.frame,
-        ...(state.pulsePicker.enabled &&
-        !state.pulsePickerNoShots &&
-        state.shotIndex != null
-          ? { shotIndex: state.shotIndex }
-          : {}),
       };
-      if (state.proposal != null && state.run != null) {
+      if (!state.openedByPath && state.proposal != null && state.run != null) {
         payload.proposal = state.proposal;
         payload.run = state.run;
         payload.data = state.data;
@@ -2118,14 +2154,21 @@ export function EuxfelRunBar() {
 
             {showShotStepper ? (
               effTotalShots === 1 ? (
-                <span
-                  className="euxfel-shot-check-badge is-inferred"
-                  title={
-                    averageRun ? "Averaging 1 shot" : "Shot 1 of 1 in this run"
-                  }
-                >
-                  Shot 1 / 1
-                </span>
+                <>
+                  <span
+                    className="euxfel-shot-check-badge is-inferred"
+                    title={
+                      averageRun
+                        ? "Averaging 1 shot"
+                        : effTotalFrames > 1
+                          ? `Shot 1 of 1 in this run (frame ${effFrame + 1}/${effTotalFrames})`
+                          : "Shot 1 of 1 in this run"
+                    }
+                  >
+                    Shot 1 / 1
+                  </span>
+                  {effTotalFrames > 1 ? renderFrameNavigation() : null}
+                </>
               ) : (
                 <span
                   className={`euxfel-shot-stepper${averageRun ? " euxfel-shot-stepper-inactive" : ""}`}
@@ -2199,44 +2242,7 @@ export function EuxfelRunBar() {
                 </span>
               )
             ) : effTotalFrames > 1 ? (
-              <span
-                className={`euxfel-shot-stepper${averageRun ? " euxfel-shot-stepper-inactive" : ""}`}
-                role="group"
-                aria-label="Frame navigation"
-              >
-                <Button
-                  type="button"
-                  className="euxfel-run-icon-btn"
-                  aria-label="Previous frame"
-                  title="Previous frame"
-                  disabled={averageRun || displayedFrame <= 0}
-                  onClick={() => void jumpToFrame(displayedFrame - 1)}
-                >
-                  <ChevronLeft size={14} />
-                </Button>
-                <span
-                  className="euxfel-frame-jump"
-                  title={
-                    averageRun
-                      ? `Averaging ${effTotalFrames} frames`
-                      : `Image ${displayedFrame + 1} of ${effTotalFrames} — enter number to jump`
-                  }
-                >
-                  <span className="euxfel-frame-prefix">Frm</span>
-                  {renderFrameJumpInput("Jump to image number")}
-                  <span className="euxfel-frame-total">/{effTotalFrames}</span>
-                </span>
-                <Button
-                  type="button"
-                  className="euxfel-run-icon-btn"
-                  aria-label="Next frame"
-                  title="Next frame"
-                  disabled={averageRun || displayedFrame + 1 >= effTotalFrames}
-                  onClick={() => void jumpToFrame(displayedFrame + 1)}
-                >
-                  <ChevronRight size={14} />
-                </Button>
-              </span>
+              renderFrameNavigation()
             ) : null}
           </div>
 

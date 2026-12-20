@@ -115,6 +115,7 @@ export interface EuxfelRunState {
   proposal: number | null;
   run: number | null;
   data: string;
+  openedByPath?: boolean;
   label: string;
   trainId: number | null;
   pulseIndex: number | null;
