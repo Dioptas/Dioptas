@@ -1893,7 +1893,15 @@ impl Session {
                 };
                 let levels = raster
                     .and_then(|raster| raster.cached_levels(mode, percentile, filter))
-                    .or_else(|| display::levels(data, shape, mode, percentile, filter));
+                    .or_else(|| {
+                        if source == "cake" {
+                            display::cake_levels(data, shape, mode, percentile, filter).or_else(
+                                || data.iter().any(|v| v.is_finite()).then_some([0.0, 1.0]),
+                            )
+                        } else {
+                            display::levels(data, shape, mode, percentile, filter)
+                        }
+                    });
                 return Ok(Reply::metadata(
                     json!({"ok": true, "display": display, "levels": levels}),
                 ));

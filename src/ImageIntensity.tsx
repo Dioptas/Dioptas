@@ -176,12 +176,15 @@ export function ImageIntensity({
     setDialog({ x, y, focusField });
   };
   useEffect(() => {
-    const observer = new ResizeObserver(([entry]) =>
-      setSize({
-        width: Math.max(1, entry.contentRect.width),
-        height: Math.max(1, entry.contentRect.height),
-      }),
-    );
+    const observer = new ResizeObserver(([entry]) => {
+      const width = Math.max(1, entry.contentRect.width);
+      const height = Math.max(1, entry.contentRect.height);
+      setSize((previous) =>
+        previous.width === width && previous.height === height
+          ? previous
+          : { width, height },
+      );
+    });
     if (container.current) observer.observe(container.current);
     return () => observer.disconnect();
   }, []);

@@ -109,6 +109,7 @@ struct Plan {
     general_2d: Option<crate::sector::Grid>,
     normalization: Option<Arc<Vec<f64>>>,
     radial: Option<[f64; 2]>,
+    cake_azimuth: Option<[f64; 2]>,
 }
 struct CompatibilityCake {
     grid: IntegrationGrid2d,
@@ -351,6 +352,7 @@ impl Plan {
             general_2d: None,
             normalization: None,
             radial: None,
+            cake_azimuth: None,
         })
     }
     fn fixed(&mut self) -> Result<Arc<Fixed1dPlan>, String> {
@@ -412,10 +414,16 @@ impl Plan {
         }
         self.gpu_1d_flip.as_ref().and_then(|(_, p)| p.clone())
     }
+    fn cake_azimuth_edges(&mut self) -> [f64; 2] {
+        *self.cake_azimuth.get_or_insert_with(|| {
+            crate::sector::resolve_azimuth(self.engine.geometry(), self.key.azimuth)
+        })
+    }
     fn gpu_2d(&mut self, precision: GpuPrecision) -> Option<Arc<Gpu2dPlan>> {
         if !matches!(self.gpu_2d, Some((p, _)) if p == precision) {
             let shape = (self.key.shape[0], self.key.shape[1]);
-            let range = Some((-std::f64::consts::PI, std::f64::consts::PI));
+            let [a0, a1] = self.cake_azimuth_edges();
+            let range = Some((a0, a1));
             let built = Gpu2dPlan::prepare(
                 &self.engine,
                 shape,
@@ -1639,19 +1647,24 @@ impl Engine {
             if let Some((pixels, gpu_rad, gpu_az)) = gpu_cake {
                 self.gpu_integrations += 1;
                 let radial = gpu_rad.unwrap_or_else(|| plan.default_cake_radial(o, p.wavelength));
-                let azimuth = gpu_az.unwrap_or([
-                    -180.0 + 180.0 / o.cake_bins as f64,
-                    180.0 - 180.0 / o.cake_bins as f64,
-                ]);
+                let azimuth = gpu_az.unwrap_or_else(|| {
+                    let [a0, a1] = plan.cake_azimuth_edges();
+                    let step = (a1 - a0) / o.cake_bins as f64;
+                    [
+                        (a0 + 0.5 * step).to_degrees(),
+                        (a1 - 0.5 * step).to_degrees(),
+                    ]
+                });
                 (pixels, radial, azimuth)
             } else {
+                let [a0, a1] = plan.cake_azimuth_edges();
                 let result = plan.engine.integrate2d_on_azimuthal_range_from_slice(
                     data,
                     shape[0],
                     shape[1],
                     o.bins,
                     o.cake_bins,
-                    (-std::f64::consts::PI, std::f64::consts::PI),
+                    (a0, a1),
                     false,
                 )?;
                 let radial = [result.radial[0], *result.radial.last().unwrap()];
@@ -1662,7 +1675,7 @@ impl Engine {
                 (result.intensity, radial, azimuth)
             }
         };
-        let mut cake = Raster::image(&pixels, [o.cake_bins, o.bins]);
+        let mut cake = Raster::cake(&pixels, [o.cake_bins, o.bins]);
         cake.metadata["radialRange"] = json!(radial_range);
         cake.metadata["azimuthRange"] = json!(azimuth_range);
         cake.metadata["unit"] = json!("2th_deg");

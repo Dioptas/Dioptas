@@ -81,11 +81,16 @@ export function CakeProfileView({
   useLayoutEffect(() => {
     const node = container.current;
     if (!node) return;
+    const update = (width: number, height: number) =>
+      setSize((previous) =>
+        previous.width === width && previous.height === height
+          ? previous
+          : { width, height },
+      );
+    const box = node.getBoundingClientRect();
+    update(box.width, box.height);
     const observer = new ResizeObserver(([entry]) =>
-      setSize({
-        width: entry.contentRect.width,
-        height: entry.contentRect.height,
-      }),
+      update(entry.contentRect.width, entry.contentRect.height),
     );
     observer.observe(node);
     return () => observer.disconnect();
@@ -217,7 +222,10 @@ export function CakeProfileView({
       0,
       ...yAxis.ticks.map((t) => c.measureText(t.label).width),
     );
-    setAxisWidth(Math.max(60, Math.ceil(tickWidth) + 36));
+    const nextAxisWidth = Math.max(60, Math.ceil(tickWidth) + 36);
+    setAxisWidth((previous) =>
+      previous === nextAxisWidth ? previous : nextAxisWidth,
+    );
     c.textAlign = "right";
     for (const tick of yAxis.ticks) {
       const [low, high] = cake?.azimuthRange ?? [0, 1];
@@ -271,19 +279,19 @@ export function CakeProfileView({
     c.stroke();
     if (selectedAzimuth != null && cake) {
       const [low, high] = cake.azimuthRange;
-      const period = rows > 1 ? ((high - low) * rows) / (rows - 1) : 0;
+      const mid = (low + high) * 0.5;
       const a =
-        period >= 359
-          ? low + ((((selectedAzimuth - low) % 360) + 360) % 360)
-          : selectedAzimuth;
-      const y = yPixel(((a - low) / (high - low)) * rows);
-      c.strokeStyle = POSITION_LINE_COLOR;
-      c.setLineDash([6, 3]);
-      c.beginPath();
-      c.moveTo(left, y);
-      c.lineTo(left + width, y);
-      c.stroke();
-      c.setLineDash([]);
+        mid + ((((selectedAzimuth - mid + 180) % 360) + 360) % 360) - 180;
+      if (a >= low && a <= high) {
+        const y = yPixel(((a - low) / (high - low)) * rows);
+        c.strokeStyle = POSITION_LINE_COLOR;
+        c.setLineDash([6, 3]);
+        c.beginPath();
+        c.moveTo(left, y);
+        c.lineTo(left + width, y);
+        c.stroke();
+        c.setLineDash([]);
+      }
     }
     if (navigation.selection) {
       const { start, end } = navigation.selection;

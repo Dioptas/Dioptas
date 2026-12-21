@@ -107,11 +107,10 @@ pub(crate) fn normalized_subtraction(
     }
     let mut active = vec![0u8; n];
     let mut denom = 0.0_f64;
-    for i in 0..n {
+    for (i, (&tot, act)) in template.total.iter().zip(&mut active).enumerate() {
         let unmasked = mask.is_none_or(|m| m.get(i).copied().unwrap_or(0) == 0);
-        let tot = template.total[i];
         if unmasked && tot.is_finite() && tot > 0.0 {
-            active[i] = 1;
+            *act = 1;
             denom += tot;
         }
     }

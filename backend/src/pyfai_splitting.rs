@@ -34,7 +34,7 @@ pub fn grid2d(
     radial: Option<[f64; 2]>,
 ) -> Result<IntegrationGrid2d, String> {
     let [lo, hi] = radial.unwrap_or_else(|| radial_range(g, unit));
-    let [a, b] = crate::sector::angular(azimuth);
+    let [a, b] = crate::sector::resolve_azimuth(g, azimuth);
     Ok(
         IntegrationGrid2d::new(bins, angular_bins, (lo, hi), (a, b))?
             .with_pixel_split_mode(PixelSplitMode::PyfaiHistogram),
