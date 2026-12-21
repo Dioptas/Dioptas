@@ -28,6 +28,7 @@ pub extern "C" fn dioptas_euxfel_kernels_abi_version() -> u32 {
     ABI_VERSION
 }
 
+#[allow(clippy::too_many_arguments)]
 fn validate_range<T>(
     src: *const T,
     out: *mut f32,

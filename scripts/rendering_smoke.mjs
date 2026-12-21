@@ -319,6 +319,85 @@ try {
     return { cases, uploads, uniformChangesReuseTextures: true };
   });
 
+  report.transparentZero = await page.evaluate(() => {
+    const { WebGLRaster, rasterCanvas, colorsFor } = window.fixture;
+    const width = 4,
+      height = 1;
+    const data = new Float32Array([0, NaN, 10, 200]);
+    const raster = {
+      width,
+      height,
+      fullWidth: width,
+      fullHeight: height,
+      step: 1,
+      dtype: "f32le",
+      data: data.buffer,
+      limits: [0, 200],
+    };
+    const check = (transparentZero) => {
+      const glCanvas = document.createElement("canvas");
+      const renderer = new WebGLRaster(glCanvas);
+      const gl = glCanvas.getContext("webgl2");
+      renderer.draw({
+        data,
+        mask: null,
+        width,
+        height,
+        colors: colorsFor("viridis"),
+        lower: 0,
+        upper: 200,
+        log: false,
+        maskOpacity: 0.72,
+        transparentZero,
+        viewport: { width: 40, height: 10, dpr: 1 },
+        image: { x: 0, y: 0, width: 40, height: 10 },
+        clip: { left: 0, top: 0, width: 40, height: 10 },
+      });
+      const gpu = new Uint8Array(glCanvas.width * glCanvas.height * 4);
+      gl.readPixels(
+        0,
+        0,
+        glCanvas.width,
+        glCanvas.height,
+        gl.RGBA,
+        gl.UNSIGNED_BYTE,
+        gpu,
+      );
+      renderer.dispose();
+      const cpuCanvas = rasterCanvas(
+        raster,
+        data,
+        undefined,
+        null,
+        0,
+        200,
+        false,
+        "viridis",
+        0.72,
+        undefined,
+        0,
+        transparentZero,
+      );
+      const cpu = cpuCanvas
+        .getContext("2d")
+        .getImageData(0, 0, width, height).data;
+      for (let i = 0; i < 4; i++) {
+        const expectedAlpha = transparentZero && i < 2 ? 0 : 255;
+        const cpuAlpha = cpu[i * 4 + 3];
+        const gpuAlpha = gpu[(5 * 40 + i * 10 + 5) * 4 + 3];
+        if (cpuAlpha !== expectedAlpha || gpuAlpha !== expectedAlpha) {
+          throw Error(
+            `transparentZero=${transparentZero} pixel ${i}: cpuAlpha=${cpuAlpha} gpuAlpha=${gpuAlpha} expected=${expectedAlpha}`,
+          );
+        }
+      }
+    };
+    check(true);
+    check(false);
+    check(undefined);
+    return { verified: true };
+  });
+
   await page.evaluate(() => {
     const data = Float32Array.from({ length: 64 * 32 }, (_, i) => i % 128);
     window.raster = {

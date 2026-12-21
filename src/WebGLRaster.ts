@@ -12,6 +12,7 @@ export interface RasterFrame {
   upper: number;
   log: boolean;
   maskOpacity: number;
+  transparentZero?: boolean;
   viewport: { width: number; height: number; dpr: number };
   image: { x: number; y: number; width: number; height: number };
   clip: { left: number; top: number; width: number; height: number };
@@ -39,6 +40,7 @@ uniform float logSpan;
 uniform bool logarithmic;
 uniform bool masked;
 uniform float maskOpacity;
+uniform bool transparentZero;
 in vec2 uv;
 out vec4 outputColor;
 float log1p(float x) {
@@ -46,6 +48,10 @@ float log1p(float x) {
 }
 void main() {
   float value = texture(source, uv).r;
+  if (transparentZero && (isnan(value) || isinf(value) || value == 0.0)) {
+    outputColor = vec4(0.0, 0.0, 0.0, 0.0);
+    return;
+  }
   vec3 color = vec3(23.0, 25.0, 30.0) / 255.0;
   if (!isnan(value) && !isinf(value)) {
     // Split the double-precision display limit so narrow ranges on top of a
@@ -315,6 +321,10 @@ export class WebGLRaster {
     gl.uniform1i(this.uniform("logarithmic"), Number(frame.log));
     gl.uniform1i(this.uniform("masked"), Number(!!mask));
     gl.uniform1f(this.uniform("maskOpacity"), frame.maskOpacity);
+    gl.uniform1i(
+      this.uniform("transparentZero"),
+      Number(!!frame.transparentZero),
+    );
     gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
   }
 

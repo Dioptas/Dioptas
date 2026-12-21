@@ -163,31 +163,68 @@ export function useCakeAxisGesture(
   return shared;
 }
 
-function CakeProfileDivider() {
-  const holder = useRef<HTMLDivElement>(null);
-  const [available, setAvailable] = useState(500);
-  const [preferred, setPreferred] = useState(() =>
-    readLayoutNumber(layoutKeys.cakeProfileWidth, 0, 0, 10000),
+function profileBounds(available: number, preferred: number) {
+  const min = Math.min(160, available * 0.45),
+    max = Math.max(min, available - 140);
+  const clamp = (width: number) => Math.max(min, Math.min(max, width));
+  const defaultWidth = clamp(Math.max(170, Math.min(230, available * 0.3)));
+  const width = clamp(preferred || defaultWidth);
+  return { min, max, defaultWidth, width };
+}
+
+function readWorkspaceAvailable(workspace: HTMLElement) {
+  if (!workspace.clientWidth) return null;
+  const histogram = workspace.querySelector<HTMLElement>(
+    ":scope > .image-intensity",
   );
+  const histogramWidth =
+    histogram?.dataset.orientation === "vertical"
+      ? histogram.getBoundingClientRect().width
+      : 0;
+  return Math.max(1, workspace.clientWidth - histogramWidth - 8);
+}
+
+function CakeProfileWidthSync({
+  workspaceRef,
+  preferred,
+  availableRef,
+  onAvailable,
+}: {
+  workspaceRef: RefObject<HTMLDivElement | null>;
+  preferred: number;
+  availableRef: RefObject<number>;
+  onAvailable: (next: number) => void;
+}) {
   useLayoutEffect(() => {
-    const workspace = holder.current?.parentElement;
+    const workspace = workspaceRef.current;
     if (!workspace) return;
     const histogram = workspace.querySelector<HTMLElement>(
       ":scope > .image-intensity",
     );
-    const measure = () => {
-      if (!workspace.clientWidth) return;
-      const histogramWidth =
-        histogram?.dataset.orientation === "vertical"
-          ? histogram.getBoundingClientRect().width
-          : 0;
-      setAvailable(Math.max(1, workspace.clientWidth - histogramWidth - 8));
+    const applyWidth = (available: number) => {
+      const { width } = profileBounds(available, preferred);
+      workspace.style.setProperty("--cake-profile-width", `${width}px`);
     };
-    measure();
-    const observer = new ResizeObserver(measure);
+    const initial = readWorkspaceAvailable(workspace);
+    if (initial !== null) {
+      applyWidth(initial);
+      if (initial !== availableRef.current) {
+        availableRef.current = initial;
+        onAvailable(initial);
+      }
+    } else {
+      applyWidth(availableRef.current);
+    }
+    const notify = () => {
+      const next = readWorkspaceAvailable(workspace);
+      if (next === null || next === availableRef.current) return;
+      availableRef.current = next;
+      onAvailable(next);
+    };
+    const observer = new ResizeObserver(notify);
     observer.observe(workspace);
     if (histogram) observer.observe(histogram);
-    const mutations = new MutationObserver(measure);
+    const mutations = new MutationObserver(notify);
     mutations.observe(workspace, {
       subtree: true,
       attributes: true,
@@ -198,20 +235,30 @@ function CakeProfileDivider() {
       mutations.disconnect();
       workspace.style.removeProperty("--cake-profile-width");
     };
-  }, []);
-  const min = Math.min(160, available * 0.45),
-    max = Math.max(min, available - 140);
-  const clamp = (width: number) => Math.max(min, Math.min(max, width));
-  const defaultWidth = clamp(Math.max(170, Math.min(230, available * 0.3)));
-  const width = clamp(preferred || defaultWidth);
+  }, [workspaceRef, preferred, availableRef, onAvailable]);
+  return null;
+}
+
+function CakeProfileDivider({
+  workspaceRef,
+  available,
+  preferred,
+  onPreferred,
+}: {
+  workspaceRef: RefObject<HTMLDivElement | null>;
+  available: number;
+  preferred: number;
+  onPreferred: (next: number) => void;
+}) {
+  const { min, max, defaultWidth, width } = profileBounds(available, preferred);
   useLayoutEffect(() => {
-    holder.current?.parentElement?.style.setProperty(
+    workspaceRef.current?.style.setProperty(
       "--cake-profile-width",
       `${width}px`,
     );
-  }, [width]);
+  }, [workspaceRef, width]);
   return (
-    <div ref={holder} className="cake-profile-divider-slot">
+    <div className="cake-profile-divider-slot">
       <LayoutDivider
         className="integration-divider cake-profile-divider"
         label="Profile and cake divider"
@@ -223,11 +270,11 @@ function CakeProfileDivider() {
         defaultValue={defaultWidth}
         step={8}
         onChange={(next) => {
-          setPreferred(next);
+          onPreferred(next);
           saveLayoutValue(layoutKeys.cakeProfileWidth, next);
         }}
         pointerValue={(event) => {
-          const box = holder.current?.parentElement?.getBoundingClientRect();
+          const box = workspaceRef.current?.getBoundingClientRect();
           return box ? event.clientX - box.left - 4 : null;
         }}
       />
@@ -242,6 +289,13 @@ export function CakeProfileWorkspace({
   profile?: ReactNode;
   children: ReactNode;
 }) {
+  const workspaceRef = useRef<HTMLDivElement>(null);
+  const [available, setAvailable] = useState(500);
+  const availableRef = useRef(available);
+  availableRef.current = available;
+  const [preferred, setPreferred] = useState(() =>
+    readLayoutNumber(layoutKeys.cakeProfileWidth, 0, 0, 10000),
+  );
   const gestures = useMemo(axisGestures, []);
   const [visible, setVisible] = useState(true);
   const [range, setRange] = useState<[number, number] | null>(null);
@@ -259,9 +313,24 @@ export function CakeProfileWorkspace({
   return (
     <SharedAxisGestures.Provider value={gestures}>
       <ProfileWindow.Provider value={window}>
-        <div className="detector-workspace">
+        <div ref={workspaceRef} className="detector-workspace">
+          {profile && (
+            <CakeProfileWidthSync
+              workspaceRef={workspaceRef}
+              preferred={preferred}
+              availableRef={availableRef}
+              onAvailable={setAvailable}
+            />
+          )}
           {profile}
-          {profile && <CakeProfileDivider />}
+          {profile && (
+            <CakeProfileDivider
+              workspaceRef={workspaceRef}
+              available={available}
+              preferred={preferred}
+              onPreferred={setPreferred}
+            />
+          )}
           {children}
         </div>
       </ProfileWindow.Provider>

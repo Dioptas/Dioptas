@@ -63,7 +63,22 @@ fn independent_numerical_outputs_match_frozen_references() {
             call(&mut session, setup, &directory, &mut buffers);
         }
         for step in case["steps"].as_array().unwrap() {
-            let reply = call(&mut session, step, &directory, &mut buffers);
+            let mut effective_step = step.clone();
+            if step["payload"].get("cake_azimuth_range") == Some(&Value::Null)
+                && let Some(bounds) = step["referenceRanges"]["cakeAzimuth"].as_array()
+                && bounds.len() == 2
+                && let (Some(lo_rad), Some(hi_rad)) = (bounds[0].as_f64(), bounds[1].as_f64())
+            {
+                let range_deg = if (lo_rad + std::f64::consts::PI).abs() < 1e-12
+                    && (hi_rad - std::f64::consts::PI).abs() < 1e-12
+                {
+                    json!([-180.0, 180.0])
+                } else {
+                    json!([lo_rad.to_degrees(), hi_rad.to_degrees()])
+                };
+                effective_step["payload"]["cake_azimuth_range"] = range_deg;
+            }
+            let reply = call(&mut session, &effective_step, &directory, &mut buffers);
             for check in step["checks"].as_array().unwrap() {
                 let value = reply
                     .result

@@ -241,6 +241,7 @@ export function RasterView({
       upper,
       log,
       palette,
+      cake,
     ];
     const key = [...colourKey, maskData, maskOpacity];
     const previous = softwareCache.current;
@@ -261,6 +262,7 @@ export function RasterView({
             0,
             undefined,
             progressiveTick,
+            cake,
           );
     const image = maskData
       ? rasterCanvas(
@@ -275,6 +277,7 @@ export function RasterView({
           maskOpacity,
           colour,
           progressiveTick,
+          cake,
         )
       : colour;
     softwareCache.current = { colourKey, key, colour, image };
@@ -290,6 +293,7 @@ export function RasterView({
     log,
     palette,
     maskOpacity,
+    cake,
   ]);
   const gpuCanvas = useRef<HTMLCanvasElement>(null);
   const gpu = useRef<WebGLRaster | null>(null);
@@ -325,8 +329,11 @@ export function RasterView({
       gpu.current = null;
     };
   }, []);
+  const sizeRef = useRef(size);
+  sizeRef.current = size;
   const measure = useCallback(() => {
     const { width, height } = container.current!.getBoundingClientRect();
+    sizeRef.current = { width, height };
     setSize((previous) =>
       previous.width === width && previous.height === height
         ? previous
@@ -345,8 +352,20 @@ export function RasterView({
   ]);
   useLayoutEffect(() => {
     // ResizeObserver runs before paint, but an ordinary React update can be
-    // deferred past it. Commit external resizes in this same browser frame.
-    const observer = new ResizeObserver(() => flushSync(measure));
+    // deferred past it. Commit external resizes in this same browser frame,
+    // skipping flushSync when useLayoutEffect already committed these bounds.
+    const observer = new ResizeObserver(() => {
+      const node = container.current;
+      if (!node) return;
+      const { width, height } = node.getBoundingClientRect();
+      if (
+        sizeRef.current.width === width &&
+        sizeRef.current.height === height
+      ) {
+        return;
+      }
+      flushSync(measure);
+    });
     observer.observe(container.current!);
     return () => observer.disconnect();
   }, [measure]);
@@ -452,6 +471,7 @@ export function RasterView({
         upper,
         log,
         maskOpacity,
+        transparentZero: cake,
         viewport: { ...size, dpr: window.devicePixelRatio || 1 },
         image: {
           x: ox,
@@ -483,6 +503,7 @@ export function RasterView({
     upper,
     log,
     maskOpacity,
+    cake,
     size,
     ox,
     oy,
@@ -1030,8 +1051,12 @@ export function RasterView({
           ...yAxis.ticks.map((tick) => context.measureText(tick.label).width),
         );
         // Reserve separate space for the rotated title even without an offset.
-        if (showCakeAzimuthAxis)
-          setCakeAxisWidth(Math.max(60, Math.ceil(tickWidth) + 36));
+        if (showCakeAzimuthAxis) {
+          const nextCakeAxisWidth = Math.max(60, Math.ceil(tickWidth) + 36);
+          setCakeAxisWidth((previous) =>
+            previous === nextCakeAxisWidth ? previous : nextCakeAxisWidth,
+          );
+        }
         let intervals = Math.max(1, Math.floor(plotWidth / 80));
         let xTicks = cakeAxis!.ticks(view.xMin, view.xMax, intervals);
         while (intervals > 1) {
