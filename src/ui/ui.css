@@ -505,6 +505,30 @@ button.quiet {
   padding: 3px;
   border: 0;
 }
+.app .image-intensity .ui-button.intensity-limit {
+  --button-fill: rgb(20 24 30 / 88%);
+  --button-edge: rgb(255 149 0 / 42%);
+  background: var(--button-fill);
+  border: 1px solid var(--button-edge);
+  border-radius: 3px;
+  box-shadow: none;
+  color: #e2e8ee;
+  font-weight: 500;
+  transition:
+    opacity 110ms ease,
+    border-color 110ms ease,
+    background-color 110ms ease,
+    color 110ms ease;
+}
+.app
+  .image-intensity
+  .ui-button.intensity-limit:is([data-active="true"], :not(:disabled):hover) {
+  --button-fill: rgb(28 33 42 / 96%);
+  --button-edge: #ff9500;
+  background: var(--button-fill);
+  border-color: var(--button-edge);
+  color: #fff4e2;
+}
 
 .ui-dialog,
 .ui-popover,

@@ -85,8 +85,13 @@ Enter or when leaving the field, allowing complete numbers to be typed first.
 Color lookup tables are frozen assets; see `licenses/colormaps/` for source
 attribution. Their historical generator is available in Git history.
 Histogram counts include every finite source pixel, including zero and negative
-values; its intensity axis is logarithmic away from zero. Display adjustments do
-not modify source arrays. Calibrant guides on the detector and cake use thin,
+values; its intensity axis uses an adaptive `asinh` scale centered and scaled
+from the image's core distribution so signed/background-subtracted data stay
+smooth across zero and gap sentinels do not crush the signal. Scroll over the
+histogram to zoom into tails. Hovering, focusing, or dragging the histogram
+reveals compact minimum and maximum scaling tags beside the orange handle lines;
+clicking either tag opens Display Settings focused on that limit. Display
+adjustments do not modify source arrays. Calibrant guides on the detector and cake use thin,
 translucent solid lines without a halo and quiet, borderless numbered labels;
 cake lines stay at their 2θ positions when the pattern's radial unit changes.
 The current picking ring has a slightly stronger stroke and a yellow label.

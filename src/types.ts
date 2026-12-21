@@ -41,7 +41,13 @@ export interface Raster {
   autoLevels?: AutoLevels;
   data: string | ArrayBuffer | Uint8Array<ArrayBuffer>;
   bufferId?: string;
-  histogram?: { edges: number[]; counts: number[]; finitePixels: number };
+  histogram?: {
+    edges: number[];
+    counts: number[];
+    finitePixels: number;
+    center?: number;
+    scale?: number;
+  };
 }
 export interface Cake extends Raster {
   // Scientific source grid: first/last bin centers in `unit`. Display-axis
