@@ -76,20 +76,14 @@ impl AzimuthCoverage {
         if start + span < PI {
             let end = start + span;
             let b1 = bucket_of(end);
-            for b in b0..=b1 {
-                self.occupied[b] = true;
-            }
+            self.occupied[b0..=b1].fill(true);
             self.bmin[b1] = self.bmin[b1].min(end);
             self.bmax[b1] = self.bmax[b1].max(end);
         } else {
             let end = ((start + span) - TAU).max(-PI);
             let b1 = bucket_of(end);
-            for b in b0..BUCKETS {
-                self.occupied[b] = true;
-            }
-            for b in 0..=b1 {
-                self.occupied[b] = true;
-            }
+            self.occupied[b0..].fill(true);
+            self.occupied[..=b1].fill(true);
             self.bmin[b1] = self.bmin[b1].min(end);
             self.bmax[b1] = self.bmax[b1].max(end);
         }
