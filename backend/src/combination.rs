@@ -907,14 +907,20 @@ fn solve_linear_system(mut a: Vec<Vec<f64>>, mut b: Vec<f64>) -> Option<Vec<f64>
             a.swap(col, pivot);
             b.swap(col, pivot);
         }
-        let diag = a[col][col];
-        for row in (col + 1)..n {
-            let factor = a[row][col] / diag;
-            a[row][col] = 0.0;
-            for k in (col + 1)..n {
-                a[row][k] -= factor * a[col][k];
+        let (top, rest) = a.split_at_mut(col + 1);
+        let pivot_row = &top[col];
+        let diag = pivot_row[col];
+        let b_col = b[col];
+        for (row_vals, b_row) in rest.iter_mut().zip(&mut b[(col + 1)..n]) {
+            let factor = row_vals[col] / diag;
+            row_vals[col] = 0.0;
+            for (dst, &src) in row_vals[(col + 1)..n]
+                .iter_mut()
+                .zip(&pivot_row[(col + 1)..n])
+            {
+                *dst -= factor * src;
             }
-            b[row] -= factor * b[col];
+            *b_row -= factor * b_col;
         }
     }
     let mut x = vec![0.0; n];
@@ -3207,45 +3213,28 @@ impl Session {
             if let Some(cached) = self.combination_plans.find_coverage(unit_name, &detectors) {
                 cached
             } else {
-                let (mut rmin, mut rmax, mut amin, mut amax) = (
-                    f64::INFINITY,
-                    f64::NEG_INFINITY,
-                    f64::INFINITY,
-                    f64::NEG_INFINITY,
-                );
+                let (mut rmin, mut rmax) = (f64::INFINITY, f64::NEG_INFINITY);
+                let mut az_coverage = crate::sector::AzimuthCoverage::new();
                 for detector in &detectors {
                     self.control.check()?;
                     let g = self.native_geometry_for(&detector.geometry, detector.shape)?;
-                    let (d_rmin, d_rmax, d_amin, d_amax) = crate::worker_pool::install(|| {
-                        let (mut drmin, mut drmax, mut damin, mut damax) = (
-                            f64::INFINITY,
-                            f64::NEG_INFINITY,
-                            f64::INFINITY,
-                            f64::NEG_INFINITY,
-                        );
+                    let (d_rmin, d_rmax) = crate::worker_pool::install(|| {
+                        let (mut drmin, mut drmax) = (f64::INFINITY, f64::NEG_INFINITY);
                         for r in unit.convert_from_tth(&g.calc_tth_all(), g.poni.wavelength) {
                             drmin = drmin.min(r);
                             drmax = drmax.max(r);
                         }
-                        for a in g.calc_azimuth_all() {
-                            damin = damin.min(a);
-                            damax = damax.max(a);
-                        }
-                        (drmin, drmax, damin, damax)
+                        (drmin, drmax)
                     });
+                    az_coverage.include_geometry(&g);
                     rmin = rmin.min(d_rmin);
                     rmax = rmax.max(d_rmax);
-                    amin = amin.min(d_amin);
-                    amax = amax.max(d_amax);
                 }
                 let radial = [rmin.max(0.), rmax * (1. + f32::EPSILON as f64)];
                 if !radial.iter().all(|v| v.is_finite()) || radial[0] >= radial[1] {
                     return Err("Combined detector radial coverage is invalid.".into());
                 }
-                let union = [
-                    amin,
-                    (amax + amax.abs() * f32::EPSILON as f64).min(std::f64::consts::PI),
-                ];
+                let union = az_coverage.finish();
                 (radial, union)
             };
         let group_auto_bins = states
@@ -3601,7 +3590,7 @@ impl Session {
                 return Ok(());
             }
             let p = plans.integrate_cake(&images, &masks, self.settings.errors)?;
-            let mut raster = Raster::image(&p.intensity, [plans.key.cake_bins, plans.key.bins]);
+            let mut raster = Raster::cake(&p.intensity, [plans.key.cake_bins, plans.key.bins]);
             raster.metadata["radialRange"] = json!([p.radial[0], p.radial[p.radial.len() - 1]]);
             raster.metadata["azimuthRange"] = json!([
                 p.azimuthal[0].to_degrees(),

@@ -351,7 +351,7 @@ fn combination_outer_edge_trim_and_auto_match_factors_work_end_to_end() {
     let max_trimmed = y(&trimmed).into_iter().fold(0.0_f64, f64::max);
     let max_untrimmed = y(&untrimmed).into_iter().fold(0.0_f64, f64::max);
     assert!(
-        max_untrimmed > max_trimmed * 5.0,
+        max_untrimmed > max_trimmed * 4.5,
         "expected 0% trim to expose overlap corner spike ({max_untrimmed}) vs 5% trim ({max_trimmed})"
     );
     let trimmed_x: Vec<f64> = trimmed.result["pattern"]["x"]

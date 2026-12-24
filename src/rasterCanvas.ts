@@ -17,6 +17,7 @@ export function rasterCanvas(
   maskOpacity: number,
   precolored?: HTMLCanvasElement,
   dataVersion = 0,
+  transparentZero = false,
 ) {
   const incomplete = isProgressiveIncomplete(raster.bufferId);
   const colourImage =
@@ -35,6 +36,7 @@ export function rasterCanvas(
               upper,
               log,
               palette,
+              transparentZero,
             ])
           : null;
       const cached = cacheKey ? rendered.get(cacheKey) : undefined;
@@ -50,6 +52,8 @@ export function rasterCanvas(
       const logSpan = Math.log1p(span);
       for (let i = 0; i < data.length; i++) {
         const value = data[i];
+        const valid = Number.isFinite(value);
+        if (transparentZero && (!valid || value === 0)) continue;
         const t = log
           ? Math.log1p(Math.max(0, value - lower)) / logSpan
           : (value - lower) / span;
@@ -58,7 +62,6 @@ export function rasterCanvas(
           fraction = k - index;
         const a = ramp[index],
           b = ramp[index + 1];
-        const valid = Number.isFinite(value);
         for (let c = 0; c < 3; c++) {
           const intensity = valid
             ? Math.round(a[c] * (1 - fraction) + b[c] * fraction)
@@ -93,6 +96,7 @@ export function rasterCanvas(
             log,
             palette,
             maskOpacity,
+            transparentZero,
           ])
         : null;
     const cached = cacheKey ? rendered.get(cacheKey) : undefined;
@@ -104,7 +108,7 @@ export function rasterCanvas(
       .getImageData(0, 0, raster.width, raster.height);
     const maskColor = [255, 0, 0];
     for (let i = 0; i < maskData.length; i++) {
-      if (!maskData[i]) continue;
+      if (!maskData[i] || pixels.data[4 * i + 3] === 0) continue;
       for (let c = 0; c < 3; c++)
         pixels.data[4 * i + c] =
           maskColor[c] * maskOpacity +

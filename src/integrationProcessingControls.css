@@ -144,6 +144,12 @@
   gap: 6px;
   max-width: 440px;
 }
+.processing-file-with-action {
+  grid-template-columns: var(--ui-control-height) minmax(0, 1fr) auto var(--ui-control-height);
+}
+.processing-tool-label {
+  white-space: nowrap;
+}
 .processing-file .integration-filename {
   font-style: normal;
 }

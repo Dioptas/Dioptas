@@ -195,6 +195,30 @@ impl Image {
             .unwrap_or(false)
     }
 
+    pub(crate) fn background_source_label(&self) -> String {
+        let raw = self.path.to_string_lossy();
+        if raw.is_empty() {
+            return "Current image".into();
+        }
+        if self.derived && self.source_variance.is_some() {
+            let summary = self
+                .file_info
+                .lines()
+                .next()
+                .and_then(|line| line.split(';').next())
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            if let Some(summary) = summary {
+                return format!("{raw} · {summary}");
+            }
+        }
+        if self.frames > 1 && !raw.starts_with("zmq://") {
+            format!("{raw} · frame {}", self.frame + 1)
+        } else {
+            raw.into_owned()
+        }
+    }
+
     pub(crate) fn orient(
         &mut self,
         ops: &[crate::transform::Transform],

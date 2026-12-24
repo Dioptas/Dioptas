@@ -274,3 +274,174 @@ fn combined_cake_in_d_spacing_uses_q_source_grid_and_label() {
         combined.result["cake"]["radialRange"]
     );
 }
+
+#[test]
+fn automatic_cake_azimuth_tracks_single_arc_across_methods_and_restores_full_circle() {
+    let image = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/combined-counts.h5");
+    let mut s = Session::new(root());
+    call(
+        &mut s,
+        "integration_settings",
+        json!({"bins":48,"cake_bins":24,"trim_zeros":false,"cake_azimuth_range":null}),
+        true,
+    );
+    call(
+        &mut s,
+        "open_image",
+        json!({"path":image,"dataset":"/counts"}),
+        true,
+    );
+
+    // Off-center beam in Q1 (single arc, not crossing ±180°).
+    let q1_geo = json!({
+        "dist": 0.08,
+        "poni1": -0.0013,
+        "poni2": -0.0021,
+        "rot1": 0.007,
+        "rot2": -0.011,
+        "rot3": 0.02,
+        "pixel1": 0.0001,
+        "pixel2": 0.00012,
+        "wavelength": 5e-11,
+        "polarization_factor": 0.0
+    });
+    call(
+        &mut s,
+        "manual_geometry",
+        json!({"convention":"pyfai","values":q1_geo}),
+        true,
+    );
+    for (method, solid_angle) in [
+        ("polygon", true),
+        ("polygon", false),
+        ("subpixel", true),
+        ("pyfai_full", true),
+    ] {
+        let reply = call(
+            &mut s,
+            "integration_settings",
+            json!({"method":method,"solid_angle":solid_angle,"cake_azimuth_range":null}),
+            true,
+        );
+        let az = reply.result["cake"]["azimuthRange"].as_array().unwrap();
+        let lo = az[0].as_f64().unwrap();
+        let hi = az[1].as_f64().unwrap();
+        let span = hi - lo;
+        assert!(
+            lo > 0.0 && hi < 90.0 && span < 90.0 && span > 20.0,
+            "Q1 {method}/sa={solid_angle}: expected tight arc, got [{lo}, {hi}]"
+        );
+    }
+
+    // Off-center beam crossing ±180° stays unwrapped as a tight arc.
+    let seam_geo = json!({
+        "dist": 0.08,
+        "poni1": 0.0032,
+        "poni2": 0.020,
+        "rot1": 0.0,
+        "rot2": 0.0,
+        "rot3": 0.0,
+        "pixel1": 0.0001,
+        "pixel2": 0.0001,
+        "wavelength": 4e-11,
+        "polarization_factor": 0.0
+    });
+    let seam = call(
+        &mut s,
+        "manual_geometry",
+        json!({"convention":"pyfai","values":seam_geo}),
+        true,
+    );
+    let az = seam.result["cake"]["azimuthRange"].as_array().unwrap();
+    let lo = az[0].as_f64().unwrap();
+    let hi = az[1].as_f64().unwrap();
+    assert!(
+        lo > 150.0 && hi > 180.0 && hi < 210.0,
+        "seam arc: expected unwrapped arc across 180°, got [{lo}, {hi}]"
+    );
+
+    // Centered beam inside detector restores the full 360° circle.
+    let center_geo = json!({
+        "dist": 0.1,
+        "poni1": 0.003,
+        "poni2": 0.004,
+        "rot1": 0.0,
+        "rot2": 0.0,
+        "rot3": 0.0,
+        "pixel1": 0.0001,
+        "pixel2": 0.0001,
+        "wavelength": 4e-11,
+        "polarization_factor": 0.0
+    });
+    let full = call(
+        &mut s,
+        "manual_geometry",
+        json!({"convention":"pyfai","values":center_geo}),
+        true,
+    );
+    let az = full.result["cake"]["azimuthRange"].as_array().unwrap();
+    let half_step = 180.0 / 24.0;
+    assert!(
+        (az[0].as_f64().unwrap() - (-180.0 + half_step)).abs() < 1e-9
+            && (az[1].as_f64().unwrap() - (180.0 - half_step)).abs() < 1e-9,
+        "full circle: expected [{}, {}], got {az:?}",
+        -180.0 + half_step,
+        180.0 - half_step
+    );
+}
+
+#[test]
+fn cake_intensity_levels_exclude_zero_background_bins() {
+    let image = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/combined-counts.h5");
+    let mut s = Session::new(root());
+    call(
+        &mut s,
+        "integration_settings",
+        json!({"bins":48,"cake_bins":24,"trim_zeros":false,"cake_azimuth_range":null}),
+        true,
+    );
+    call(
+        &mut s,
+        "open_image",
+        json!({"path":image,"dataset":"/counts"}),
+        true,
+    );
+    // Single-arc geometry with unpopulated 0.0 corner bins in the 2D cake.
+    let q1_geo = json!({
+        "dist": 0.08,
+        "poni1": -0.0013,
+        "poni2": -0.0021,
+        "rot1": 0.007,
+        "rot2": -0.011,
+        "rot3": 0.02,
+        "pixel1": 0.0001,
+        "pixel2": 0.00012,
+        "wavelength": 5e-11,
+        "polarization_factor": 0.0
+    });
+    let reply = call(
+        &mut s,
+        "manual_geometry",
+        json!({"convention":"pyfai","values":q1_geo}),
+        true,
+    );
+    let init_lo = reply.result["cake"]["limits"][0].as_f64().unwrap();
+    assert!(
+        init_lo > 0.0,
+        "expected cake initial lower limit > 0, got {init_lo}"
+    );
+    for mode in ["minmax", "percentile", "mean3std"] {
+        let lv = call(
+            &mut s,
+            "image_levels",
+            json!({"source":"cake","mode":mode,"filter_gaps":false}),
+            true,
+        );
+        let lo = lv.result["levels"][0].as_f64().unwrap();
+        let hi = lv.result["levels"][1].as_f64().unwrap();
+        assert!(
+            lo > 0.0 && hi > lo,
+            "expected cake image_levels({mode}) lower limit > 0, got [{lo}, {hi}]"
+        );
+    }
+}

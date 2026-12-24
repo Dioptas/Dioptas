@@ -15,7 +15,10 @@ pub struct Raster {
 }
 impl Raster {
     pub fn image(values: &[f64], shape: [usize; 2]) -> Self {
-        Self::with_levels(values, shape, "percentile", 2.5, true)
+        Self::with_levels_options(values, shape, "percentile", 2.5, true, false)
+    }
+    pub fn cake(values: &[f64], shape: [usize; 2]) -> Self {
+        Self::with_levels_options(values, shape, "percentile", 2.5, true, true)
     }
     pub(crate) fn correction(
         values: &[f64],
@@ -38,7 +41,7 @@ impl Raster {
         let mut metadata = base(shape, "f32le", &buffer);
         metadata["limits"] = json!(limits);
         metadata["autoLevels"] = json!({"mode":mode,"percentile":percentile,"filter_gaps":false});
-        metadata["histogram"] = distribution.metadata();
+        metadata["histogram"] = distribution.display_histogram(values);
         Self {
             metadata,
             buffer,
@@ -68,12 +71,13 @@ impl Raster {
             json!({"mode":mode,"percentile":percentile,"filter_gaps":false});
         self
     }
-    fn with_levels(
+    fn with_levels_options(
         values: &[f64],
         shape: [usize; 2],
         mode: &str,
         percentile: f64,
         filter_gaps: bool,
+        ignore_zeros: bool,
     ) -> Self {
         let mut trace = crate::frame_trace::FrameTrace::new("raster", values.len() as u64);
         let bytes = display_bytes(values);
@@ -81,22 +85,29 @@ impl Raster {
         let buffer = Buffer::new(bytes);
         trace.mark("buffer fingerprint and shared storage");
         let statistics = (values.len() >= 4096)
-            .then(|| ImageStatistics::new(values, shape))
+            .then(|| ImageStatistics::with_options(values, shape, ignore_zeros))
             .flatten()
             .map(Arc::new);
         trace.mark("shared count distribution");
         let mut metadata = base(shape, "f32le", &buffer);
         let gap = (statistics.is_none() && filter_gaps && mode != "mean3std")
-            .then(|| gap_value(values, shape))
+            .then(|| gap_value_with_options(values, shape, ignore_zeros))
             .flatten();
         let (full_dist, filtered_dist) = if statistics.is_none() {
             if let Some(g) = gap
                 && values.len() >= 4096
             {
-                let (full, filtered) = distribution_pair(values, g);
+                let (full, filtered) = distribution_pair_with_options(values, g, ignore_zeros);
                 (Some(full), Some(filtered))
             } else {
-                (Some(distribution_filtered(values, None)), None)
+                (
+                    Some(distribution_filtered_with_options(
+                        values,
+                        None,
+                        ignore_zeros,
+                    )),
+                    None,
+                )
             }
         } else {
             (None, None)
@@ -107,15 +118,41 @@ impl Raster {
                 .and_then(|s| s.levels(mode, percentile, filter_gaps))
                 .or_else(|| {
                     if mode == "mean3std" {
-                        levels(values, shape, mode, percentile, filter_gaps)
+                        levels_with_options(
+                            values,
+                            shape,
+                            mode,
+                            percentile,
+                            filter_gaps,
+                            ignore_zeros,
+                        )
                     } else if gap.is_none() {
-                        full_dist
-                            .as_ref()
-                            .and_then(|d| d.levels_filtered(values, None, mode, percentile))
+                        full_dist.as_ref().and_then(|d| {
+                            d.levels_filtered_with_options(
+                                values,
+                                None,
+                                mode,
+                                percentile,
+                                ignore_zeros,
+                            )
+                        })
                     } else if let Some(filtered) = filtered_dist.as_ref() {
-                        filtered.levels_filtered(values, gap, mode, percentile)
+                        filtered.levels_filtered_with_options(
+                            values,
+                            gap,
+                            mode,
+                            percentile,
+                            ignore_zeros,
+                        )
                     } else {
-                        levels(values, shape, mode, percentile, filter_gaps)
+                        levels_with_options(
+                            values,
+                            shape,
+                            mode,
+                            percentile,
+                            filter_gaps,
+                            ignore_zeros,
+                        )
                     }
                 })
                 .unwrap_or([0.0, 1.0])
@@ -126,8 +163,8 @@ impl Raster {
         metadata["histogram"] = statistics.as_ref().map_or_else(
             || {
                 full_dist
-                    .map(|d| d.metadata())
-                    .unwrap_or_else(|| histogram(values))
+                    .map(|d| d.display_histogram_with_options(values, ignore_zeros))
+                    .unwrap_or_else(|| histogram_with_options(values, ignore_zeros))
             },
             |s| s.histogram(),
         );
@@ -216,7 +253,11 @@ struct CountTable {
     sparse: HashMap<u64, u64>,
 }
 impl CountTable {
+    #[cfg(test)]
     fn new(values: &[f64]) -> Option<Self> {
+        Self::with_options(values, false)
+    }
+    fn with_options(values: &[f64], ignore_zeros: bool) -> Option<Self> {
         let mut result = Self {
             dense: vec![0; 65_537],
             sparse: HashMap::new(),
@@ -225,7 +266,7 @@ impl CountTable {
         // Accumulate the current sparse value without hashing every occurrence.
         let mut pending_sparse: Option<(u64, u64)> = None;
         for &value in values {
-            if !value.is_finite() {
+            if !value.is_finite() || (ignore_zeros && value == 0.0) {
                 continue;
             }
             // Preserve signed-zero behavior through the general implementation.
@@ -257,13 +298,17 @@ impl CountTable {
     }
 }
 impl ImageStatistics {
+    #[cfg(test)]
     fn new(values: &[f64], shape: [usize; 2]) -> Option<Self> {
+        Self::with_options(values, shape, false)
+    }
+    fn with_options(values: &[f64], shape: [usize; 2], ignore_zeros: bool) -> Option<Self> {
         // Fast fractional/signed-zero pre-check before allocating 8x524 KiB
         // integer count tables and spawning Rayon workers (saves ~5 ms on
-        // dark-subtracted float frames). Full validation remains in CountTable::new.
+        // dark-subtracted float frames). Full validation remains in CountTable::with_options.
         let mut probed = 0usize;
         for &v in values.iter() {
-            if !v.is_finite() {
+            if !v.is_finite() || (ignore_zeros && v == 0.0) {
                 continue;
             }
             if v.trunc() != v || v.to_bits() == (-0.0f64).to_bits() {
@@ -280,7 +325,7 @@ impl ImageStatistics {
             let mut strided = 0usize;
             while idx < values.len() && strided < 64 {
                 let v = values[idx];
-                if v.is_finite() {
+                if v.is_finite() && !(ignore_zeros && v == 0.0) {
                     if v.trunc() != v || v.to_bits() == (-0.0f64).to_bits() {
                         return None;
                     }
@@ -295,12 +340,12 @@ impl ImageStatistics {
             1
         };
         let mut table = if workers == 1 {
-            CountTable::new(values)?
+            CountTable::with_options(values, ignore_zeros)?
         } else {
             crate::worker_pool::install(|| {
                 let tables: Option<Vec<_>> = values
                     .par_chunks(values.len().div_ceil(workers))
-                    .map(CountTable::new)
+                    .map(|chunk| CountTable::with_options(chunk, ignore_zeros))
                     .collect();
                 let mut tables = tables?.into_iter();
                 let mut result = tables.next()?;
@@ -336,7 +381,7 @@ impl ImageStatistics {
         counts.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
         Some(Self {
             counts,
-            gap: gap_value(values, shape),
+            gap: gap_value_with_options(values, shape, ignore_zeros),
         })
     }
     fn levels(&self, mode: &str, clipping: f64, filter_gaps: bool) -> Option<[f64; 2]> {
@@ -372,19 +417,59 @@ impl ImageStatistics {
         };
         Some(padded_levels(low, high))
     }
+    fn quantile_all(&self, p: f64, count: u64) -> f64 {
+        if self.counts.len() == 1 {
+            return self.counts[0].0;
+        }
+        let rank = (count - 1) as f64 * p / 100.;
+        let index = rank.floor() as u64;
+        let fraction = rank - index as f64;
+        let mut cumulative = 0;
+        let mut first = None;
+        for &(value, n) in &self.counts {
+            cumulative += n;
+            if cumulative > index && first.is_none() {
+                first = Some(value);
+            }
+            if cumulative > index + 1 {
+                let lo = first.unwrap();
+                return if lo == value {
+                    lo
+                } else {
+                    lo * (1. - fraction) + value * fraction
+                };
+            }
+        }
+        first.unwrap_or_else(|| self.counts.last().unwrap().0)
+    }
     fn histogram(&self) -> Value {
         let count = self.counts.iter().map(|(_, n)| n).sum::<u64>();
-        let (low, high) = histogram_range(
-            self.counts.first().map_or(f64::INFINITY, |v| v.0),
-            self.counts.last().map_or(f64::NEG_INFINITY, |v| v.0),
-            count,
+        if count == 0 {
+            return histogram_metadata(0., 1., 0., 1., vec![0u64; 256], 0);
+        }
+        let data_min = self.counts.first().unwrap().0;
+        let data_max = self.counts.last().unwrap().0;
+        let (q_low, q_high) = (
+            self.quantile_all(10.0, count),
+            self.quantile_all(90.0, count),
         );
+        let (p_low, p_high) = if q_high > q_low {
+            (q_low, q_high)
+        } else {
+            (
+                self.quantile_all(2.5, count),
+                self.quantile_all(97.5, count),
+            )
+        };
+        let (center, scale) = histogram_transform(data_min, data_max, q_low, q_high, p_low, p_high);
+        let (low, high) = histogram_range_scaled(data_min, data_max, count, center, scale);
+        let span = high - low;
         let mut counts = vec![0u64; 256];
         for &(value, n) in &self.counts {
-            let index = (((value.asinh() - low) / (high - low) * 256.) as usize).min(255);
+            let index = (((to_axis(value, center, scale) - low) / span * 256.) as usize).min(255);
             counts[index] += n;
         }
-        histogram_metadata(low, high, counts, count)
+        histogram_metadata(low, high, center, scale, counts, count)
     }
 }
 fn base([height, width]: [usize; 2], dtype: &str, buffer: &Buffer) -> Value {
@@ -468,10 +553,19 @@ fn compensated_sum(values: impl Iterator<Item = f64>) -> f64 {
 }
 /// Same gap rule as the existing desktop: repeated constant columns, then rows.
 /// Scans in row-major order to avoid strided column cache misses on large frames.
-fn gap_value(values: &[f64], [height, width]: [usize; 2]) -> Option<f64> {
+#[cfg(test)]
+fn gap_value(values: &[f64], shape: [usize; 2]) -> Option<f64> {
+    gap_value_with_options(values, shape, false)
+}
+fn gap_value_with_options(
+    values: &[f64],
+    [height, width]: [usize; 2],
+    ignore_zeros: bool,
+) -> Option<f64> {
     if height == 0 || width == 0 {
         return None;
     }
+    let skip = |v: f64| v.is_nan() || (ignore_zeros && v == 0.0);
     let pick_mode = |mut candidates: Vec<f64>, limit: usize| -> Option<f64> {
         candidates.sort_by(f64::total_cmp);
         let mut best = None;
@@ -491,7 +585,7 @@ fn gap_value(values: &[f64], [height, width]: [usize; 2]) -> Option<f64> {
         best
     };
     let row0 = &values[..width];
-    let mut active: Vec<usize> = (0..width).filter(|&c| !row0[c].is_nan()).collect();
+    let mut active: Vec<usize> = (0..width).filter(|&c| !skip(row0[c])).collect();
     for r in 1..height {
         if active.len() <= 1 {
             break;
@@ -509,7 +603,7 @@ fn gap_value(values: &[f64], [height, width]: [usize; 2]) -> Option<f64> {
     for r in 0..height {
         let row = &values[r * width..(r + 1) * width];
         let first = row[0];
-        if row.iter().all(|&v| v == first) {
+        if !skip(first) && row.iter().all(|&v| v == first) {
             row_candidates.push(first);
         }
     }
@@ -522,12 +616,33 @@ pub fn levels(
     clipping: f64,
     filter_gaps: bool,
 ) -> Option<[f64; 2]> {
-    let gap = filter_gaps.then(|| gap_value(values, shape)).flatten();
+    levels_with_options(values, shape, mode, clipping, filter_gaps, false)
+}
+pub fn cake_levels(
+    values: &[f64],
+    shape: [usize; 2],
+    mode: &str,
+    clipping: f64,
+    filter_gaps: bool,
+) -> Option<[f64; 2]> {
+    levels_with_options(values, shape, mode, clipping, filter_gaps, true)
+}
+fn levels_with_options(
+    values: &[f64],
+    shape: [usize; 2],
+    mode: &str,
+    clipping: f64,
+    filter_gaps: bool,
+    ignore_zeros: bool,
+) -> Option<[f64; 2]> {
+    let gap = filter_gaps
+        .then(|| gap_value_with_options(values, shape, ignore_zeros))
+        .flatten();
     let selected = || {
         values
             .iter()
             .copied()
-            .filter(move |v| v.is_finite() && Some(*v) != gap)
+            .filter(move |v| v.is_finite() && !(ignore_zeros && *v == 0.0) && Some(*v) != gap)
     };
     let (mut count, mut min, mut max) = (0usize, f64::INFINITY, f64::NEG_INFINITY);
     for value in selected() {
@@ -559,8 +674,14 @@ pub fn levels(
         }
         _ => integer_percentiles(selected(), count, min, max, clipping).unwrap_or_else(|| {
             if count >= 4096 {
-                let dist = distribution_filtered(values, gap);
-                if let Some(pair) = dist.levels_filtered_unpadded(values, gap, mode, clipping) {
+                let dist = distribution_filtered_with_options(values, gap, ignore_zeros);
+                if let Some(pair) = dist.levels_filtered_unpadded_with_options(
+                    values,
+                    gap,
+                    mode,
+                    clipping,
+                    ignore_zeros,
+                ) {
                     return pair;
                 }
             }
@@ -583,8 +704,13 @@ fn padded_levels(low: f64, high: f64) -> [f64; 2] {
         },
     ]
 }
+#[cfg(test)]
 fn histogram(values: &[f64]) -> Value {
-    distribution(values).metadata()
+    histogram_with_options(values, false)
+}
+fn histogram_with_options(values: &[f64], ignore_zeros: bool) -> Value {
+    distribution_filtered_with_options(values, None, ignore_zeros)
+        .display_histogram_with_options(values, ignore_zeros)
 }
 struct Distribution {
     low: f64,
@@ -595,12 +721,67 @@ struct Distribution {
     count: u64,
 }
 impl Distribution {
-    fn metadata(&self) -> Value {
-        histogram_metadata(self.low, self.high, self.counts.clone(), self.count)
+    fn display_histogram(&self, values: &[f64]) -> Value {
+        self.display_histogram_with_options(values, false)
+    }
+    fn display_histogram_with_options(&self, values: &[f64], ignore_zeros: bool) -> Value {
+        if self.count == 0 {
+            return histogram_metadata(0., 1., 0., 1., vec![0u64; 256], 0);
+        }
+        let (q_low, q_high) = self
+            .levels_filtered_unpadded_with_options(values, None, "percentile", 10.0, ignore_zeros)
+            .unwrap();
+        let (p_low, p_high) = if q_high > q_low {
+            (q_low, q_high)
+        } else {
+            self.levels_filtered_unpadded_with_options(
+                values,
+                None,
+                "percentile",
+                2.5,
+                ignore_zeros,
+            )
+            .unwrap()
+        };
+        let (center, scale) = histogram_transform(self.min, self.max, q_low, q_high, p_low, p_high);
+        let (low, high) = histogram_range_scaled(self.min, self.max, self.count, center, scale);
+        let span = high - low;
+        let buckets = |chunk: &[f64]| -> Vec<u64> {
+            let mut counts = vec![0u64; 256];
+            for &value in chunk {
+                if !value.is_finite() || (ignore_zeros && value == 0.0) {
+                    continue;
+                }
+                let index =
+                    (((to_axis(value, center, scale) - low) / span * 256.) as usize).min(255);
+                counts[index] += 1;
+            }
+            counts
+        };
+        let counts = if values.len() >= 1_000_000 {
+            let workers = crate::worker_pool::threads();
+            crate::worker_pool::install(|| {
+                let tables: Vec<_> = values
+                    .par_chunks(values.len().div_ceil(workers))
+                    .map(buckets)
+                    .collect();
+                let mut result = vec![0u64; 256];
+                for table in tables {
+                    for (a, b) in result.iter_mut().zip(table) {
+                        *a += b;
+                    }
+                }
+                result
+            })
+        } else {
+            buckets(values)
+        };
+        histogram_metadata(low, high, center, scale, counts, self.count)
     }
     fn levels(&self, values: &[f64], mode: &str, clipping: f64) -> Option<[f64; 2]> {
-        self.levels_filtered(values, None, mode, clipping)
+        self.levels_filtered_with_options(values, None, mode, clipping, false)
     }
+    #[cfg(test)]
     fn levels_filtered(
         &self,
         values: &[f64],
@@ -608,15 +789,26 @@ impl Distribution {
         mode: &str,
         clipping: f64,
     ) -> Option<[f64; 2]> {
-        self.levels_filtered_unpadded(values, gap, mode, clipping)
-            .map(|(low, high)| padded_levels(low, high))
+        self.levels_filtered_with_options(values, gap, mode, clipping, false)
     }
-    fn levels_filtered_unpadded(
+    fn levels_filtered_with_options(
         &self,
         values: &[f64],
         gap: Option<f64>,
         mode: &str,
         clipping: f64,
+        ignore_zeros: bool,
+    ) -> Option<[f64; 2]> {
+        self.levels_filtered_unpadded_with_options(values, gap, mode, clipping, ignore_zeros)
+            .map(|(low, high)| padded_levels(low, high))
+    }
+    fn levels_filtered_unpadded_with_options(
+        &self,
+        values: &[f64],
+        gap: Option<f64>,
+        mode: &str,
+        clipping: f64,
+        ignore_zeros: bool,
     ) -> Option<(f64, f64)> {
         if self.count == 0 {
             return None;
@@ -671,7 +863,11 @@ impl Distribution {
                 .copied()
                 .unwrap_or(*value);
             let fraction = rank - index as f64;
-            *value * (1. - fraction) + next * fraction
+            if *value == next {
+                *value
+            } else {
+                *value * (1. - fraction) + next * fraction
+            }
         };
         if lo_b.3 >= hi_b.2 {
             // Overlapping histogram brackets: collect one shared candidate vector
@@ -683,7 +879,12 @@ impl Distribution {
             let collect_union = |chunk: &[f64]| -> Vec<f64> {
                 let mut out = Vec::new();
                 for &v in chunk {
-                    if !v.is_finite() || gap == Some(v) || v < min_bound || v > max_bound {
+                    if !v.is_finite()
+                        || (ignore_zeros && v == 0.0)
+                        || gap == Some(v)
+                        || v < min_bound
+                        || v > max_bound
+                    {
                         continue;
                     }
                     let bucket = (((v.asinh() - self.low) / span * 256.) as usize).min(255);
@@ -716,7 +917,7 @@ impl Distribution {
             let mut c_lo = Vec::new();
             let mut c_hi = Vec::new();
             for &v in chunk {
-                if !v.is_finite() || gap == Some(v) {
+                if !v.is_finite() || (ignore_zeros && v == 0.0) || gap == Some(v) {
                     continue;
                 }
                 let in_lo = v >= lo_b.5 && v <= lo_b.6;
@@ -757,11 +958,19 @@ impl Distribution {
     }
 }
 fn distribution(values: &[f64]) -> Distribution {
-    distribution_filtered(values, None)
+    distribution_filtered_with_options(values, None, false)
+}
+#[cfg(test)]
+fn distribution_pair(values: &[f64], gap: f64) -> (Distribution, Distribution) {
+    distribution_pair_with_options(values, gap, false)
 }
 /// Build full and gap-filtered distributions in one bounds pass and one bucket pass
 /// so `value.asinh()` is evaluated only once per finite pixel.
-fn distribution_pair(values: &[f64], gap: f64) -> (Distribution, Distribution) {
+fn distribution_pair_with_options(
+    values: &[f64],
+    gap: f64,
+    ignore_zeros: bool,
+) -> (Distribution, Distribution) {
     let scan_bounds = |chunk: &[f64]| -> (f64, f64, u64, f64, f64, u64) {
         let mut f_low = f64::INFINITY;
         let mut f_high = f64::NEG_INFINITY;
@@ -770,7 +979,7 @@ fn distribution_pair(values: &[f64], gap: f64) -> (Distribution, Distribution) {
         let mut g_high = f64::NEG_INFINITY;
         let mut g_count = 0u64;
         for &value in chunk {
-            if !value.is_finite() {
+            if !value.is_finite() || (ignore_zeros && value == 0.0) {
                 continue;
             }
             f_low = f_low.min(value);
@@ -824,7 +1033,7 @@ fn distribution_pair(values: &[f64], gap: f64) -> (Distribution, Distribution) {
         let mut fc = vec![0_u64; 256];
         let mut gc = vec![0_u64; 256];
         for &value in chunk {
-            if !value.is_finite() {
+            if !value.is_finite() || (ignore_zeros && value == 0.0) {
                 continue;
             }
             let a = value.asinh();
@@ -878,7 +1087,15 @@ fn distribution_pair(values: &[f64], gap: f64) -> (Distribution, Distribution) {
         },
     )
 }
+#[cfg(test)]
 fn distribution_filtered(values: &[f64], gap: Option<f64>) -> Distribution {
+    distribution_filtered_with_options(values, gap, false)
+}
+fn distribution_filtered_with_options(
+    values: &[f64],
+    gap: Option<f64>,
+    ignore_zeros: bool,
+) -> Distribution {
     let scan_bounds = |chunk: &[f64]| -> (f64, f64, u64) {
         let mut low = f64::INFINITY;
         let mut high = f64::NEG_INFINITY;
@@ -886,7 +1103,7 @@ fn distribution_filtered(values: &[f64], gap: Option<f64>) -> Distribution {
         for value in chunk
             .iter()
             .copied()
-            .filter(|v| v.is_finite() && gap != Some(*v))
+            .filter(|v| v.is_finite() && !(ignore_zeros && *v == 0.0) && gap != Some(*v))
         {
             low = low.min(value);
             high = high.max(value);
@@ -913,7 +1130,7 @@ fn distribution_filtered(values: &[f64], gap: Option<f64>) -> Distribution {
         for value in values
             .iter()
             .copied()
-            .filter(|v| v.is_finite() && gap != Some(*v))
+            .filter(|v| v.is_finite() && !(ignore_zeros && *v == 0.0) && gap != Some(*v))
         {
             let index = (((value.asinh() - low) / (high - low) * 256.0) as usize).min(255);
             counts[index] += 1;
@@ -947,6 +1164,56 @@ fn distribution_filtered(values: &[f64], gap: Option<f64>) -> Distribution {
         count,
     }
 }
+#[inline]
+fn to_axis(value: f64, center: f64, scale: f64) -> f64 {
+    ((value - center) / scale).asinh()
+}
+#[inline]
+fn from_axis(axis: f64, center: f64, scale: f64) -> f64 {
+    center + scale * axis.sinh()
+}
+fn histogram_transform(
+    data_min: f64,
+    data_max: f64,
+    q_low: f64,
+    q_high: f64,
+    p_low: f64,
+    p_high: f64,
+) -> (f64, f64) {
+    let (center, scale) = if q_high > q_low {
+        (0.5 * (q_low + q_high), 0.5 * (q_high - q_low))
+    } else if p_high > p_low {
+        (0.5 * (p_low + p_high), 0.5 * (p_high - p_low))
+    } else if data_max > data_min {
+        (
+            p_low,
+            ((data_max - data_min) * 0.01)
+                .max(p_low.abs() * 1e-6)
+                .max(f64::MIN_POSITIVE),
+        )
+    } else {
+        (data_min, 1.0)
+    };
+    if !center.is_finite() || !scale.is_finite() || scale <= 0.0 {
+        (0.0, 1.0)
+    } else {
+        (center, scale)
+    }
+}
+fn histogram_range_scaled(low: f64, high: f64, count: u64, center: f64, scale: f64) -> (f64, f64) {
+    if count == 0 {
+        (0., 1.)
+    } else {
+        let mut low = to_axis(low, center, scale);
+        let mut high = to_axis(high, center, scale);
+        let padding = low.abs().max(high.abs()).max(1.) * 1e-6;
+        if high - low < padding {
+            low -= padding;
+            high += padding;
+        }
+        (low, high)
+    }
+}
 fn histogram_range(low: f64, high: f64, count: u64) -> (f64, f64) {
     // asinh is monotone: transform the two extrema, not all pixels twice.
     let (mut low, mut high) = (low.asinh(), high.asinh());
@@ -961,11 +1228,18 @@ fn histogram_range(low: f64, high: f64, count: u64) -> (f64, f64) {
         (low, high)
     }
 }
-fn histogram_metadata(low: f64, high: f64, counts: Vec<u64>, count: u64) -> Value {
+fn histogram_metadata(
+    low: f64,
+    high: f64,
+    center: f64,
+    scale: f64,
+    counts: Vec<u64>,
+    count: u64,
+) -> Value {
     let edges: Vec<_> = (0..=256)
-        .map(|i| (low + (high - low) * i as f64 / 256.0).sinh())
+        .map(|i| from_axis(low + (high - low) * i as f64 / 256.0, center, scale))
         .collect();
-    json!({"edges": edges, "counts": counts, "finitePixels": count})
+    json!({"edges": edges, "counts": counts, "finitePixels": count, "center": center, "scale": scale})
 }
 
 /// Convert IEEE-754 f32 bits to BFloat16 (round-to-nearest-even) with canonical quiet NaN.
@@ -1544,5 +1818,188 @@ mod statistics_tests {
         assert_eq!(eg.low.to_bits(), erg.low.to_bits());
         assert_eq!(eg.high.to_bits(), erg.high.to_bits());
         assert_eq!(eg.counts, erg.counts);
+    }
+
+    #[test]
+    fn adaptive_histogram_is_unimodal_across_zero_for_signed_background_subtracted_data() {
+        // Deterministic pseudo-Gaussian around 0 (sigma = 50) plus wide signed tails.
+        let mut state: u64 = 0x1234_5678_9abc_def0;
+        let mut next_uniform = || -> f64 {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+            ((state >> 11) as f64) / ((1u64 << 53) as f64)
+        };
+        let n = 40_000;
+        let mut values = Vec::with_capacity(n + 200);
+        for _ in 0..n {
+            // Irwin-Hall approximation of N(0, 1) scaled to sigma = 50.
+            let sum: f64 = (0..12).map(|_| next_uniform()).sum();
+            values.push((sum - 6.0) * 50.0);
+        }
+        for i in 0..100 {
+            values.push(-2000.0 + i as f64 * 10.0);
+            values.push(1000.0 + i as f64 * 40.0);
+        }
+        let h = histogram(&values);
+        let center = h["center"].as_f64().unwrap();
+        let scale = h["scale"].as_f64().unwrap();
+        let finite = h["finitePixels"].as_u64().unwrap();
+        assert_eq!(finite, values.len() as u64);
+        assert!(center.abs() < 5.0, "expected center near 0, got {center}");
+        assert!(scale >= 50.0, "expected scale >= 50, got {scale}");
+        let edges: Vec<f64> = h["edges"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_f64().unwrap())
+            .collect();
+        let counts: Vec<u64> = h["counts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_u64().unwrap())
+            .collect();
+        assert_eq!(counts.iter().sum::<u64>(), finite);
+        assert!(edges.windows(2).all(|w| w[1] > w[0]));
+        let peak = *counts.iter().max().unwrap();
+        let zero_bin = edges
+            .windows(2)
+            .position(|w| w[0] <= 0.0 && 0.0 <= w[1])
+            .unwrap();
+        assert!(
+            counts[zero_bin] as f64 >= peak as f64 * 0.8,
+            "expected no middle dip around zero: zero_bin={} count={} peak={}",
+            zero_bin,
+            counts[zero_bin],
+            peak
+        );
+    }
+
+    #[test]
+    fn adaptive_histogram_focuses_core_range_despite_gap_sentinels_and_outliers() {
+        // Pilatus-like: -2 gaps + core 50..250.
+        let mut pilatus: Vec<f64> = (0..10_000)
+            .map(|i| {
+                if i % 20 == 0 {
+                    -2.0
+                } else {
+                    50.0 + (i % 200) as f64
+                }
+            })
+            .collect();
+        pilatus[5] = 50_000.0;
+        let ps = ImageStatistics::new(&pilatus, [100, 100]).unwrap();
+        let ph = ps.histogram();
+        assert_eq!(ph, histogram(&pilatus));
+        let pc = ph["center"].as_f64().unwrap();
+        let psc = ph["scale"].as_f64().unwrap();
+        assert!((100.0..=200.0).contains(&pc), "pilatus center={pc}");
+        assert!((50.0..=150.0).contains(&psc), "pilatus scale={psc}");
+
+        // Eiger-like: 8% u32::MAX gaps + core 10..410.
+        let eiger: Vec<f64> = (0..10_000)
+            .map(|i| {
+                if i % 100 < 8 {
+                    u32::MAX as f64
+                } else {
+                    10.0 + (i % 400) as f64
+                }
+            })
+            .collect();
+        let es = ImageStatistics::new(&eiger, [100, 100]).unwrap();
+        let eh = es.histogram();
+        assert_eq!(eh, histogram(&eiger));
+        let ec = eh["center"].as_f64().unwrap();
+        let esc = eh["scale"].as_f64().unwrap();
+        assert!((150.0..=300.0).contains(&ec), "eiger center={ec}");
+        assert!((120.0..=250.0).contains(&esc), "eiger scale={esc}");
+
+        // Cake-like: 30% zeros + signal 500..1000.
+        let cake: Vec<f64> = (0..10_000)
+            .map(|i| {
+                if i % 10 < 3 {
+                    0.0
+                } else {
+                    500.0 + (i % 500) as f64
+                }
+            })
+            .collect();
+        let cs = ImageStatistics::new(&cake, [100, 100]).unwrap();
+        let ch = cs.histogram();
+        assert_eq!(ch, histogram(&cake));
+        let cc = ch["center"].as_f64().unwrap();
+        let csc = ch["scale"].as_f64().unwrap();
+        assert!((350.0..=600.0).contains(&cc), "cake center={cc}");
+        assert!((350.0..=550.0).contains(&csc), "cake scale={csc}");
+    }
+
+    #[test]
+    fn cake_auto_levels_and_histogram_ignore_zero_background() {
+        let int_cake: Vec<f64> = (0..10_000)
+            .map(|i| {
+                if i % 5 < 3 {
+                    0.0
+                } else {
+                    500.0 + (i % 501) as f64
+                }
+            })
+            .collect();
+        let float_cake: Vec<f64> = (0..10_000)
+            .map(|i| {
+                if i % 5 < 3 {
+                    if i % 2 == 0 { 0.0 } else { -0.0 }
+                } else {
+                    500.25 + (i % 500) as f64
+                }
+            })
+            .collect();
+        for (name, data) in [("integer", &int_cake), ("float", &float_cake)] {
+            let raster = Raster::cake(data, [100, 100]);
+            let limits = raster.metadata["limits"].as_array().unwrap();
+            let lo = limits[0].as_f64().unwrap();
+            let hi = limits[1].as_f64().unwrap();
+            assert!(
+                lo >= 500.0 && hi > lo,
+                "{name} cake initial limits included zero: [{lo}, {hi}]"
+            );
+            let hist_total: u64 = raster.metadata["histogram"]["counts"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|v| v.as_u64().unwrap())
+                .sum();
+            assert_eq!(hist_total, 4_000, "{name} histogram count");
+            for mode in ["percentile", "minmax", "mean3std"] {
+                for filter_gaps in [false, true] {
+                    let cached = raster.cached_levels(mode, 2.5, filter_gaps);
+                    let direct = cake_levels(data, [100, 100], mode, 2.5, filter_gaps).unwrap();
+                    if let Some(c) = cached {
+                        assert!(
+                            c[0] >= 500.0 && c[1] > c[0],
+                            "{name} cached {mode}/{filter_gaps}: {c:?}"
+                        );
+                    }
+                    assert!(
+                        direct[0] >= 500.0 && direct[1] > direct[0],
+                        "{name} direct {mode}/{filter_gaps}: {direct:?}"
+                    );
+                }
+            }
+        }
+        let all_zero = vec![0.0; 100 * 100];
+        let zero_raster = Raster::cake(&all_zero, [100, 100]);
+        assert_eq!(zero_raster.metadata["limits"], json!([0.0, 1.0]));
+        assert_eq!(
+            zero_raster.metadata["histogram"]["counts"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|v| v.as_u64().unwrap())
+                .sum::<u64>(),
+            0
+        );
+        assert_eq!(
+            cake_levels(&all_zero, [100, 100], "percentile", 2.5, true),
+            None
+        );
     }
 }

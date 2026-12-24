@@ -278,7 +278,9 @@ export async function verifyImageControls(page, invoke, pixelRequests) {
       );
     }
     await resetRange();
-    const width = Math.asinh(dataMax) - Math.asinh(dataMin);
+    const { center = 0, scale = 1 } = original.image.histogram;
+    const toAxis = (v) => Math.asinh((v - center) / scale);
+    const width = toAxis(dataMax) - toAxis(dataMin);
     await dragTo(
       detector.getByTestId("intensity-selected-window"),
       "max",
@@ -291,7 +293,7 @@ export async function verifyImageControls(page, invoke, pixelRequests) {
       `${orientation}: the whole region must move beyond the source histogram`,
     );
     assert.ok(
-      Math.abs(Math.asinh(high) - Math.asinh(low) - width) < 1e-8,
+      Math.abs(toAxis(high) - toAxis(low) - width) < 1e-8,
       "Moving the region preserves its width on the histogram axis",
     );
     await resetRange();

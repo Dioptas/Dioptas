@@ -960,7 +960,10 @@ export default function App() {
               {
                 apply,
                 shouldApply: (result) => {
-                  if (command === "integrate" || command === "display_products") {
+                  if (
+                    command === "integrate" ||
+                    command === "display_products"
+                  ) {
                     const staleEpoch =
                       euxfelCommitEpoch.current !== startEuxfelEpoch;
                     const curRev = currentState.current?.revision;
@@ -1510,7 +1513,7 @@ export default function App() {
   );
   const combinationNeedsWarmup = Boolean(
     state?.combination?.ready &&
-      (state.combination.patterns || state.combination.autoMatch),
+    (state.combination.patterns || state.combination.autoMatch),
   );
   const autoIntegratePaused =
     settingsOpen ||
@@ -2073,12 +2076,9 @@ export default function App() {
     const view = displayedCake ?? cake;
     if (!view || linked?.azimuth == null) return null;
     const [low, high] = view.azimuthRange;
-    const period =
-      ((high - low) * view.fullHeight) / Math.max(1, view.fullHeight - 1);
+    const mid = (low + high) * 0.5;
     const azi =
-      period >= 359
-        ? low + ((((linked.azimuth - low) % 360) + 360) % 360)
-        : linked.azimuth;
+      mid + ((((linked.azimuth - mid + 180) % 360) + 360) % 360) - 180;
     if (azi < low || azi > high) return null;
     const source = radialValues(
       linked.twoTheta,
@@ -3600,7 +3600,7 @@ export default function App() {
                             >
                               <RasterView
                                 exportRef={cakeExport}
-                                layoutKey={`${mode}:${calibrationStep}:${integrationDisplay}:${batchDockVisible ? 1 : 0}:${showCakeProfile ? 1 : 0}:${profileVisible ? 1 : 0}:${multipleImages ? 1 : 0}:${settingsOpen ? 1 : 0}:${validationPatternShare}`}
+                                layoutKey={`${mode}:${calibrationStep}:${integrationDisplay}:${batchDockVisible ? 1 : 0}:${showCakeProfile ? 1 : 0}:${profileVisible ? 1 : 0}:${multipleImages ? 1 : 0}:${settingsOpen ? 1 : 0}:${validationPatternShare}:${correctionPreview.map ? 1 : 0}`}
                                 viewport={cakeNavigation.viewport}
                                 raster={displayedCake ?? cake}
                                 radialAxis={cakeRadialAxis}

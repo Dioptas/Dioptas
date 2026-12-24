@@ -21,6 +21,263 @@ pub fn angular(range: Option<[f64; 2]>) -> [f64; 2] {
     }
     [a.to_radians(), b.to_radians()]
 }
+
+const BUCKETS: usize = 4096;
+
+fn wrap_pm_pi(angle: f64) -> f64 {
+    (angle + PI).rem_euclid(TAU) - PI
+}
+
+fn bucket_of(angle: f64) -> usize {
+    (((angle + PI) * (BUCKETS as f64 / TAU)).floor() as usize).min(BUCKETS - 1)
+}
+
+/// Circular interval accumulator over [-π, π) that finds the minimal covering
+/// azimuthal arc, returning [-π, π] when the detector surrounds the beam.
+pub struct AzimuthCoverage {
+    occupied: [bool; BUCKETS],
+    bmin: [f64; BUCKETS],
+    bmax: [f64; BUCKETS],
+    full: bool,
+}
+
+impl Default for AzimuthCoverage {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl AzimuthCoverage {
+    pub fn new() -> Self {
+        Self {
+            occupied: [false; BUCKETS],
+            bmin: [f64::INFINITY; BUCKETS],
+            bmax: [f64::NEG_INFINITY; BUCKETS],
+            full: false,
+        }
+    }
+
+    fn include_interval(&mut self, u0: f64, u1: f64) {
+        if self.full {
+            return;
+        }
+        let (lo, hi) = (u0.min(u1), u0.max(u1));
+        let span = hi - lo;
+        if !span.is_finite() || span >= TAU - 1e-12 {
+            self.full = true;
+            return;
+        }
+        let start = wrap_pm_pi(lo);
+        let start = if start >= PI { -PI } else { start };
+        let b0 = bucket_of(start);
+        self.occupied[b0] = true;
+        self.bmin[b0] = self.bmin[b0].min(start);
+        self.bmax[b0] = self.bmax[b0].max(start);
+        if start + span < PI {
+            let end = start + span;
+            let b1 = bucket_of(end);
+            self.occupied[b0..=b1].fill(true);
+            self.bmin[b1] = self.bmin[b1].min(end);
+            self.bmax[b1] = self.bmax[b1].max(end);
+        } else {
+            let end = ((start + span) - TAU).max(-PI);
+            let b1 = bucket_of(end);
+            self.occupied[b0..].fill(true);
+            self.occupied[..=b1].fill(true);
+            self.bmin[b1] = self.bmin[b1].min(end);
+            self.bmax[b1] = self.bmax[b1].max(end);
+        }
+    }
+
+    pub fn include_geometry(&mut self, g: &Geometry) {
+        let (h, w) = (g.dim1(), g.dim2());
+        if self.full || h == 0 || w == 0 {
+            return;
+        }
+        let uniform = g.detector().is_none_or(|d| {
+            matches!(d.map, dioptrin::detector::PixelMap::Uniform) && !d.has_spline()
+        });
+        if uniform {
+            let perim_len = 2 * (h + w);
+            let mut d1 = Vec::with_capacity(perim_len);
+            let mut d2 = Vec::with_capacity(perim_len);
+            for c in 0..w {
+                d1.push(0.0);
+                d2.push(c as f64);
+            }
+            for r in 0..h {
+                d1.push(r as f64);
+                d2.push(w as f64);
+            }
+            for c in (1..=w).rev() {
+                d1.push(h as f64);
+                d2.push(c as f64);
+            }
+            for r in (1..=h).rev() {
+                d1.push(r as f64);
+                d2.push(0.0);
+            }
+            let perim = g.calc_azimuth(&d1, &d2);
+            let eps = 1e-7_f64.min(0.25 * (h.min(w) as f64));
+            let mut winding = 0.0;
+            for k in 0..perim.len() {
+                let next_k = (k + 1) % perim.len();
+                let a = perim[k];
+                let b = perim[next_k];
+                if !a.is_finite() || !b.is_finite() {
+                    self.full = true;
+                    return;
+                }
+                let delta = wrap_pm_pi(b - a);
+                if delta.abs() <= 1.0 {
+                    winding += delta;
+                    self.include_interval(a, a + delta);
+                } else {
+                    const SUB: usize = 16;
+                    let (r0, c0) = (d1[k], d2[k]);
+                    let (r1, c1) = (d1[next_k], d2[next_k]);
+                    let mut er = Vec::with_capacity(SUB + 1);
+                    let mut ec = Vec::with_capacity(SUB + 1);
+                    let mut ir = Vec::with_capacity(SUB + 1);
+                    let mut ic = Vec::with_capacity(SUB + 1);
+                    for s in 0..=SUB {
+                        let t = s as f64 / SUB as f64;
+                        let r = r0 + t * (r1 - r0);
+                        let c = c0 + t * (c1 - c0);
+                        er.push(r);
+                        ec.push(c);
+                        ir.push(r.clamp(eps, h as f64 - eps));
+                        ic.push(c.clamp(eps, w as f64 - eps));
+                    }
+                    let edge_az = g.calc_azimuth(&er, &ec);
+                    let inset_az = g.calc_azimuth(&ir, &ic);
+                    for s in 0..SUB {
+                        let (ia, ib) = (inset_az[s], inset_az[s + 1]);
+                        if !ia.is_finite() || !ib.is_finite() {
+                            self.full = true;
+                            return;
+                        }
+                        let sub_delta = wrap_pm_pi(ib - ia);
+                        if sub_delta.abs() > 2.5 {
+                            self.full = true;
+                            return;
+                        }
+                        winding += sub_delta;
+                        let (ea, eb) = (edge_az[s], edge_az[s + 1]);
+                        if ea.is_finite() && eb.is_finite() {
+                            let edelta = wrap_pm_pi(eb - ea);
+                            if edelta.abs() <= 2.5 {
+                                self.include_interval(ea, ea + edelta);
+                            } else {
+                                self.full = true;
+                                return;
+                            }
+                        } else {
+                            self.full = true;
+                            return;
+                        }
+                    }
+                }
+            }
+            if winding.abs() > 1.0 {
+                self.full = true;
+            }
+        } else {
+            let (_, corners) = g.angular_corners();
+            for idx in 0..g.size() {
+                let [i0, i1, i2, i3] = g.corner_indices(idx);
+                let [a0, a1, a2, a3] = [corners[i0], corners[i1], corners[i2], corners[i3]];
+                if !a0.is_finite() || !a1.is_finite() || !a2.is_finite() || !a3.is_finite() {
+                    self.full = true;
+                    return;
+                }
+                let d01 = wrap_pm_pi(a1 - a0);
+                let d12 = wrap_pm_pi(a2 - a1);
+                let d23 = wrap_pm_pi(a3 - a2);
+                let d30 = wrap_pm_pi(a0 - a3);
+                let w_sum = d01 + d12 + d23 + d30;
+                let u0 = a0;
+                let u1 = u0 + d01;
+                let u2 = u1 + d12;
+                let u3 = u2 + d23;
+                let pmin = u0.min(u1).min(u2).min(u3);
+                let pmax = u0.max(u1).max(u2).max(u3);
+                if w_sum.abs() > 1.0 || pmax - pmin >= PI {
+                    self.full = true;
+                    return;
+                }
+                self.include_interval(pmin, pmax);
+            }
+        }
+    }
+
+    pub fn finish(&self) -> [f64; 2] {
+        if self.full || self.occupied.iter().all(|&o| o) {
+            return [-PI, PI];
+        }
+        let Some(first_occ) = self.occupied.iter().position(|&o| o) else {
+            return [-PI, PI];
+        };
+        let contains_seam = |start: usize, len: usize| start == 0 || start + len > BUCKETS;
+        let mut best_start = 0;
+        let mut best_len = 0;
+        let mut run_start = 0;
+        let mut run_len = 0;
+        for offset in 1..=BUCKETS {
+            let idx = (first_occ + offset) % BUCKETS;
+            if !self.occupied[idx] {
+                if run_len == 0 {
+                    run_start = idx;
+                }
+                run_len += 1;
+            } else if run_len > 0 {
+                if run_len > best_len
+                    || (run_len == best_len
+                        && contains_seam(run_start, run_len)
+                        && !contains_seam(best_start, best_len))
+                {
+                    best_start = run_start;
+                    best_len = run_len;
+                }
+                run_len = 0;
+            }
+        }
+        if best_len == 0 {
+            return [-PI, PI];
+        }
+        let lo_bucket = (best_start + best_len) % BUCKETS;
+        let hi_bucket = (best_start + BUCKETS - 1) % BUCKETS;
+        let lo = self.bmin[lo_bucket];
+        let hi_raw = self.bmax[hi_bucket];
+        if !lo.is_finite() || !hi_raw.is_finite() {
+            return [-PI, PI];
+        }
+        let hi = if lo_bucket > hi_bucket {
+            hi_raw + TAU
+        } else {
+            hi_raw
+        };
+        let hi = hi + 10.0 * f64::EPSILON * hi.abs().max(1.0);
+        if hi - lo <= 1e-12 || hi - lo >= TAU - 1e-9 {
+            [-PI, PI]
+        } else {
+            [lo, hi]
+        }
+    }
+}
+
+pub fn auto_azimuth_edges(g: &Geometry) -> [f64; 2] {
+    let mut cov = AzimuthCoverage::new();
+    cov.include_geometry(g);
+    cov.finish()
+}
+
+pub fn resolve_azimuth(g: &Geometry, range: Option<[f64; 2]>) -> [f64; 2] {
+    match range {
+        Some(r) => angular(Some(r)),
+        None => auto_azimuth_edges(g),
+    }
+}
 fn unwrap(a: f64, center: f64) -> f64 {
     center + (a - center + PI).rem_euclid(TAU) - PI
 }
@@ -114,7 +371,7 @@ pub fn build_on_range(
         let max = radial.iter().copied().fold(f64::NEG_INFINITY, f64::max) + 10.0 * f64::EPSILON;
         (min, max, (max - min) / bins as f64)
     };
-    let angles = angular(range);
+    let angles = resolve_azimuth(g, range);
     let da = (angles[1] - angles[0]) / azimuth_bins as f64;
     let mut buckets = vec![Vec::<(usize, f64)>::new(); bins * azimuth_bins];
     let centers = g.calc_azimuth_all();
@@ -260,5 +517,92 @@ pub fn collapse(grid: Grid) -> Lut1d {
         values: grid.lut.values,
         hist_min: grid.radial[0] - step * 0.5,
         hist_step: step,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use dioptrin::poni::Poni;
+
+    fn make_geom(
+        [h, w]: [usize; 2],
+        dist: f64,
+        [poni1, poni2]: [f64; 2],
+        [rot1, rot2, rot3]: [f64; 3],
+        [pixel1, pixel2]: [f64; 2],
+    ) -> Geometry {
+        let mut poni = Poni::new();
+        poni.distance = dist;
+        poni.poni1 = poni1;
+        poni.poni2 = poni2;
+        poni.rot1 = rot1;
+        poni.rot2 = rot2;
+        poni.rot3 = rot3;
+        poni.pixel1 = pixel1;
+        poni.pixel2 = pixel2;
+        poni.wavelength = 5e-11;
+        Geometry::new(h, w, poni)
+    }
+
+    #[test]
+    fn full_circle_when_beam_inside_detector() {
+        let g = make_geom(
+            [16, 20],
+            0.1,
+            [0.008, 0.010],
+            [0.0, 0.0, 0.0],
+            [0.001, 0.001],
+        );
+        let edges = auto_azimuth_edges(&g);
+        assert_eq!(edges, [-PI, PI]);
+    }
+
+    #[test]
+    fn single_arc_q1_matches_pyfai_corner_bounds() {
+        let g = make_geom(
+            [24, 32],
+            0.08,
+            [-0.0013, -0.0021],
+            [0.007, -0.011, 0.02],
+            [1e-4, 1.2e-4],
+        );
+        let [lo, hi] = auto_azimuth_edges(&g);
+        let expected_lo = 17.390585_f64.to_radians();
+        let expected_hi = 58.704889_f64.to_radians();
+        assert!(
+            (lo - expected_lo).abs() < 1e-5,
+            "lo={} expected={}",
+            lo.to_degrees(),
+            expected_lo.to_degrees()
+        );
+        assert!(
+            (hi - expected_hi).abs() < 1e-5,
+            "hi={} expected={}",
+            hi.to_degrees(),
+            expected_hi.to_degrees()
+        );
+    }
+
+    #[test]
+    fn single_arc_straddling_seam_stays_unwrapped() {
+        let g = make_geom(
+            [24, 32],
+            0.08,
+            [0.0012, 0.010],
+            [0.0, 0.0, 0.0],
+            [1e-4, 1.2e-4],
+        );
+        let [lo, hi] = auto_azimuth_edges(&g);
+        assert!(
+            lo > 2.9,
+            "expected lo > 2.9 rad, got {lo} ({} deg)",
+            lo.to_degrees()
+        );
+        assert!(
+            hi > PI && hi < 3.4,
+            "expected PI < hi < 3.4 rad, got {hi} ({} deg)",
+            hi.to_degrees()
+        );
     }
 }

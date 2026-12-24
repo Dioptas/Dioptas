@@ -946,9 +946,32 @@ impl Processing {
         transformations: &[crate::transform::Transform],
         control: &crate::control::Control,
     ) -> Result<(), String> {
+        self.background_with_current(
+            args,
+            None,
+            shape,
+            primary_orientation,
+            transformations,
+            control,
+        )
+    }
+    pub(crate) fn background_with_current(
+        &mut self,
+        args: &Value,
+        current: Option<(String, [usize; 2], Arc<Vec<f64>>)>,
+        shape: [usize; 2],
+        primary_orientation: &[crate::transform::Transform],
+        transformations: &[crate::transform::Transform],
+        control: &crate::control::Control,
+    ) -> Result<(), String> {
         let reset = args
             .get("reset")
             .map(|v| v.as_bool().ok_or("Reset must be a boolean."))
+            .transpose()?
+            .unwrap_or(false);
+        let use_current = args
+            .get("use_current")
+            .map(|v| v.as_bool().ok_or("Use current image must be a boolean."))
             .transpose()?
             .unwrap_or(false);
         let enabled = args
@@ -979,10 +1002,23 @@ impl Processing {
             })
             .transpose()?;
         let path = args.get("path").and_then(Value::as_str);
+        if use_current && (reset || path.is_some()) {
+            return Err("Cannot combine use_current with path or reset.".into());
+        }
         if reset {
             self.run_dark = None;
             self.background = None;
             self.background_enabled = false;
+        } else if use_current {
+            let (label, current_shape, values) =
+                current.ok_or("Load an image before setting it as background.")?;
+            self.background = Some(Plane {
+                path: label,
+                shape: current_shape,
+                values,
+            });
+            self.run_dark = None;
+            self.background_enabled = enabled.unwrap_or(true);
         } else if let Some(path) = path {
             self.background = Some(Plane::open(
                 Path::new(path),
@@ -2743,5 +2779,168 @@ mod background_tests {
             assert_eq!(var_d[0].to_bits(), exp_var_d.to_bits());
         }
         assert!(got_d[0].is_finite());
+    }
+
+    #[test]
+    fn image_background_use_current_validates_and_preserves_settings() {
+        let shape = [6, 8];
+        let control = crate::control::Control::default();
+        let geometry = Geometry::default();
+        let raw_values = Arc::new((0..48).map(|i| 50.0 + i as f64).collect::<Vec<_>>());
+        let image = Image::from_in_memory(
+            std::path::PathBuf::from("current.tif"),
+            shape,
+            raw_values.iter().map(|&v| v as f32).collect(),
+            "F32".into(),
+            0,
+            1,
+            "raw",
+            vec![],
+            String::new(),
+        )
+        .unwrap();
+
+        let mut proc = Processing {
+            scale: 1.5,
+            offset: 2.0,
+            ..Default::default()
+        };
+
+        // Reject invalid use_current type and conflicting options.
+        assert_eq!(
+            proc.background_with_current(
+                &json!({"use_current": "yes"}),
+                None,
+                shape,
+                &[],
+                &[],
+                &control,
+            )
+            .unwrap_err(),
+            "Use current image must be a boolean."
+        );
+        assert_eq!(
+            proc.background_with_current(
+                &json!({"use_current": true, "reset": true}),
+                Some(("current.tif".into(), shape, image.source_values.clone())),
+                shape,
+                &[],
+                &[],
+                &control,
+            )
+            .unwrap_err(),
+            "Cannot combine use_current with path or reset."
+        );
+        assert_eq!(
+            proc.background_with_current(
+                &json!({"use_current": true, "path": "other.tif"}),
+                Some(("current.tif".into(), shape, image.source_values.clone())),
+                shape,
+                &[],
+                &[],
+                &control,
+            )
+            .unwrap_err(),
+            "Cannot combine use_current with path or reset."
+        );
+        assert_eq!(
+            proc.background_with_current(
+                &json!({"use_current": true}),
+                None,
+                shape,
+                &[],
+                &[],
+                &control,
+            )
+            .unwrap_err(),
+            "Load an image before setting it as background."
+        );
+
+        // Capturing current image enables background and preserves existing scale/offset.
+        proc.background_with_current(
+            &json!({"use_current": true}),
+            Some((
+                image.background_source_label(),
+                image.source_shape,
+                image.source_values.clone(),
+            )),
+            shape,
+            &[],
+            &[],
+            &control,
+        )
+        .unwrap();
+        assert!(proc.active());
+        assert!(proc.has_background(shape));
+        let details = proc.details();
+        assert_eq!(details["imageBackground"]["filename"], json!("current.tif"));
+        assert_eq!(details["imageBackground"]["enabled"], json!(true));
+        assert_eq!(details["imageBackground"]["scale"], json!(1.5));
+        assert_eq!(details["imageBackground"]["offset"], json!(2.0));
+        let subtracted = proc
+            .values(&image, 1, &geometry, 0.99, None, &control)
+            .unwrap();
+        for (&got, &src) in subtracted.iter().zip(image.values.iter()) {
+            assert!((got - (src - (1.5 * src + 2.0))).abs() < 1e-12);
+        }
+
+        // Storing current image with enabled: false keeps the plane disabled.
+        let mut disabled_proc = Processing::default();
+        disabled_proc
+            .background_with_current(
+                &json!({"use_current": true, "enabled": false}),
+                Some(("disabled.tif".into(), shape, image.source_values.clone())),
+                shape,
+                &[],
+                &[],
+                &control,
+            )
+            .unwrap();
+        assert!(!disabled_proc.active());
+        assert!(disabled_proc.project_background().is_some());
+        assert_eq!(
+            disabled_proc.details()["imageBackground"]["filename"],
+            json!("disabled.tif")
+        );
+        assert_eq!(
+            disabled_proc.details()["imageBackground"]["enabled"],
+            json!(false)
+        );
+
+        // Label formatting covers empty path, live stream, multi-frame, and derived images.
+        let mut empty = image.clone();
+        empty.path = std::path::PathBuf::new();
+        assert_eq!(empty.background_source_label(), "Current image");
+
+        let mut live = image.clone();
+        live.path = std::path::PathBuf::from("zmq://127.0.0.1:9999/train_42");
+        live.frames = 10;
+        live.frame = 3;
+        assert_eq!(
+            live.background_source_label(),
+            "zmq://127.0.0.1:9999/train_42"
+        );
+
+        let mut multiframe = image.clone();
+        multiframe.path = std::path::PathBuf::from("/data/scan.spe");
+        multiframe.frames = 5;
+        multiframe.frame = 1;
+        assert_eq!(
+            multiframe.background_source_label(),
+            "/data/scan.spe · frame 2"
+        );
+
+        let mut derived = image.clone();
+        derived
+            .set_derived(
+                vec![10.0; 48],
+                vec![1.0; 48],
+                "Derived average of 3 input files; source files are unchanged.",
+            )
+            .unwrap();
+        assert_eq!(
+            derived.background_source_label(),
+            "current.tif · Derived average of 3 input files"
+        );
     }
 }
