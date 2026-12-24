@@ -286,7 +286,7 @@ fn capture_overlay_uses_combined_pattern_when_combination_is_active() {
     );
     let curves = captured.result["pattern"]["curves"].as_array().unwrap();
     assert_eq!(curves.len(), 1);
-    assert_eq!(curves[0]["name"], "Combined (2 detectors)");
+    assert_eq!(curves[0]["name"], "det_a + det_b");
     assert_eq!(curves[0]["x"], combined_x);
     assert_eq!(curves[0]["y"], combined_y);
 }

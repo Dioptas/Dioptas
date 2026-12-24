@@ -1665,6 +1665,115 @@ impl TrainRange {
     }
 }
 
+fn euxfel_run_info_for_image(
+    image: &Image,
+) -> Option<crate::session::glassure_bridge::EuxfelRunInfo> {
+    let path_info = crate::session::glassure_bridge::parse_euxfel_run_info(&image.path);
+    let meta = &image.options["run_frame"];
+    if let Some(run) = meta["run"].as_u64().filter(|&v| v > 0) {
+        let proposal = meta["proposal"]
+            .as_u64()
+            .filter(|&v| v > 0)
+            .or_else(|| path_info.as_ref().and_then(|p| p.proposal));
+        let is_avg = meta["averageRun"]
+            .as_bool()
+            .unwrap_or_else(|| path_info.as_ref().is_some_and(|p| p.is_avg));
+        return Some(crate::session::glassure_bridge::EuxfelRunInfo {
+            proposal,
+            run,
+            is_avg,
+        });
+    }
+    path_info
+}
+
+fn image_pattern_label(image: &Image) -> Option<String> {
+    let stem = image
+        .path
+        .file_stem()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .trim()
+        .to_owned();
+    if stem.is_empty() {
+        return None;
+    }
+    if image.frames > 1 {
+        Some(format!("{stem}_{:05}", image.frame))
+    } else {
+        Some(stem)
+    }
+}
+
+fn format_combined_overlay_name(
+    images: &[&Image],
+    selected_image: Option<&Image>,
+    count: usize,
+) -> String {
+    if !images.is_empty() && images.len() == count {
+        if let Some(infos) = images
+            .iter()
+            .map(|img| euxfel_run_info_for_image(img))
+            .collect::<Option<Vec<_>>>()
+        {
+            let first = &infos[0];
+            let same_run = infos
+                .iter()
+                .all(|info| info.run == first.run && info.proposal == first.proposal);
+            let same_avg = infos.iter().all(|info| info.is_avg == first.is_avg);
+            if same_run && same_avg {
+                let run_label = format!("r{:04}", first.run);
+                let frame_index = selected_image
+                    .or_else(|| images.first().copied())
+                    .filter(|img| img.frames > 1)
+                    .map(|img| img.frame);
+                return if first.is_avg {
+                    format!("{run_label}_avg_combined")
+                } else if let Some(fi) = frame_index {
+                    format!("{run_label}_{fi:05}_combined")
+                } else {
+                    format!("{run_label}_combined")
+                };
+            }
+            return format!("Combined ({count} detectors)");
+        }
+
+        if images.iter().all(|img| img.options["live_stream"] == true) {
+            if let Some(tid) = selected_image
+                .and_then(|i| i.options["live_train_id"].as_u64())
+                .or_else(|| {
+                    images
+                        .iter()
+                        .find_map(|i| i.options["live_train_id"].as_u64())
+                })
+            {
+                return format!("train_{tid}_combined");
+            }
+            if let Some(seq) = selected_image
+                .and_then(|i| i.options["live_seq"].as_u64())
+                .or_else(|| images.iter().find_map(|i| i.options["live_seq"].as_u64()))
+            {
+                return format!("seq_{seq}_combined");
+            }
+        }
+
+        if let Some(labels) = images
+            .iter()
+            .map(|img| image_pattern_label(img))
+            .collect::<Option<Vec<_>>>()
+        {
+            if labels.iter().all(|l| l == &labels[0]) {
+                return format!("{}_combined", labels[0]);
+            }
+            if labels.len() <= 3 {
+                return labels.join(" + ");
+            }
+            return format!("{} + {} (+{} more)", labels[0], labels[1], labels.len() - 2);
+        }
+    }
+    format!("Combined ({count} detectors)")
+}
+
 impl Session {
     // Check the actual frames, including a companion left on its previous
     // exposure when the requested train or detector was absent.
@@ -1915,6 +2024,20 @@ impl Session {
             self.combination.match_reference = 0;
         }
         self.combination.active_indices.clear();
+    }
+
+    pub(super) fn combined_overlay_name(&self) -> String {
+        let active_indices = self.active_combination_indices();
+        let count = active_indices.len();
+        let images: Vec<&Image> = active_indices
+            .iter()
+            .filter_map(|&idx| self.detector_view(idx).map(|(img, _)| img))
+            .collect();
+        let selected_image = active_indices
+            .contains(&self.project.selected)
+            .then_some(self.image.as_ref())
+            .flatten();
+        format_combined_overlay_name(&images, selected_image, count)
     }
 
     pub(super) fn combination_configurations(&self) -> Vec<checkpoint::Checkpoint> {
@@ -3935,5 +4058,219 @@ mod tests {
             "cancellation must not be swallowed into last_match_error"
         );
         assert_eq!(s.processing.factor, orig_factor);
+    }
+
+    #[test]
+    fn combined_overlay_name_uses_exposure_aware_labels() {
+        let make_image = |path: &str, frame: usize, frames: usize, options: Value| {
+            let mut img = Image::from_in_memory(
+                PathBuf::from(path),
+                [2, 2],
+                vec![1.0; 4],
+                "F32".into(),
+                frame,
+                frames,
+                "raw",
+                vec![],
+                "det".into(),
+            )
+            .unwrap();
+            img.options = options;
+            img
+        };
+
+        // Shared EuXFEL run: avg, multi-frame shot, single-frame
+        let raw_avg = make_image(
+            "/gpfs/exfel/exp/HED/202603/p010476/raw/r0095_avg",
+            0,
+            1,
+            json!({}),
+        );
+        let proc_avg = make_image(
+            "/gpfs/exfel/exp/HED/202603/p010476/proc/r0095_avg",
+            0,
+            1,
+            json!({}),
+        );
+        assert_eq!(
+            format_combined_overlay_name(&[&raw_avg, &proc_avg], Some(&raw_avg), 2),
+            "r0095_avg_combined"
+        );
+
+        let raw_shot = make_image(
+            "/gpfs/exfel/exp/HED/202603/p010476/raw/r0095",
+            3,
+            10,
+            json!({}),
+        );
+        let proc_shot = make_image(
+            "/gpfs/exfel/exp/HED/202603/p010476/proc/r0095",
+            3,
+            10,
+            json!({}),
+        );
+        assert_eq!(
+            format_combined_overlay_name(&[&raw_shot, &proc_shot], Some(&raw_shot), 2),
+            "r0095_00003_combined"
+        );
+
+        let raw_single = make_image(
+            "/gpfs/exfel/exp/HED/202603/p010476/raw/r0095",
+            0,
+            1,
+            json!({}),
+        );
+        let proc_single = make_image(
+            "/gpfs/exfel/exp/HED/202603/p010476/proc/r0095",
+            0,
+            1,
+            json!({}),
+        );
+        assert_eq!(
+            format_combined_overlay_name(&[&raw_single, &proc_single], Some(&raw_single), 2),
+            "r0095_combined"
+        );
+
+        // Conflicting proposals, conflicting runs, and mixed avg/individual exposures
+        // must fall back to the generic detector-count label.
+        let prop_a = make_image(
+            "/gpfs/exfel/exp/HED/202603/p011658/raw/r0095",
+            0,
+            1,
+            json!({}),
+        );
+        let prop_b = make_image(
+            "/gpfs/exfel/exp/HED/202603/p007316/proc/r0095",
+            0,
+            1,
+            json!({}),
+        );
+        assert_eq!(
+            format_combined_overlay_name(&[&prop_a, &prop_b], Some(&prop_a), 2),
+            "Combined (2 detectors)"
+        );
+
+        let run_96 = make_image(
+            "/gpfs/exfel/exp/HED/202603/p010476/proc/r0096",
+            0,
+            1,
+            json!({}),
+        );
+        assert_eq!(
+            format_combined_overlay_name(&[&raw_single, &run_96], Some(&raw_single), 2),
+            "Combined (2 detectors)"
+        );
+
+        let raw_avg = make_image(
+            "/gpfs/exfel/exp/HED/202603/p010476/raw/r0095_avg",
+            0,
+            1,
+            json!({}),
+        );
+        assert_eq!(
+            format_combined_overlay_name(&[&raw_avg, &proc_single], Some(&raw_avg), 2),
+            "Combined (2 detectors)"
+        );
+
+        // EuXFEL run_frame metadata even with generic paths
+        let meta_a = make_image(
+            "det_a.h5",
+            2,
+            5,
+            json!({ "run_frame": { "proposal": 10476, "run": 42, "averageRun": false } }),
+        );
+        let meta_b = make_image(
+            "det_b.h5",
+            2,
+            5,
+            json!({ "run_frame": { "proposal": 10476, "run": 42, "averageRun": false } }),
+        );
+        assert_eq!(
+            format_combined_overlay_name(&[&meta_a, &meta_b], Some(&meta_a), 2),
+            "r0042_00002_combined"
+        );
+
+        // Live ZeroMQ stream: train ID (active config wins for VAREX ±2 offset) and seq fallback
+        let live_jf = make_image(
+            "zmq://host/train_1000",
+            0,
+            1,
+            json!({ "live_stream": true, "live_train_id": 1000, "live_seq": 7 }),
+        );
+        let live_varex = make_image(
+            "zmq://host/train_1002",
+            0,
+            1,
+            json!({ "live_stream": true, "live_train_id": 1002, "live_seq": 7 }),
+        );
+        assert_eq!(
+            format_combined_overlay_name(&[&live_jf, &live_varex], Some(&live_jf), 2),
+            "train_1000_combined"
+        );
+        assert_eq!(
+            format_combined_overlay_name(&[&live_jf, &live_varex], Some(&live_varex), 2),
+            "train_1002_combined"
+        );
+
+        let live_seq_a = make_image(
+            "zmq://host/seq_9",
+            0,
+            1,
+            json!({ "live_stream": true, "live_seq": 9 }),
+        );
+        let live_seq_b = make_image(
+            "zmq://host/seq_9",
+            0,
+            1,
+            json!({ "live_stream": true, "live_seq": 9 }),
+        );
+        assert_eq!(
+            format_combined_overlay_name(&[&live_seq_a, &live_seq_b], Some(&live_seq_a), 2),
+            "seq_9_combined"
+        );
+
+        // Local files with identical stem (single and multi-frame)
+        let same_a = make_image("/dir1/LaB6_001.tif", 0, 1, json!({}));
+        let same_b = make_image("/dir2/LaB6_001.tif", 0, 1, json!({}));
+        assert_eq!(
+            format_combined_overlay_name(&[&same_a, &same_b], Some(&same_a), 2),
+            "LaB6_001_combined"
+        );
+
+        let scan_a = make_image("/dir1/scan.h5", 5, 10, json!({}));
+        let scan_b = make_image("/dir2/scan.h5", 5, 10, json!({}));
+        assert_eq!(
+            format_combined_overlay_name(&[&scan_a, &scan_b], Some(&scan_a), 2),
+            "scan_00005_combined"
+        );
+
+        // Distinct local files: 2, 3, and 4 detectors
+        let det_a = make_image("/data/det_a.tif", 0, 1, json!({}));
+        let det_b = make_image("/data/det_b.tif", 0, 1, json!({}));
+        let det_c = make_image("/data/det_c.tif", 0, 1, json!({}));
+        let det_d = make_image("/data/det_d.tif", 0, 1, json!({}));
+        assert_eq!(
+            format_combined_overlay_name(&[&det_a, &det_b], Some(&det_a), 2),
+            "det_a + det_b"
+        );
+        assert_eq!(
+            format_combined_overlay_name(&[&det_a, &det_b, &det_c], Some(&det_a), 3),
+            "det_a + det_b + det_c"
+        );
+        assert_eq!(
+            format_combined_overlay_name(&[&det_a, &det_b, &det_c, &det_d], Some(&det_a), 4),
+            "det_a + det_b (+2 more)"
+        );
+
+        // Missing image or empty path falls back to generic label
+        let empty = make_image("", 0, 1, json!({}));
+        assert_eq!(
+            format_combined_overlay_name(&[&det_a], Some(&det_a), 2),
+            "Combined (2 detectors)"
+        );
+        assert_eq!(
+            format_combined_overlay_name(&[&det_a, &empty], Some(&det_a), 2),
+            "Combined (2 detectors)"
+        );
     }
 }

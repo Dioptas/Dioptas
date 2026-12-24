@@ -77,16 +77,14 @@ fn display_file_name(path: &str) -> String {
         .into_owned()
 }
 
-#[cfg(feature = "dioptrin")]
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct EuxfelRunInfo {
-    proposal: Option<u64>,
-    run: u64,
-    is_avg: bool,
+pub(crate) struct EuxfelRunInfo {
+    pub(crate) proposal: Option<u64>,
+    pub(crate) run: u64,
+    pub(crate) is_avg: bool,
 }
 
-#[cfg(feature = "dioptrin")]
-fn parse_euxfel_run_info(path: &Path) -> Option<EuxfelRunInfo> {
+pub(crate) fn parse_euxfel_run_info(path: &Path) -> Option<EuxfelRunInfo> {
     let raw = path.to_string_lossy();
     if raw.starts_with("/gpfs/exfel/") {
         let parts: Vec<&str> = raw.split('/').filter(|s| !s.is_empty()).collect();
