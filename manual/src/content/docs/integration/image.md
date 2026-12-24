@@ -62,7 +62,9 @@ The toolbar below the image holds its display controls.
 
 ![Integration mode with the cake displayed instead of the image.](../../../assets/screenshots/integration-cake.jpg)
 
-*The cake of the CeO₂ example: azimuth against 2θ. Rings become vertical lines; the dark curved bands are the detector gaps and the black areas lie outside the detector.*
+*The cake of the CeO₂ example: azimuth against 2θ. Rings become vertical lines, the dark curved bands are detector gaps, and unmapped zero bins outside the detector render transparently against the plot background.*
+
+For single-arc detectors, the cake automatically fits its visible azimuth range to the covered arc. Unmapped zero bins outside the detector render transparently, and cake auto-levels and histograms exclude zero background bins.
 
 In cake view, **Profile** adds the azimuthal intensity profile at the clicked radial position to the left of the cake. **Bins** sets how many radial bins it averages (averaging available nonzero cake bins), the columns icon (**Show profile bin width**) shows the averaging window on the cake, and the save icon exports azimuth in degrees and intensity. The cake follows the pattern's 2θ or Q choice.
 

@@ -12,6 +12,7 @@ An image background is a detector image, for example of the empty cell, that is 
 | Control | Purpose |
 | --- | --- |
 | **Load background…** | Choose the background image. It must have the same dimensions as the data (rotated TIFF backgrounds follow the active image orientation) |
+| **Use current** | Copy the currently displayed detector image (or current frame) into the image background reference without browsing for a file |
 | **Remove background** | Stop using it and clear the reference |
 | **Subtract background** | Toggle subtraction on or off without removing the loaded file, **Scale**, **Offset**, or counting-noise setting. Preserved by Undo/Redo and saved in `.dio` projects |
 | **Scale** | Factor applied to the background before subtraction |

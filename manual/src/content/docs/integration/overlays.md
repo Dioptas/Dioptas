@@ -11,7 +11,7 @@ An overlay is a pattern drawn together with the current one. Use overlays to com
 
 ## Adding overlays
 
-- **As Overlay**, above the pattern, stores the current pattern as an overlay. Load the next image and the stored one stays for comparison.
+- **As Overlay**, above the pattern, stores the current pattern as an overlay. Load the next image and the stored one stays for comparison. When combining detectors, captured combined overlays are named from exposure metadata (shared EuXFEL run/shot/average, live stream train/sequence ID, or source filenames).
 - The folder icon at the top left of the tab loads pattern files as overlays.
 
 ## The table

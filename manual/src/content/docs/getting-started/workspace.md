@@ -34,7 +34,7 @@ Processing, save and error messages appear at the right end of the same line. An
 
 ## Image intensity
 
-Every image has its own intensity controls: a histogram with two orange handles for the lower and upper limit, a color bar, **A** for automatic limits, and a gear menu for linear or logarithmic scaling, **Filter gaps**, and the automatic scaling mode (**Percentile** with **Clip each tail · %** from `0.01` to `25`, **Min/max**, or **Mean ± 3 std**). The **Color map** button on the histogram chooses the color map. In single-image views the controls are at the right of the image; where two images are shown side by side they sit above each image.
+Every image has its own intensity controls: a histogram with two orange handles for the lower and upper limit, a color bar, **A** for automatic limits, and a gear menu for linear or logarithmic scaling, **Filter gaps**, and the automatic scaling mode (**Percentile** with **Clip each tail · %** from `0.01` to `25`, **Min/max**, or **Mean ± 3 std**). The **Color map** button on the histogram chooses the color map. The histogram uses an adaptive `asinh` intensity axis centered on the core distribution so signed or background-subtracted data stay smooth across zero and gap sentinels do not crush the signal. Hovering, focusing, or dragging the histogram reveals compact min/max limit tags beside the orange handles; clicking either tag opens Display Settings focused on that limit. In single-image views the controls are at the right of the image; where two images are shown side by side they sit above each image.
 
 These settings change the display only. Calculations always use the original detector values at full resolution.
 
