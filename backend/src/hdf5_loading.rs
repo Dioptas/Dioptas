@@ -46,7 +46,8 @@ fn resolve(
         .into_iter()
         .map(|b| FileChoice {
             owner: if settings["path"].as_str().is_some_and(|root| {
-                dunce::canonicalize(Path::new(root)).ok() == dunce::canonicalize(&b.owner).ok()
+                crate::path_compat::canonicalize_path(Path::new(root)).ok()
+                    == crate::path_compat::canonicalize_path(&b.owner).ok()
             }) {
                 path.into()
             } else {
@@ -61,7 +62,8 @@ fn resolve(
         .map(|p| typed::PrintfMapping {
             source_file: Some(
                 if settings["path"].as_str().is_some_and(|root| {
-                    dunce::canonicalize(Path::new(root)).ok() == dunce::canonicalize(&p.owner).ok()
+                    crate::path_compat::canonicalize_path(Path::new(root)).ok()
+                        == crate::path_compat::canonicalize_path(&p.owner).ok()
                 }) {
                     path.into()
                 } else {
@@ -157,7 +159,7 @@ pub(crate) fn request(
         .as_str()
         .map(PathBuf::from)
         .unwrap_or_else(|| path.into());
-    let physical_root = dunce::canonicalize(path).map_err(|e| e.to_string())?;
+    let physical_root = crate::path_compat::canonicalize_path(path).map_err(|e| e.to_string())?;
     let requirements: Vec<_> = requirements
         .into_iter()
         .map(|mut r| {

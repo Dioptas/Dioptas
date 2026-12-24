@@ -84,7 +84,7 @@ impl Session {
             op,
             "save" | "reflections" | "hkl" | "cif" | "protocol_save" | "audit"
         ) {
-            let canonical = dunce::canonicalize(&path).ok();
+            let canonical = crate::path_compat::canonicalize_path(&path).ok();
             if self
                 .scxrd
                 .sources
@@ -94,7 +94,8 @@ impl Session {
                 .any(|source| {
                     source == &path
                         || canonical.as_ref().is_some_and(|target| {
-                            dunce::canonicalize(source).ok().as_ref() == Some(target)
+                            crate::path_compat::canonicalize_path(source).ok().as_ref()
+                                == Some(target)
                         })
                 })
             {

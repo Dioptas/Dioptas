@@ -485,7 +485,7 @@ impl Image {
         {
             return None;
         }
-        let canonical = dunce::canonicalize(path).ok()?;
+        let canonical = crate::path_compat::canonicalize_path(path).ok()?;
         if canonical != self.path {
             return None;
         }
@@ -590,7 +590,7 @@ impl Image {
     }
     /// Discover authoritative metadata and freeze sources without decoding pixels.
     pub fn prepare(path: &Path, options: &Value) -> Result<Self, String> {
-        let path = dunce::canonicalize(path).map_err(|e| e.to_string())?;
+        let path = crate::path_compat::canonicalize_path(path).map_err(|e| e.to_string())?;
         crate::hdf5_loading::check_snapshot(&path, options)?;
         let mut settings = options.clone();
         settings["path"] = serde_json::json!(path);
@@ -619,7 +619,7 @@ impl Image {
             .flat_map(|p| {
                 [
                     p.to_path_buf(),
-                    dunce::canonicalize(p).unwrap_or_else(|_| p.into()),
+                    crate::path_compat::canonicalize_path(p).unwrap_or_else(|_| p.into()),
                 ]
             })
             .collect();
@@ -821,7 +821,7 @@ impl Image {
             discovery::Codec,
             hdf5::typed::{self, Selection},
         };
-        let path = dunce::canonicalize(path).map_err(|e| e.to_string())?;
+        let path = crate::path_compat::canonicalize_path(path).map_err(|e| e.to_string())?;
         crate::hdf5_loading::check_snapshot(&path, options)?;
         let mut settings = options.clone();
         settings["path"] = serde_json::json!(path);
@@ -1483,15 +1483,21 @@ impl FileIdentity {
                 GetFileInformationByHandle(handle.as_raw_handle(), information.as_mut_ptr())
             } == 0
             {
-                return Err(std::io::Error::last_os_error().to_string());
+                let err = std::io::Error::last_os_error();
+                if crate::path_compat::is_windows_unsupported_query_error(&err) {
+                    (0, 0)
+                } else {
+                    return Err(err.to_string());
+                }
+            } else {
+                // SAFETY: the successful call initialized the complete struct.
+                let information = unsafe { information.assume_init() };
+                (
+                    u64::from(information.dwVolumeSerialNumber),
+                    (u64::from(information.nFileIndexHigh) << 32)
+                        | u64::from(information.nFileIndexLow),
+                )
             }
-            // SAFETY: the successful call initialized the complete struct.
-            let information = unsafe { information.assume_init() };
-            (
-                u64::from(information.dwVolumeSerialNumber),
-                (u64::from(information.nFileIndexHigh) << 32)
-                    | u64::from(information.nFileIndexLow),
-            )
         };
         #[cfg(not(any(unix, windows)))]
         let object = (0, 0);
