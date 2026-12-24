@@ -23,11 +23,11 @@ setup executable, or a Linux x64 Debian package or AppImage. See the
 [installation guide](manual/src/content/docs/getting-started/installation.md) for requirements and steps.
 
 The current Rust desktop release is
-[Dioptas 0.16.0](https://github.com/Dioptas/Dioptas/releases/tag/0.16.0),
+[Dioptas 0.16.1](https://github.com/Dioptas/Dioptas/releases/tag/0.16.1),
 with macOS (Developer ID signed and notarized), Windows (currently unsigned;
 SignPath Foundation signing planned for an upcoming release), and Linux
 installers. The 0.13.x releases remain available for the legacy Qt edition.
-See the [0.16.0 release notes](docs/release/RELEASE_0.16.0.md) and
+See the [0.16.1 release notes](docs/release/RELEASE_0.16.1.md) and
 [native installer guide](docs/release/NATIVE_RELEASE.md) for downloads,
 requirements, and packaging details.
 
@@ -43,8 +43,8 @@ Dioptas can also run in a browser tab from **JupyterLab** or **JupyterHub**
 native Rust/Dioptrin processor on the server.
 
 - **Prebuilt Linux wheel (`manylinux_2_28_x86_64`):** download
-  `dioptas_jupyter-0.16.0-py3-none-manylinux_2_28_x86_64.whl` from the
-  [releases page](https://github.com/Dioptas/Dioptas/releases/tag/0.16.0) and
+  `dioptas_jupyter-0.16.1-py3-none-manylinux_2_28_x86_64.whl` from the
+  [releases page](https://github.com/Dioptas/Dioptas/releases/tag/0.16.1) and
   run `pip install dioptas_jupyter-*.whl` (or `pip install --user` on a shared
   JupyterHub), then restart your Jupyter server.
 - **From source:** run `python3 jupyter/install.py` (add `--user` on a shared

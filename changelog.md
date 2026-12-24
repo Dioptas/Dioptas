@@ -1,3 +1,58 @@
+# 0.16.1 (2026-12-24)
+
+Changes since 0.16.0 are listed below; see
+[the 0.16.1 release notes](docs/release/RELEASE_0.16.1.md) for highlights and
+downloads.
+
+## New
+
+- **Use current image as background.** Added a **Use current** button under
+  Integration → Background → Image to copy the currently displayed detector
+  image (or frame) into the manual background reference without browsing for a
+  file (#400).
+- **Adaptive intensity histogram & hover limit tags.** Switched image and cake
+  histograms to an adaptive `asinh` intensity axis centered on the core
+  distribution so signed/background-subtracted data stay smooth across zero and
+  gap sentinels do not crush the signal, and added hover/focus/drag min/max
+  limit tags beside the orange handles that open Display Settings focused on
+  that limit (#401).
+- **Cake single-arc azimuth auto-fit & transparent background.** Automatically
+  fitted single-arc detector cakes to the covered azimuth range, rendered
+  unmapped zero bins outside the detector transparently against the plot
+  background, and excluded zero background bins from cake auto-levels and
+  histograms (#403).
+- **Exposure-aware combined overlay names.** Named captured combined overlays
+  from exposure metadata (shared EuXFEL run/shot/average, live ZeroMQ
+  train/sequence ID, or source filenames) instead of a generic detector count
+  (#399).
+- **EuXFEL Run Bar refresh & shot-index preservation.** Added a **Refresh**
+  button to reload the current run from GPFS bypassing cached metadata, shots,
+  and frames, preserved the active shot index when browsing between runs, and
+  kept frame navigation available alongside `Shot 1 / 1` when multiple frames
+  exist (#397).
+
+## Fixes
+
+- **Windows mapped network / virtual drive loading (`dioptrin-io v0.4.5`).**
+  Fixed `The parameter is incorrect. (os error 87)` when opening images from
+  Windows mapped network or virtual drives (such as `Q:\`): updated
+  `dioptrin-io` to `v0.4.5` with safe fallbacks for unsupported `FileIdInfo`
+  and `GetFinalPathNameByHandleW` queries, added `backend/src/path_compat.rs`
+  (`canonicalize_path` fallback after verifying `metadata(path)`), hardened
+  `FileIdentity::read` against unsupported `GetFileInformationByHandle` errors,
+  and added unique case-insensitive filename matching in `neighbor()` on
+  Windows (#406).
+- **EuXFEL PPU trigger matching & burst shot verification.** Evaluated
+  `*sequenceStart` PPU channels against train-ID ranges to match DAMNIT,
+  retained weak diffuse burst shots via local drift-corrected mean scoring,
+  closed HDF5 handles cleanly on refresh, and hardened lag/generation tracking
+  and disk cache invalidation (#397).
+- **Cake WebKit ResizeObserver & documentation updates.** Stabilized WebKit
+  `ResizeObserver` synchronization across Cake/Pattern layouts (#403), updated
+  the user manual for post-0.16.0 features (#407), increased Jupyter wheel test
+  container `/dev/shm` size (#396), and applied routine CI/manual dependency
+  updates (#402, #404, #405).
+
 # 0.16.0 (2026-12-19)
 
 Changes since 0.15.0 are listed below; see
