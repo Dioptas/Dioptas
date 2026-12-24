@@ -160,8 +160,8 @@ pub(super) fn neighbor(path: &Path, mode: &str, step: i64) -> Result<Option<Path
     // Resolve the directory once. Regular entries then already have canonical
     // parents; resolving every earlier filename made late-acquisition browsing
     // pay thousands of redundant filesystem lookups on each click.
-    let directory =
-        dunce::canonicalize(path.parent().unwrap_or(Path::new("."))).map_err(|e| e.to_string())?;
+    let directory = crate::path_compat::canonicalize_path(path.parent().unwrap_or(Path::new(".")))
+        .map_err(|e| e.to_string())?;
     for entry in std::fs::read_dir(directory).map_err(|e| e.to_string())? {
         let entry = entry.map_err(|e| e.to_string())?;
         let p = entry.path();
@@ -188,13 +188,31 @@ pub(super) fn neighbor(path: &Path, mode: &str, step: i64) -> Result<Option<Path
         }
     }
     entries.sort();
-    let current = dunce::canonicalize(path).map_err(|e| e.to_string())?;
-    let i = entries
-        .iter()
-        .position(|(_, p, symlink)| {
-            p == &current || (*symlink && dunce::canonicalize(p).ok().as_ref() == Some(&current))
-        })
-        .ok_or("Current file is not in its source directory.")?;
+    let current = crate::path_compat::canonicalize_path(path).map_err(|e| e.to_string())?;
+    let i = entries.iter().position(|(_, p, symlink)| {
+        p == &current
+            || (*symlink
+                && crate::path_compat::canonicalize_path(p).ok().as_ref() == Some(&current))
+    });
+    #[cfg(windows)]
+    let i = i.or_else(|| {
+        let target_name = current.file_name()?.to_string_lossy().to_lowercase();
+        let mut matches = entries
+            .iter()
+            .enumerate()
+            .filter(|(_, (_, p, _))| {
+                p.file_name()
+                    .is_some_and(|n| n.to_string_lossy().to_lowercase() == target_name)
+            })
+            .map(|(idx, _)| idx);
+        let first = matches.next()?;
+        if matches.next().is_none() {
+            Some(first)
+        } else {
+            None
+        }
+    });
+    let i = i.ok_or("Current file is not in its source directory.")?;
     let target = i as i64 + step;
     if target < 0 || target >= entries.len() as i64 {
         return Ok(None);
@@ -429,7 +447,7 @@ impl Files {
         if !image_file(path) {
             return;
         }
-        if let Ok(path) = dunce::canonicalize(path)
+        if let Ok(path) = crate::path_compat::canonicalize_path(path)
             && let Ok(identity) = crate::image::FileIdentity::read(&path)
         {
             Arc::make_mut(&mut self.generated).insert(path, identity);
@@ -438,7 +456,7 @@ impl Files {
 }
 
 fn directory(args: &Value) -> Result<String, String> {
-    let p = dunce::canonicalize(path(args)?).map_err(|e| e.to_string())?;
+    let p = crate::path_compat::canonicalize_path(path(args)?).map_err(|e| e.to_string())?;
     if !p.is_dir() {
         return Err("Choose an existing directory.".into());
     }
@@ -1151,19 +1169,22 @@ impl Session {
             PathBuf::from(&self.files.output_directory)
         };
         if self.root.join("RESOURCE_MANIFEST.json").is_file()
-            && dunce::canonicalize(&directory)
+            && crate::path_compat::canonicalize_path(&directory)
                 .map_err(|e| e.to_string())?
-                .starts_with(dunce::canonicalize(&self.root).map_err(|e| e.to_string())?)
+                .starts_with(
+                    crate::path_compat::canonicalize_path(&self.root).map_err(|e| e.to_string())?,
+                )
         {
             return Err("Choose an output folder outside the application before automatically saving patterns from its bundled examples.".into());
         }
         for format in &self.settings.formats {
             let file = directory.join(format!("{}{}", self.patterns.name, format));
-            let normalized = dunce::canonicalize(&directory)
+            let normalized = crate::path_compat::canonicalize_path(&directory)
                 .map_err(|e| e.to_string())?
                 .join(file.file_name().unwrap());
             if self.image.as_ref().is_some_and(|i| {
-                i.path == normalized || dunce::canonicalize(&file).ok().as_ref() == Some(&i.path)
+                i.path == normalized
+                    || crate::path_compat::canonicalize_path(&file).ok().as_ref() == Some(&i.path)
             }) || self
                 .files
                 .generated

@@ -39,6 +39,7 @@ mod map_preview;
 mod mask_plugins;
 mod metadata_products;
 mod output;
+mod path_compat;
 mod pattern;
 #[cfg(feature = "dioptrin")]
 mod peak_search;

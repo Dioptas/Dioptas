@@ -549,7 +549,7 @@ impl Session {
         defer_integration: bool,
         skip_raw_image: bool,
     ) -> Result<Option<Value>, String> {
-        let path = dunce::canonicalize(path).map_err(|e| e.to_string())?;
+        let path = crate::path_compat::canonicalize_path(path).map_err(|e| e.to_string())?;
         let source_identity = crate::image::FileIdentity::read(&path)?;
         let mut archive = snapshot_file(&path, &self.control)?;
         let file = archive.file.clone();

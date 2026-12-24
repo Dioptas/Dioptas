@@ -15,7 +15,7 @@ dioptrin = []
 
 [dependencies]
 dioptas-contract = { path = "../contract" }
-dioptrin-io = { git = "https://github.com/CPrescher/dioptrin-io", tag = "v0.4.4", features = ["wrappers", "hdf5", "containers", "bruker", "oxford", "raxis", "fixed", "fit2d", "kcd", "mpa", "esperanto", "mar345", "xsd"] }
+dioptrin-io = { git = "https://github.com/CPrescher/dioptrin-io", tag = "v0.4.5", features = ["wrappers", "hdf5", "containers", "bruker", "oxford", "raxis", "fixed", "fit2d", "kcd", "mpa", "esperanto", "mar345", "xsd"] }
 dioptrin = { version = "0.21.0", default-features = false }
 half = "2"
 serde = { version = "1", features = ["derive", "rc"] }
